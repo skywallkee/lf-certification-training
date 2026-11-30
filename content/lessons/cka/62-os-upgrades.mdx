@@ -1,0 +1,626 @@
+---
+id: cka-os-upgrades
+title: "OS upgrades: taking a node out of service safely"
+summary: "What happens to Pods when a node goes down, and how to plan for it: cordon, drain and uncordon, the five-minute eviction wait, which Pods a drain moves, skips or destroys, and how PodDisruptionBudgets can block it."
+minutes: 16
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+docs:
+  - title: "Kubernetes docs: Safely Drain a Node"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/safely-drain-node/
+  - title: "Kubernetes docs: Disruptions"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/disruptions/
+  - title: "Kubernetes docs: Specifying a Disruption Budget for your Application"
+    url: https://kubernetes.io/docs/tasks/run-application/configure-pdb/
+  - title: "Kubernetes docs: API-initiated Eviction"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/api-eviction/
+  - title: "Kubernetes docs: Taint based Evictions"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/#taint-based-evictions
+  - title: "Kubernetes docs: Node Shutdowns"
+    url: https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/
+  - title: "kubectl reference: kubectl drain"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_drain/
+mock: false
+diagrams:
+  node-down:
+    title: "A node goes down without warning"
+    caption: "Nothing moves for about six minutes: first the control plane has to notice, then every Pod waits out its five-minute toleration. Only then are replacements created, and only for Pods that have an owner."
+    nodes:
+      - { id: node, label: "node01 goes down", sub: "kubelet is silent", icon: node, col: 0, row: 0, tone: warning }
+      - { id: ctrl, label: "Node controller", sub: "waits about 50 s", icon: control-plane, col: 1, row: 0 }
+      - { id: taint, label: "Taint on node01", sub: "unreachable", icon: policy, col: 2, row: 0, tone: warning }
+      - { id: wait, label: "Pods tolerate it", sub: "for 300 seconds", icon: pod, col: 2, row: 1 }
+      - { id: evict, label: "Pods deleted", sub: "after 5 minutes", icon: pod, col: 1, row: 1, tone: warning }
+      - { id: rs, label: "ReplicaSet", sub: "new Pod on node02", icon: replicaset, col: 0, row: 1, tone: success }
+      - { id: bare, label: "Bare Pod", sub: "gone for good", icon: pod, col: 1, row: 2, tone: muted }
+    edges:
+      - { from: node, to: ctrl, label: "silent" }
+      - { from: ctrl, to: taint, label: "taints" }
+      - { from: taint, to: wait, label: "NoExecute" }
+      - { from: wait, to: evict, label: "5 min" }
+      - { from: evict, to: rs, label: "replace" }
+      - { from: evict, to: bare, label: "no owner", dashed: true }
+  drain:
+    title: "What kubectl drain does"
+    caption: "Drain cordons the node first, then asks the API server to evict each Pod. What happens next depends on who owns the Pod."
+    nodes:
+      - { id: you, label: "kubectl drain", sub: "node01", icon: user, col: 0, row: 1 }
+      - { id: cordon, label: "1. Cordon", sub: "SchedulingDisabled", icon: node, col: 1, row: 0, tone: warning }
+      - { id: evict, label: "2. Evict Pods", sub: "one request each", icon: control-plane, col: 1, row: 1, tone: primary }
+      - { id: owned, label: "Deployment Pods", sub: "recreated elsewhere", icon: deployment, col: 2, row: 0, tone: success }
+      - { id: ds, label: "DaemonSet Pods", sub: "stay on the node", icon: pod, col: 2, row: 1, tone: muted }
+      - { id: bare, label: "Bare Pods", sub: "deleted, not replaced", icon: pod, col: 2, row: 2, tone: warning }
+    edges:
+      - { from: you, to: cordon, label: "first" }
+      - { from: you, to: evict, label: "then" }
+      - { from: evict, to: owned, label: "evicted" }
+      - { from: evict, to: ds, label: "skipped", dashed: true }
+      - { from: evict, to: bare, label: "--force only" }
+  pdb:
+    title: "An eviction can be refused"
+    caption: "Drain does not delete Pods directly. It asks for an eviction, and the API server says no while a PodDisruptionBudget would be broken. Drain then waits and asks again."
+    nodes:
+      - { id: drain, label: "kubectl drain", sub: "wants web-1 gone", icon: user, col: 0, row: 0 }
+      - { id: api, label: "API server", sub: "eviction request", icon: control-plane, col: 1, row: 0, tone: primary }
+      - { id: budget, label: "PDB web", sub: "minAvailable: 2", icon: policy, col: 1, row: 1, tone: warning }
+      - { id: ok, label: "Allowed", sub: "3 healthy before", icon: pod, col: 2, row: 0, tone: success }
+      - { id: no, label: "Refused (429)", sub: "retry after 5 s", icon: pod, col: 2, row: 1, tone: warning }
+    edges:
+      - { from: drain, to: api, label: "evict" }
+      - { from: api, to: budget, label: "checks", both: true }
+      - { from: api, to: ok, label: "200 OK" }
+      - { from: api, to: no, label: "budget at limit", dashed: true }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "OS upgrades"
+      narration: >-
+        Sooner or later every node needs maintenance: a kernel patch, a new package, a reboot. In this lesson you
+        will see what happens to Pods when a node goes away, and how to take a node out of service without hurting
+        the applications that run on it.
+      visual:
+        kind: title
+        heading: "OS upgrades"
+        subheading: "Taking a node out of service safely"
+    - id: node-down
+      title: "When a node just disappears"
+      narration: >-
+        Imagine node01 is switched off without warning. The node controller waits about fifty seconds before it
+        marks the node as not ready. It then puts a taint on the node. Every Pod tolerates that taint, but only for
+        three hundred seconds. After those five minutes the Pods are deleted. A ReplicaSet notices and creates
+        replacements on another node. A Pod without an owner is simply gone.
+      visual:
+        kind: diagram
+        diagram: node-down
+        steps:
+          - [node]
+          - [ctrl, node-ctrl]
+          - [taint, ctrl-taint]
+          - [wait, taint-wait]
+          - [evict, wait-evict]
+          - [rs, evict-rs]
+          - [bare, evict-bare]
+    - id: plan
+      title: "Do not gamble on five minutes"
+      narration: >-
+        If the node comes back within five minutes, the kubelet restarts the same Pods and little is lost. If it
+        takes longer, the node comes back empty. You cannot know in advance how long an upgrade will take. So you
+        move the Pods away first, on your own terms.
+      visual:
+        kind: points
+        heading: "Back in time?"
+        items:
+          - "Under 5 minutes: same Pods, restarted in place"
+          - "Longer: Pods evicted, node returns empty"
+          - "An upgrade has no guaranteed duration"
+          - "So move the workloads first: drain"
+    - id: drain
+      title: "What drain does"
+      narration: >-
+        The command for that is kubectl drain. First it cordons the node, so the scheduler places nothing new on it.
+        Then it asks the API server to evict the Pods one by one. Pods owned by a Deployment are recreated on other
+        nodes. DaemonSet Pods are skipped, because their controller would put them straight back. Bare Pods are a
+        problem: drain refuses to touch them unless you force it, and then they are deleted for good.
+      visual:
+        kind: diagram
+        diagram: drain
+        steps:
+          - [you]
+          - [cordon, you-cordon]
+          - [evict, you-evict]
+          - [owned, evict-owned]
+          - [ds, evict-ds]
+          - [bare, evict-bare]
+    - id: drain-run
+      title: "Draining a node"
+      narration: >-
+        Here is the routine. A plain drain stops with an error, because every node runs DaemonSet Pods such as
+        kube-proxy. Add the flag that ignores DaemonSets and the drain goes through. The node now shows scheduling
+        disabled, and it stays that way until you say otherwise.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl drain node01"
+            out: "node/node01 cordoned\nerror: unable to drain node \"node01\" due to error: cannot delete DaemonSet-managed Pods\n(use --ignore-daemonsets to ignore): kube-system/kube-proxy-7hx4q"
+          - cmd: "kubectl drain node01 --ignore-daemonsets"
+            out: "node/node01 already cordoned\nWarning: ignoring DaemonSet-managed Pods: kube-system/kube-proxy-7hx4q\nevicting pod default/web-6d5f7c9b8-4kq2p\npod/web-6d5f7c9b8-4kq2p evicted\nnode/node01 drained"
+          - cmd: "kubectl get nodes"
+            out: "NAME           STATUS                     ROLES           AGE   VERSION\ncontrolplane   Ready                      control-plane   41d   v1.34.1\nnode01         Ready,SchedulingDisabled   <none>          41d   v1.34.1\nnode02         Ready                      <none>          41d   v1.34.1"
+    - id: uncordon
+      title: "Bringing the node back"
+      narration: >-
+        Now do the maintenance on the machine itself, and reboot it if needed. When the node is Ready again, run
+        kubectl uncordon. This step is easy to forget, and a forgotten node stays unschedulable for ever. Notice
+        that the Pods do not come back by themselves. The node fills up only as new Pods are created.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "ssh node01 'sudo apt-get update && sudo apt-get upgrade -y && sudo reboot'"
+            out: "# wait until node01 reports Ready again"
+          - cmd: "kubectl uncordon node01"
+            out: "node/node01 uncordoned"
+          - cmd: "kubectl get nodes node01"
+            out: "NAME     STATUS   ROLES    AGE   VERSION\nnode01   Ready    <none>   41d   v1.34.1"
+          - cmd: "kubectl get pods -o wide --field-selector spec.nodeName=node01"
+            out: "No resources found in default namespace."
+    - id: cordon
+      title: "Cordon without drain"
+      narration: >-
+        Cordon on its own is the gentle version. It only marks the node unschedulable. Running Pods are left alone.
+        Use it when you want to stop new Pods from arriving, for example while you investigate a node.
+      visual:
+        kind: points
+        heading: "Three commands"
+        items:
+          - "cordon: no new Pods, existing Pods stay"
+          - "drain: cordon, then evict the Pods"
+          - "uncordon: allow scheduling again"
+    - id: pdb
+      title: "When a budget says no"
+      narration: >-
+        Drain does not delete Pods directly. It sends an eviction request for each one. The API server checks
+        whether a Pod disruption budget covers the Pod. If enough healthy replicas remain, the eviction is allowed.
+        If the budget would be broken, the request is refused, and drain tries again every five seconds until
+        replacements are ready elsewhere.
+      visual:
+        kind: diagram
+        diagram: pdb
+        steps:
+          - [drain]
+          - [api, drain-api]
+          - [budget, api-budget]
+          - [ok, api-ok]
+          - [no, api-no]
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        First, almost every drain needs the flag that ignores DaemonSets, so type it from the start. Second, read
+        the error before you add force, because force destroys bare Pods and the task may want them kept. Third, a
+        failed drain still leaves the node cordoned. And last, finish with uncordon and check the node status.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "kubectl drain NODE --ignore-daemonsets"
+          - "Read the error before adding --force"
+          - "A failed drain still leaves the node cordoned"
+          - "Finish with kubectl uncordon, then kubectl get nodes"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A node that vanishes keeps its Pods for about five minutes before they are evicted. For planned work, drain
+        the node first, do the maintenance, then uncordon. Drain moves Pods that have a controller, skips DaemonSet
+        Pods, and destroys bare Pods only when forced. Disruption budgets can slow a drain down or stop it. Now try
+        the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Unplanned outage: about 5 minutes, then eviction"
+          - "Planned work: drain, maintain, uncordon"
+          - "Controller Pods move, DaemonSet Pods stay, bare Pods die"
+          - "PodDisruptionBudgets can block a drain"
+---
+
+## Why this matters
+
+Nodes are ordinary machines. They need kernel patches, security updates, new container runtime packages, firmware
+and the occasional reboot. Each of those means the node stops running Pods for a while. Kubernetes is built to
+survive a node going away, but there is a large difference between a node that **vanishes** and a node that you
+**empty first**.
+
+This lesson is about that difference, and about the three commands that control it: `kubectl cordon`,
+`kubectl drain` and `kubectl uncordon`. They are also the first and last steps of every cluster upgrade, which the
+next lessons cover.
+
+<KeyIdea>
+Never let maintenance surprise the cluster. Drain the node first, so its Pods are recreated elsewhere while the old
+ones are still shutting down politely. Do the work. Then uncordon the node, or it stays empty for ever.
+</KeyIdea>
+
+## What happens when a node just goes down
+
+Suppose `node01` is rebooted without any preparation. The control plane cannot tell a reboot from a crash; all it
+sees is that the kubelet has stopped reporting.
+
+<Diagram id="node-down" />
+
+1. **The node controller waits.** The kubelet renews a heartbeat every few seconds. When none arrives for the
+   node monitor grace period (`--node-monitor-grace-period` on kube-controller-manager, 50 seconds by default), the
+   node's `Ready` condition becomes `Unknown` and `kubectl get nodes` shows `NotReady`.
+2. **The node is tainted.** The controller adds `node.kubernetes.io/unreachable` with the effects `NoSchedule` and
+   `NoExecute`. Nothing new is scheduled there.
+3. **The Pods wait five minutes.** Every Pod is created with two tolerations that you never wrote:
+
+   ```yaml
+   tolerations:
+     - key: node.kubernetes.io/not-ready
+       operator: Exists
+       effect: NoExecute
+       tolerationSeconds: 300
+     - key: node.kubernetes.io/unreachable
+       operator: Exists
+       effect: NoExecute
+       tolerationSeconds: 300
+   ```
+
+   So each Pod stays bound to the silent node for 300 seconds. During that time Services stop sending traffic to
+   it, because its endpoints are marked not ready, but no replacement is created.
+4. **The Pods are evicted.** After five minutes the Pods are marked for deletion. A ReplicaSet, Deployment or Job
+   sees that it is short of Pods and creates new ones on healthy nodes. A Pod that nobody owns is not recreated
+   by anyone.
+
+What happens next depends on when the node returns:
+
+| The node comes back | Result |
+|---------------------|--------|
+| Within about five minutes | The taint is removed. The kubelet restarts the **same** Pods in place; you see their restart count go up. |
+| After the Pods were evicted | The kubelet finds its Pods deleted and cleans up. The node is `Ready` but **empty**, apart from DaemonSet Pods and static Pods. Bare Pods are lost. |
+
+<Callout kind="note" title="The same five minutes under an older name">
+Older courses and blog posts call this wait the **pod eviction timeout**, after the `--pod-eviction-timeout` flag
+of kube-controller-manager. That flag no longer does anything. Since taint-based eviction became the mechanism, the
+five minutes come from the `tolerationSeconds: 300` on each Pod. The cluster-wide defaults are the kube-apiserver
+flags `--default-not-ready-toleration-seconds` and `--default-unreachable-toleration-seconds`, and a Pod can set
+its own value.
+</Callout>
+
+Relying on this is a gamble. You do not know whether an upgrade takes two minutes or twenty. For up to six minutes
+the application runs short of replicas, the containers get no chance to shut down cleanly, and anything that
+existed only as a single bare Pod is gone. The alternative is to move the workloads **before** you touch the
+machine.
+
+## The three commands
+
+| Command | What it changes | Effect on running Pods |
+|---------|-----------------|------------------------|
+| `kubectl cordon node01` | Sets `spec.unschedulable: true` on the node | None. They keep running. |
+| `kubectl drain node01` | Cordons the node, then evicts its Pods | Pods are terminated gracefully and their owners recreate them elsewhere. |
+| `kubectl uncordon node01` | Sets `spec.unschedulable` back to false | None. Nothing moves back. |
+
+### Cordon: no new Pods
+
+Cordoning a node flips one field, `spec.unschedulable`. The node controller mirrors it as the taint
+`node.kubernetes.io/unschedulable:NoSchedule`, and the scheduler stops choosing the node. The status column shows
+it:
+
+```text
+NAME           STATUS                     ROLES           AGE   VERSION
+controlplane   Ready                      control-plane   41d   v1.34.1
+node01         Ready,SchedulingDisabled   <none>          41d   v1.34.1
+node02         Ready                      <none>          41d   v1.34.1
+```
+
+The node is still `Ready` and its Pods are untouched. Cordon alone is useful when you want to freeze a node as it
+is: while you investigate a problem on it, or just before a drain that you want to start later.
+
+Two kinds of Pod still arrive on a cordoned node, because the scheduler's check does not stop them: DaemonSet
+Pods, which tolerate the unschedulable taint, and Pods that set `spec.nodeName` themselves, as you saw in the
+manual scheduling lesson.
+
+### Drain: cordon, then evict
+
+<Diagram id="drain" />
+
+`kubectl drain` does two things in order. It cordons the node, so that the Pods it is about to remove cannot be
+rescheduled onto the same node. Then it lists the Pods on the node and asks the API server to **evict** each one.
+
+An evicted Pod goes through normal graceful termination: its containers receive SIGTERM and get the Pod's
+`terminationGracePeriodSeconds` to finish. Meanwhile the Pod's owner sees one Pod fewer and creates a replacement,
+which the scheduler places on another node. Strictly speaking nothing is "moved": the old Pod dies and a new Pod
+with a new name and IP address is born elsewhere.
+
+Drain treats Pods differently depending on who owns them:
+
+| Pod on the node | What drain does | Flag you need |
+|-----------------|-----------------|---------------|
+| Owned by a ReplicaSet, Deployment, StatefulSet or Job | Evicts it; the owner creates a replacement on another node | None |
+| Owned by a DaemonSet | Leaves it running. Refuses to start unless you acknowledge this | `--ignore-daemonsets` |
+| Static Pod (mirror Pod) | Leaves it alone; it cannot be deleted through the API | None |
+| Bare Pod with no controller | Refuses to start. With the flag, **deletes it and nobody recreates it** | `--force` |
+| Any Pod using an `emptyDir` volume | Refuses to start. With the flag, evicts it and the volume's data is deleted | `--delete-emptydir-data` |
+
+The refusals are deliberate. Each one is a case where draining loses something, so kubectl makes you say that you
+understand before it removes **any** Pod. A drain that hits one of these stops before the first eviction.
+
+Why are DaemonSet Pods skipped rather than evicted? Their controller wants one Pod on every node and ignores the
+unschedulable taint, so an evicted DaemonSet Pod would be recreated on the same node a second later. They are node
+services such as kube-proxy and the network plugin, and they belong on the node for as long as it is in the
+cluster.
+
+Drain waits until every evicted Pod has finished terminating, then prints `node/node01 drained`. Only then is it
+safe to work on the machine.
+
+### Uncordon: back in service
+
+A drained node stays cordoned. The reboot does not change that, because `spec.unschedulable` is stored in the API,
+not on the machine. When the node is `Ready` again:
+
+```bash
+kubectl uncordon node01
+```
+
+Uncordoning makes the node schedulable and nothing more. **Pods do not move back.** The replacements are running
+happily on other nodes and Kubernetes never moves a running Pod to balance the cluster. The node fills up again
+only as new Pods are created: by scaling, by rollouts, or by draining the next node.
+
+## PodDisruptionBudgets: when a drain has to wait
+
+<Diagram id="pdb" />
+
+Drain uses the **Eviction API** instead of deleting Pods because an eviction can be refused. A
+**PodDisruptionBudget** (PDB) tells the API server how many Pods of an application must stay available during
+voluntary disruptions such as a drain:
+
+```yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web
+spec:
+  minAvailable: 2            # or maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: web
+```
+
+For each eviction request the API server answers:
+
+- **200 OK** when the eviction keeps the budget. The Pod is deleted.
+- **429 Too Many Requests** when it would break the budget. Drain prints the refusal, waits five seconds and
+  tries again.
+
+With three healthy `web` replicas and `minAvailable: 2`, one Pod can be evicted. The next eviction is refused
+until the replacement is Ready on another node. That is the budget doing its job: the drain is slower, and the
+application never drops below two replicas.
+
+```text
+evicting pod default/web-6d5f7c9b8-4kq2p
+error when evicting pods/"web-6d5f7c9b8-4kq2p" -n "default" (will retry after 5s):
+Cannot evict pod as it would violate the pod's disruption budget.
+```
+
+A budget that can never be met blocks the drain for ever. The usual causes are `minAvailable` equal to the replica
+count (or `maxUnavailable: 0`), a single-replica application with `minAvailable: 1`, or replacements that cannot
+become Ready because the other nodes are full or cordoned. `kubectl get pdb` shows the problem in one column:
+
+```text
+NAME   MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+web    2               N/A               0                     12d
+```
+
+`ALLOWED DISRUPTIONS: 0` means no eviction will be accepted right now. Fix the cause: scale the application up,
+free capacity, or relax the budget. A PDB only guards **voluntary** disruptions. It does nothing when a node
+crashes.
+
+<DeepDive title="Voluntary and involuntary disruptions">
+Kubernetes separates two ways a Pod can disappear:
+
+- **Involuntary:** hardware failure, kernel panic, the machine is deleted, the node runs out of memory and the
+  kubelet evicts Pods. Nobody asked for it and no budget can prevent it.
+- **Voluntary:** an administrator drains a node, the cluster autoscaler removes one, somebody deletes a Pod or
+  updates a Deployment. These are choices, and the ones that go through the Eviction API respect PDBs.
+
+Deleting a Pod directly (`kubectl delete pod`) is voluntary but does **not** check PDBs. Neither does
+`kubectl drain --disable-eviction`, which switches drain from evicting to deleting. Treat that flag as a last
+resort: it empties the node whatever the budgets say.
+</DeepDive>
+
+<DeepDive title="Stateful Pods on a dead node, and node shutdown features">
+When a node dies and never returns, evicted Pods stay in `Terminating`, because no kubelet is left to confirm that
+the containers have stopped. A Deployment does not mind and creates replacements anyway. A **StatefulSet** waits:
+it will not create `db-0` again while the old `db-0` might still be running and writing to its volume. To recover,
+you remove the node object (`kubectl delete node node01`), force-delete the Pod, or mark the node with the taint
+`node.kubernetes.io/out-of-service:NoExecute`, which tells the control plane that the machine is truly off so Pods
+can be deleted and volumes detached at once.
+
+The kubelet also has a **graceful node shutdown** feature. With `shutdownGracePeriod` set in the kubelet
+configuration, the kubelet delays an operating system shutdown and terminates its Pods in order first. It is off
+by default (the value is `0s`), it does not check PodDisruptionBudgets, and it is no replacement for a drain.
+</DeepDive>
+
+## Using it
+
+<Flow label="Maintenance on one node" steps={["kubectl drain", "Upgrade and reboot", "Node is Ready", "kubectl uncordon"]} />
+
+<Example title="Patch and reboot a worker node">
+Look at what runs on the node before you empty it:
+
+```bash
+kubectl get pods -A -o wide --field-selector spec.nodeName=node01
+```
+
+Drain it. `--ignore-daemonsets` is needed on practically every node:
+
+```bash
+kubectl drain node01 --ignore-daemonsets
+```
+
+```text
+node/node01 cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/kube-flannel-ds-x2x9k, kube-system/kube-proxy-7hx4q
+evicting pod default/web-6d5f7c9b8-4kq2p
+evicting pod default/web-6d5f7c9b8-9tm5c
+pod/web-6d5f7c9b8-4kq2p evicted
+pod/web-6d5f7c9b8-9tm5c evicted
+node/node01 drained
+```
+
+Now do the operating system work on the machine itself:
+
+```bash
+ssh node01
+sudo apt-get update && sudo apt-get upgrade -y
+sudo reboot
+```
+
+Back on the control plane, wait for the node and put it back in service:
+
+```bash
+kubectl get nodes -w                        # node01: NotReady,SchedulingDisabled, then Ready,SchedulingDisabled
+kubectl uncordon node01
+kubectl get nodes                           # node01: Ready
+```
+</Example>
+
+<Example title="A drain that refuses to start">
+```bash
+kubectl drain node01 --ignore-daemonsets
+```
+
+```text
+node/node01 cordoned
+error: unable to drain node "node01" due to error: [cannot delete Pods that declare no controller
+(use --force to override): default/hr-app, cannot delete Pods with local storage
+(use --delete-emptydir-data to override): default/cache-5c9d8f7b6-x8kzp], continuing command...
+There are pending nodes to be drained:
+ node01
+```
+
+Read it before you reach for more flags. It names two Pods and two different problems:
+
+- `default/hr-app` is a bare Pod. With `--force` it is deleted and **not** recreated. If the application matters,
+  save it first (`kubectl get pod hr-app -o yaml > hr-app.yaml`) or, better, run it under a Deployment.
+- `default/cache-...` uses an `emptyDir` volume. Its replacement starts with an empty volume. For a cache that is
+  fine.
+
+No Pod has been evicted yet, but the node **is** cordoned. If you accept both losses:
+
+```bash
+kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --force
+```
+
+If you do not, and you decide to leave the node alone, undo the cordon with `kubectl uncordon node01`.
+</Example>
+
+<Example title="A drain that hangs on a PodDisruptionBudget">
+The drain keeps printing the same line every five seconds:
+
+```text
+error when evicting pods/"web-6d5f7c9b8-4kq2p" -n "default" (will retry after 5s):
+Cannot evict pod as it would violate the pod's disruption budget.
+```
+
+Find the budget and see how much room it leaves:
+
+```bash
+kubectl get pdb -A
+kubectl describe pdb web
+kubectl get deploy web                      # how many replicas are there?
+```
+
+Suppose `web` has 2 replicas and the budget says `minAvailable: 2`: no eviction can ever be allowed. Give the
+budget room by adding a replica, then let the drain continue (it is still retrying in the other terminal):
+
+```bash
+kubectl scale deployment web --replicas=3
+```
+
+As soon as the third replica is Ready on another node, the next retry succeeds. To stop waiting after a set time
+instead of for ever, start the drain with `--timeout=120s`.
+</Example>
+
+<Example title="Stop new Pods without removing the old ones">
+A node shows disk errors and you want to look at it before deciding anything. Freeze it:
+
+```bash
+kubectl cordon node01
+kubectl get nodes                           # Ready,SchedulingDisabled
+kubectl describe node node01 | grep -i -A2 taints
+```
+
+```text
+Taints:             node.kubernetes.io/unschedulable:NoSchedule
+Unschedulable:      true
+```
+
+Existing Pods keep serving. New Pods go elsewhere. When you are done, either `kubectl uncordon node01` or go on to
+`kubectl drain node01 --ignore-daemonsets`.
+</Example>
+
+## Tricks
+
+<Trick title="Type --ignore-daemonsets from the start">
+Every node in a normal cluster runs at least kube-proxy and a network plugin as DaemonSet Pods, so a bare
+`kubectl drain node01` almost always fails on the first try. Save the round trip:
+`kubectl drain node01 --ignore-daemonsets`. Add `--delete-emptydir-data` and `--force` only when the error asks for
+them and the task allows the loss.
+</Trick>
+
+<Trick title="Rehearse with a dry run">
+`kubectl drain node01 --ignore-daemonsets --dry-run=client` prints which Pods would be evicted and reports the
+same blocking errors, without cordoning or evicting anything. It is a quick way to learn whether bare Pods or
+`emptyDir` volumes are in the way.
+</Trick>
+
+<Trick title="A failed drain still cordons">
+The cordon is the first step and it is not rolled back when the eviction step refuses to run. After any drain
+error, the node is `SchedulingDisabled`. Either finish the drain or uncordon the node; do not leave it half done.
+</Trick>
+
+<Trick title="See what is left on a node">
+`kubectl get pods -A -o wide --field-selector spec.nodeName=node01` lists exactly the Pods on one node. After a
+successful drain only DaemonSet Pods and static Pods should remain.
+</Trick>
+
+<Trick title="Find forgotten cordons">
+`kubectl get nodes` shows `SchedulingDisabled` in the STATUS column. When Pods are Pending with
+"node(s) were unschedulable" in their events, a node somebody forgot to uncordon is the first thing to check.
+</Trick>
+
+<Trick title="Check the grace period before a long wait">
+Drain waits for each Pod's graceful termination. A Pod with `terminationGracePeriodSeconds: 600` can hold the
+drain for ten minutes. `--grace-period=30` overrides the Pod's own value for this drain; use it only when cutting
+the shutdown short is acceptable.
+</Trick>
+
+## Common mistakes
+
+- **Forgetting to uncordon.** The node is `Ready`, the upgrade is done, and no Pod ever lands on it. In the exam
+  this costs the whole task: verify with `kubectl get nodes` that `SchedulingDisabled` is gone.
+- **Adding `--force` by reflex.** It deletes bare Pods permanently. If a task says a Pod must not be lost, the right
+  answer may be to cordon the node and leave that Pod where it is, not to drain.
+- **Expecting Pods to return after uncordon.** They do not. Nothing rebalances a cluster automatically.
+- **Draining several nodes at once without capacity.** The evicted Pods need somewhere to go. If the remaining
+  nodes are full, replacements stay Pending and PDBs block the drain. Do one node at a time.
+- **Confusing cordon with drain.** Cordon alone removes nothing. Rebooting a cordoned node still kills its Pods
+  without warning.
+- **Reading a PDB refusal as an error to force through.** The retry message means the budget is protecting the
+  application. Look at `kubectl get pdb` before you think about `--disable-eviction`.
+- **Draining the only control plane node and expecting an outage.** The API server, etcd, scheduler and controller
+  manager are static Pods, which drain does not touch. They stop when you reboot the machine, not when you drain it.
+
+## Recap
+
+- A node that goes down unannounced keeps its Pods for about five minutes (`tolerationSeconds: 300`). Then they
+  are evicted and only Pods with a controller are recreated.
+- Planned maintenance is three steps: `kubectl drain`, do the work, `kubectl uncordon`.
+- Drain cordons the node and evicts its Pods. DaemonSet Pods need `--ignore-daemonsets`, `emptyDir` Pods need
+  `--delete-emptydir-data`, and bare Pods need `--force` and are lost.
+- Evictions respect PodDisruptionBudgets: a drain waits, and retries every five seconds, while a budget would be
+  broken.
+- Cordon only stops new Pods. Uncordon only allows them again. Pods never move back on their own.

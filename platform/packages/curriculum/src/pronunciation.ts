@@ -35,6 +35,8 @@ export const PRONUNCIATIONS: readonly Entry[] = [
 
   // Kubernetes binaries and components.
   { pattern: w("kubectl", "gi"), say: "kube control" },
+  { pattern: w("kubectx", "gi"), say: "kube C T X" },
+  { pattern: w("kubens", "gi"), say: "kube N S" },
   { pattern: w("kubeadm", "gi"), say: "kube admin" },
   { pattern: w("kubelet(s)?('s)?", "gi"), say: (_m, s, p) => `kube let${s ?? ""}${p ?? ""}` },
   { pattern: w("kube-apiserver", "gi"), say: "kube API server" },
