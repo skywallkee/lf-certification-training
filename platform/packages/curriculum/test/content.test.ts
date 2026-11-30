@@ -32,10 +32,10 @@ describe("content in the repository", () => {
     expect(TEST_FIXTURES_DIR.endsWith(path.join("test", "fixtures", "sample-content"))).toBe(true);
   });
 
-  it("outlines the CKA course in sections, with lessons in file order", async () => {
+  it("outlines the CKA course in sections, numbering lessons in file order", async () => {
     const content = await loadContent(curriculum);
     const cka = content.lessonSections.filter((s) => s.cert === "CKA");
-    // Sections 1 and 2 are complete; section 3 (Scheduling, files 26 to 41) arrives one lesson at a time.
+    // Sections 1 and 2 are complete. Section 3 (Scheduling, files 26 and up) is being written one lesson at a time.
     expect(cka.slice(0, 2).map((s) => [s.position, s.title])).toEqual([
       [0, "Introduction"],
       [1, "Core Concepts"],
@@ -43,12 +43,12 @@ describe("content in the repository", () => {
     expect(cka.slice(2).map((s) => [s.position, s.key, s.title])).toEqual(cka.length > 2 ? [[2, "scheduling", "Scheduling"]] : []);
     const files = new Map(content.lessons.map((l) => [l.id, l.file]));
     const ordered = cka.flatMap((s) => s.lessonIds).map((id) => files.get(id)!);
+    expect(cka.slice(0, 2).flatMap((s) => s.lessonIds)).toHaveLength(25);
+    // Lessons 1 to 25 are the files numbered 01 to 25; later files follow in increasing number order.
+    const numbers = ordered.map((file) => Number(/^lessons\/cka\/(\d{2})-/.exec(file)?.[1]));
+    expect(numbers.slice(0, 25)).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
+    numbers.slice(25).forEach((n, i) => expect(n).toBeGreaterThan(numbers[24 + i]!));
     expect(cka[0]!.lessonIds).toEqual(["cka-course-introduction", "cka-about-cka-certification"]);
-    expect(cka[1]!.lessonIds).toHaveLength(23);
-    // Lessons 1 to 25: lesson N is the file numbered NN. Later files keep increasing numbers.
-    ordered.slice(0, 25).forEach((file, i) => expect(file).toMatch(new RegExp(`^lessons/cka/${String(i + 1).padStart(2, "0")}-`)));
-    const numbers = ordered.map((file) => Number(/^lessons\/cka\/(\d+)-/.exec(file)![1]));
-    numbers.forEach((n, i) => expect(n, ordered[i]).toBeGreaterThan(numbers[i - 1] ?? 0));
   });
 
   it("gives every CKA lesson a quiz of at least three questions, banked one file per lesson", async () => {
