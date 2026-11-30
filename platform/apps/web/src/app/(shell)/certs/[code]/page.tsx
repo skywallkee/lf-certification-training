@@ -8,6 +8,7 @@ import { setFocusAction } from "@/app/actions/study";
 import { SampleBadge, StatusChip } from "@/components/status-chip";
 import { buttonVariants } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { formatCourseHours, formatMinutes } from "@/lib/duration";
 import { Card, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { formatLong } from "@/lib/dates";
@@ -48,6 +49,8 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
   // The course outline: numbered lessons grouped into collapsible sections (sections.yaml plus each lesson's `section`).
   const outline = lessonOutline(catalog, cert);
   const lessonCount = outline.reduce((n, sec) => n + sec.lessons.length, 0);
+  // Course length: the sum of each lesson's estimated `minutes` (see lib/duration.ts), rounded to a readable figure.
+  const courseMinutes = outline.reduce((n, sec) => n + sec.lessons.reduce((m, x) => m + x.lesson.minutes, 0), 0);
   const completion = user ? await getLessonCompletion(user.id) : new Map<string, never>();
   const [labCount, mockCount] = user
     ? await Promise.all([
@@ -104,7 +107,16 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <CardTitle id="lessons-title">Lessons</CardTitle>
             <span className="text-[13px] text-muted-foreground">
-              {lessonCount} lesson{lessonCount === 1 ? "" : "s"} · {coverage.withLessons} of {coverage.competencies} topics covered
+              {lessonCount} lesson{lessonCount === 1 ? "" : "s"}
+              {lessonCount > 0 ? (
+                <>
+                  {" · "}
+                  <span title={`About ${formatMinutes(courseMinutes)} in total, from each lesson's estimated time`}>
+                    {formatCourseHours(courseMinutes)}
+                  </span>
+                </>
+              ) : null}{" "}
+              · {coverage.withLessons} of {coverage.competencies} topics covered
             </span>
           </div>
           {lessonCount === 0 ? (
@@ -127,7 +139,7 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
                           <span className="font-semibold">{label}</span>
                           <span className="text-[13px] text-muted-foreground">
                             {range ? `${range} · ` : `${sec.lessons.length} lesson${sec.lessons.length === 1 ? "" : "s"} · `}
-                            {minutes} min{user ? ` · ${done} of ${sec.lessons.length} done` : ""}
+                            {formatMinutes(minutes)}{user ? ` · ${done} of ${sec.lessons.length} done` : ""}
                           </span>
                         </span>
                       </summary>

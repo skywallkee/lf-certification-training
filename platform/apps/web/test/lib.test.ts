@@ -6,6 +6,7 @@ import { chooseFocus } from "../src/lib/path.ts";
 import { computeReadiness, MIN_ANSWERS, pct, type Evidence } from "../src/lib/readiness.ts";
 import { nextReviewState } from "../src/lib/review.ts";
 import { currentStreak } from "../src/lib/streak.ts";
+import { formatCourseHours, formatMinutes } from "../src/lib/duration.ts";
 
 const CKA = [
   { key: "cluster", name: "Cluster architecture", weight: 25 },
@@ -168,5 +169,24 @@ describe("validity periods", () => {
   it("uses each cert's own period for expiry", () => {
     expect(expiryDate("LFCS", "2026-02-28")).toBe("2028-02-28");
     expect(expiryDate("cka", "2024-02-29")).toBe("2026-02-28");
+  });
+});
+
+describe("course durations", () => {
+  it("formats a section length exactly", () => {
+    expect(formatMinutes(0)).toBe("0 min");
+    expect(formatMinutes(45)).toBe("45 min");
+    expect(formatMinutes(60)).toBe("1 h");
+    expect(formatMinutes(410)).toBe("6 h 50 min");
+  });
+
+  it("rounds a course length to a readable figure", () => {
+    expect(formatCourseHours(40)).toBe("40 min");
+    expect(formatCourseHours(60)).toBe("1 h");
+    expect(formatCourseHours(100)).toBe("1.5 h");
+    expect(formatCourseHours(149)).toBe("2.5 h");
+    expect(formatCourseHours(590)).toBe("10 h");
+    expect(formatCourseHours(1692)).toBe("28 h");
+    expect(formatCourseHours(1710)).toBe("29 h");
   });
 });
