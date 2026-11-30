@@ -68,3 +68,13 @@ Chosen when discussions were added on 2026-11-26 and not yet reviewed. Constants
 | F5 | Reports from 3 learners hide a post until an admin decides | `AUTO_HIDE_REPORTS` |
 | F6 | Discussion emails on by default (opt-out), at most one per discussion an hour per learner | `EMAIL_THROTTLE_MS`, Account |
 | F7 | 10 posts per learner per 10 minutes, 5,000 characters a post | `POST_LIMIT`, `BODY_MAX` |
+
+## G. Lesson progress (ADR 0026)
+
+Chosen when the floating lesson progress bar was added on 2026-11-30 and not yet reviewed. Constants are in `platform/apps/web/src/lib/lesson-progress.ts`.
+
+| # | Default | Where |
+|---|---------|-------|
+| G1 | The text counts as read when its end reaches the screen; the video counts as watched at 95% of its narration | `READ_DONE`, `VIDEO_DONE` |
+| G2 | Unfinished lessons reopen at the saved reading position; finished ones open at the top | `LessonProgressProvider` |
+| G3 | Mark as not done resets the reading and video percentages | `resetLessonProgress` |

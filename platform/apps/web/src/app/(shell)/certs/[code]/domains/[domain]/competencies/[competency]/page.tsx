@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { BookOpen } from "lucide-react";
+import { LessonStatusIcon, lessonStatusText } from "@/components/lesson-status";
 import { startQuizAction } from "@/app/actions/study";
 import { SampleBadge } from "@/components/status-chip";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -9,7 +9,7 @@ import { Card, CardTitle } from "@/components/ui/card";
 import { en } from "@/messages/en";
 import { competencyPath, lessonPath, lessonPlace, lessonsFor, numberedTitle } from "@/server/catalog";
 import { loadCert } from "@/server/cert-page";
-import { getCompletedLessons } from "@/server/progress";
+import { getLessonCompletion } from "@/server/lesson-progress";
 import { labsForCompetency } from "@/server/labs";
 import { getUser } from "@/server/session";
 
@@ -36,7 +36,7 @@ export default async function CompetencyPage({ params }: { params: Promise<Param
     .sort((a, b) => (a.lesson.certCode === cert.code ? 0 : 1) - (b.lesson.certCode === cert.code ? 0 : 1) || (a.number ?? 999) - (b.number ?? 999));
   const questions = catalog.questionsByCompetency.get(ref) ?? 0;
   const labs = await labsForCompetency(ref);
-  const completed = user ? await getCompletedLessons(user.id) : new Set<string>();
+  const completion = user ? await getLessonCompletion(user.id) : new Map<string, never>();
   const back = competencyPath(ref);
 
   return (
@@ -73,14 +73,16 @@ export default async function CompetencyPage({ params }: { params: Promise<Param
           <ul className="mt-3 flex flex-col divide-y">
             {lessons.map(({ lesson: l, number }) => (
               <li key={l.id} className="flex items-start gap-3 py-3 first:pt-0 last:pb-0">
-                <BookOpen aria-hidden="true" className="mt-1 size-4 shrink-0 text-primary" />
+                <span className="mt-0.5">
+                  <LessonStatusIcon status={completion.get(l.id)} />
+                </span>
                 <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <Link href={lessonPath(l)} className="font-medium">
                     {numberedTitle(l.title, number)}
                   </Link>
                   <span className="text-[13px] text-muted-foreground">
                     {l.certCode !== cert.code ? `${l.certCode} lesson · ` : ""}
-                    {l.minutes} min{completed.has(l.id) ? " · Done" : ""}
+                    {l.minutes} min{lessonStatusText(completion.get(l.id)) ? ` · ${lessonStatusText(completion.get(l.id))}` : ""}
                   </span>
                 </span>
                 {l.mock ? <SampleBadge /> : null}
