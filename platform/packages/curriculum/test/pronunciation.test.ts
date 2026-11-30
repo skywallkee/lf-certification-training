@@ -8,6 +8,7 @@ describe("pronunciation lexicon", () => {
     ["Run kubectl on a kubeadm cluster.", "Run kube control on a kube admin cluster."],
     ["The kubelet talks to kubelets; the kubelet's config.", "The kube let talks to kube lets; the kube let's config."],
     ["kube-apiserver reads the kubeconfig.", "kube API server reads the kube config."],
+    ["Kubectx switches context and kubens switches namespace.", "kube C T X switches context and kube N S switches namespace."],
     ["crictl talks to containerd, which calls runc.", "C R I control talks to container D, which calls run C."],
     ["CRI-O and cri-dockerd implement the CRI.", "cry oh and C R I docker D implement the C R I."],
     ["systemd starts it; ask systemctl and journalctl.", "system D starts it; ask system control and journal control."],
