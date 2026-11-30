@@ -10,12 +10,12 @@ import { buttonVariants } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { formatLong } from "@/lib/dates";
 import { pct } from "@/lib/readiness";
-import { cn } from "@/lib/utils";
 import { getCatalog } from "@/server/catalog";
 import { getDashboard, type CertProgress } from "@/server/dashboard";
 import { getStreak } from "@/server/progress";
 import { requireOnboarded } from "@/server/session";
 import { learnerToday } from "@/server/today";
+import { cn } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Progress" };
 
