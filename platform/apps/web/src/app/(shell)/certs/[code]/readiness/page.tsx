@@ -1,4 +1,3 @@
-import { cn } from "@/lib/utils";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { DomainWeightBar, weakestDomain } from "@/components/domain-weight-bar";
@@ -11,6 +10,7 @@ import { loadCert } from "@/server/cert-page";
 import { getReadiness, getReadinessHistory } from "@/server/progress";
 import { requireUser, getProfile } from "@/server/session";
 import { learnerToday } from "@/server/today";
+import { cn } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Readiness" };
 
