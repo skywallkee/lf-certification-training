@@ -69,7 +69,7 @@ Chosen when discussions were added on 2026-11-26 and not yet reviewed. Constants
 | F6 | Discussion emails on by default (opt-out), at most one per discussion an hour per learner | `EMAIL_THROTTLE_MS`, Account |
 | F7 | 10 posts per learner per 10 minutes, 5,000 characters a post | `POST_LIMIT`, `BODY_MAX` |
 
-## G. Lesson progress (ADR 0026)
+## G. Lesson progress (ADR 0027)
 
 Chosen when the floating lesson progress bar was added on 2026-11-30 and not yet reviewed. Constants are in `platform/apps/web/src/lib/lesson-progress.ts`.
 

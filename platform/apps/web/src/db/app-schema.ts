@@ -92,7 +92,7 @@ export const lessonProgress = pgTable(
 );
 
 /**
- * How far a learner got in a lesson, kept separately for the written lesson and its video (ADR 0026): either one
+ * How far a learner got in a lesson, kept separately for the written lesson and its video (ADR 0027): either one
  * finished completes the lesson (a lesson_progress row). `readPct` and `videoPct` only grow; the positions are where
  * to resume. Reading never moves the video: `videoPosition` changes only while the video plays.
  */

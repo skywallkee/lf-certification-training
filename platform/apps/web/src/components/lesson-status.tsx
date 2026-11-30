@@ -2,7 +2,7 @@ import { BookOpen, CheckCircle2 } from "lucide-react";
 import type { LessonCompletion } from "@/server/lesson-progress";
 
 /**
- * A lesson's state in lesson lists (ADR 0026): a tick when done, a small ring with the completion when started
+ * A lesson's state in lesson lists (ADR 0027): a tick when done, a small ring with the completion when started
  * (the further of reading and watching), a book when not opened yet.
  */
 export function LessonStatusIcon({ status }: { status: LessonCompletion | undefined }) {

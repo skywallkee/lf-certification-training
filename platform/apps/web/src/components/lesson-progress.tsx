@@ -7,7 +7,7 @@ import { completionPct, isFinished, readingFrom, watchedPct, type ActivityPatch,
 import { cn } from "@/lib/utils";
 
 /**
- * Lesson progress on the lesson page (ADR 0026). The provider follows the reading (scroll through the written lesson,
+ * Lesson progress on the lesson page (ADR 0027). The provider follows the reading (scroll through the written lesson,
  * the element with id "lesson-reading") and the video (sentences played to their end, reported by LessonVideo), saves
  * both for signed-in learners, and puts the page back where the learner left it: the scroll position of the text and,
  * separately, the video's sentence. Reading never moves the video.

@@ -13,6 +13,7 @@ It is written for **CentOS Stream 9** (Rocky Linux and AlmaLinux 9 work the same
 | The app | `https://<server>.ts.net` |
 | Lab terminal (WebSocket) | `https://<server>.ts.net:8443` |
 | Docs pane: kubernetes.io, helm.sh | `https://<server>.ts.net:8444`, `:8445` |
+| Status page (monitoring) | `https://<server>.ts.net:8446` |
 | Mailpit fallback inbox, Postgres | `127.0.0.1:4025`, `127.0.0.1:4432` on the server only |
 | Backups | `backups/` in the repository folder, plus an optional second copy |
 
@@ -105,8 +106,9 @@ forward their verification links yourself.
 
 ```sh
 docker compose up -d --build        # first build takes a while
-docker compose ps                   # web, lab-controller, postgres, mailpit and db-backup running; setup exited 0
-scripts/tailscale-serve.sh          # HTTPS on the tailnet: 443, 8443, 8444, 8445
+docker compose ps                   # web, lab-controller, postgres, mailpit, narrator, db-backup, monitor and
+                                    # monitor-agent running; setup exited 0
+scripts/tailscale-serve.sh          # HTTPS on the tailnet: 443, 8443, 8444, 8445, and 8446 for the status page
 ```
 
 Open `https://<server>.ts.net` from any device in your tailnet, sign up with the admin email, and start a lab to
@@ -129,6 +131,8 @@ them to the app, add an access rule in the admin console (Access controls), for 
 ```json
 { "action": "accept", "src": ["group:learners"], "dst": ["tag:lfct:443,8443,8444,8445"] }
 ```
+
+That rule leaves out 8446, so the status page stays yours (add a rule for yourself with 8446 if you use access rules).
 
 They then sign up in the app like anyone else.
 
@@ -171,6 +175,70 @@ scripts/db-restore.sh latest         # asks first, and saves the current databas
 Keep `.env` safe too (a password manager is a good place): the backups are useless without the
 `POSTGRES_PASSWORD`, and sign-ins break without `BETTER_AUTH_SECRET`.
 
+## Monitoring and alerts
+
+Two small services watch the platform and tell you when something needs you, together using about 20 MB of
+memory: [Gatus](https://github.com/TwiN/gatus), which checks every service each minute, keeps a week of history,
+shows a status page and sends the alerts, and a tiny agent (a shell script in a BusyBox container,
+[`platform/monitor/agent.sh`](../platform/monitor/agent.sh)) that checks the server itself.
+`selfhost-init.sh` turns them on with `COMPOSE_PROFILES=monitoring` in `.env`.
+
+**The status page** is at `https://<server>.ts.net:8446` (after `scripts/tailscale-serve.sh`), or
+http://127.0.0.1:4090 on the server. It shows each check, green or red, with its recent history and the reason
+for each failure.
+
+| Check | Fails when |
+|-------|------------|
+| Web app | `/api/health` does not answer 200, or the app cannot query the database |
+| Database | Postgres does not accept connections |
+| Lab controller | its `/health` does not answer (labs cannot start or reach their terminal) |
+| Lesson narrator | its `/health` does not answer (videos fall back to the browser's voice) |
+| Mail inbox | the Mailpit fallback inbox is down (checked every 5 minutes) |
+| Disk space | less than 10% or 5 GB free on Docker's disk or a backup folder |
+| Memory | less than 10% of the memory available to new programs |
+| CPU load | the 15-minute load average is above 2 per CPU core |
+| Backups | the newest automatic backup (or its second copy in `BACKUP_COPY_DIR`) is more than 2 hours late |
+
+Each check alerts after **3 failures in a row** (about 3 minutes, so a restart or a short spike stays quiet), reminds
+you every 6 hours while it stays down, and sends an all-clear once it passes again. If the agent stops, its four
+checks turn red after 5 minutes.
+
+**Email alerts** need nothing more: once `SMTP_URL` is set for the app's own mail, alerts go to the `ADMIN_EMAILS`
+address through it. Send them somewhere else with `ALERT_EMAIL_TO` (several addresses separated by commas), or
+through another server with `ALERT_SMTP_URL`. Without `SMTP_URL` they land in the Mailpit inbox on the server.
+
+**Phone push** through [ntfy](https://ntfy.sh), free and without an account: install the ntfy app (Android, iOS)
+and subscribe to a topic, then set the same topic in `.env`. `selfhost-init.sh` suggests a random one (topics on
+ntfy.sh are public to anyone who knows the name, so do not pick a guessable one):
+
+```sh
+# .env
+ALERT_NTFY_TOPIC=lfct-3f9a1c0b7e2d4a6f58
+# ALERT_NTFY_URL=https://ntfy.example.com   your own ntfy server instead
+# ALERT_NTFY_TOKEN=tk_...                   for a protected topic
+```
+
+**When the whole server is down** (power, network, a crash), nothing on it can send an alert. For that, point
+`MONITOR_HEARTBEAT_URL` at an outside dead man's switch such as a free [healthchecks.io](https://healthchecks.io)
+check (period 5 minutes, grace 10). Gatus calls it every 5 minutes, and healthchecks.io emails you (or pushes
+through ntfy and others) when the calls stop.
+
+```sh
+# .env
+MONITOR_HEARTBEAT_URL=https://hc-ping.com/your-check-uuid
+```
+
+Tune the thresholds with `MONITOR_DISK_MIN_FREE_PERCENT`, `MONITOR_DISK_MIN_FREE_GB`,
+`MONITOR_MEMORY_MIN_AVAILABLE_PERCENT` and `MONITOR_LOAD_PER_CORE` (see [`.env.example`](../.env.example)). After
+changing anything here, run `docker compose up -d`: the agent rewrites the alert settings when it starts, and Gatus
+picks them up within a minute. `docker compose logs monitor-agent` says where alerts go.
+
+**Already running from before monitoring existed?** Add `COMPOSE_PROFILES=monitoring` to `.env`, then run
+`docker compose up -d` and `scripts/tailscale-serve.sh` again.
+
+To try an alert, stop a service for a few minutes (`docker compose stop narrator`), watch it turn red, and start it
+again (`docker compose start narrator`) for the all-clear.
+
 ## Update
 
 ```sh
@@ -193,6 +261,8 @@ Migrations and content load run automatically in the `setup` step. Running labs 
 | Labs fail with "too many open files" | the inotify settings in step 1 |
 | Labs never start | `docker compose logs lab-controller`; free memory with `free -h` |
 | No emails arrive | `docker compose logs web` shows SMTP errors; check `SMTP_URL`, and the Mailpit inbox |
+| No alerts arrive | `docker compose logs monitor-agent` names the alert channels; `docker compose logs monitor` shows send errors |
+| The status page does not load | `docker compose ps monitor`; is `COMPOSE_PROFILES=monitoring` in `.env`, and 8446 in `tailscale serve status`? |
 
 Logs: `docker compose logs -f web lab-controller` (each container keeps at most 50 MB of logs).
 
@@ -229,7 +299,9 @@ docker compose up -d --build
 
 Open http://localhost:4000. This is the laptop setup from the [README](../README.md): sample learners, the
 Mailpit inbox at http://localhost:4025 for emails, and the docs pane at `*.localhost`. It is only reachable from this PC.
-Use `SEED=never` in `.env` before the first start if you want it to begin empty.
+Use `SEED=never` in `.env` before the first start if you want it to begin empty. Add `COMPOSE_PROFILES=monitoring`
+for the status page at http://localhost:4090 and alerts ([Monitoring and alerts](#monitoring-and-alerts)); its
+memory and load checks measure Docker's WSL VM, not the whole PC.
 
 **Your tailnet, like the server.** Install [Tailscale for Windows](https://tailscale.com/download/windows), sign
 in, and turn on MagicDNS and HTTPS Certificates (step 2 above). Then, in Git Bash in the repository folder:
@@ -243,7 +315,7 @@ scripts/tailscale-serve.sh     # from Git Bash opened with "Run as administrator
 Pass the PC's Tailscale name (shown in the Tailscale app or the admin console) if the script cannot read it. If
 the PC already has a laptop-style `.env`, move it away first, and run `docker compose down` (add `-v` only if you
 are fine losing that database), since the self-hosting setup creates the database with a new password. Everything
-else in this guide (email, inviting people, backups, updates) works the same; in `.env`, `BACKUP_COPY_DIR` takes a
+else in this guide (email, inviting people, backups, monitoring, updates) works the same; in `.env`, `BACKUP_COPY_DIR` takes a
 Windows path such as `D:/lfct-backups`.
 
 | Windows RAM | `memory=` in `.wslconfig` | `LAB_MAX_ACTIVE_SESSIONS` | `LAB_MAX_CLUSTERS` |

@@ -1,5 +1,5 @@
 /**
- * Lesson progress (ADR 0026): the written lesson and its video are tracked separately, and finishing either one
+ * Lesson progress (ADR 0027): the written lesson and its video are tracked separately, and finishing either one
  * completes the lesson. Shared by the lesson page (client), the save route and the lesson lists.
  */
 

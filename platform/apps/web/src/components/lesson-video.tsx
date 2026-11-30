@@ -199,7 +199,7 @@ export function LessonVideo({ title, scenes, rate: baseRate = 1 }: { title: stri
   }, [flat]);
   const total = flat.reduce((a, f) => a + f.est, 0);
 
-  // On a lesson page, open where the learner stopped watching last time and report what gets watched (ADR 0026).
+  // On a lesson page, open where the learner stopped watching last time and report what gets watched (ADR 0027).
   const progress = useLessonProgress();
   const report = useRef(progress?.reportVideo);
   report.current = progress?.reportVideo;
