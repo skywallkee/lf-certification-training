@@ -1,0 +1,688 @@
+---
+id: cka-role-based-access-controls
+title: "Role-based access control: Roles and RoleBindings"
+summary: "How RBAC decides what an authenticated user may do in a namespace: the rules inside a Role, the RoleBinding that hands it to users, groups and service accounts, how the API server evaluates a request, and how to create and test permissions quickly with kubectl."
+minutes: 18
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+docs:
+  - title: "Kubernetes docs: Using RBAC Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+  - title: "Kubernetes docs: Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/authorization/
+  - title: "Kubernetes docs: Role Based Access Control Good Practices"
+    url: https://kubernetes.io/docs/concepts/security/rbac-good-practices/
+  - title: "kubectl reference: kubectl create role"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_create/kubectl_create_role/
+  - title: "kubectl reference: kubectl create rolebinding"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_create/kubectl_create_rolebinding/
+  - title: "kubectl reference: kubectl auth can-i"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_auth/kubectl_auth_can-i/
+mock: false
+diagrams:
+  three-pieces:
+    title: "Who, what, and the object that joins them"
+    caption: "A Role lists permissions and names nobody. A RoleBinding names the subjects and points at one Role. Both live in the namespace where the permissions apply."
+    nodes:
+      - { id: jane, label: "User jane", sub: "from her certificate", icon: user, col: 0, row: 0 }
+      - { id: team, label: "Group dev-team", sub: "everyone in it", icon: user, col: 0, row: 1 }
+      - { id: sa, label: "ServiceAccount ci", sub: "a program's identity", icon: process, col: 0, row: 2 }
+      - { id: rb, label: "RoleBinding", sub: "subjects + roleRef", icon: policy, col: 1, row: 1, tone: primary }
+      - { id: role, label: "Role developer", sub: "rules: what is allowed", icon: policy, col: 2, row: 1, tone: success }
+    edges:
+      - { from: jane, to: rb, label: "subject" }
+      - { from: team, to: rb, label: "subject" }
+      - { from: sa, to: rb, label: "subject" }
+      - { from: rb, to: role, label: "roleRef" }
+    groups:
+      - { id: ns, label: "Namespace dev", nodes: [rb, role] }
+  request-check:
+    title: "How one request is authorized"
+    caption: "Authentication answers who is asking. RBAC then looks for any binding that names that user or one of their groups, and for a rule in the bound role that matches the request. One match allows it; no match means 403 Forbidden."
+    nodes:
+      - { id: req, label: "Request", sub: "list pods in dev", icon: user, col: 0, row: 0 }
+      - { id: authn, label: "Authentication", sub: "user jane, her groups", icon: control-plane, col: 1, row: 0 }
+      - { id: rbac, label: "RBAC authorizer", sub: "inside kube-apiserver", icon: control-plane, col: 2, row: 0, tone: primary }
+      - { id: bindings, label: "Bindings in dev", sub: "any that name jane?", icon: policy, col: 2, row: 1 }
+      - { id: rules, label: "Rules of the role", sub: "group, resource, verb", icon: policy, col: 1, row: 1 }
+      - { id: allow, label: "Allowed", sub: "request continues", icon: generic, col: 0, row: 1, tone: success }
+      - { id: deny, label: "403 Forbidden", sub: "nothing matched", icon: generic, col: 0, row: 2, tone: warning }
+    edges:
+      - { from: req, to: authn, label: "HTTPS" }
+      - { from: authn, to: rbac, label: "jane" }
+      - { from: rbac, to: bindings, label: "looks up" }
+      - { from: bindings, to: rules, label: "roleRef" }
+      - { from: rules, to: allow, label: "match" }
+      - { from: rules, to: deny, label: "no rule matches" }
+  scope:
+    title: "A Role stops at its namespace"
+    caption: "The same user, three requests. The binding in dev allows the first. Nothing in prod names jane, so the second is refused. Nodes belong to no namespace, so no Role can ever grant them: that needs a ClusterRole."
+    nodes:
+      - { id: jane, label: "User jane", sub: "kubectl get ...", icon: user, col: 0, row: 1 }
+      - { id: bound, label: "RoleBinding in dev", sub: "jane → developer", icon: policy, col: 1, row: 0, tone: primary }
+      - { id: nobind, label: "No binding in prod", sub: "nothing names jane", icon: policy, col: 1, row: 1, tone: muted }
+      - { id: norole, label: "Not namespaced", sub: "a Role cannot reach", icon: policy, col: 1, row: 2, tone: muted }
+      - { id: devpods, label: "Pods in dev", sub: "allowed", icon: pod, col: 2, row: 0, tone: success }
+      - { id: prodpods, label: "Pods in prod", sub: "Forbidden", icon: pod, col: 2, row: 1, tone: warning }
+      - { id: nodes, label: "Nodes", sub: "Forbidden", icon: node, col: 2, row: 2, tone: warning }
+    edges:
+      - { from: jane, to: bound, label: "pods -n dev" }
+      - { from: jane, to: nobind, label: "-n prod", dashed: true }
+      - { from: jane, to: norole, label: "get nodes", dashed: true }
+      - { from: bound, to: devpods, label: "yes" }
+      - { from: nobind, to: prodpods, label: "no", dashed: true }
+      - { from: norole, to: nodes, label: "no", dashed: true }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Role-based access control"
+      narration: >-
+        Authentication tells the cluster who you are. Authorization decides what you are allowed to do. In this
+        lesson you will learn role based access control, the mechanism almost every cluster uses to make that
+        decision.
+      visual:
+        kind: title
+        heading: "Role-based access control"
+        subheading: "Roles and RoleBindings"
+    - id: idea
+      title: "The idea"
+      narration: >-
+        Role based access control starts from nothing. A new user can do nothing at all. Every permission is
+        something you add, and there is no way to write a rule that denies. You describe a job once, as a list of
+        permissions, and then you hand that job to people.
+      visual:
+        kind: points
+        heading: "Four ground rules"
+        items:
+          - "Default: no access"
+          - "A new identity can do nothing"
+          - "Rules only allow, never deny"
+          - "Describe the job once, hand it to many"
+    - id: three-pieces
+      title: "Three pieces"
+      narration: >-
+        There are three pieces. First, the subjects: a user, a group, or a service account. Second, a Role, which is
+        a list of permissions and names nobody. Third, a role binding, which connects subjects to one Role. The Role
+        and the binding both live in a namespace, and the permissions only apply there.
+      visual:
+        kind: diagram
+        diagram: three-pieces
+        steps:
+          - [jane]
+          - [jane, team, sa]
+          - [role]
+          - [rb, jane-rb, team-rb, sa-rb, rb-role]
+          - [ns]
+    - id: role
+      title: "Inside a Role"
+      narration: >-
+        Here is a Role called developer in the namespace dev. Each rule answers three questions. Which API group
+        does the resource belong to? Which resources? And which verbs are allowed on them? Pods are in the core
+        group, written as an empty string, while Deployments are in the apps group.
+      visual:
+        kind: code
+        heading: "A Role: what is allowed"
+        lang: yaml
+        code: |
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: Role
+          metadata:
+            name: developer
+            namespace: dev
+          rules:
+            - apiGroups: [""]
+              resources: ["pods"]
+              verbs: ["get", "list", "watch", "create", "delete"]
+            - apiGroups: ["apps"]
+              resources: ["deployments"]
+              verbs: ["get", "list", "watch"]
+        steps: ["1-5", "6-12", "7,10", "8,11", "9,12", "7,10"]
+    - id: binding
+      title: "Inside a RoleBinding"
+      narration: >-
+        A Role alone changes nothing. The role binding is what grants it. Subjects lists who receives the
+        permissions, here the user jane. Role ref names the Role, and it can never be changed afterwards. To point
+        a binding at a different Role, you delete it and create a new one.
+      visual:
+        kind: code
+        heading: "A RoleBinding: who gets it"
+        lang: yaml
+        code: |
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          metadata:
+            name: developer-jane
+            namespace: dev
+          subjects:
+            - kind: User
+              name: jane
+              apiGroup: rbac.authorization.k8s.io
+          roleRef:
+            kind: Role
+            name: developer
+            apiGroup: rbac.authorization.k8s.io
+        steps: ["1-5", "1-13", "6-9", "10-13", "10-13"]
+    - id: request-check
+      title: "How a request is checked"
+      narration: >-
+        Follow one request. Jane asks to list the Pods in dev. Authentication establishes that she is jane, and
+        which groups she is in. The authorizer then looks for bindings in dev that name her or one of her groups.
+        For each one it reads the rules of the bound Role. If any rule matches the group, the resource and the
+        verb, the request is allowed. If nothing matches, she gets a Forbidden error.
+      visual:
+        kind: diagram
+        diagram: request-check
+        steps:
+          - [req]
+          - [req]
+          - [authn, req-authn]
+          - [rbac, authn-rbac, bindings, rbac-bindings]
+          - [rules, bindings-rules]
+          - [allow, rules-allow]
+          - [deny, rules-deny]
+    - id: imperative
+      title: "Create and test with kubectl"
+      narration: >-
+        In the exam, do not write this YAML by hand. One command creates the Role, with verbs and resources as
+        flags. A second command creates the binding. Then test it with kubectl auth can-i, using the as flag to ask
+        the question as jane. She can create Pods in dev. She cannot delete Deployments, because the Role only
+        lets her read them.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n dev create role developer --verb=get,list,watch,create,delete --resource=pods"
+            out: "role.rbac.authorization.k8s.io/developer created"
+          - cmd: "kubectl -n dev create rolebinding developer-jane --role=developer --user=jane"
+            out: "rolebinding.rbac.authorization.k8s.io/developer-jane created"
+          - cmd: "kubectl auth can-i create pods -n dev --as jane"
+            out: "yes"
+          - cmd: "kubectl auth can-i delete deployments -n dev --as jane"
+            out: "no"
+    - id: scope
+      title: "Where a Role stops"
+      narration: >-
+        A Role never reaches beyond its namespace. In dev, the binding names jane, so she can list Pods. In prod,
+        no binding names her, so the same command is refused. And nodes do not belong to any namespace, so no Role
+        can grant them. For that you need a cluster role, which is the next lesson.
+      visual:
+        kind: diagram
+        diagram: scope
+        steps:
+          - [jane]
+          - [bound, jane-bound, devpods, bound-devpods]
+          - [nobind, jane-nobind, prodpods, nobind-prodpods]
+          - [norole, jane-norole, nodes, norole-nodes]
+          - [norole]
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        First, let kubectl create role fill in the API group for you. Second, always test with can-i and the as
+        flag before you move on. Third, check the namespace on both objects, because a binding in the wrong
+        namespace grants nothing. And last, read the Forbidden message, since it names the exact verb, resource
+        and group that are missing.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "kubectl create role fills in apiGroups"
+          - "Test: kubectl auth can-i ... --as <user>"
+          - "Role and binding in the same, correct namespace"
+          - "The Forbidden message names what is missing"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Access starts at nothing, and rules only add. A Role lists API groups, resources and verbs inside one
+        namespace. A role binding grants that Role to users, groups and service accounts. Its role ref cannot be
+        changed, so replace the binding instead. Test everything with kubectl auth can-i, and now try the practice
+        questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Deny by default; rules only add"
+          - "Role: apiGroups, resources, verbs, in one namespace"
+          - "RoleBinding: subjects + roleRef"
+          - "roleRef is immutable: delete and recreate"
+          - "kubectl auth can-i <verb> <resource> --as <user>"
+---
+
+## Why RBAC exists
+
+A cluster is shared. A developer needs to read logs and restart Pods in one namespace. A CI pipeline needs to
+update Deployments. An on-call engineer needs to look at everything and change little. If all of them used the
+administrator's kubeconfig, any typo or stolen laptop could delete the whole cluster.
+
+The Authentication lesson showed how the API server learns **who** is making a request. The Authorization lesson
+showed that a chain of authorizers then decides **whether** the request may proceed, and that almost every cluster
+runs with `--authorization-mode=Node,RBAC`. This lesson is about that second word: **role-based access control**,
+the authorizer you will configure yourself.
+
+<KeyIdea>
+RBAC starts from "nobody may do anything" and only ever adds. A **Role** says *what* may be done in a namespace. A
+**RoleBinding** says *who* gets that Role. Without a binding that reaches you, every request is refused.
+</KeyIdea>
+
+## What it is
+
+RBAC is configured with ordinary API objects in the group `rbac.authorization.k8s.io/v1`. There are four kinds:
+
+| Kind | Scope | Purpose |
+|------|-------|---------|
+| **Role** | One namespace | A list of permissions on namespaced resources |
+| **RoleBinding** | One namespace | Grants a Role (or a ClusterRole) to subjects, inside that namespace |
+| ClusterRole | Whole cluster | Permissions on cluster-scoped resources, or a reusable set for any namespace |
+| ClusterRoleBinding | Whole cluster | Grants a ClusterRole everywhere |
+
+This lesson covers the first two. The cluster-wide pair works the same way and is the subject of the next lesson.
+
+<Diagram id="three-pieces" />
+
+The design separates three things that change at different speeds:
+
+- **Subjects** (who): users, groups and service accounts. People join and leave.
+- **Roles** (what): a job description such as "can manage Pods and read Deployments". These rarely change.
+- **Bindings** (the link): which subject holds which role, in which namespace. This is what you edit day to day.
+
+Because a Role names nobody, one Role can be bound to many subjects, and one subject can hold many Roles. Their
+permissions simply add up.
+
+### The rules inside a Role
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: developer
+  namespace: dev               # the only namespace these rules apply to
+rules:
+  - apiGroups: [""]            # "" is the core group: pods, services, configmaps, secrets ...
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch"]
+```
+
+Each rule is a small sentence: *on these resources, in these API groups, these verbs are allowed*.
+
+| Field | What goes in it | Watch out for |
+|-------|-----------------|---------------|
+| `apiGroups` | The group of the resource, without the version: `""` for core, `apps`, `batch`, `networking.k8s.io` | Deployments under `""` match nothing. The group is the part of `apiVersion` before the slash |
+| `resources` | Plural, lowercase resource names: `pods`, `deployments`, `configmaps` | Not the kind (`Pod`) and not a short name (`deploy`) |
+| `verbs` | `get`, `list`, `watch`, `create`, `update`, `patch`, `delete`, `deletecollection` | `kubectl edit` and `kubectl apply` need `get` plus `patch` or `update` |
+| `resourceNames` | Optional. Limits the rule to objects with these names | Cannot limit `create` or `deletecollection`, and does not help `list` |
+
+`"*"` is a wildcard in any of the three main fields. A rule with `"*"` everywhere is full control of the namespace,
+including resource types that are installed later, so use it sparingly.
+
+**Subresources** are written with a slash. Reading logs, opening a shell and scaling are separate permissions from
+reading the Pod or Deployment itself:
+
+```yaml
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]      # kubectl get pods, kubectl logs
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]             # kubectl exec
+    verbs: ["create"]
+```
+
+### The RoleBinding
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: developer-jane
+  namespace: dev               # where the permissions are granted
+subjects:
+  - kind: User
+    name: jane                 # case sensitive
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: developer
+  apiGroup: rbac.authorization.k8s.io
+```
+
+`subjects` is a list, so one binding can serve a whole team. There are three kinds of subject:
+
+| Kind | Where the name comes from | Written as |
+|------|---------------------------|------------|
+| `User` | The authenticator, for example the certificate's Common Name (`CN=jane`) | `kind: User`, `name: jane`, `apiGroup: rbac.authorization.k8s.io` |
+| `Group` | The authenticator, for example the certificate's Organization (`O=dev-team`) | `kind: Group`, `name: dev-team`, `apiGroup: rbac.authorization.k8s.io` |
+| `ServiceAccount` | A real object in a namespace | `kind: ServiceAccount`, `name: ci`, `namespace: dev` (no `apiGroup`) |
+
+Users and groups are not objects in the cluster. Kubernetes never checks that `jane` exists: the binding is just a
+string that will match if someone authenticates with that name. A typo in the name is therefore silent.
+
+`roleRef` points at exactly one role and is **immutable**. Try to change it and the API server answers:
+
+```text
+The RoleBinding "developer-jane" is invalid: roleRef: Invalid value: ...: cannot change roleRef
+```
+
+Delete the binding and create it again. This is deliberate: whoever may edit the subject list of a binding should
+not be able to quietly swap the role behind it for a more powerful one.
+
+## How it works
+
+### One request, step by step
+
+<Diagram id="request-check" />
+
+Every API request carries the same facts: the user and their groups (from authentication), a **verb**, an **API
+group**, a **resource** (possibly with a subresource and a name) and a **namespace**. `kubectl get pods -n dev` by
+jane becomes "jane, `list`, group `""`, resource `pods`, namespace `dev`".
+
+The RBAC authorizer then does something simple:
+
+1. Collect every RoleBinding in the namespace `dev`, and every ClusterRoleBinding, whose subjects include `jane` or
+   one of her groups.
+2. For each, read the rules of the role it references.
+3. If **any** rule matches the verb, group, resource and (if set) name, the request is allowed.
+4. If none does, RBAC has no opinion, no other authorizer says yes, and the API server returns `403 Forbidden`.
+
+There is no ordering between rules and no "most specific wins", because there is nothing to conflict: rules can
+only allow. That is also why you cannot write "everything except Secrets" as one exception. You list what is
+allowed and leave Secrets out.
+
+The refusal tells you exactly which facts did not match:
+
+```text
+Error from server (Forbidden): deployments.apps is forbidden: User "jane" cannot delete resource "deployments"
+in API group "apps" in the namespace "dev"
+```
+
+Read it as a ready-made rule: verb `delete`, resource `deployments`, group `apps`, namespace `dev`.
+
+Changes take effect immediately. The API server watches RBAC objects, so there is nothing to restart and the user
+does not need to log in again.
+
+### Verbs are HTTP methods with better names
+
+| kubectl command | Verb checked | Resource checked |
+|-----------------|--------------|------------------|
+| `kubectl get pod web` | `get` | `pods` |
+| `kubectl get pods` | `list` | `pods` |
+| `kubectl get pods -w` | `list`, then `watch` | `pods` |
+| `kubectl create -f`, `kubectl run` | `create` | `pods` |
+| `kubectl apply -f` on an existing object | `get`, then `patch` | the resource |
+| `kubectl edit` | `get`, then `patch` | the resource |
+| `kubectl delete pod web` | `delete` | `pods` |
+| `kubectl logs web` | `get` | `pods/log` |
+| `kubectl exec web -- sh` | `create` | `pods/exec` |
+| `kubectl scale deploy web` | `patch` (or `update`) | `deployments/scale` |
+
+Two consequences surprise people:
+
+- `get` and `list` are different verbs. A user with only `get` can read a Pod whose name they know, but
+  `kubectl get pods` is refused.
+- `list` and `watch` return complete objects. Anyone who may `list` Secrets can read every Secret's contents with
+  `-o yaml`, so "list only" is not a safe way to hide values.
+
+### Where a Role stops
+
+<Diagram id="scope" />
+
+A Role and a RoleBinding both carry a namespace, and the permissions exist only there. Three things follow:
+
+- The same subject can be an editor in `dev` and have nothing in `prod`. You bind per namespace.
+- A Role cannot grant cluster-scoped resources such as Nodes, PersistentVolumes, Namespaces or StorageClasses,
+  because they are in no namespace. `kubectl api-resources --namespaced=false` lists them. They need a ClusterRole
+  and a ClusterRoleBinding.
+- The **subject** does not have to live in the binding's namespace. A RoleBinding in `dev` can name a
+  ServiceAccount from `ci-system`: what counts is where the binding is, not where the subject is.
+
+<Callout kind="note" title="A RoleBinding can also reference a ClusterRole">
+`roleRef.kind` may be `ClusterRole`. The rules of that ClusterRole are then granted **only inside the binding's
+namespace**. This is how the built-in roles `view`, `edit` and `admin` are meant to be used: define the job once
+for the cluster, and hand it out namespace by namespace with RoleBindings. The next lesson covers this.
+</Callout>
+
+### You cannot grant what you do not have
+
+RBAC protects itself against privilege escalation. A user who is allowed to create Roles and RoleBindings still
+cannot use that to become more powerful:
+
+- You can create or update a **Role** only if you already hold every permission it contains (in the same scope),
+  or you have the special verb `escalate` on `roles`.
+- You can create a **RoleBinding** only if you already hold every permission of the role it references, or you
+  have the special verb `bind` on that role.
+
+```text
+Error from server (Forbidden): roles.rbac.authorization.k8s.io "secret-reader" is forbidden: user "jane"
+(groups=["dev-team" "system:authenticated"]) is attempting to grant RBAC permissions not currently held:
+{APIGroups:[""], Resources:["secrets"], Verbs:["get" "list"]}
+```
+
+In the exam you work as a cluster administrator, so you will not hit this. On a real cluster it is the reason a
+namespace admin cannot hand out access to Secrets they cannot read themselves.
+
+<DeepDive title="Why the administrator can do everything">
+Your own access is RBAC too. `kubeadm` writes `/etc/kubernetes/admin.conf` with a certificate for the user
+`kubernetes-admin` in the group `kubeadm:cluster-admins`, and creates a ClusterRoleBinding from that group to the
+built-in ClusterRole `cluster-admin`, which has `"*"` on everything. Look at it:
+
+```bash
+kubectl auth whoami
+kubectl get clusterrolebinding kubeadm:cluster-admins -o wide
+```
+
+The group `system:masters` is different: the API server lets it through before RBAC is even asked, so its access
+cannot be removed by deleting a binding. `kubeadm` keeps that power in a separate break-glass file,
+`super-admin.conf`. Never put real people in `system:masters`.
+
+Service accounts, covered two lessons from now, authenticate as the user
+`system:serviceaccount:<namespace>:<name>` and belong to the groups `system:serviceaccounts` and
+`system:serviceaccounts:<namespace>`. A new service account has no permissions beyond API discovery, which every
+authenticated identity gets.
+</DeepDive>
+
+## Using it
+
+<Example title="Give a user read and write access to Pods in one namespace">
+The task: user `jane` must be able to list, create and delete Pods in the namespace `dev`, and nothing else.
+
+```bash
+kubectl -n dev create role pod-manager --verb=get,list,watch,create,delete --resource=pods
+kubectl -n dev create rolebinding pod-manager-jane --role=pod-manager --user=jane
+```
+
+Check what you built, then test it as jane:
+
+```bash
+kubectl -n dev describe role pod-manager
+kubectl -n dev get rolebinding pod-manager-jane -o wide
+```
+
+```text
+PolicyRule:
+  Resources  Non-Resource URLs  Resource Names  Verbs
+  ---------  -----------------  --------------  -----
+  pods       []                 []              [get list watch create delete]
+
+NAME               ROLE               AGE   USERS   GROUPS   SERVICEACCOUNTS
+pod-manager-jane   Role/pod-manager   5s    jane
+```
+
+```bash
+kubectl auth can-i create pods -n dev --as jane          # yes
+kubectl auth can-i create pods -n prod --as jane         # no: the Role stops at dev
+kubectl auth can-i delete deployments -n dev --as jane   # no: not in the rules
+```
+</Example>
+
+<Example title="One Role with resources from two API groups">
+The imperative command writes a single rule, but it can hold several resources, and it looks up each resource's
+API group for you. Write the group after a dot when you want to be explicit:
+
+```bash
+kubectl -n dev create role app-reader \
+  --verb=get,list,watch --resource=pods,services,deployments.apps,jobs.batch \
+  --dry-run=client -o yaml
+```
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: app-reader
+  namespace: dev
+rules:
+- apiGroups: [""]
+  resources: ["pods", "services"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["get", "list", "watch"]
+```
+
+That is the output, shortened. kubectl split the resources by group into separate rules. When a task needs **different verbs for different
+resources**, save this output to a file, edit the verbs per rule, and apply it.
+</Example>
+
+<Example title="Let a service account read logs and open a shell">
+A debugging tool runs as the ServiceAccount `debugger` in `dev`. It must read Pods and their logs and run
+`kubectl exec`. Subresources go after a slash:
+
+```bash
+kubectl -n dev create serviceaccount debugger
+kubectl -n dev create role pod-debugger --verb=get,list --resource=pods,pods/log
+kubectl -n dev create rolebinding pod-debugger --role=pod-debugger --serviceaccount=dev:debugger
+```
+
+The `--serviceaccount` flag always takes `namespace:name`. `exec` needs a different verb, so add a second rule:
+
+```bash
+kubectl -n dev edit role pod-debugger
+```
+
+```yaml
+rules:
+- apiGroups: [""]
+  resources: ["pods", "pods/log"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["pods/exec"]
+  verbs: ["create"]
+```
+
+Test as the service account, using its full user name:
+
+```bash
+kubectl auth can-i get pods --subresource=log -n dev --as system:serviceaccount:dev:debugger    # yes
+kubectl auth can-i create pods --subresource=exec -n dev --as system:serviceaccount:dev:debugger # yes
+kubectl auth can-i delete pods -n dev --as system:serviceaccount:dev:debugger                    # no
+```
+</Example>
+
+<Example title="Allow changes to one named object only">
+The group `dev-team` may read every ConfigMap in `dev` but update only the one called `app-settings`:
+
+```bash
+kubectl -n dev create role cm-reader --verb=get,list,watch --resource=configmaps
+kubectl -n dev create role settings-editor --verb=update,patch --resource=configmaps --resource-name=app-settings
+kubectl -n dev create rolebinding cm-reader --role=cm-reader --group=dev-team
+kubectl -n dev create rolebinding settings-editor --role=settings-editor --group=dev-team
+```
+
+Two Roles and two bindings, and the permissions add up. To test a group, impersonate any user name together with
+the group:
+
+```bash
+kubectl auth can-i update configmap/app-settings -n dev --as x --as-group dev-team   # yes
+kubectl auth can-i update configmap/other -n dev --as x --as-group dev-team          # no
+```
+
+`resourceNames` cannot restrict `create`: when the request is authorized, the name of the new object is not yet
+part of the URL. Nor does it make `kubectl get configmaps` work, because listing asks for all of them.
+</Example>
+
+<Example title="Find out why a user is Forbidden">
+Jane reports that `kubectl -n dev get deployments` is refused. Work from the question to the objects:
+
+```bash
+kubectl auth can-i list deployments -n dev --as jane     # no
+kubectl auth can-i --list -n dev --as jane               # everything jane may do in dev
+kubectl -n dev get rolebindings -o wide                  # which bindings name jane or her groups?
+kubectl -n dev describe role developer                   # what do the rules really say?
+```
+
+```text
+PolicyRule:
+  Resources    Non-Resource URLs  Resource Names  Verbs
+  ---------    -----------------  --------------  -----
+  deployments  []                 []              [get list watch]
+  pods         []                 []              [get list watch create delete]
+```
+
+The Resources column says `deployments`, not `deployments.apps`: the rule was written with `apiGroups: [""]`, a
+group in which no Deployments exist. Fix the group with `kubectl -n dev edit role developer` and ask again.
+</Example>
+
+## Tricks
+
+<Trick title="Always finish with can-i --as">
+`kubectl auth can-i <verb> <resource> -n <namespace> --as <user>` answers `yes` or `no` in a second, and it is the
+same check a grader would do. Without `--as` you are asking about yourself, the administrator, and the answer is
+always `yes`. For a service account, the user is `system:serviceaccount:<namespace>:<name>`.
+</Trick>
+
+<Trick title="Let kubectl write the rules">
+`kubectl create role` resolves short names and API groups (`--resource=deploy` becomes `deployments` in `apps`), and
+refuses a resource that does not exist. Add `--dry-run=client -o yaml` when you need a file to edit. It is faster
+and safer than typing `apiGroups` from memory.
+</Trick>
+
+<Trick title="Look up the group and the verbs">
+`kubectl api-resources -o wide` shows, for every resource, its plural name, its API group (the APIVERSION column
+without the version), whether it is namespaced, and every verb it supports. That one table answers "what do I write
+in `apiGroups`, `resources` and `verbs`?".
+</Trick>
+
+<Trick title="See the whole picture for one user">
+`kubectl auth can-i --list -n dev --as jane` prints every rule that applies to jane in `dev`, merged from all her
+bindings. Use it to check that you granted nothing extra.
+</Trick>
+
+<Trick title="Changing the role behind a binding">
+`roleRef` cannot be edited. Either delete and recreate the binding, or let kubectl do it:
+`kubectl -n dev create rolebinding developer-jane --role=new-role --user=jane --dry-run=client -o yaml | kubectl replace --force -f -`.
+To add or remove **subjects** on an existing binding, `kubectl -n dev set subject rolebinding developer-jane --user=bob`
+or a plain `kubectl edit` is enough.
+</Trick>
+
+## Common mistakes
+
+- **Wrong or missing namespace.** A Role and RoleBinding created without `-n` land in `default` and grant nothing
+  in `dev`. Check both objects with `kubectl -n dev get role,rolebinding`.
+- **Wrong API group.** `apiGroups: [""]` with `resources: ["deployments"]` is accepted and matches nothing. The
+  Forbidden message and `kubectl api-resources` both name the right group.
+- **A Role without a binding.** Creating the Role is half the task. Nobody holds it until a RoleBinding names them.
+- **Kind names or short names in `resources`.** Write `pods`, not `Pod` or `po`, when you write the YAML yourself.
+- **Forgetting subresources.** `get` on `pods` does not include `kubectl logs` (`pods/log`) or `kubectl exec`
+  (`pods/exec`, verb `create`).
+- **Giving `get` and expecting `kubectl get pods` to work.** Listing needs `list`. Give `get`, `list` and `watch`
+  together for read access.
+- **`--serviceaccount=name` without the namespace.** The flag needs `namespace:name`; in YAML, a ServiceAccount
+  subject needs `namespace` and must not have the RBAC `apiGroup`.
+- **Trying to grant Nodes or PersistentVolumes with a Role.** They are cluster-scoped. Use a ClusterRole and a
+  ClusterRoleBinding.
+- **Testing `can-i` without `--as`.** You tested the administrator.
+
+## Recap
+
+- RBAC denies by default and its rules only add. There is no deny rule; leave out what should not be allowed.
+- A **Role** lists `apiGroups`, `resources` (with subresources such as `pods/log`) and `verbs`, in one namespace.
+- A **RoleBinding** grants one role to users, groups and service accounts in its namespace. `roleRef` is
+  immutable: delete and recreate to change it.
+- A Role cannot reach other namespaces or cluster-scoped resources. That is the job of ClusterRoles.
+- Create with `kubectl create role` and `kubectl create rolebinding`; prove it with
+  `kubectl auth can-i <verb> <resource> -n <namespace> --as <user>`.
