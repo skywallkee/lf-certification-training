@@ -49,7 +49,7 @@ named next to it.
 | # | Default | Where |
 |---|---------|-------|
 | E1 | New items start as drafts | content editor |
-| E2 | New items are marked sample content (`mock: true`); switch off once real lessons are written | content editor |
+| E2 | New items are real content (`mock: false`); tick "Sample content" only for placeholder items. Switched off 2026-11-30 once real lessons started | content editor |
 | E3 | An app edit wins over the content file until Revert | ingest, ADR 0013 |
 | E4 | Every change keeps history; any version can be restored | `content_revision` |
 | E5 | Grading checks are edited as plain text | content editor |
