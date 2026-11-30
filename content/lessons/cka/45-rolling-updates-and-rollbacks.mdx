@@ -1,0 +1,671 @@
+---
+id: cka-rolling-updates-and-rollbacks
+title: "Rolling updates and rollbacks: ship a new version, and get the old one back"
+summary: "How a rollout is recorded as revisions, how to read and steer one with kubectl rollout, what a stuck rollout looks like, and what an undo really changes, for Deployments, DaemonSets and StatefulSets."
+minutes: 20
+competencies:
+  - cka/workloads-scheduling/application-deployments-perform-rolling-update
+docs:
+  - title: "Kubernetes docs: Deployments"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/
+  - title: "kubectl reference: kubectl rollout"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_rollout/
+  - title: "Kubernetes docs: Perform a rolling update on a DaemonSet"
+    url: https://kubernetes.io/docs/tasks/manage-daemon/update-daemon-set/
+  - title: "Kubernetes docs: Perform a rollback on a DaemonSet"
+    url: https://kubernetes.io/docs/tasks/manage-daemon/rollback-daemon-set/
+  - title: "Kubernetes docs: StatefulSets"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/
+diagrams:
+  stuck-rollout:
+    title: "A rollout that is stuck on a bad image"
+    caption: "Four replicas, default settings (one extra Pod, one unavailable). Revision 3 has a typo in its image tag. The rollout stops by itself: three old Pods keep serving, and the two new ones never become ready."
+    nodes:
+      - { id: deploy, label: "Deployment checkout", sub: "revision 3, 4 replicas", icon: deployment, col: 0, row: 1, tone: primary }
+      - { id: rs-1, label: "ReplicaSet rev 1", sub: "nginx:1.28 · 0 Pods", icon: replicaset, col: 1, row: 0, tone: muted }
+      - { id: rs-2, label: "ReplicaSet rev 2", sub: "nginx:1.29 · 3 Pods", icon: replicaset, col: 1, row: 1 }
+      - { id: rs-3, label: "ReplicaSet rev 3", sub: "nginx:1.299 · 2 Pods", icon: replicaset, col: 1, row: 2, tone: warning }
+      - { id: pods-old, label: "3 Pods", sub: "Running, Ready", icon: pod, col: 2, row: 1, tone: success }
+      - { id: pods-new, label: "2 Pods", sub: "ImagePullBackOff", icon: pod, col: 2, row: 2, tone: warning }
+    edges:
+      - { from: deploy, to: rs-1, dashed: true }
+      - { from: deploy, to: rs-2, label: "4 → 3" }
+      - { from: deploy, to: rs-3 }
+      - { from: rs-2, to: pods-old }
+      - { from: rs-3, to: pods-new }
+  undo:
+    title: "What kubectl rollout undo changes"
+    caption: "Undo copies the Pod template of the previous revision back into the Deployment. Nothing is rebuilt: the ReplicaSet that held revision 2 is scaled up again and becomes revision 4, and the broken one is scaled to zero."
+    nodes:
+      - { id: you, label: "You", sub: "rollout undo", icon: user, col: 0, row: 0 }
+      - { id: deploy, label: "Deployment checkout", sub: "template: nginx:1.29", icon: deployment, col: 0, row: 1, tone: primary }
+      - { id: rs-1, label: "ReplicaSet rev 1", sub: "nginx:1.28 · 0 Pods", icon: replicaset, col: 2, row: 0, tone: muted }
+      - { id: rs-2, label: "ReplicaSet rev 4", sub: "was rev 2 · 3 → 4 Pods", icon: replicaset, col: 2, row: 1, tone: success }
+      - { id: rs-3, label: "ReplicaSet rev 3", sub: "nginx:1.299 · 2 → 0", icon: replicaset, col: 2, row: 2, tone: muted }
+    edges:
+      - { from: you, to: deploy, label: "old template" }
+      - { from: deploy, to: rs-2, label: "scales up" }
+      - { from: deploy, to: rs-3, label: "scales down" }
+      - { from: deploy, to: rs-1, dashed: true }
+  pause-resume:
+    title: "Several changes, one rollout"
+    caption: "While a Deployment is paused, changes to its template are stored but no Pods are replaced. Resume starts a single rollout with everything in it."
+    nodes:
+      - { id: pause, label: "rollout pause", sub: "rollouts on hold", icon: process, col: 0, row: 0 }
+      - { id: image, label: "set image", sub: "nginx:1.29", icon: container, col: 1, row: 0 }
+      - { id: resources, label: "set resources", sub: "cpu=100m", icon: config, col: 2, row: 0 }
+      - { id: resume, label: "rollout resume", sub: "rollouts allowed", icon: process, col: 2, row: 1, tone: primary }
+      - { id: rs, label: "One new ReplicaSet", sub: "one new revision", icon: replicaset, col: 1, row: 1, tone: success }
+    edges:
+      - { from: pause, to: image }
+      - { from: image, to: resources }
+      - { from: resources, to: resume }
+      - { from: resume, to: rs, label: "starts" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Rolling updates and rollbacks"
+      narration: >-
+        You already know that a Deployment replaces its Pods a few at a time. This lesson is about steering that
+        process. You will see how every version is recorded, how to tell a healthy rollout from a stuck one, what
+        an undo really changes, and the handful of kubectl rollout commands that the exam expects you to know by
+        heart.
+      visual:
+        kind: title
+        heading: "Rolling updates and rollbacks"
+        subheading: "Ship a new version, and get the old one back"
+    - id: revisions
+      title: "Every version is a revision"
+      narration: >-
+        Each time you change the Pod template, the Deployment creates a new ReplicaSet and gives it the next
+        revision number. The old ReplicaSets are not deleted. They stay at zero Pods, each one holding the full
+        template of an earlier version. That list of ReplicaSets is the rollout history, and it is what makes a
+        rollback possible.
+      visual:
+        kind: points
+        heading: "Revisions"
+        items:
+          - "A template change makes a new ReplicaSet and a new revision"
+          - "Scaling does not: the template is the same"
+          - "Old ReplicaSets stay at 0 Pods as history"
+          - "revisionHistoryLimit keeps the last 10 by default"
+    - id: commands
+      title: "Update, watch, look back"
+      narration: >-
+        Here is the routine. Set image changes the template, with the container name on the left and the new image
+        on the right. Rollout status waits until the rollout is finished. Rollout history lists the revisions, and
+        with the revision flag it shows the whole Pod template of one of them, so you can see which image it ran.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n shop set image deployment/checkout nginx=nginx:1.29"
+            out: "deployment.apps/checkout image updated"
+          - cmd: "kubectl -n shop rollout status deployment/checkout"
+            out: "Waiting for deployment \"checkout\" rollout to finish: 2 out of 4 new replicas have been updated...\ndeployment \"checkout\" successfully rolled out"
+          - cmd: "kubectl -n shop rollout history deployment/checkout"
+            out: "deployment.apps/checkout\nREVISION  CHANGE-CAUSE\n1         <none>\n2         <none>"
+          - cmd: "kubectl -n shop rollout history deployment/checkout --revision=2"
+            out: "deployment.apps/checkout with revision #2\nPod Template:\n  Containers:\n   nginx:\n    Image:  nginx:1.29"
+    - id: stuck
+      title: "A rollout that is stuck"
+      narration: >-
+        Now someone types a tag that does not exist. The Deployment creates a ReplicaSet for revision three and
+        starts the usual swap. One old Pod is given up, and two new Pods are created. But the new Pods cannot pull
+        their image, so they never become ready, and the rollout cannot take another step. Three old Pods keep
+        serving. Nothing rolls back by itself: the Deployment just waits.
+      visual:
+        kind: diagram
+        diagram: stuck-rollout
+        steps:
+          - [deploy, rs-1, rs-2, pods-old, deploy-rs-1, deploy-rs-2, rs-2-pods-old]
+          - [rs-3, deploy-rs-3]
+          - [pods-new, rs-3-pods-new]
+          - [pods-old, rs-2]
+    - id: diagnose
+      title: "Reading a stuck rollout"
+      narration: >-
+        Rollout status is the fastest check. It hangs on the same line, and after the progress deadline, ten
+        minutes by default, it ends with an error. The ReplicaSets show the picture: the old one at three, the new
+        one at two with none ready. The Pods tell you why, here an image pull error.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n shop rollout status deployment/checkout --timeout=30s"
+            out: "Waiting for deployment \"checkout\" rollout to finish: 2 out of 4 new replicas have been updated...\nerror: timed out waiting for the condition"
+          - cmd: "kubectl -n shop get replicasets"
+            out: "NAME                  DESIRED   CURRENT   READY   AGE\ncheckout-5d4f8c7b9d   0         0         0       20m\ncheckout-7c9b6f5d48   3         3         3       12m\ncheckout-84b6d9f6c5   2         2         0       2m"
+          - cmd: "kubectl -n shop get pods -l app=checkout"
+            out: "NAME                        READY   STATUS             RESTARTS   AGE\ncheckout-7c9b6f5d48-8xk2p   1/1     Running            0          12m\ncheckout-7c9b6f5d48-mz4qd   1/1     Running            0          12m\ncheckout-7c9b6f5d48-w7rjn   1/1     Running            0          12m\ncheckout-84b6d9f6c5-5hvbt   0/1     ImagePullBackOff   0          2m\ncheckout-84b6d9f6c5-q9d6l   0/1     ImagePullBackOff   0          2m"
+    - id: undo
+      title: "What an undo really does"
+      narration: >-
+        Rollout undo copies the Pod template of the previous revision back into the Deployment. That template
+        already has a ReplicaSet, so the Deployment scales it up again and scales the broken one down to zero. An
+        undo is a normal rollout in the other direction. The revision you went back to gets a new number, four,
+        and its old number disappears from the history.
+      visual:
+        kind: diagram
+        diagram: undo
+        steps:
+          - [you, deploy, you-deploy]
+          - [rs-2, deploy-rs-2]
+          - [rs-3, deploy-rs-3]
+          - [rs-1, deploy-rs-1]
+    - id: undo-commands
+      title: "Rolling back"
+      narration: >-
+        In the terminal it is one command. Undo goes to the previous revision, and with to revision you choose
+        any revision that is still in the history. Afterwards the history shows one, three and four: revision two
+        has become revision four. Only the Pod template goes back. The replica count and the strategy stay as they
+        are now.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n shop rollout undo deployment/checkout"
+            out: "deployment.apps/checkout rolled back"
+          - cmd: "kubectl -n shop rollout status deployment/checkout"
+            out: "deployment \"checkout\" successfully rolled out"
+          - cmd: "kubectl -n shop rollout history deployment/checkout"
+            out: "deployment.apps/checkout\nREVISION  CHANGE-CAUSE\n1         <none>\n3         <none>\n4         <none>"
+          - cmd: "kubectl -n shop rollout undo deployment/checkout --to-revision=1"
+            out: "deployment.apps/checkout rolled back"
+    - id: pause
+      title: "Pause and resume"
+      narration: >-
+        Every template change starts its own rollout. To make several changes and replace the Pods only once,
+        pause the Deployment first. While it is paused, your changes are stored but no Pods are replaced. Change
+        the image, change the resources, then resume, and one rollout carries everything. Remember that a paused
+        Deployment cannot be rolled back until you resume it.
+      visual:
+        kind: diagram
+        diagram: pause-resume
+        steps:
+          - [pause]
+          - [image, pause-image]
+          - [resources, image-resources]
+          - [resume, resources-resume]
+          - [rs, resume-rs]
+    - id: strategy
+      title: "Setting the pace in the manifest"
+      narration: >-
+        The pace of a rollout is set in the Deployment's spec. The strategy holds max surge and max unavailable.
+        Min ready seconds makes a new Pod prove itself for a while before it counts as available. The progress
+        deadline is how long the Deployment waits before it reports a stuck rollout. And the revision history
+        limit is how many old ReplicaSets are kept for rollbacks.
+      visual:
+        kind: code
+        heading: "checkout.yaml"
+        lang: yaml
+        code: |
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: checkout
+            namespace: shop
+          spec:
+            replicas: 4
+            strategy:
+              type: RollingUpdate
+              rollingUpdate:
+                maxSurge: 1
+                maxUnavailable: 0
+            minReadySeconds: 10
+            progressDeadlineSeconds: 120
+            revisionHistoryLimit: 5
+            selector:
+              matchLabels:
+                app: checkout
+            template:
+              metadata:
+                labels:
+                  app: checkout
+              spec:
+                containers:
+                  - name: nginx
+                    image: nginx:1.29
+        steps: ["8-12", "13", "14", "15"]
+    - id: other-workloads
+      title: "DaemonSets and StatefulSets"
+      narration: >-
+        The same rollout commands work for DaemonSets and StatefulSets. A DaemonSet updates node by node, one Pod
+        at a time by default. A StatefulSet updates one Pod at a time, from the highest number down to zero. Both
+        also have an on delete strategy, where a Pod only gets the new template when you delete it yourself. Their
+        history is kept in controller revisions instead of ReplicaSets.
+      visual:
+        kind: points
+        heading: "Beyond Deployments"
+        items:
+          - "rollout status, history, undo and restart work for all three"
+          - "DaemonSet: node by node, maxUnavailable 1 by default"
+          - "StatefulSet: highest ordinal first, one Pod at a time"
+          - "OnDelete: new template only when you delete the Pod"
+          - "History lives in ControllerRevisions"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Before you undo, look at the revision you are going back to, so you know which image you will get. Write
+        the reason for a change in the change cause annotation, and the history explains itself. Give rollout
+        status a timeout so it never blocks your terminal. And if the task says to restart the application, use
+        rollout restart: it rolls fresh Pods with the same template.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "rollout history --revision=N before you undo"
+          - "Annotate kubernetes.io/change-cause after a change"
+          - "rollout status --timeout=60s never hangs"
+          - "rollout restart: new Pods, same template"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A rollout is recorded as revisions, one ReplicaSet for each version of the Pod template. Rollout status
+        tells you whether it finished, and a stuck rollout waits for you: Kubernetes never rolls back on its own.
+        Undo puts an old template back and scales its ReplicaSet up again. Pause and resume group several changes
+        into one rollout. Now break a Deployment with a bad image tag, read what happens, and bring it back.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "One ReplicaSet per revision"
+          - "rollout status after every change"
+          - "Stuck rollouts wait; nothing rolls back by itself"
+          - "undo = old template, old ReplicaSet scaled up"
+          - "Practise: break it, read it, undo it"
+---
+
+## Why this gets its own lesson
+
+In the Deployments lesson you saw the mechanics: a Deployment owns one ReplicaSet for each
+version of its Pod template, and an update moves Pods from the old ReplicaSet to a new one within the limits of
+`maxSurge` and `maxUnavailable`. That is enough to *start* an update.
+
+Running an application is mostly about what happens next. Did the update finish? If it did not, why, and are users
+affected? Which version ran before, and how do you get it back in thirty seconds? Those are the questions an
+administrator answers every week, and the CKA curriculum names them directly: "understand application deployments
+and how to perform rolling update and rollbacks".
+
+<KeyIdea>
+A rollout is not an action you fire and forget. It is a recorded, observable process: every version is kept as a
+**revision**, `kubectl rollout` lets you watch, pause, resume and undo it, and a rollout that cannot finish stops and
+waits for you. Kubernetes never rolls back by itself.
+</KeyIdea>
+
+## Revisions: how a rollout is recorded
+
+Each change to `spec.template` gives the Deployment a new **revision**. A revision is not a separate kind of object.
+It is simply a ReplicaSet, kept by the Deployment, that holds the complete Pod template of that version:
+
+- The current revision number is stored on the Deployment and on each ReplicaSet in the annotation
+  `deployment.kubernetes.io/revision`.
+- When a rollout finishes, the previous ReplicaSet is left at **zero replicas**, not deleted.
+- `spec.revisionHistoryLimit` (10 by default) says how many of those empty ReplicaSets are kept. Older ones are
+  removed, and with them the chance to roll back to that version.
+
+So `kubectl get replicasets` *is* the history, and `kubectl rollout history` is a friendlier view of it:
+
+```bash
+kubectl -n shop rollout history deployment/checkout
+```
+
+```text
+deployment.apps/checkout
+REVISION  CHANGE-CAUSE
+1         <none>
+2         <none>
+```
+
+Add `--revision=<n>` to see the whole Pod template of one revision. That is how you find out which image, command
+or environment a revision ran, without guessing:
+
+```bash
+kubectl -n shop rollout history deployment/checkout --revision=2
+```
+
+```text
+deployment.apps/checkout with revision #2
+Pod Template:
+  Labels:       app=checkout
+        pod-template-hash=7c9b6f5d48
+  Containers:
+   nginx:
+    Image:      nginx:1.29
+    Port:       <none>
+    Host Port:  <none>
+    Environment:        <none>
+    Mounts:     <none>
+  Volumes:      <none>
+```
+
+Only template changes are recorded. Scaling the Deployment, or changing its strategy, does not create a revision,
+and a rollback does not touch those settings.
+
+<DeepDive title="Where CHANGE-CAUSE comes from">
+The `CHANGE-CAUSE` column shows the annotation `kubernetes.io/change-cause`. The Deployment controller copies it from
+the Deployment to the ReplicaSet of the current revision. Nothing fills it in for you: the old `--record` flag that
+used to do so is deprecated. Set it yourself after a change:
+
+```bash
+kubectl -n shop annotate deployment/checkout kubernetes.io/change-cause="update to nginx 1.29"
+```
+
+The annotation stays on the Deployment, so the next revision starts with the same text until you annotate again.
+Make it a habit: change, annotate, check the status.
+</DeepDive>
+
+## Watching a rollout
+
+There are three ways to see how a rollout is going, from quickest to most detailed.
+
+| Command | What it tells you |
+|---------|-------------------|
+| `kubectl rollout status deployment/<name>` | Waits and prints progress. Ends with `successfully rolled out`, or with an error if the rollout is stuck |
+| `kubectl get deployment <name>` | `UP-TO-DATE` is the number of Pods on the new template; `AVAILABLE` is how many Pods can serve |
+| `kubectl describe deployment <name>` | The conditions, the strategy, `OldReplicaSets` and `NewReplicaSet`, and the scaling events in order |
+
+The Deployment reports its state in two **conditions** that are worth recognising in `kubectl describe`:
+
+| Condition | Reason | Meaning |
+|-----------|--------|---------|
+| `Progressing=True` | `ReplicaSetUpdated` | A rollout is running and making progress |
+| `Progressing=True` | `NewReplicaSetAvailable` | The rollout is complete |
+| `Progressing=False` | `ProgressDeadlineExceeded` | No progress for `progressDeadlineSeconds` (600 by default): the rollout is stuck |
+| `Available=True` | `MinimumReplicasAvailable` | Enough Pods are serving, whatever the rollout is doing |
+
+`Available=True` together with `Progressing=False` is the typical picture of a bad update that was caught in time:
+users are still served by the old Pods, and the new version is going nowhere.
+
+## When a rollout gets stuck
+
+<Diagram id="stuck-rollout" />
+
+Take a Deployment `checkout` with four replicas and default settings. With 25% each, `maxSurge` is 1 and
+`maxUnavailable` is 1, so during an update there may be at most five Pods, and at least three must be available.
+Someone sets the image to `nginx:1.299`, a tag that does not exist. The controller does exactly what it always does:
+
+1. It creates the ReplicaSet for revision 3 and scales it to **1** (five Pods in total, the surge limit).
+2. It scales the old ReplicaSet down to **3** (three available, the unavailable limit).
+3. That frees a slot, so it scales the new ReplicaSet to **2** (five Pods again).
+4. Now it has to wait for a new Pod to become ready before it may remove another old one. The new Pods are in
+   `ImagePullBackOff`, so that never happens.
+
+The rollout stops there by itself. This is the protection that `maxUnavailable` gives you: a broken version can never
+take away more than that many Pods. The same thing happens when the new Pods crash on start, fail their readiness
+probe, do not fit on any node, or are refused by a quota.
+
+<Callout kind="warning" title="A stuck rollout does not fix itself">
+After `progressDeadlineSeconds` the Deployment is only **marked** as failed: the condition changes and
+`kubectl rollout status` exits with an error. The Deployment keeps the broken ReplicaSet and keeps trying. You have
+to act, either by correcting the template or by undoing the rollout.
+</Callout>
+
+To find the cause, follow the chain down: `kubectl describe deployment` shows which ReplicaSet is new,
+`kubectl get pods` shows the state of its Pods, and `kubectl describe pod` or `kubectl logs` shows why they are not
+ready.
+
+<DeepDive title="Changing the template again in the middle of a rollout">
+You do not have to wait for a rollout to end, or undo it, before you change the template again. If you correct the
+image while the broken rollout is still running, the Deployment creates (or reuses) the ReplicaSet for the newest
+template and starts scaling it up at once. The half-finished ReplicaSet is treated like any other old one and is
+scaled down. The docs call this a **rollover**. The controller always works towards the latest template; it never
+finishes an older rollout first.
+</DeepDive>
+
+## Rolling back
+
+<Diagram id="undo" />
+
+`kubectl rollout undo` sounds like a special operation, but it is small: it copies the Pod template of an older
+revision back into the Deployment. From there everything is an ordinary rollout. The template's hash matches a
+ReplicaSet that already exists, so the Deployment scales that one up and the current one down, with the same surge
+and unavailable limits as any update.
+
+```bash
+kubectl -n shop rollout undo deployment/checkout                   # back to the previous revision
+kubectl -n shop rollout undo deployment/checkout --to-revision=1   # or to a revision you choose
+```
+
+Three details decide whether you read the result correctly:
+
+- **Revisions only move forward.** When you go back to revision 2, that ReplicaSet becomes the newest revision. If
+  the broken one was revision 3, the history afterwards shows 1, 3 and 4, and revision 2 is gone from the list. A
+  second `rollout undo` therefore takes you back to the broken revision 3, not further into the past.
+- **Only the Pod template is restored.** The replica count, the strategy, and anything else outside `spec.template`
+  stay as they are now.
+- **Setting the old values by hand is the same thing.** `kubectl set image deployment/checkout nginx=nginx:1.29`
+  produces the template of revision 2 again, so the same ReplicaSet is reused. Undo is quicker and cannot contain a
+  typo.
+
+Because a rollback is a rollout, finish it the same way: `kubectl rollout status deployment/checkout`.
+
+## Pause and resume
+
+<Diagram id="pause-resume" />
+
+Every change to the template starts a rollout at once. If a task asks for a new image **and** new resource
+requests, two `kubectl set` commands mean two rollouts and two revisions. Pausing avoids that:
+
+```bash
+kubectl -n shop rollout pause deployment/checkout
+kubectl -n shop set image deployment/checkout nginx=nginx:1.29
+kubectl -n shop set resources deployment/checkout -c nginx --requests=cpu=100m,memory=64Mi
+kubectl -n shop rollout resume deployment/checkout
+kubectl -n shop rollout status deployment/checkout
+```
+
+Pausing sets `spec.paused: true`. While it is set, the controller still keeps the replica count right (you can
+scale a paused Deployment, and lost Pods are replaced), but template changes do not reach any Pod. Pausing in the
+middle of a rollout freezes it where it is, with both versions running, which is a simple way to try a new version
+on part of the traffic.
+
+<Callout kind="warning" title="A paused Deployment cannot be rolled back">
+`kubectl rollout undo` refuses to work on a paused Deployment: resume it first. And a paused Deployment that
+somebody forgot is a classic troubleshooting task: the image in the Deployment is new, the Pods are old, and
+nothing is happening. `kubectl describe deployment` shows the condition `Progressing=Unknown` with the reason
+`DeploymentPaused`.
+</Callout>
+
+## Setting the pace
+
+All of the tuning lives in the Deployment's `spec`, outside the template, so changing it never starts a rollout.
+
+| Field | What it controls | Default |
+|-------|------------------|---------|
+| `strategy.type` | `RollingUpdate` swaps Pods in steps; `Recreate` stops all old Pods first (downtime) | `RollingUpdate` |
+| `strategy.rollingUpdate.maxSurge` | Extra Pods allowed above `replicas`. Percentages round up | 25% |
+| `strategy.rollingUpdate.maxUnavailable` | Pods allowed to be unavailable. Percentages round down | 25% |
+| `minReadySeconds` | How long a new Pod must stay ready before it counts as available | 0 |
+| `progressDeadlineSeconds` | How long without progress before the rollout is reported as stuck | 600 |
+| `revisionHistoryLimit` | How many old ReplicaSets are kept for rollbacks | 10 |
+
+Some combinations you will be asked for by description rather than by name:
+
+| The task says | Set |
+|---------------|-----|
+| "Never fewer than the desired number of Pods" | `maxUnavailable: 0`, `maxSurge: 1` or more |
+| "Never more than the desired number of Pods" | `maxSurge: 0`, `maxUnavailable: 1` or more |
+| "As fast as possible, capacity may drop by half" | `maxUnavailable: 50%` |
+| "The two versions must never run together" | `strategy.type: Recreate` |
+
+`maxSurge` and `maxUnavailable` cannot both be zero. With `type: Recreate` the `rollingUpdate` block must be removed,
+or the API server rejects the Deployment.
+
+## DaemonSets and StatefulSets roll out too
+
+`kubectl rollout status`, `history`, `undo` and `restart` work on DaemonSets and StatefulSets as well. (`pause` and
+`resume` are for Deployments only.) What differs is the field name, `spec.updateStrategy`, and the order in which
+Pods are replaced.
+
+| | Deployment | DaemonSet | StatefulSet |
+|---|-----------|-----------|-------------|
+| Field | `spec.strategy` | `spec.updateStrategy` | `spec.updateStrategy` |
+| Types | `RollingUpdate`, `Recreate` | `RollingUpdate`, `OnDelete` | `RollingUpdate`, `OnDelete` |
+| Default pace | 25% surge, 25% unavailable | `maxUnavailable: 1`, `maxSurge: 0`: one node at a time, old Pod removed first | One Pod at a time, highest ordinal first |
+| History is kept in | ReplicaSets | ControllerRevisions | ControllerRevisions |
+
+With **OnDelete**, changing the template does nothing until you delete a Pod yourself; its replacement then uses the
+new template. It is the choice when you want to decide the moment for each node or each database member.
+
+A StatefulSet's `rollingUpdate.partition` holds part of the set back: only Pods with an ordinal **greater than or
+equal to** the partition are updated. With five replicas and `partition: 3`, only `db-4` and `db-3` move to the new
+template.
+
+<DeepDive title="Why undoing a broken StatefulSet update may not be enough">
+A StatefulSet with the default Pod management waits for each Pod to be running and ready before it touches the next
+one. If an update leaves `db-4` crashing, the controller waits for `db-4` forever, and that includes waiting to apply
+your rollback. After `kubectl rollout undo statefulset/db` you also have to delete the broken Pod; it is then
+created again from the restored template and the set carries on. Deployments do not have this problem, because their
+Pods are interchangeable.
+</DeepDive>
+
+## Using it
+
+<Example title="Update, record the reason, and confirm">
+The Deployment `checkout` in the namespace `shop` runs four replicas of `nginx:1.28`. Move it to `nginx:1.29`.
+
+```bash
+kubectl -n shop get deployment checkout -o wide       # CONTAINERS column: the container is called nginx
+kubectl -n shop set image deployment/checkout nginx=nginx:1.29
+kubectl -n shop annotate deployment/checkout kubernetes.io/change-cause="update to nginx 1.29"
+kubectl -n shop rollout status deployment/checkout
+kubectl -n shop rollout history deployment/checkout
+```
+
+```text
+deployment.apps/checkout
+REVISION  CHANGE-CAUSE
+1         <none>
+2         update to nginx 1.29
+```
+</Example>
+
+<Example title="Break it, read it, undo it">
+Set a tag that does not exist and see what the cluster tells you.
+
+```bash
+kubectl -n shop set image deployment/checkout nginx=nginx:1.299
+kubectl -n shop rollout status deployment/checkout --timeout=30s
+```
+
+```text
+Waiting for deployment "checkout" rollout to finish: 2 out of 4 new replicas have been updated...
+error: timed out waiting for the condition
+```
+
+```bash
+kubectl -n shop get deployment checkout
+kubectl -n shop get pods -l app=checkout
+```
+
+```text
+NAME       READY   UP-TO-DATE   AVAILABLE   AGE
+checkout   3/4     2            3           20m
+
+NAME                        READY   STATUS             RESTARTS   AGE
+checkout-7c9b6f5d48-8xk2p   1/1     Running            0          12m
+checkout-7c9b6f5d48-mz4qd   1/1     Running            0          12m
+checkout-7c9b6f5d48-w7rjn   1/1     Running            0          12m
+checkout-84b6d9f6c5-5hvbt   0/1     ImagePullBackOff   0          2m
+checkout-84b6d9f6c5-q9d6l   0/1     ImagePullBackOff   0          2m
+```
+
+Three of four ready, two Pods on the new template, none of them serving. Check where an undo would take you, then
+do it:
+
+```bash
+kubectl -n shop rollout history deployment/checkout --revision=2   # Image: nginx:1.29
+kubectl -n shop rollout undo deployment/checkout
+kubectl -n shop rollout status deployment/checkout
+kubectl -n shop rollout history deployment/checkout                # revisions 1, 3 and 4
+```
+</Example>
+
+<Example title="Change the strategy without starting a rollout">
+The task: "during updates of `checkout`, the number of available Pods must never drop below four". Edit the
+Deployment, or patch it in one line:
+
+```bash
+kubectl -n shop patch deployment checkout \
+  -p '{"spec":{"strategy":{"rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}}}'
+kubectl -n shop get deployment checkout -o jsonpath='{.spec.strategy}{"\n"}'
+```
+
+```text
+{"rollingUpdate":{"maxSurge":1,"maxUnavailable":0},"type":"RollingUpdate"}
+```
+
+No Pod is replaced and the history does not grow, because the Pod template did not change. The new pace applies
+from the next rollout.
+</Example>
+
+<Example title="Roll out and roll back a DaemonSet">
+The same commands, with a different resource type:
+
+```bash
+kubectl -n kube-system set image daemonset/node-agent agent=registry.example.com/node-agent:2.4
+kubectl -n kube-system rollout status daemonset/node-agent
+kubectl -n kube-system rollout history daemonset/node-agent
+kubectl -n kube-system rollout undo daemonset/node-agent
+kubectl -n kube-system get controllerrevisions -l app=node-agent   # where the history is stored
+```
+</Example>
+
+## Tricks
+
+<Trick title="Look before you undo">
+`kubectl rollout history deployment/<name> --revision=<n>` prints the template you would get. Ten seconds there
+saves you from rolling back to a revision that is also wrong. If a task names a version ("roll back to the revision
+that used nginx 1.28"), this is how you find its number.
+</Trick>
+
+<Trick title="Never let rollout status block you">
+On a stuck rollout, `kubectl rollout status` waits up to the progress deadline, ten minutes by default. Add
+`--timeout=60s`, or press Ctrl+C: stopping the command does not stop the rollout.
+</Trick>
+
+<Trick title="Restart is a rollout too">
+`kubectl rollout restart deployment/<name>` adds a timestamp annotation to the Pod template, so every Pod is
+replaced under the normal rolling rules and a new revision appears in the history. Use it when Pods must pick up a
+changed ConfigMap or Secret. It works for DaemonSets and StatefulSets as well.
+</Trick>
+
+<Trick title="Read the scaling story in the events">
+`kubectl describe deployment <name>` ends with events such as `Scaled up replica set checkout-84b6d9f6c5 from 0 to 1`
+and `Scaled down replica set checkout-7c9b6f5d48 from 4 to 3`. They show, step by step, how far the rollout got and
+where it stopped.
+</Trick>
+
+<Trick title="When undo says it skipped the rollback">
+`kubectl rollout undo --to-revision=<n>` answers `skipped rollback` when the current template already matches that
+revision. Nothing is wrong: you are already there. Check the image with `kubectl get deployment <name> -o wide`.
+</Trick>
+
+## Common mistakes
+
+- **Not checking the result.** `deployment.apps/checkout image updated` only means the API server accepted the
+  change. Whether the new Pods run is a separate question, answered by `kubectl rollout status`.
+- **Waiting for an automatic rollback.** There is none. A rollout past its deadline stays broken until you act.
+- **Deleting the failing Pods.** The new ReplicaSet creates them again from the same broken template. Fix the
+  template or undo.
+- **Undoing twice to go back two versions.** The second undo returns to the revision you just left. Use
+  `--to-revision` to go further back.
+- **Expecting undo to restore the replica count or the strategy.** It restores `spec.template` and nothing else.
+- **Leaving a Deployment paused.** Later updates silently do nothing. Always pair `pause` with `resume`.
+- **Setting `revisionHistoryLimit: 0`.** No old ReplicaSets are kept, so there is nothing to roll back to.
+- **Writing `strategy` on a DaemonSet or StatefulSet.** Their field is `updateStrategy`, and they have no
+  `Recreate` type.
+
+## Recap
+
+- Every change to the Pod template is a **revision**, kept as a ReplicaSet at zero replicas (ControllerRevisions for
+  DaemonSets and StatefulSets), up to `revisionHistoryLimit`.
+- `kubectl rollout status` is the check after every change; `rollout history --revision=<n>` shows what a revision
+  ran.
+- A rollout that cannot finish **stops inside the `maxUnavailable` limit and waits**. After
+  `progressDeadlineSeconds` it is reported as failed, but nothing is rolled back for you.
+- `kubectl rollout undo` copies an old template back and scales its ReplicaSet up again. Revisions only move
+  forward, and only the template is restored.
+- `rollout pause` and `rollout resume` turn several changes into one rollout; a paused Deployment cannot be undone.
+- The pace is set by `maxSurge`, `maxUnavailable`, `minReadySeconds` and the strategy type, none of which start a
+  rollout when you change them.
