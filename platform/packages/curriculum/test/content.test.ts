@@ -35,20 +35,30 @@ describe("content in the repository", () => {
   it("outlines the CKA course in sections, numbering lessons in file order", async () => {
     const content = await loadContent(curriculum);
     const cka = content.lessonSections.filter((s) => s.cert === "CKA");
-    // Sections 1 and 2 are complete. Section 3 (Scheduling, files 26 and up) is being written one lesson at a time.
-    expect(cka.slice(0, 2).map((s) => [s.position, s.title])).toEqual([
-      [0, "Introduction"],
-      [1, "Core Concepts"],
+    // Sections 1 and 2 are complete and pinned. Later sections arrive one lesson at a time, in any number and under
+    // any key, so they are only held to the general rules below and new lessons never need a change here.
+    expect(cka.slice(0, 2).map((s) => [s.key, s.title])).toEqual([
+      ["introduction", "Introduction"],
+      ["core-concepts", "Core Concepts"],
     ]);
-    expect(cka.slice(2).map((s) => [s.position, s.key, s.title])).toEqual(cka.length > 2 ? [[2, "scheduling", "Scheduling"]] : []);
+    expect(cka[0]!.lessonIds).toEqual(["cka-course-introduction", "cka-about-cka-certification"]);
+    expect(cka[1]!.lessonIds).toHaveLength(23);
+    expect(cka.map((s) => s.position)).toEqual(cka.map((_, i) => i));
+    expect(new Set(cka.map((s) => s.key)).size).toBe(cka.length);
+    for (const s of cka) {
+      expect(s.lessonIds.length, s.key).toBeGreaterThan(0);
+      // The page writes "Section N:" itself.
+      expect(s.title, s.key).not.toMatch(/^section\b/i);
+    }
     const files = new Map(content.lessons.map((l) => [l.id, l.file]));
     const ordered = cka.flatMap((s) => s.lessonIds).map((id) => files.get(id)!);
-    expect(cka.slice(0, 2).flatMap((s) => s.lessonIds)).toHaveLength(25);
-    // Lessons 1 to 25 are the files numbered 01 to 25; later files follow in increasing number order.
-    const numbers = ordered.map((file) => Number(/^lessons\/cka\/(\d{2})-/.exec(file)?.[1]));
+    // Every CKA lesson is in the outline exactly once.
+    expect([...ordered].sort()).toEqual(content.lessons.filter((l) => l.cert === "CKA").map((l) => l.file).sort());
+    // Lesson N is the file numbered NN for sections 1 and 2. Later files keep increasing numbers across sections,
+    // with gaps allowed while a section is still being written.
+    const numbers = ordered.map((file) => Number(/^lessons\/cka\/(\d+)-/.exec(file)?.[1]));
     expect(numbers.slice(0, 25)).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
-    numbers.slice(25).forEach((n, i) => expect(n).toBeGreaterThan(numbers[24 + i]!));
-    expect(cka[0]!.lessonIds).toEqual(["cka-course-introduction", "cka-about-cka-certification"]);
+    numbers.forEach((n, i) => expect(n, ordered[i]).toBeGreaterThan(i === 0 ? 0 : numbers[i - 1]!));
   });
 
   it("gives every CKA lesson a quiz of at least three questions, banked one file per lesson", async () => {
