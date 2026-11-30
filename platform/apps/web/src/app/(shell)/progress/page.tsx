@@ -143,7 +143,7 @@ function CertCard({ p }: { p: CertProgress }) {
           </p>
           <div className="flex flex-wrap gap-2">
             {weakest ? (
-              <Link href={`/practice?cert=${code}&domains=${weakest.key}`} className={cn(buttonVariants({ size: "sm" }), "h-auto whitespace-normal py-1.5 text-center")}>
+              <Link href={`/practice?cert=${code}&domains=${weakest.key}`} className={cn(buttonVariants({ size: "sm" }), "h-auto max-w-full whitespace-normal py-1.5 text-left")}>
                 Practise {weakest.name}
               </Link>
             ) : (
