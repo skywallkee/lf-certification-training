@@ -1,0 +1,654 @@
+---
+id: cka-demo-cluster-upgrade
+title: "Demo: upgrading a kubeadm cluster, node by node"
+summary: "A full walkthrough of a kubeadm upgrade from v1.36 to v1.37: the package repository, kubeadm upgrade plan and apply on the control plane, kubeadm upgrade node on the workers, drain, kubelet, uncordon, and how to check every step."
+minutes: 20
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+docs:
+  - title: "Kubernetes docs: Upgrading kubeadm clusters"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-upgrade/
+  - title: "Kubernetes docs: Upgrading Linux nodes"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/upgrading-linux-nodes/
+  - title: "Kubernetes docs: Changing the Kubernetes package repository"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/change-package-repository/
+  - title: "Kubernetes docs: kubeadm upgrade reference"
+    url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-upgrade/
+  - title: "Kubernetes docs: Safely Drain a Node"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/safely-drain-node/
+  - title: "Kubernetes docs: Version Skew Policy"
+    url: https://kubernetes.io/releases/version-skew-policy/
+mock: false
+diagrams:
+  node-steps:
+    title: "The six steps on the control plane node"
+    caption: "Read it as a loop: top row left to right, bottom row right to left. A worker node follows the same loop, with kubeadm upgrade node in place of kubeadm upgrade apply."
+    nodes:
+      - { id: repo, label: "1. Package repo", sub: "point at v1.37", icon: file, col: 0, row: 0 }
+      - { id: kubeadm, label: "2. kubeadm", sub: "install 1.37.0", icon: process, col: 1, row: 0 }
+      - { id: apply, label: "3. upgrade apply", sub: "control plane Pods", icon: control-plane, col: 2, row: 0, tone: primary }
+      - { id: drain, label: "4. Drain", sub: "evict the Pods", icon: node, col: 2, row: 1, tone: warning }
+      - { id: kubelet, label: "5. kubelet", sub: "install, restart", icon: process, col: 1, row: 1 }
+      - { id: uncordon, label: "6. Uncordon", sub: "Ready, v1.37.0", icon: node, col: 0, row: 1, tone: success }
+    edges:
+      - { from: repo, to: kubeadm, label: "then" }
+      - { from: kubeadm, to: apply, label: "then" }
+      - { from: apply, to: drain, label: "then" }
+      - { from: drain, to: kubelet, label: "then" }
+      - { from: kubelet, to: uncordon, label: "then" }
+  what-changes:
+    title: "Which command upgrades which component"
+    caption: "kubeadm upgrades everything that runs as a Pod. The kubelet is a system service, so only the package manager can replace it, and it is the kubelet's version that kubectl get nodes prints."
+    nodes:
+      - { id: apply, label: "kubeadm upgrade", sub: "apply v1.37.0", icon: process, col: 0, row: 0, tone: primary }
+      - { id: manifests, label: "Static Pod files", sub: "/etc/kubernetes/manifests", icon: file, col: 1, row: 0 }
+      - { id: cp, label: "Control plane", sub: "API server, etcd, ...", icon: control-plane, col: 2, row: 0, tone: success }
+      - { id: addons, label: "Add-ons", sub: "CoreDNS, kube-proxy", icon: dns, col: 1, row: 1 }
+      - { id: apt, label: "apt-get install", sub: "kubelet=1.37.0-*", icon: process, col: 0, row: 2, tone: warning }
+      - { id: kubelet, label: "kubelet", sub: "systemd service", icon: node, col: 1, row: 2 }
+      - { id: version, label: "VERSION column", sub: "kubectl get nodes", icon: generic, col: 2, row: 2, tone: success }
+    edges:
+      - { from: apply, to: manifests, label: "writes" }
+      - { from: manifests, to: cp, label: "runs" }
+      - { from: apply, to: addons, label: "updates" }
+      - { from: apt, to: kubelet, label: "swaps" }
+      - { from: kubelet, to: version, label: "shows" }
+  rolling:
+    title: "One node at a time"
+    caption: "The control plane goes first. Each worker is then emptied, upgraded and put back before the next one starts, so the applications always have somewhere to run."
+    nodes:
+      - { id: cp, label: "controlplane", sub: "v1.37.0, done", icon: control-plane, col: 0, row: 0, tone: success }
+      - { id: n1, label: "node01", sub: "drained, upgrading", icon: node, col: 1, row: 0, tone: warning }
+      - { id: n2, label: "node02", sub: "v1.36.2, waiting", icon: node, col: 2, row: 0 }
+      - { id: pods, label: "Evicted Pods", sub: "from node01", icon: pod, col: 1, row: 1, tone: muted }
+      - { id: home, label: "New Pods", sub: "running on node02", icon: pod, col: 2, row: 1, tone: primary }
+    edges:
+      - { from: cp, to: n1, label: "next" }
+      - { from: n1, to: n2, label: "next", dashed: true }
+      - { from: n1, to: pods, label: "drain" }
+      - { from: pods, to: home, label: "moved" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Demo: cluster upgrade"
+      narration: >-
+        In the last lesson you saw the theory of a cluster upgrade. Now we do one for real. We take a kubeadm
+        cluster from version 1.36 to version 1.37, one node at a time, and we check the result after every step.
+      visual:
+        kind: title
+        heading: "Demo: cluster upgrade"
+        subheading: "A kubeadm cluster from v1.36 to v1.37"
+    - id: start
+      title: "Where we start"
+      narration: >-
+        This is our cluster: one control plane node and two workers, all on version 1.36. Before we change
+        anything, we ask kubeadm which version it has. It is also 1.36, and that matters, because kubeadm can
+        never upgrade a cluster to a version newer than itself.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get nodes"
+            out: "NAME           STATUS   ROLES           AGE   VERSION\ncontrolplane   Ready    control-plane   90d   v1.36.2\nnode01         Ready    <none>          90d   v1.36.2\nnode02         Ready    <none>          90d   v1.36.2"
+          - cmd: "kubeadm version -o short"
+            out: "v1.36.2"
+    - id: steps
+      title: "Six steps per node"
+      narration: >-
+        Every node goes through the same six steps, and the first is to point the package repository at the new
+        minor version. Second, install the new kubeadm. Third, let kubeadm upgrade the node. Fourth, drain the node so its Pods
+        move away. Fifth, install the new kubelet and restart it. And sixth, uncordon the node so it takes Pods
+        again.
+      visual:
+        kind: diagram
+        diagram: node-steps
+        steps:
+          - [repo]
+          - [kubeadm, repo-kubeadm]
+          - [apply, kubeadm-apply]
+          - [drain, apply-drain]
+          - [kubelet, drain-kubelet]
+          - [uncordon, kubelet-uncordon]
+    - id: kubeadm
+      title: "Upgrade kubeadm first"
+      narration: >-
+        We start on the control plane node. The package repository has one address per minor version, so we change
+        1.36 to 1.37 in the repository file. Then we look up the exact package version. And then we install that
+        kubeadm, releasing the package hold first and setting it again afterwards.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "sudo sed -i 's/v1.36/v1.37/' /etc/apt/sources.list.d/kubernetes.list"
+            out: ""
+          - cmd: "sudo apt-get update && apt-cache madison kubeadm | head -n 2"
+            out: "kubeadm | 1.37.0-1.1 | https://pkgs.k8s.io/core:/stable:/v1.37/deb  Packages"
+          - cmd: "sudo apt-mark unhold kubeadm && sudo apt-get install -y kubeadm='1.37.0-*' && sudo apt-mark hold kubeadm"
+            out: "kubeadm set on hold."
+    - id: apply
+      title: "Plan, then apply"
+      narration: >-
+        Now kubeadm does the real work. The plan command checks the cluster and shows what would change, without
+        changing anything. The apply command, with the exact target version, upgrades the control plane. A minute
+        or two later it reports success.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "sudo kubeadm upgrade plan"
+            out: "[upgrade/versions] Cluster version: 1.36.2\n[upgrade/versions] kubeadm version: v1.37.0\nYou can now apply the upgrade by executing the following command:\n\tkubeadm upgrade apply v1.37.0"
+          - cmd: "sudo kubeadm upgrade apply v1.37.0"
+            out: "[upgrade] SUCCESS! A control plane node of your cluster was upgraded to \"v1.37.0\"."
+    - id: what-changes
+      title: "What apply changed, and what it did not"
+      narration: >-
+        Here is what just happened. Kubeadm rewrote the static Pod files, one at a time. The kubelet restarted the
+        API server, the controller manager, the scheduler and etcd from those new files. Kubeadm also updated the
+        add-ons, CoreDNS and kube-proxy. But the kubelet is not a Pod. It is a system service, so only the package
+        manager can replace it. And the version column of kubectl get nodes shows the kubelet, so that column
+        still says 1.36.
+      visual:
+        kind: diagram
+        diagram: what-changes
+        steps:
+          - [apply]
+          - [manifests, apply-manifests]
+          - [cp, manifests-cp]
+          - [addons, apply-addons]
+          - [kubelet]
+          - [apt, apt-kubelet]
+          - [version, kubelet-version]
+    - id: kubelet
+      title: "Drain, kubelet, uncordon"
+      narration: >-
+        So we finish the node. We drain it, ignoring the DaemonSet Pods that cannot be moved. We install the new
+        kubelet and kubectl. We restart the kubelet. And we uncordon the node, because a drained node stays closed
+        until somebody opens it again.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl drain controlplane --ignore-daemonsets"
+            out: "node/controlplane cordoned\nnode/controlplane drained"
+          - cmd: "sudo apt-mark unhold kubelet kubectl && sudo apt-get install -y kubelet='1.37.0-*' kubectl='1.37.0-*' && sudo apt-mark hold kubelet kubectl"
+            out: "kubelet set on hold.\nkubectl set on hold."
+          - cmd: "sudo systemctl daemon-reload && sudo systemctl restart kubelet"
+            out: ""
+          - cmd: "kubectl uncordon controlplane"
+            out: "node/controlplane uncordoned"
+    - id: rolling
+      title: "Workers, one at a time"
+      narration: >-
+        The control plane is done, so the workers are next. We take node01 first. Draining it evicts its Pods, and
+        their controllers create new ones on node02. Only when node01 is back and Ready do we start on node02.
+      visual:
+        kind: diagram
+        diagram: rolling
+        steps:
+          - [cp]
+          - [n1, cp-n1]
+          - [pods, home, n1-pods, pods-home]
+          - [n2, n1-n2]
+    - id: worker
+      title: "The worker commands"
+      narration: >-
+        On a worker the loop is the same, with one difference. After installing the new kubeadm, we run upgrade
+        node, not upgrade apply. It only refreshes the kubelet configuration of this node. The drain runs from the
+        control plane, because a worker has no kubectl access to the cluster. Then the new kubelet goes in and
+        restarts. Back on the control plane, we uncordon the node.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "ssh node01"
+            out: "# repository to v1.37, install kubeadm='1.37.0-*' as before"
+          - cmd: "sudo kubeadm upgrade node"
+            out: "[upgrade] The configuration for this node was successfully updated!"
+          - cmd: "kubectl drain node01 --ignore-daemonsets    # on controlplane"
+            out: "node/node01 drained"
+          - cmd: "sudo apt-get install -y kubelet='1.37.0-*' && sudo systemctl restart kubelet    # on node01"
+            out: ""
+          - cmd: "kubectl uncordon node01    # on controlplane"
+            out: "node/node01 uncordoned"
+    - id: verify
+      title: "Check the result"
+      narration: >-
+        After the last worker, we look at the nodes one more time. Every node is Ready, on version 1.37, and none
+        of them says scheduling disabled. That is the picture you want before you call an upgrade finished.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get nodes"
+            out: "NAME           STATUS   ROLES           AGE   VERSION\ncontrolplane   Ready    control-plane   90d   v1.37.0\nnode01         Ready    <none>          90d   v1.37.0\nnode02         Ready    <none>          90d   v1.37.0"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        First, open the upgrade page in the documentation and copy the commands, because nobody needs to memorise
+        the package lines. Second, upgrade only the node the task names, to exactly the version it names. Third,
+        watch which machine you are on, and leave each node with exit when you are done there. And last, never
+        forget the uncordon, because a node left cordoned costs you the task.
+      visual:
+        kind: points
+        heading: "Save minutes, keep the marks"
+        items:
+          - "Copy commands from the docs page \"Upgrading kubeadm clusters\""
+          - "Only the node and the version the task names"
+          - "Check the prompt: which node am I on? Then exit"
+          - "Always uncordon, then check kubectl get nodes"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        An upgrade is the same loop on every node. New repository, new kubeadm, then kubeadm upgrades the node.
+        Use apply with a version on the first control plane node, and upgrade node everywhere else. Drain, install
+        the kubelet, restart it and uncordon. The version column only changes when the kubelet does. Now try the
+        practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Control plane first, then workers, one node at a time"
+          - "Repository, kubeadm, then kubeadm upgrade"
+          - "apply v1.37.0 once; upgrade node everywhere else"
+          - "drain, kubelet, restart, uncordon"
+          - "VERSION in kubectl get nodes is the kubelet's version"
+---
+
+## What this demo covers
+
+The previous lesson explained the rules of a cluster upgrade: one minor version at a time, control plane before
+workers, and which components may run behind which. This lesson is the same upgrade with your hands on the
+keyboard. We take a small kubeadm cluster from **v1.36.2 to v1.37.0** and look at the output of every command, so
+that you know what "worked" looks like before you meet the task in the exam.
+
+The cluster has three Ubuntu nodes:
+
+```text
+NAME           STATUS   ROLES           AGE   VERSION
+controlplane   Ready    control-plane   90d   v1.36.2
+node01         Ready    <none>          90d   v1.36.2
+node02         Ready    <none>          90d   v1.36.2
+```
+
+<KeyIdea>
+A kubeadm upgrade is one short loop, repeated on every node: **new kubeadm, let kubeadm upgrade the node, drain,
+new kubelet, uncordon**. Only one command differs: `kubeadm upgrade apply <version>` on the first control plane
+node, `kubeadm upgrade node` on all the others.
+</KeyIdea>
+
+<Diagram id="node-steps" />
+
+## How it works
+
+Three tools take part, and each one upgrades a different thing. Most mistakes in this task come from expecting one
+tool to do another tool's job.
+
+| Tool | What it upgrades | What it leaves alone |
+|------|------------------|----------------------|
+| Package manager (`apt-get`, `dnf`) | The binaries on this machine: `kubeadm`, `kubelet`, `kubectl` | Everything that runs as a Pod |
+| `kubeadm upgrade` | Control plane static Pods, etcd, CoreDNS, kube-proxy, certificates, kubelet configuration | The `kubelet` and `kubectl` binaries, the CNI plugin |
+| `kubectl drain` and `uncordon` | Nothing. They move workloads away and let them come back | All versions |
+
+<Diagram id="what-changes" />
+
+### kubeadm upgrades itself last, so you upgrade it first
+
+`kubeadm` refuses to upgrade a cluster to a version newer than its own. The first package you install on every
+node is therefore the new `kubeadm`, and nothing else. Installing the new `kubelet` at the same moment is the
+classic slip: the kubelet would restart with a new version while the node is still full of running Pods and the
+API server is still old.
+
+The packages are **held** (`apt-mark hold`) so that a routine `apt-get upgrade` never moves Kubernetes by accident.
+That is why every install line in this lesson has the same shape: unhold, install an exact version, hold again.
+
+### One repository per minor version
+
+The community package repository at `pkgs.k8s.io` has a separate address for each minor version. A node installed
+for v1.36 only sees v1.36 packages:
+
+```text
+deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.36/deb/ /
+```
+
+Until you change `v1.36` to `v1.37` in `/etc/apt/sources.list.d/kubernetes.list`, the package manager will tell
+you that version 1.37.0 does not exist. A **patch** upgrade (v1.37.0 to v1.37.3) stays inside one repository and
+skips this step. On RPM systems the same address lives in `/etc/yum.repos.d/kubernetes.repo`.
+
+### What `kubeadm upgrade apply` does
+
+On the first control plane node, `kubeadm upgrade apply v1.37.0` runs through a fixed list:
+
+1. **Checks** that the cluster is healthy, that all nodes are Ready, and that the version jump is allowed.
+2. **Pulls** the new control plane images.
+3. **Rewrites the static Pod manifests** in `/etc/kubernetes/manifests`, one component at a time: etcd,
+   kube-apiserver, kube-controller-manager, kube-scheduler. The kubelet sees each changed file and restarts that
+   Pod. If a component does not come back healthy, kubeadm puts the old manifest back.
+4. **Renews the certificates** it manages on this node.
+5. **Updates the add-ons**, CoreDNS and kube-proxy, and the cluster's stored kubeadm and kubelet configuration.
+
+It keeps a backup of the old manifests and of the etcd data under `/etc/kubernetes/tmp` while it works. The
+command is also **safe to run again**: if it stops halfway, fix the cause and repeat it.
+
+What it does not touch is the kubelet binary. The kubelet is a systemd service that *starts* the static Pods, so
+it cannot be replaced by one of them.
+
+### What `kubeadm upgrade node` does
+
+On every other node there is nothing left to decide, so the command takes no version:
+
+- On a **worker**, it downloads the cluster's current kubelet configuration and writes it to
+  `/var/lib/kubelet/config.yaml`. That is all.
+- On an **additional control plane node**, it does the same and also upgrades that node's own static Pods to the
+  version the first node already chose.
+
+### Why `kubectl get nodes` still shows the old version
+
+Right after a successful `kubeadm upgrade apply`, the node list has not changed:
+
+```text
+NAME           STATUS   ROLES           AGE   VERSION
+controlplane   Ready    control-plane   90d   v1.36.2
+```
+
+Nothing is wrong. The VERSION column is the version the **kubelet** on each node reports. The API server is
+already new, which you can see with `kubectl version`:
+
+```text
+Client Version: v1.36.2
+Server Version: v1.37.0
+```
+
+The column changes when you install the new kubelet package and restart the service.
+
+### Why drain, and why one node at a time
+
+Restarting the kubelet does not kill running containers, so a drain is not strictly needed for the restart
+itself. It is there to make the upgrade boring: the node is empty while its kubelet changes version, and if
+anything goes wrong, no application is on it. `kubectl drain` does two things, in order. It **cordons** the node
+(no new Pods), then **evicts** the Pods so that their Deployments recreate them elsewhere.
+
+<Diagram id="rolling" />
+
+Draining two workers of three at once would leave one node to carry everything. Finish a node, see it `Ready`,
+then start the next.
+
+<Callout kind="note" title="Drain before or after kubeadm upgrade?">
+The Kubernetes documentation runs `kubeadm upgrade` first and drains just before the kubelet is replaced. Many
+courses drain the node at the very start. Both orders pass, because `kubeadm upgrade` does not need an empty node.
+What matters is that the node is drained **before the kubelet package changes** and uncordoned at the end.
+</Callout>
+
+<DeepDive title="How far behind may a node be?">
+The version skew policy sets the limits that make a rolling upgrade possible:
+
+- The **kubelet** must never be newer than the API server. It may be up to three minor versions older.
+- **kube-controller-manager** and **kube-scheduler** must not be newer than the API server, and may be one minor
+  version older.
+- **kubectl** works within one minor version of the API server, older or newer.
+- **kubeadm** upgrades from one minor version to the next. Skipping a minor version is not supported, so v1.35 to
+  v1.37 means two upgrades, with v1.36 in between.
+
+This is why the control plane goes first and why the workers can follow later, even days later: an old kubelet
+talking to a new API server is a supported state. The reverse is not.
+</DeepDive>
+
+## The walkthrough
+
+<Example title="1. Control plane: new repository, new kubeadm">
+On `controlplane`. Point the repository at the new minor version and find the exact package version:
+
+```bash
+sudo sed -i 's/v1.36/v1.37/' /etc/apt/sources.list.d/kubernetes.list
+sudo apt-get update
+apt-cache madison kubeadm
+```
+
+```text
+   kubeadm | 1.37.0-1.1 | https://pkgs.k8s.io/core:/stable:/v1.37/deb  Packages
+```
+
+Install that version of `kubeadm` only, and confirm it:
+
+```bash
+sudo apt-mark unhold kubeadm && \
+sudo apt-get install -y kubeadm='1.37.0-*' && \
+sudo apt-mark hold kubeadm
+
+kubeadm version -o short        # v1.37.0
+```
+
+The `-*` at the end matches the package revision (`-1.1`), so you do not have to type it.
+</Example>
+
+<Example title="2. Control plane: plan, then apply">
+Still on `controlplane`. `plan` changes nothing. It checks the cluster and prints the command to run next:
+
+```bash
+sudo kubeadm upgrade plan
+```
+
+```text
+[upgrade/versions] Cluster version: 1.36.2
+[upgrade/versions] kubeadm version: v1.37.0
+[upgrade/versions] Target version: v1.37.0
+
+Components that must be upgraded manually after you have upgraded the control plane with 'kubeadm upgrade apply':
+COMPONENT   NODE           CURRENT   TARGET
+kubelet     controlplane   v1.36.2   v1.37.0
+kubelet     node01         v1.36.2   v1.37.0
+kubelet     node02         v1.36.2   v1.37.0
+
+Upgrade to the latest stable version:
+
+COMPONENT                 NODE           CURRENT   TARGET
+kube-apiserver            controlplane   v1.36.2   v1.37.0
+kube-controller-manager   controlplane   v1.36.2   v1.37.0
+kube-scheduler            controlplane   v1.36.2   v1.37.0
+kube-proxy                               1.36.2    v1.37.0
+...
+
+You can now apply the upgrade by executing the following command:
+
+	kubeadm upgrade apply v1.37.0
+```
+
+The output is shortened here. Notice the first table: kubeadm tells you itself that the kubelets are yours to
+upgrade. Now apply, with the version written out:
+
+```bash
+sudo kubeadm upgrade apply v1.37.0
+```
+
+kubeadm asks `Are you sure you want to proceed? [y/N]`; answer `y`, or add `-y` to the command. After a minute or
+two it ends with:
+
+```text
+[upgrade] SUCCESS! A control plane node of your cluster was upgraded to "v1.37.0".
+```
+
+Check that the control plane really runs the new images:
+
+```bash
+kubectl -n kube-system get pods -l tier=control-plane \
+  -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image
+```
+
+```text
+NAME                                   IMAGE
+etcd-controlplane                      registry.k8s.io/etcd:...
+kube-apiserver-controlplane            registry.k8s.io/kube-apiserver:v1.37.0
+kube-controller-manager-controlplane   registry.k8s.io/kube-controller-manager:v1.37.0
+kube-scheduler-controlplane            registry.k8s.io/kube-scheduler:v1.37.0
+```
+</Example>
+
+<Example title="3. Control plane: drain, kubelet, uncordon">
+The node still reports v1.36.2, because its kubelet has not changed yet. Empty the node, replace the kubelet, and
+open the node again:
+
+```bash
+kubectl drain controlplane --ignore-daemonsets
+
+sudo apt-mark unhold kubelet kubectl && \
+sudo apt-get install -y kubelet='1.37.0-*' kubectl='1.37.0-*' && \
+sudo apt-mark hold kubelet kubectl
+
+sudo systemctl daemon-reload
+sudo systemctl restart kubelet
+
+kubectl uncordon controlplane
+kubectl get nodes
+```
+
+```text
+NAME           STATUS   ROLES           AGE   VERSION
+controlplane   Ready    control-plane   90d   v1.37.0
+node01         Ready    <none>          90d   v1.36.2
+node02         Ready    <none>          90d   v1.36.2
+```
+
+`--ignore-daemonsets` is needed on every real node: kube-proxy and the CNI plugin run as DaemonSet Pods, and
+`drain` refuses to continue while they are in its way unless you tell it to skip them. If the drain stops with
+"cannot delete Pods with local storage", add `--delete-emptydir-data`. The control plane is finished.
+</Example>
+
+<Example title="4. A worker: the same loop with kubeadm upgrade node">
+The worker has no admin kubeconfig, so `kubectl` commands run on `controlplane` and package commands run on the
+worker. Watch the prompt.
+
+On `node01` (reach it with `ssh node01`):
+
+```bash
+sudo sed -i 's/v1.36/v1.37/' /etc/apt/sources.list.d/kubernetes.list
+sudo apt-get update
+
+sudo apt-mark unhold kubeadm && \
+sudo apt-get install -y kubeadm='1.37.0-*' && \
+sudo apt-mark hold kubeadm
+
+sudo kubeadm upgrade node
+```
+
+```text
+[upgrade] The configuration for this node was successfully updated!
+[upgrade] Now you should go ahead and upgrade the kubelet package using your package manager.
+```
+
+On `controlplane`:
+
+```bash
+kubectl drain node01 --ignore-daemonsets
+```
+
+On `node01` again:
+
+```bash
+sudo apt-mark unhold kubelet kubectl && \
+sudo apt-get install -y kubelet='1.37.0-*' kubectl='1.37.0-*' && \
+sudo apt-mark hold kubelet kubectl
+
+sudo systemctl daemon-reload
+sudo systemctl restart kubelet
+exit
+```
+
+Back on `controlplane`:
+
+```bash
+kubectl uncordon node01
+kubectl get nodes               # node01: Ready, v1.37.0
+```
+
+Repeat the four blocks for `node02`, and only after `node01` is `Ready`.
+</Example>
+
+<Example title="5. Check the whole cluster">
+An upgrade is finished when three things are true:
+
+```bash
+kubectl get nodes                       # every node Ready, v1.37.0, no SchedulingDisabled
+kubectl get pods -A | grep -v Running   # nothing stuck, apart from Completed Jobs
+kubectl version                         # client and server both v1.37.0
+```
+
+```text
+NAME           STATUS   ROLES           AGE   VERSION
+controlplane   Ready    control-plane   90d   v1.37.0
+node01         Ready    <none>          90d   v1.37.0
+node02         Ready    <none>          90d   v1.37.0
+```
+
+One thing kubeadm never upgrades for you is the **CNI plugin** (Calico, Cilium, Flannel and so on). Check its
+documentation for the version that supports the new Kubernetes release and upgrade it the way it was installed.
+</Example>
+
+## When a step fails
+
+| What you see | Cause | Fix |
+|--------------|-------|-----|
+| `E: Version '1.37.0-*' for 'kubeadm' was not found` | The repository file still points at v1.36 | Change the minor version in `kubernetes.list`, then `apt-get update` |
+| `kubeadm upgrade apply` says the target version is higher than the kubeadm version | The old kubeadm is still installed | Install the new `kubeadm` package first, then check `kubeadm version` |
+| `kubeadm upgrade plan` offers only patch versions of v1.36 | Same cause: kubeadm itself is still v1.36 | Same fix |
+| `drain` stops with "cannot delete DaemonSet-managed Pods" | DaemonSet Pods cannot be evicted | Add `--ignore-daemonsets` |
+| `drain` stops with "cannot delete Pods that declare no controller" | A bare Pod would be lost for good | Decide: save it, or add `--force` and accept the loss |
+| Node is `Ready,SchedulingDisabled` after the upgrade | Nobody uncordoned it | `kubectl uncordon` with the node name |
+| Node is `NotReady` after the kubelet restart | The kubelet is not running | `systemctl status kubelet`, then `journalctl -u kubelet` for the reason |
+| VERSION still shows v1.36.2 after installing the kubelet | The service still runs the old binary | `sudo systemctl daemon-reload && sudo systemctl restart kubelet` |
+
+## Tricks
+
+<Trick title="Copy the commands, do not recall them">
+The page "Upgrading kubeadm clusters" in the Kubernetes documentation is allowed in the exam and holds every
+command of this lesson, in order. Search the docs for "kubeadm upgrade", open it, and replace the version in each
+line. The `apt-mark` and install lines are long, and a typo there costs more time than opening the page.
+</Trick>
+
+<Trick title="Read the task for two words: which node, which version">
+Exam tasks are narrow, for example "upgrade the control plane node to v1.37.0, do not upgrade the workers".
+Upgrade exactly that node to exactly that version. `kubeadm upgrade plan` may suggest a newer patch release than
+the task asks for; the task wins.
+</Trick>
+
+<Trick title="Let the prompt tell you where you are">
+Half of this task is typed on another machine. Before each command, look at the hostname in the prompt:
+`kubectl drain` and `uncordon` on the control plane, `apt-get` and `kubeadm upgrade node` on the node being
+upgraded. When the node is done, `exit` back. Forgetting to exit means doing the next task on the wrong host.
+</Trick>
+
+<Trick title="Check the kubeadm version before you run upgrade">
+`kubeadm version -o short` takes a second and catches the most common failure, a package install that did not
+happen. If it does not print the target version, `kubeadm upgrade` cannot get you there.
+</Trick>
+
+<Trick title="Finish with kubectl get nodes, every time">
+One command checks the three things that are graded: the node is `Ready`, the VERSION is the target, and the
+STATUS has no `SchedulingDisabled`. If the node was cordoned for you at the start of the task, uncordon it anyway
+unless the task says to leave it.
+</Trick>
+
+## Common mistakes
+
+- **Installing kubelet together with kubeadm.** The order is kubeadm, then `kubeadm upgrade`, then drain, then
+  kubelet. Install only `kubeadm` in the first step.
+- **Running `kubeadm upgrade apply` on a worker**, or on a second control plane node. `apply` runs once, on the
+  first control plane node. Every other node gets `kubeadm upgrade node`.
+- **Forgetting the repository change.** For a new minor version, the package cannot be found until the repository
+  address names that version.
+- **Forgetting to restart the kubelet.** Installing the package replaces the file on disk. The running service
+  keeps the old version until `systemctl restart kubelet`.
+- **Forgetting to uncordon.** The node looks healthy, runs the new version, and accepts no Pods.
+- **Thinking `apply` failed because VERSION did not change.** That column is the kubelet's version. Check the
+  control plane with `kubectl version` or the images of the Pods in `kube-system`.
+- **Trying to skip a minor version.** kubeadm upgrades one minor version at a time. Repeat the whole procedure for
+  each step.
+- **Draining the next node too early.** Wait until the upgraded node is `Ready` and uncordoned.
+
+## Recap
+
+- Order: first control plane node, any other control plane nodes, then the workers, one at a time.
+- On each node: repository to the new minor version, install `kubeadm`, run `kubeadm upgrade`, drain, install
+  `kubelet` and `kubectl`, restart the kubelet, uncordon.
+- `kubeadm upgrade plan` checks and suggests; `kubeadm upgrade apply v1.37.0` upgrades the control plane Pods, etcd,
+  CoreDNS and kube-proxy; `kubeadm upgrade node` is for every other node and takes no version.
+- kubeadm never replaces the kubelet binary or the CNI plugin. The kubelet comes from the package manager.
+- `kubectl get nodes` shows kubelet versions, so it changes only after the kubelet restarts.
+- `kubectl drain` and `uncordon` run where `kubectl` works (the control plane); packages are installed on the node
+  being upgraded.
+- Done means: every node `Ready`, on the target version, and schedulable.
