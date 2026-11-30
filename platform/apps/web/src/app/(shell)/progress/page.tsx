@@ -7,7 +7,6 @@ import { PageHeader } from "@/components/page-header";
 import { ReadinessRing } from "@/components/readiness-ring";
 import { StatusChip } from "@/components/status-chip";
 import { buttonVariants } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
 import { Card, CardTitle } from "@/components/ui/card";
 import { formatLong } from "@/lib/dates";
 import { pct } from "@/lib/readiness";
@@ -16,6 +15,7 @@ import { getDashboard, type CertProgress } from "@/server/dashboard";
 import { getStreak } from "@/server/progress";
 import { requireOnboarded } from "@/server/session";
 import { learnerToday } from "@/server/today";
+import { cn } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Progress" };
 
