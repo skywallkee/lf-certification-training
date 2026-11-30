@@ -1,0 +1,673 @@
+---
+id: cka-vertical-pod-autoscaling
+title: "Vertical Pod Autoscaling: let the cluster choose requests and limits"
+summary: "What the Vertical Pod Autoscaler is and why it is an add-on, how its recommender, updater and admission webhook turn measured usage into new requests, what each update mode does to your Pods, and how to write, read and troubleshoot a VerticalPodAutoscaler in the exam."
+minutes: 20
+competencies:
+  - cka/workloads-scheduling/configure-workload-autoscaling
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+docs:
+  - title: "Kubernetes docs: Vertical Pod Autoscaling"
+    url: https://kubernetes.io/docs/concepts/workloads/autoscaling/vertical-pod-autoscale/
+  - title: "Kubernetes docs: Autoscaling Workloads"
+    url: https://kubernetes.io/docs/concepts/workloads/autoscaling/
+  - title: "Kubernetes docs: Resize CPU and Memory Resources assigned to Containers"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/
+  - title: "Kubernetes docs: Resource Management for Pods and Containers"
+    url: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+  - title: "kubernetes/autoscaler: Vertical Pod Autoscaler"
+    url: https://github.com/kubernetes/autoscaler/tree/master/vertical-pod-autoscaler
+diagrams:
+  two-directions:
+    title: "Two ways to answer more load"
+    caption: "Horizontal scaling changes how many Pods there are. Vertical scaling changes how much CPU and memory each Pod asks for."
+    nodes:
+      - { id: load, label: "More load", sub: "2 Pods × 100m CPU", icon: deployment, col: 0, row: 1 }
+      - { id: hpa, label: "Horizontal", sub: "HorizontalPodAutoscaler", icon: process, col: 1, row: 0 }
+      - { id: vpa, label: "Vertical", sub: "VerticalPodAutoscaler", icon: process, col: 1, row: 2, tone: primary }
+      - { id: more, label: "More Pods", sub: "4 Pods × 100m CPU", icon: pod, col: 2, row: 0, tone: success }
+      - { id: bigger, label: "Bigger Pods", sub: "2 Pods × 250m CPU", icon: pod, col: 2, row: 2, tone: success }
+    edges:
+      - { from: load, to: hpa }
+      - { from: load, to: vpa }
+      - { from: hpa, to: more, label: "replicas" }
+      - { from: vpa, to: bigger, label: "requests" }
+  vpa-loop:
+    title: "The three parts of the Vertical Pod Autoscaler"
+    caption: "The recommender writes numbers, the updater removes Pods whose requests are too far off, and the admission webhook puts the new numbers into the replacement Pod."
+    nodes:
+      - { id: metrics, label: "Metrics Server", sub: "CPU and memory in use", icon: process, col: 0, row: 0 }
+      - { id: rec, label: "Recommender", sub: "keeps a usage history", icon: process, col: 1, row: 0 }
+      - { id: vpa, label: "VPA object", sub: "status.recommendation", icon: config, col: 2, row: 0, tone: primary }
+      - { id: upd, label: "Updater", sub: "compares Pods to target", icon: process, col: 2, row: 1 }
+      - { id: old, label: "Running Pod", sub: "requests cpu: 100m", icon: pod, col: 1, row: 1, tone: warning }
+      - { id: ctrl, label: "ReplicaSet", sub: "one Pod short", icon: replicaset, col: 0, row: 1 }
+      - { id: req, label: "New Pod request", sub: "still cpu: 100m", icon: file, col: 0, row: 2, tone: muted }
+      - { id: adm, label: "VPA admission", sub: "mutating webhook", icon: policy, col: 1, row: 2 }
+      - { id: new, label: "New Pod", sub: "requests cpu: 250m", icon: pod, col: 2, row: 2, tone: success }
+    edges:
+      - { from: metrics, to: rec, label: "usage" }
+      - { from: rec, to: vpa, label: "writes" }
+      - { from: vpa, to: upd, label: "reads the target" }
+      - { from: upd, to: old, label: "evicts" }
+      - { from: old, to: ctrl, label: "gone" }
+      - { from: ctrl, to: req, label: "creates a Pod" }
+      - { from: req, to: adm }
+      - { from: adm, to: new, label: "patches" }
+  update-modes:
+    title: "What each update mode does with a recommendation"
+    caption: "The recommendation is always calculated. The update mode only decides how far the autoscaler may go in applying it."
+    nodes:
+      - { id: rec, label: "Recommendation", sub: "target cpu: 250m", icon: config, col: 0, row: 1, tone: primary }
+      - { id: off, label: "Off", sub: "advice only", icon: generic, col: 1, row: 0, tone: muted }
+      - { id: initial, label: "Initial", sub: "at Pod creation", icon: generic, col: 1, row: 1 }
+      - { id: recreate, label: "Recreate", sub: "evict and replace", icon: generic, col: 1, row: 2, tone: warning }
+      - { id: inplace, label: "InPlaceOrRecreate", sub: "resize, else evict", icon: generic, col: 1, row: 3 }
+      - { id: r-off, label: "Nothing changes", sub: "read it in the status", icon: file, col: 2, row: 0, tone: muted }
+      - { id: r-initial, label: "New Pods only", sub: "running Pods are kept", icon: pod, col: 2, row: 1 }
+      - { id: r-recreate, label: "Pods restart", sub: "new name, new IP", icon: pod, col: 2, row: 2, tone: warning }
+      - { id: r-inplace, label: "Same Pod, resized", sub: "restart only if needed", icon: pod, col: 2, row: 3, tone: success }
+    edges:
+      - { from: rec, to: off }
+      - { from: rec, to: initial }
+      - { from: rec, to: recreate }
+      - { from: rec, to: inplace }
+      - { from: off, to: r-off }
+      - { from: initial, to: r-initial }
+      - { from: recreate, to: r-recreate }
+      - { from: inplace, to: r-inplace }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Vertical Pod Autoscaling"
+      narration: >-
+        Every container needs a CPU and memory request, and most of them are guesses. The Vertical Pod Autoscaler
+        replaces the guess with a measurement. In this lesson you will see what it is, how its three parts work
+        together, what each update mode does to your Pods, and how to read its advice quickly in the exam.
+      visual:
+        kind: title
+        heading: "Vertical Pod Autoscaling"
+        subheading: "Let the cluster choose requests and limits"
+    - id: problem
+      title: "The problem it solves"
+      narration: >-
+        A request that is too high wastes room on the node that no other Pod may use. A request that is too low
+        packs Pods too tightly, so they are throttled or killed for memory. And the right number changes as the
+        application and its traffic change. The Vertical Pod Autoscaler watches real usage and keeps the requests
+        in line with it.
+      visual:
+        kind: points
+        heading: "Requests are usually guesses"
+        items:
+          - "Too high: capacity reserved and never used"
+          - "Too low: throttling, evictions and OOM kills"
+          - "The right value moves over time"
+          - "VPA: measure usage, then set the requests"
+    - id: two-directions
+      title: "Vertical versus horizontal"
+      narration: >-
+        Picture a Deployment with two Pods under growing load. The Horizontal Pod Autoscaler answers by changing
+        the replica count, so you get more Pods of the same size. The Vertical Pod Autoscaler leaves the count
+        alone and changes the requests, so you get the same Pods, only bigger.
+      visual:
+        kind: diagram
+        diagram: two-directions
+        steps:
+          - [load]
+          - [hpa, more, load-hpa, hpa-more]
+          - [vpa, bigger, load-vpa, vpa-bigger]
+    - id: how-it-works
+      title: "How it works"
+      narration: >-
+        The recommender reads usage from the Metrics Server and keeps a history for every container. From that
+        history it writes a recommendation into the status of the autoscaler object. The updater compares running
+        Pods with that recommendation. When a Pod's requests are too far off, the updater evicts it. The ReplicaSet
+        is now one Pod short. So it creates a new Pod from the unchanged template. That request passes through the
+        admission webhook. The webhook overwrites the requests, and the new Pod starts with the recommended values.
+      visual:
+        kind: diagram
+        diagram: vpa-loop
+        steps:
+          - [metrics, rec, metrics-rec]
+          - [vpa, rec-vpa]
+          - [upd, vpa-upd]
+          - [old, upd-old]
+          - [ctrl, old-ctrl]
+          - [req, ctrl-req]
+          - [adm, req-adm]
+          - [new, adm-new]
+    - id: manifest
+      title: "Reading the manifest"
+      narration: >-
+        Here is a Vertical Pod Autoscaler. Notice the API group: it is a custom resource, so it only exists once
+        the add-on is installed. The target reference names the workload to size, here the Deployment called web.
+        The update mode decides how recommendations are applied. And the resource policy sets a floor and a ceiling
+        for each container, so a recommendation can never leave that range.
+      visual:
+        kind: code
+        heading: "web-vpa.yaml"
+        lang: yaml
+        code: |
+          apiVersion: autoscaling.k8s.io/v1
+          kind: VerticalPodAutoscaler
+          metadata:
+            name: web-vpa
+            namespace: shop
+          spec:
+            targetRef:
+              apiVersion: apps/v1
+              kind: Deployment
+              name: web
+            updatePolicy:
+              updateMode: "Recreate"
+            resourcePolicy:
+              containerPolicies:
+                - containerName: "*"
+                  minAllowed:
+                    cpu: 50m
+                    memory: 64Mi
+                  maxAllowed:
+                    cpu: "1"
+                    memory: 1Gi
+        steps: ["1-5", "1-2", "7-10", "11-12", "13-21"]
+    - id: update-modes
+      title: "The update modes"
+      narration: >-
+        The recommendation is always calculated, whatever the mode. With Off, nothing changes, and you read the
+        advice in the status. With Initial, only newly created Pods get the recommended requests. With Recreate,
+        Pods that are too far off are evicted and replaced, which means a restart. And the newest mode resizes the
+        running Pod in place, and only falls back to eviction when that is not possible.
+      visual:
+        kind: diagram
+        diagram: update-modes
+        steps:
+          - [rec]
+          - [off, r-off, rec-off, off-r-off]
+          - [initial, r-initial, rec-initial, initial-r-initial]
+          - [recreate, r-recreate, rec-recreate, recreate-r-recreate]
+          - [inplace, r-inplace, rec-inplace, inplace-r-inplace]
+    - id: example
+      title: "Create one and read its advice"
+      narration: >-
+        First check that the add-on is installed, by looking for its custom resource definition. Then apply the
+        manifest. After a few minutes of traffic, get the object, and the CPU and memory columns show the target.
+        Describe it to see the full recommendation, with its lower bound, target and upper bound. And once Pods
+        have been replaced, read the requests on a Pod to prove the new values arrived.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get crd | grep verticalpodautoscaler"
+            out: "verticalpodautoscalercheckpoints.autoscaling.k8s.io   2026-11-30T09:12:44Z\nverticalpodautoscalers.autoscaling.k8s.io             2026-11-30T09:12:44Z"
+          - cmd: "kubectl apply -f web-vpa.yaml"
+            out: "verticalpodautoscaler.autoscaling.k8s.io/web-vpa created"
+          - cmd: "kubectl -n shop get vpa"
+            out: "NAME      MODE       CPU    MEM       PROVIDED   AGE\nweb-vpa   Recreate   250m   262144k   True       6m"
+          - cmd: "kubectl -n shop describe vpa web-vpa | grep -A 14 'Container Recommendations'"
+            out: "    Container Recommendations:\n      Container Name:  nginx\n      Lower Bound:\n        Cpu:     120m\n        Memory:  262144k\n      Target:\n        Cpu:     250m\n        Memory:  262144k\n      Uncapped Target:\n        Cpu:     250m\n        Memory:  262144k\n      Upper Bound:\n        Cpu:     1\n        Memory:  1Gi"
+          - cmd: "kubectl -n shop get pods -l app=web -o jsonpath='{.items[*].spec.containers[0].resources.requests}'"
+            out: "{\"cpu\":\"250m\",\"memory\":\"262144k\"} {\"cpu\":\"250m\",\"memory\":\"262144k\"}"
+    - id: traps
+      title: "Traps to know"
+      narration: >-
+        The new requests are written into the Pods, never into the Deployment, so the template still shows the old
+        numbers. By default the updater will not evict the only replica of a workload, so a single Pod is never
+        updated. Do not let a horizontal and a vertical autoscaler both react to CPU or memory on the same
+        workload. And no metrics means no recommendation, so check the Metrics Server first.
+      visual:
+        kind: points
+        heading: "Before you blame the autoscaler"
+        items:
+          - "The Deployment template keeps its old requests"
+          - "One replica: no eviction by default"
+          - "Not together with an HPA on CPU or memory"
+          - "No Metrics Server, no recommendation"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        The kind has a short name, which works with get and describe. Copy the manifest from the documentation, because kubectl
+        has no create command for this kind. Use kubectl explain to check a field name. Quote the update mode, and
+        mind its capital letters. And when a task only asks for a recommendation, the mode is Off.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "kubectl get vpa, kubectl describe vpa"
+          - "No kubectl create for it: copy the YAML from the docs"
+          - "kubectl explain vpa.spec.updatePolicy"
+          - "updateMode is case-sensitive: \"Off\", \"Recreate\""
+          - "Only a recommendation wanted? updateMode: \"Off\""
+    - id: recap
+      title: "Recap"
+      narration: >-
+        The Vertical Pod Autoscaler sizes Pods, while the horizontal one counts them. It is an add-on with three
+        parts: a recommender, an updater and an admission webhook. The recommendation lives in the status of the
+        object, and the update mode decides whether it is only advice or really applied. Now create one in Off
+        mode, read its target, then switch the mode and watch the Pods change.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "VPA changes requests, HPA changes replicas"
+          - "Add-on: recommender, updater, admission webhook"
+          - "Recommendation in status, applied according to updateMode"
+          - "Practise: Off first, then switch the mode"
+---
+
+## Why it exists
+
+Every container should carry a CPU and memory **request**, because the scheduler places Pods by their requests and
+the node protects them by the same numbers. The trouble is where those numbers come from. Most of the time somebody
+guessed them once, on the day the manifest was written:
+
+- **Guess too high** and the node reserves room nobody uses. A Pod that requests 1 CPU and uses 50m still blocks a
+  whole CPU from every other Pod, and the cluster looks full while it is nearly idle.
+- **Guess too low** and too many Pods are packed onto a node. Under load they are throttled, and when memory runs
+  short they are evicted or `OOMKilled`.
+- **Guess right** and it is still only right for a while. Traffic grows, a release adds a cache, a nightly job
+  behaves differently from the daytime service.
+
+The **Vertical Pod Autoscaler** (VPA) takes this job over. It measures what each container really uses, works out
+what its requests should be, and can apply those values for you.
+
+<KeyIdea>
+The Horizontal Pod Autoscaler changes **how many** Pods a workload has. The Vertical Pod Autoscaler changes **how
+big** each Pod is: it measures usage, recommends CPU and memory requests, and, depending on its update mode, writes
+them into the Pods.
+</KeyIdea>
+
+## What it is
+
+<Diagram id="two-directions" />
+
+| | Horizontal Pod Autoscaler | Vertical Pod Autoscaler |
+|---|---------------------------|-------------------------|
+| Changes | `spec.replicas` of the workload | `resources.requests` (and limits) of the Pods |
+| Reacts to | Current load against a target, within seconds to minutes | Usage history, over hours to days |
+| API | `autoscaling/v2`, built into Kubernetes | `autoscaling.k8s.io/v1`, a custom resource from an add-on |
+| Good for | Stateless services that can run many copies | Workloads that cannot simply add copies, or whose size nobody knows |
+| Cost of a change | A Pod is added or removed | A Pod is restarted, or resized in place |
+
+The most important line in that table is the third. **VPA is not part of core Kubernetes.** It comes from the
+`kubernetes/autoscaler` project and has to be installed in the cluster: custom resource definitions plus three small
+Deployments in `kube-system`. It also needs the **Metrics Server**, the same source `kubectl top` and the Horizontal
+Pod Autoscaler read from. If `kubectl get vpa` answers `the server doesn't have a resource type "vpa"`, the add-on is
+not there.
+
+Once it is installed, you describe what you want with a `VerticalPodAutoscaler` object:
+
+| Field | Meaning | Default |
+|-------|---------|---------|
+| `spec.targetRef` | The workload to size: a Deployment, StatefulSet, DaemonSet or another controller. Not a bare Pod | required |
+| `spec.updatePolicy.updateMode` | How recommendations are applied: `Off`, `Initial`, `Recreate`, `InPlaceOrRecreate` | `Recreate` behaviour |
+| `spec.updatePolicy.minReplicas` | The fewest live replicas the workload must have before the updater may evict one | 2 (set on the updater) |
+| `spec.resourcePolicy.containerPolicies[].containerName` | The container the policy is for; `"*"` means every container without its own policy | none |
+| `…minAllowed`, `…maxAllowed` | Floor and ceiling for the recommendation | no bounds |
+| `…controlledResources` | Which resources VPA manages: `cpu`, `memory` or both | both |
+| `…controlledValues` | `RequestsAndLimits` or `RequestsOnly` | `RequestsAndLimits` |
+| `…mode` | `Off` leaves that one container alone, for example a sidecar | `Auto` |
+
+What VPA works out appears in the object's **status**, as one entry per container with four values:
+
+| Value | What it tells you |
+|-------|-------------------|
+| `target` | The request VPA recommends. This is the number that is applied, and the one to copy if you set requests by hand |
+| `lowerBound` | Below this, the container is probably under-provisioned |
+| `upperBound` | Above this, the container is probably over-provisioned |
+| `uncappedTarget` | What the target would be without your `minAllowed` and `maxAllowed`. If it differs from `target`, your bounds are holding the recommendation back |
+
+## How it works
+
+<Diagram id="vpa-loop" />
+
+VPA is three separate programs. Like every other controller, none of them gives orders to another: they meet in the
+API server.
+
+1. The **recommender** reads CPU and memory usage from the Metrics Server and keeps a history for every container
+   of the target workload. From that history it calculates the recommendation and writes it into
+   `status.recommendation` of the VPA object. That is all it ever changes.
+2. The **updater** looks at the running Pods of the target. If a Pod's requests are outside the range between
+   `lowerBound` and `upperBound`, it is worth disturbing, so the updater **evicts** it (or resizes it in place, in
+   the mode that allows that).
+3. The workload's own controller, for a Deployment its ReplicaSet, sees that a Pod is missing and creates a new one
+   from the **unchanged** Pod template, with the old requests.
+4. The **VPA admission controller**, a mutating admission webhook, intercepts that create request. It finds the VPA
+   whose target owns the Pod and overwrites the requests with the `target` values before the Pod is stored.
+5. The scheduler now places a Pod with the new, measured requests.
+
+Two things follow from this design, and both show up as exam traps:
+
+- **The Deployment is never edited.** `kubectl get deployment web -o yaml` still shows the requests you wrote. The
+  real values are only on the Pods, together with an annotation that says VPA changed them.
+- **An existing Pod is not changed by the webhook.** A webhook only sees a Pod at the moment it is created. That is
+  why the classic way to apply a recommendation is to remove the Pod and let it be created again.
+
+<DeepDive title="Where the numbers come from">
+The recommender does not take an average. It keeps a weighted history of each container's usage, in which recent
+samples count more than old ones (about eight days by default), and picks a high percentile of it, then adds a
+safety margin. For memory it looks at peaks rather than typical use, and when a container is `OOMKilled` it raises
+the recommendation above the amount that failed. The result is deliberately a little generous: a request that
+covers almost all of what the container has been seen to need.
+
+A few practical consequences:
+
+- **It needs time.** A VPA that was created a minute ago has nothing in its status, or a very rough first value.
+  Recommendations settle after the workload has seen real traffic.
+- **It has built-in minimums.** By default the recommender does not go below about 25m of CPU and 250Mi of memory
+  for a Pod, so a tiny container can receive a memory target far above what it uses. Set `minAllowed` and
+  `maxAllowed` when you know better.
+- **It cannot see what did not happen.** A service that was never busy during the history gets a recommendation
+  for quiet days.
+</DeepDive>
+
+<DeepDive title="What happens to limits">
+With the default `controlledValues: RequestsAndLimits`, VPA keeps the **ratio** between request and limit that you
+wrote in the Pod template. A container with a CPU request of 100m and a limit of 200m has a ratio of 1 to 2; when
+the target becomes 250m, the limit becomes 500m. A container with no limit stays without one.
+
+Set `controlledValues: RequestsOnly` when the limit must stay exactly as written. VPA also respects a `LimitRange`
+in the namespace: a recommendation that would break its minimum or maximum is capped to fit, and you see that in
+the difference between `target` and `uncappedTarget`.
+</DeepDive>
+
+## The update modes
+
+<Diagram id="update-modes" />
+
+The recommender always does its work. `updatePolicy.updateMode` only decides how much of the rest happens.
+
+| Mode | New Pods get the target | Running Pods | Use it when |
+|------|-------------------------|--------------|-------------|
+| `Off` | No | Never touched | You want advice only: read the target, then decide yourself. The safe first step |
+| `Initial` | Yes | Never touched | Restarts must happen on your schedule: values apply at the next rollout or scale-up |
+| `Recreate` | Yes | Evicted and replaced when too far from the recommendation | The workload has several replicas and tolerates restarts |
+| `InPlaceOrRecreate` | Yes | Resized without a restart where possible; evicted only when the resize cannot be done | You want updates with as little disruption as possible |
+
+`InPlaceOrRecreate` builds on the in-place Pod resize you met in the previous lesson, which is enabled by default
+from Kubernetes 1.33. The updater patches the Pod's `resize` subresource instead of evicting it. Whether a container
+restarts then depends on its `resizePolicy`, and if the node has no room for the bigger Pod, VPA falls back to
+eviction so the Pod can be scheduled elsewhere.
+
+You will also meet two other values in manifests:
+
+- **`Auto`** is the old name. It has been deprecated since VPA 1.4.0 and today behaves exactly like `Recreate`.
+  Write `Recreate` or `InPlaceOrRecreate` in new manifests, but recognise `Auto` when you read one.
+- **`InPlace`** is an alpha mode in recent VPA releases that resizes in place and never evicts: if the resize
+  cannot be done yet, it waits and tries again. It needs feature gates on the VPA components, so do not expect it
+  on an ordinary cluster.
+
+<Callout kind="warning" title="Recreate means restart">
+In `Recreate` mode every correction costs a Pod: it is evicted, and its replacement has a new name and a new IP
+address and starts from scratch. Evictions go through the eviction API, so a **PodDisruptionBudget** is respected,
+and by default the updater refuses to evict when the workload has fewer than two live replicas. A single-replica
+Deployment in `Recreate` mode therefore gets a recommendation and is never updated, unless you set
+`updatePolicy.minReplicas: 1` and accept the downtime.
+</Callout>
+
+<Callout kind="warning" title="Do not point VPA and HPA at the same metric">
+A Horizontal Pod Autoscaler that scales on CPU utilisation measures usage **as a percentage of the request**. If
+VPA changes the request at the same time, the two controllers react to each other and neither settles. On one
+workload, either use only one of them, or let the horizontal one scale on a custom or external metric (requests
+per second, queue length) while VPA handles CPU and memory.
+</Callout>
+
+## Using it
+
+<Example title="Check that VPA is installed, and install it when it is not">
+The quickest test is the custom resource definition, then the three components:
+
+```bash
+kubectl get crd | grep verticalpodautoscaler
+kubectl -n kube-system get pods | grep vpa
+kubectl top pods -A | head -3            # proves the Metrics Server answers
+```
+
+```text
+verticalpodautoscalercheckpoints.autoscaling.k8s.io   2026-11-30T09:12:44Z
+verticalpodautoscalers.autoscaling.k8s.io             2026-11-30T09:12:44Z
+
+vpa-admission-controller-6d9c8b7f5d-x2m8k   1/1   Running   0   2h
+vpa-recommender-7f8d6c5b4-qw9zn             1/1   Running   0   2h
+vpa-updater-5c7b9d8f6-h4t2v                 1/1   Running   0   2h
+```
+
+If nothing is there, install it from the autoscaler repository. The script creates the definitions, the RBAC rules,
+the webhook certificates and the three Deployments:
+
+```bash
+git clone https://github.com/kubernetes/autoscaler.git
+cd autoscaler/vertical-pod-autoscaler
+./hack/vpa-up.sh
+```
+
+`./hack/vpa-down.sh` removes it again. Managed clusters often offer VPA as a switch instead.
+</Example>
+
+<Example title="Ask for a recommendation without touching the Pods">
+The Deployment `web` in the namespace `shop` runs with requests somebody guessed. Find out what they should be.
+
+```yaml
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: web-vpa
+  namespace: shop
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: web
+  updatePolicy:
+    updateMode: "Off"
+```
+
+```bash
+kubectl apply -f web-vpa.yaml
+kubectl -n shop get vpa web-vpa
+```
+
+```text
+NAME      MODE   CPU    MEM       PROVIDED   AGE
+web-vpa   Off    250m   262144k   True       6m
+```
+
+`PROVIDED` is `True` once a recommendation exists, and `CPU` and `MEM` show the target of the first container. For
+every container and all four values:
+
+```bash
+kubectl -n shop describe vpa web-vpa
+```
+
+```text
+Status:
+  Conditions:
+    Status:  True
+    Type:    RecommendationProvided
+  Recommendation:
+    Container Recommendations:
+      Container Name:  nginx
+      Lower Bound:
+        Cpu:     120m
+        Memory:  262144k
+      Target:
+        Cpu:     250m
+        Memory:  262144k
+      Uncapped Target:
+        Cpu:     250m
+        Memory:  262144k
+      Upper Bound:
+        Cpu:     1
+        Memory:  1Gi
+```
+
+To apply it by hand, copy the target into the Deployment, which starts a normal rolling update:
+
+```bash
+kubectl -n shop set resources deployment web -c nginx --requests=cpu=250m,memory=256Mi
+```
+</Example>
+
+<Example title="Let VPA apply its recommendations, inside bounds you choose">
+Now VPA may update the Pods of `web`, but the CPU request must stay between 50m and 1 CPU and the memory request
+between 64Mi and 1Gi.
+
+```yaml
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: web-vpa
+  namespace: shop
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: web
+  updatePolicy:
+    updateMode: "Recreate"
+  resourcePolicy:
+    containerPolicies:
+      - containerName: "*"
+        minAllowed:
+          cpu: 50m
+          memory: 64Mi
+        maxAllowed:
+          cpu: "1"
+          memory: 1Gi
+        controlledResources: ["cpu", "memory"]
+```
+
+```bash
+kubectl apply -f web-vpa.yaml
+kubectl -n shop get pods -l app=web -w        # Pods are evicted and replaced one at a time
+```
+
+Then prove the new Pods carry the recommended requests, and that the Deployment does not:
+
+```bash
+kubectl -n shop get pods -l app=web \
+  -o custom-columns='POD:.metadata.name,CPU:.spec.containers[0].resources.requests.cpu,MEM:.spec.containers[0].resources.requests.memory'
+kubectl -n shop get deployment web -o jsonpath='{.spec.template.spec.containers[0].resources}{"\n"}'
+```
+
+```text
+POD                    CPU    MEM
+web-5d4f8c7b9d-7xk2p   250m   262144k
+web-5d4f8c7b9d-m9c4t   250m   262144k
+
+{"requests":{"cpu":"100m","memory":"64Mi"}}
+```
+
+The Pods kept their ReplicaSet (`web-5d4f8c7b9d`): there was no rollout, only evictions.
+</Example>
+
+<Example title="Resize in place, and leave the sidecar alone">
+The Deployment `api` has two containers, `app` and a logging sidecar `log-agent`. Size only `app`, only its memory
+request, and avoid restarts where the cluster can.
+
+```yaml
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: api-vpa
+  namespace: shop
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api
+  updatePolicy:
+    updateMode: "InPlaceOrRecreate"
+  resourcePolicy:
+    containerPolicies:
+      - containerName: app
+        controlledResources: ["memory"]
+        controlledValues: RequestsOnly
+        maxAllowed:
+          memory: 2Gi
+      - containerName: log-agent
+        mode: "Off"
+```
+
+After a resize the Pod keeps its name, its IP address and its age. The restart count of `app` tells you whether its
+`resizePolicy` asked for a container restart:
+
+```bash
+kubectl -n shop get pods -l app=api
+kubectl -n shop get pod <pod> -o jsonpath='{.status.containerStatuses[?(@.name=="app")].resources}{"\n"}'
+```
+</Example>
+
+## Tricks
+
+<Trick title="vpa is the short name">
+`kubectl get vpa`, `kubectl describe vpa <name>` and `kubectl get vpa -A` all work once the add-on is installed.
+The `MODE`, `CPU`, `MEM` and `PROVIDED` columns of `kubectl get vpa` answer most questions without a describe.
+</Trick>
+
+<Trick title="There is no kubectl create for it">
+Unlike a Horizontal Pod Autoscaler (`kubectl autoscale`), a VPA cannot be generated imperatively. Copy the example
+from the Vertical Pod Autoscaling page of the Kubernetes documentation and change four things: name, namespace,
+`targetRef` and `updateMode`. To check a field name, ask the cluster, because it knows the custom resource:
+
+```bash
+kubectl explain vpa.spec.updatePolicy
+kubectl explain vpa.spec.resourcePolicy.containerPolicies
+```
+</Trick>
+
+<Trick title="Pull the target out with jsonpath">
+When a task says "write the recommended CPU request to a file":
+
+```bash
+kubectl -n shop get vpa web-vpa \
+  -o jsonpath='{.status.recommendation.containerRecommendations[0].target.cpu}' > /opt/web-cpu.txt
+```
+</Trick>
+
+<Trick title="Start with Off">
+`updateMode: "Off"` cannot hurt anything, so it is the right first step on a workload you do not know. Read the
+recommendation for a while, compare `target` with `uncappedTarget`, add bounds, and only then switch the mode.
+</Trick>
+
+<Trick title="Find out who changed the requests">
+A Pod whose requests differ from its Deployment was almost certainly changed by a mutating webhook. VPA leaves a
+note on the Pod:
+
+```bash
+kubectl -n shop get pod <pod> -o jsonpath='{.metadata.annotations}{"\n"}'
+```
+
+Look for `vpaUpdates` ("Pod resources updated by web-vpa: container 0: cpu request, memory request") and
+`vpaObservedContainers`.
+</Trick>
+
+## Common mistakes
+
+- **Using the wrong API group.** `VerticalPodAutoscaler` is `autoscaling.k8s.io/v1`. The Horizontal Pod Autoscaler
+  is `autoscaling/v2`. Mixing them gives `no matches for kind`.
+- **Assuming VPA is there.** `no matches for kind "VerticalPodAutoscaler"` or an unknown resource type `vpa` means
+  the add-on is not installed. It is not a typo in your manifest.
+- **Expecting the Deployment to change.** VPA writes to Pods only. Compare the Pods, not the template.
+- **Waiting for a single replica to be updated.** With one live replica the updater does not evict by default.
+  Scale to two, set `updatePolicy.minReplicas: 1`, or delete the Pod yourself so the webhook can do its part.
+- **An empty recommendation.** `PROVIDED` stays `False` when the VPA is new, when the Metrics Server is missing or
+  broken (`kubectl top pods` fails too), or when `targetRef` names a workload that does not exist in that namespace.
+- **Writing the mode in the wrong case, or unquoted.** The values are `"Off"`, `"Initial"`, `"Recreate"` and
+  `"InPlaceOrRecreate"`. Unquoted `Off` is read by YAML as the boolean `false` and the object is rejected.
+- **Running it beside a Horizontal Pod Autoscaler on CPU or memory.** The two fight over the same signal.
+- **Forgetting `maxAllowed`.** A recommendation larger than any node leaves the replacement Pod `Pending`. A ceiling
+  keeps the workload schedulable.
+
+## Recap
+
+- VPA changes **how big** Pods are (`requests`, and limits in proportion); the Horizontal Pod Autoscaler changes
+  **how many** there are.
+- It is an add-on: `VerticalPodAutoscaler` in `autoscaling.k8s.io/v1`, with a **recommender**, an **updater** and an
+  **admission webhook**, and it needs the Metrics Server.
+- The recommendation is in `status.recommendation`: `target` is what gets applied, between `lowerBound` and
+  `upperBound`.
+- `updateMode` sets how far it goes: `Off` (advice), `Initial` (new Pods), `Recreate` (evict), `InPlaceOrRecreate`
+  (resize, else evict). `Auto` is a deprecated alias of `Recreate`.
+- In the exam: `kubectl get vpa`, `kubectl describe vpa`, copy the manifest from the docs, and check the Pods, not
+  the Deployment.
