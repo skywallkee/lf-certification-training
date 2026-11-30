@@ -28,7 +28,7 @@ export default async function ReadinessPage({ params }: { params: Promise<{ code
       </nav>
       <header className="mb-6 flex flex-wrap items-end justify-between gap-4">
         <h1 className="text-[30px] font-bold">{cert.code} readiness</h1>
-        <Link href={`/practice?cert=${cert.code}${weakest ? `&domains=${weakest.key}` : ""}`} className={cn(buttonVariants(), "py-2 text-center whitespace-normal")}>
+        <Link href={`/practice?cert=${cert.code}${weakest ? `&domains=${weakest.key}` : ""}`} className={cn(buttonVariants(), "h-auto max-w-full whitespace-normal py-2 text-left")}>
           {weakest ? `Practise ${weakest.name}` : `Practise ${cert.code}`}
         </Link>
       </header>
