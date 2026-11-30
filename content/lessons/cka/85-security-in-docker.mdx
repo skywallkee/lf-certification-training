@@ -1,0 +1,639 @@
+---
+id: cka-security-in-docker
+title: "Security in Docker: users, namespaces and capabilities"
+summary: "What actually separates a container from its host: one shared kernel, namespaces for isolation, the root user inside a container, and the Linux capabilities that decide how much that root may do. The ground work for Kubernetes security contexts."
+minutes: 16
+competencies:
+  - cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+docs:
+  - title: "Docker docs: Docker Engine security"
+    url: https://docs.docker.com/engine/security/
+  - title: "Docker docs: Runtime privilege and Linux capabilities"
+    url: https://docs.docker.com/engine/containers/run/#runtime-privilege-and-linux-capabilities
+  - title: "Docker docs: Seccomp security profiles"
+    url: https://docs.docker.com/engine/security/seccomp/
+  - title: "Docker docs: Isolate containers with a user namespace"
+    url: https://docs.docker.com/engine/security/userns-remap/
+  - title: "Docker docs: Rootless mode"
+    url: https://docs.docker.com/engine/security/rootless/
+  - title: "Kubernetes docs: Configure a Security Context for a Pod or Container"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/
+mock: false
+diagrams:
+  one-process:
+    title: "One process, seen from two sides"
+    caption: "A container is a normal process on the host. Namespaces change what the process can see, not what it is: the host lists it with a different process ID and, by default, the same root user."
+    nodes:
+      - { id: app, label: "Inside the container", sub: "sleep: PID 1, root", icon: container, col: 0, row: 0 }
+      - { id: ns, label: "Namespaces", sub: "own PIDs, network, files", icon: process, col: 1, row: 0, tone: primary }
+      - { id: kernel, label: "Host kernel", sub: "one, shared by all", icon: node, col: 2, row: 0 }
+      - { id: admin, label: "Admin on the host", sub: "ps -ef", icon: user, col: 0, row: 1 }
+      - { id: same, label: "The same process", sub: "sleep: PID 4312, root", icon: process, col: 1, row: 1, tone: warning }
+    edges:
+      - { from: app, to: ns, label: "lives in" }
+      - { from: ns, to: kernel, label: "syscalls" }
+      - { from: admin, to: same, label: "sees" }
+      - { from: same, to: kernel, label: "runs on the same kernel" }
+  root-levels:
+    title: "Three levels of power for a container"
+    caption: "For every privileged action the kernel checks the capabilities of the process, not its user name. Docker decides which capabilities the process starts with."
+    nodes:
+      - { id: nonroot, label: "--user 1000", sub: "no capabilities", icon: user, col: 0, row: 0, tone: success }
+      - { id: root, label: "Default: root", sub: "14 capabilities", icon: user, col: 0, row: 1, tone: primary }
+      - { id: priv, label: "--privileged", sub: "every capability", icon: user, col: 0, row: 2, tone: warning }
+      - { id: check, label: "Kernel check", sub: "has the capability?", icon: policy, col: 1, row: 1 }
+      - { id: own, label: "Its own files only", sub: "no root powers", icon: file, col: 2, row: 0, tone: success }
+      - { id: some, label: "chown, kill, setuid", sub: "no mount, reboot, clock", icon: process, col: 2, row: 1, tone: primary }
+      - { id: host, label: "The whole host", sub: "disks, devices, kernel", icon: node, col: 2, row: 2, tone: warning }
+    edges:
+      - { from: nonroot, to: check, label: "asks" }
+      - { from: root, to: check, label: "asks" }
+      - { from: priv, to: check, label: "asks" }
+      - { from: check, to: own, label: "little" }
+      - { from: check, to: some, label: "some" }
+      - { from: check, to: host, label: "all" }
+  to-kubernetes:
+    title: "From docker run flags to a Pod"
+    caption: "Kubernetes hands the same three decisions to the container runtime. Only the spelling changes: a flag in Docker is a securityContext field in a Pod."
+    nodes:
+      - { id: fuser, label: "--user 1000", sub: "docker run", icon: container, col: 0, row: 0 }
+      - { id: fcap, label: "--cap-add", sub: "NET_ADMIN", icon: container, col: 0, row: 1 }
+      - { id: fpriv, label: "--privileged", sub: "docker run", icon: container, col: 0, row: 2, tone: warning }
+      - { id: kuser, label: "runAsUser: 1000", sub: "securityContext", icon: pod, col: 1, row: 0, tone: primary }
+      - { id: kcap, label: "capabilities.add", sub: '["NET_ADMIN"]', icon: pod, col: 1, row: 1, tone: primary }
+      - { id: kpriv, label: "privileged: true", sub: "securityContext", icon: pod, col: 1, row: 2, tone: warning }
+      - { id: uid, label: "Process user ID", sub: "who the kernel sees", icon: process, col: 2, row: 0 }
+      - { id: caps, label: "Capability set", sub: "what root may do", icon: policy, col: 2, row: 1 }
+      - { id: all, label: "All caps, all devices", sub: "filters switched off", icon: node, col: 2, row: 2 }
+    edges:
+      - { from: fuser, to: kuser, label: "becomes" }
+      - { from: fcap, to: kcap, label: "becomes" }
+      - { from: fpriv, to: kpriv, label: "becomes" }
+      - { from: kuser, to: uid, label: "sets" }
+      - { from: kcap, to: caps, label: "sets" }
+      - { from: kpriv, to: all, label: "sets" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Security in Docker"
+      narration: >-
+        Before you can secure a Pod, you need to know what a container really is to the Linux host. In this lesson
+        you will see how Docker isolates a container, which user runs inside it, and how capabilities limit what
+        that user can do. The next lesson uses exactly these ideas in Kubernetes.
+      visual:
+        kind: title
+        heading: "Security in Docker"
+        subheading: "Users, namespaces and capabilities"
+    - id: one-process
+      title: "A container is a process"
+      narration: >-
+        A container is not a small virtual machine. It is a normal process on the host. The process lives in its
+        own set of namespaces, so it sees only its own processes, its own network and its own files. But every
+        system call still goes to the one kernel that the host and all containers share. An administrator on the
+        host can list that very same process. Only the process ID is different.
+      visual:
+        kind: diagram
+        diagram: one-process
+        steps:
+          - [app]
+          - [app]
+          - [ns, app-ns]
+          - [kernel, ns-kernel]
+          - [admin, same, admin-same]
+          - [same, same-kernel]
+    - id: two-views
+      title: "Two views of one process"
+      narration: >-
+        Start a container that sleeps for an hour. Inside the container, sleep is process number one, and it runs
+        as root. Now ask Docker for the host's view. It is the same sleep command, with a host process ID, and the
+        user is still root. Without extra configuration, root in the container is the real root user of the host.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "docker run -d --name sleeper alpine:3.22 sleep 3600"
+            out: "9f2c41d07b6e..."
+          - cmd: "docker exec sleeper ps"
+            out: "PID   USER     TIME  COMMAND\n    1 root      0:00 sleep 3600\n    7 root      0:00 ps"
+          - cmd: "docker top sleeper"
+            out: "UID    PID    PPID   C   STIME   TTY   TIME       CMD\nroot   4312   4290   0   10:02   ?     00:00:00   sleep 3600"
+    - id: user
+      title: "Choosing the user"
+      narration: >-
+        You decide which user the process runs as. The user flag of docker run sets a user ID for one container.
+        The id command confirms it. For a lasting fix, put a USER instruction in the Dockerfile, so that every
+        container from the image starts without root.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "docker run --rm alpine:3.22 id -u"
+            out: "0"
+          - cmd: "docker run --rm --user 1000 alpine:3.22 id -u"
+            out: "1000"
+          - cmd: "grep USER Dockerfile"
+            out: "USER 1000"
+    - id: capabilities
+      title: "Root, split into capabilities"
+      narration: >-
+        Linux does not treat root as one big permission. It splits the power of root into about forty capabilities,
+        and the kernel checks a capability for every privileged action. A process that runs as another user has
+        none of them, so it can only touch its own files. Root in a default container gets fourteen. That is enough
+        to change file owners or to kill processes, but not to mount a disk, reboot the host or set the clock. A
+        privileged container gets every capability, and with them the whole host.
+      visual:
+        kind: diagram
+        diagram: root-levels
+        steps:
+          - [check]
+          - [check]
+          - [nonroot, nonroot-check, own, check-own]
+          - [root, root-check]
+          - [some, check-some]
+          - [priv, priv-check, host, check-host]
+    - id: add-drop
+      title: "Adding and dropping capabilities"
+      narration: >-
+        Here root in a container tries to create a network interface, and the kernel refuses. Add the net admin
+        capability and the same command works. You can also take power away. Drop the chown capability and even
+        root can no longer change the owner of a file.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "docker run --rm alpine:3.22 ip link add dummy0 type dummy"
+            out: "ip: RTNETLINK answers: Operation not permitted"
+          - cmd: "docker run --rm --cap-add NET_ADMIN alpine:3.22 ip link add dummy0 type dummy"
+            out: ""
+          - cmd: "docker run --rm --cap-drop CHOWN alpine:3.22 chown nobody /tmp"
+            out: "chown: /tmp: Operation not permitted"
+    - id: privileged
+      title: "What privileged really means"
+      narration: >-
+        The privileged flag does much more than add capabilities. It grants all of them. It gives the container
+        every device of the host, including the disks. And it switches off the system call filter and the
+        mandatory access control profile. A privileged container is root on the host in every way that matters, so
+        use it only for system tools that truly need it.
+      visual:
+        kind: points
+        heading: "--privileged"
+        items:
+          - "Every capability, not only the default 14"
+          - "Every host device, including the disks"
+          - "seccomp and AppArmor filters switched off"
+          - "Only for node-level system tools"
+    - id: kubernetes
+      title: "The same switches in Kubernetes"
+      narration: >-
+        Kubernetes passes the same decisions to the container runtime. The user flag becomes run as user in the
+        security context. Cap add becomes a list under capabilities. Privileged becomes a field with the value
+        true. The kernel features behind them are identical, so everything you tested with Docker behaves the same
+        way in a Pod.
+      visual:
+        kind: diagram
+        diagram: to-kubernetes
+        steps:
+          - [fuser, fcap, fpriv]
+          - [kuser, fuser-kuser, uid, kuser-uid]
+          - [kcap, fcap-kcap, caps, kcap-caps]
+          - [kpriv, fpriv-kpriv, all, kpriv-all]
+          - [uid, caps, all]
+    - id: tricks
+      title: "Tricks"
+      narration: >-
+        First, read the capabilities of a running process from its status file under proc. Second, write
+        capability names without the CAP prefix, both in Docker and in a Pod. Third, when a container gets
+        operation not permitted as root, think of a missing capability before anything else. And last, start from
+        drop all and add back only what the program needs.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "grep Cap /proc/1/status shows the capability sets"
+          - "NET_ADMIN, not CAP_NET_ADMIN"
+          - "Root plus 'Operation not permitted': a missing capability"
+          - "--cap-drop ALL, then add back what is needed"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A container is a process on the host, and it shares the host's kernel. Namespaces limit what it sees.
+        By default it runs as root, and that root is the host's root with a reduced set of capabilities. Choose
+        another user, add or drop capabilities, and avoid privileged mode. Next, you will set the same options in
+        a Pod with a security context.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "A container is a host process on a shared kernel"
+          - "Namespaces isolate the view, not the kernel"
+          - "Default user is root, with 14 capabilities"
+          - "--user, --cap-add, --cap-drop tune the power"
+          - "--privileged removes almost every barrier"
+---
+
+## What this lesson is about
+
+Kubernetes does not secure containers by itself. When you write `runAsUser`, `capabilities` or `privileged` in a
+Pod, Kubernetes only passes your wish to the container runtime, and the runtime asks the Linux kernel to enforce
+it. To use those fields well, you first need a clear picture of what a container is from the host's point of view.
+
+Docker is the easiest place to build that picture, because every setting is a single `docker run` flag you can try
+in seconds. This lesson answers three questions:
+
+- What separates a container from the host, and what does not?
+- Which user runs the process inside a container?
+- How much may that user do, and how do you change it?
+
+<KeyIdea>
+A container is an ordinary process on the host. It runs on the host's kernel, by default as the host's **root**
+user, held back by three things: namespaces (what it can see), capabilities (what root may do) and system call
+filters (what it may ask the kernel for). Container security is the art of tightening those three.
+</KeyIdea>
+
+## How it works
+
+### One kernel, many namespaces
+
+A virtual machine brings its own kernel. A container does not. Every container on a host makes its system calls
+to the same kernel as the host and as every other container. What gives a container its private world is a set of
+**namespaces**, a kernel feature that gives a process its own view of one kind of resource.
+
+| Namespace | What the container gets of its own |
+|-----------|-------------------------------------|
+| `pid` | A process list that starts again at PID 1 |
+| `net` | Network interfaces, IP addresses, routes and ports |
+| `mnt` | A root file system built from the image |
+| `uts` | A host name |
+| `ipc` | Shared memory and message queues |
+| `user` | A range of user IDs. **Not used by default** |
+
+Namespaces work in one direction. The container cannot see the host's processes, but the host sees everything
+inside the container, because those processes are simply its own.
+
+<Diagram id="one-process" />
+
+You can watch this with one container:
+
+```bash
+docker run -d --name sleeper alpine:3.22 sleep 3600
+docker exec sleeper ps          # the view from inside
+docker top sleeper              # the view from the host
+```
+
+```text
+PID   USER     TIME  COMMAND
+    1 root      0:00 sleep 3600
+
+UID    PID    PPID   C   STIME   TTY   TIME       CMD
+root   4312   4290   0   10:02   ?     00:00:00   sleep 3600
+```
+
+Inside, `sleep` is PID 1. On the host the same process is PID 4312, and `ps -ef` on the host lists it next to
+every other process. An administrator on the host can inspect it, trace it or kill it.
+
+### The user inside the container
+
+Look at the `USER` column again: **root** in both views. Unless the image or the command says otherwise, the
+process in a container runs as user ID 0.
+
+Because the `user` namespace is not used by default, user IDs are **not** translated. UID 0 in the container is
+UID 0 on the host. That matters as soon as the container can reach something of the host, for example through a
+volume:
+
+```bash
+docker run --rm -v /etc/shadow:/shadow:ro alpine:3.22 head -n 1 /shadow
+```
+
+```text
+root:$y$j9T$Qx...:20050:0:99999:7:::
+```
+
+The container read the host's password hashes, a file that only root may read. Nothing was broken to do it: the
+process is root, and the file was handed to it.
+
+There are two ways to choose another user.
+
+**For one container**, with `--user` (short form `-u`). It accepts a name known inside the image or a number, and
+an optional group:
+
+```bash
+docker run --rm --user 1000 alpine:3.22 id
+docker run --rm --user 1000:3000 alpine:3.22 id
+```
+
+```text
+uid=1000 gid=0(root) groups=0(root)
+uid=1000 gid=3000 groups=3000
+```
+
+**For every container of an image**, with the `USER` instruction in the Dockerfile:
+
+```dockerfile
+FROM ubuntu:24.04
+RUN useradd --uid 1000 --create-home app
+USER 1000
+CMD ["sleep", "3600"]
+```
+
+`--user` on the command line overrides `USER` in the image, in the same way that arguments on the command line
+override `CMD`.
+
+<Callout kind="note" title="User names are local, user IDs are not">
+The kernel only knows numbers. A user called `app` with UID 1000 inside the image shows up on the host as whatever
+name the host's own `/etc/passwd` gives to UID 1000, often the first human user of the machine. When you compare
+the two views, compare the numbers.
+</Callout>
+
+### Capabilities: root in slices
+
+If root in a container is the host's root, why can it not reboot the machine? Because Linux no longer treats root
+as a single switch. The power of root is split into about 40 **capabilities**, and for each privileged action the
+kernel checks one specific capability of the process, not its user name.
+
+| Capability | Allows |
+|------------|--------|
+| `CHOWN` | Changing the owner of any file |
+| `KILL` | Sending signals to processes of other users |
+| `NET_BIND_SERVICE` | Listening on ports below 1024 |
+| `NET_ADMIN` | Configuring interfaces, routes and firewall rules |
+| `SYS_TIME` | Setting the system clock |
+| `SYS_ADMIN` | Mounting file systems and many other admin calls |
+| `SYS_BOOT` | Rebooting the machine |
+| `SYS_MODULE` | Loading kernel modules |
+
+Docker starts a container with an allowlist: it drops every capability except 14 that ordinary software commonly
+needs.
+
+```text
+CHOWN  DAC_OVERRIDE  FSETID  FOWNER  MKNOD  NET_RAW  SETGID  SETUID
+SETFCAP  SETPCAP  NET_BIND_SERVICE  SYS_CHROOT  KILL  AUDIT_WRITE
+```
+
+Everything else is gone, including `NET_ADMIN`, `SYS_TIME`, `SYS_ADMIN`, `SYS_BOOT` and `SYS_MODULE`. So root in a
+default container can change file owners and kill its own processes, but cannot set the clock:
+
+```bash
+docker run --rm alpine:3.22 date -s "2030-01-01 00:00:00"
+```
+
+```text
+date: can't set date: Operation not permitted
+```
+
+<Diagram id="root-levels" />
+
+A process that does **not** run as root starts with no effective capabilities at all. This is why `--user` is the
+strongest single step: it removes all 14 at once.
+
+### Changing the capability set
+
+Three flags of `docker run` adjust the set:
+
+| Flag | Effect |
+|------|--------|
+| `--cap-add NAME` | Adds one capability to the default set |
+| `--cap-drop NAME` | Removes one capability from the default set |
+| `--cap-drop ALL` | Removes all of them. Combine it with `--cap-add` to build the set from zero |
+| `--privileged` | Grants everything. See below |
+
+```bash
+docker run --rm --cap-add NET_ADMIN alpine:3.22 ip link add dummy0 type dummy   # works
+docker run --rm --cap-drop CHOWN alpine:3.22 chown nobody /tmp                  # Operation not permitted
+docker run -d --cap-drop ALL --cap-add NET_BIND_SERVICE --name web my-web:1.0   # only what it needs
+```
+
+Names can be written with or without the `CAP_` prefix in Docker. Use the short form: it is the only form
+Kubernetes accepts.
+
+### Privileged containers
+
+`--privileged` is often described as "all capabilities". It is more than that:
+
+- It grants **every** capability.
+- It gives the container access to **every device** of the host, including the disks.
+- It **switches off** the seccomp filter and the AppArmor or SELinux confinement.
+- It makes kernel settings under `/sys` and `/proc/sys` writable.
+
+```bash
+docker run --rm --privileged alpine:3.22 fdisk -l
+```
+
+```text
+Disk /dev/sda: 80 GB, 85899345920 bytes, 167772160 sectors
+Device     Boot   StartSector   EndSector   Sectors   Size   Id   Type
+/dev/sda1  *             2048   167772126   167770079   80G   83   Linux
+```
+
+A privileged container can mount the host's disk and rewrite any file on it. Treat it as root on the host. It is
+meant for a small group of system programs that manage the node itself, such as network plugins, storage drivers
+or a container runtime running inside a container.
+
+<Callout kind="warning" title="Prefer one capability to --privileged">
+When a program fails with "Operation not permitted", `--privileged` makes the error go away, and with it every
+protection. Find the single capability the program needs and add only that. A tool that configures the network
+needs `NET_ADMIN`, not the host's disks.
+</Callout>
+
+<DeepDive title="The other layers: seccomp, AppArmor, user namespaces and rootless mode">
+Capabilities are the layer you will configure most, but Docker stacks more behind them.
+
+- **seccomp** filters system calls. Docker's default profile blocks about 44 of the more than 300 calls, among
+  them calls for loading kernel modules and rebooting. It applies even when a capability would allow the action.
+  `--security-opt seccomp=unconfined` turns it off, and so does `--privileged`.
+- **AppArmor and SELinux** are mandatory access control systems of the host. Docker loads a default profile
+  (`docker-default` on AppArmor hosts) that denies writes to sensitive paths under `/proc` and `/sys`.
+- **`--security-opt no-new-privileges=true`** stops a process from gaining privileges it did not start with, for
+  example through a setuid program such as `sudo`.
+- **User namespace remapping** (`userns-remap` in the daemon configuration) translates UID 0 in the container to
+  an unprivileged UID on the host, so root in the container is nobody outside it. It is off by default.
+- **Rootless mode** runs the Docker daemon itself as a normal user. In the default setup the daemon runs as
+  root.
+
+That last point has a consequence outside any container: whoever may talk to the Docker socket can start a
+privileged container with the host's disk mounted. Membership of the `docker` group is therefore equal to root
+on the machine.
+</DeepDive>
+
+## From Docker to Kubernetes
+
+On a Kubernetes node the kubelet asks containerd to start containers, and containerd uses the same kernel
+features. The defaults are the same too: a container in a Pod runs as root unless the image or the Pod says
+otherwise, and it gets the runtime's default list of capabilities.
+
+<Diagram id="to-kubernetes" />
+
+| Docker | Pod `securityContext` | Level |
+|--------|-----------------------|-------|
+| `--user 1000` | `runAsUser: 1000` | Pod or container |
+| `--user 1000:3000` | `runAsUser: 1000` and `runAsGroup: 3000` | Pod or container |
+| `--cap-add NET_ADMIN` | `capabilities: {add: ["NET_ADMIN"]}` | Container only |
+| `--cap-drop ALL` | `capabilities: {drop: ["ALL"]}` | Container only |
+| `--privileged` | `privileged: true` | Container only |
+| `--security-opt no-new-privileges=true` | `allowPrivilegeEscalation: false` | Container only |
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  containers:
+    - name: web
+      image: nginx:1.29-alpine
+      securityContext:
+        runAsUser: 1000
+        capabilities:
+          drop: ["ALL"]
+          add: ["NET_BIND_SERVICE"]
+```
+
+The next lesson, Security Contexts, covers these fields in detail. What you take from this lesson is the meaning
+behind them.
+
+## Using it
+
+<Example title="Compare the container's view with the host's view">
+```bash
+docker run -d --name sleeper alpine:3.22 sleep 3600
+docker exec sleeper ps                               # PID 1, root
+docker top sleeper                                   # host PID, root
+docker inspect -f '{{.State.Pid}}' sleeper           # the host PID alone
+ps -o pid,user,args -p "$(docker inspect -f '{{.State.Pid}}' sleeper)"
+```
+
+```text
+    PID USER     COMMAND
+   4312 root     sleep 3600
+```
+
+One process, two process IDs, one user. Clean up with `docker rm -f sleeper`.
+</Example>
+
+<Example title="Run as another user and see the capabilities disappear">
+The kernel publishes the capability sets of every process in `/proc/<pid>/status`. `CapEff` is the effective
+set, the one the kernel checks.
+
+```bash
+docker run --rm alpine:3.22 grep CapEff /proc/1/status
+docker run --rm --user 1000 alpine:3.22 grep CapEff /proc/1/status
+docker run --rm --privileged alpine:3.22 grep CapEff /proc/1/status
+```
+
+```text
+CapEff: 00000000a80425fb
+CapEff: 0000000000000000
+CapEff: 000001ffffffffff
+```
+
+The first value is Docker's default 14. The second is empty: a non-root process has no capabilities. The third
+has every bit set. On a host with the `libcap` tools, `capsh --decode=00000000a80425fb` turns the number back
+into names.
+</Example>
+
+<Example title="Find the one capability a program needs">
+A container must add a dummy network interface. As default root it fails:
+
+```bash
+docker run --rm alpine:3.22 ip link add dummy0 type dummy
+```
+
+```text
+ip: RTNETLINK answers: Operation not permitted
+```
+
+Configuring network interfaces is `NET_ADMIN`. Add only that:
+
+```bash
+docker run --rm --cap-add NET_ADMIN alpine:3.22 sh -c 'ip link add dummy0 type dummy && ip -br link show dummy0'
+```
+
+```text
+dummy0           DOWN           7a:1c:55:0e:9b:42 <BROADCAST,NOARP>
+```
+
+The interface exists only in the container's own network namespace. The host's interfaces are untouched,
+because the capability applies inside the namespaces the process lives in.
+</Example>
+
+<Example title="Lock a web server down">
+Build the set from zero for a server that listens on port 80 as root inside the container:
+
+```bash
+docker run -d --name web -p 8080:80 \
+  --cap-drop ALL \
+  --cap-add CHOWN --cap-add SETGID --cap-add SETUID --cap-add NET_BIND_SERVICE \
+  --security-opt no-new-privileges=true \
+  nginx:1.29-alpine
+curl -sI http://localhost:8080 | head -n 1
+```
+
+```text
+HTTP/1.1 200 OK
+```
+
+nginx needs `CHOWN`, `SETGID` and `SETUID` to prepare its cache folders and switch its workers to the `nginx`
+user, and `NET_BIND_SERVICE` for port 80. If you leave one out, the container exits and `docker logs web` names
+the call that failed, which tells you the capability to add.
+</Example>
+
+## Tricks
+
+<Trick title="Root plus 'Operation not permitted' means capabilities">
+"Permission denied" is usually about file permissions. "Operation not permitted" from a process that runs as root
+almost always means a missing capability, or a system call blocked by seccomp. Check the user with `id`, then the
+capabilities, before you change anything else.
+</Trick>
+
+<Trick title="Read the capability sets from /proc">
+`grep Cap /proc/1/status` works in any container that has a shell, in Docker and in Kubernetes:
+`kubectl exec web -- grep Cap /proc/1/status`. `CapEff` all zeros means the process is not root. The value
+`00000000a80425fb` is the unchanged default.
+</Trick>
+
+<Trick title="Drop the CAP_ prefix">
+Docker accepts `NET_ADMIN` and `CAP_NET_ADMIN`. A Pod accepts only `NET_ADMIN`. Learn the short form and you
+never have to think about it.
+</Trick>
+
+<Trick title="Ask Docker how a container was started">
+`docker inspect` records the security settings of a container:
+
+```bash
+docker inspect -f 'user={{.Config.User}} privileged={{.HostConfig.Privileged}} add={{.HostConfig.CapAdd}} drop={{.HostConfig.CapDrop}}' web
+```
+
+An empty `user=` means the image default, which is root unless the Dockerfile has a `USER` line.
+</Trick>
+
+<Trick title="On a Kubernetes node, containers are in the process list">
+After `ssh` to a node, `ps -ef` shows every container process of every Pod on it, with its real user. It is a
+quick way to find Pods that run as root, and a reminder that the node's administrator sees everything.
+</Trick>
+
+## Common mistakes
+
+- **Thinking a container is a security boundary like a virtual machine.** Containers share the host's kernel. A
+  kernel bug or a careless flag reaches the host directly.
+- **Assuming root in a container is a different, harmless root.** Without user namespace remapping it is UID 0 on
+  the host, limited only by capabilities and filters.
+- **Reaching for `--privileged` to fix one error.** It removes every barrier at once. Add the single capability
+  instead.
+- **Believing `--privileged` only adds capabilities.** It also exposes all host devices and switches off seccomp
+  and AppArmor.
+- **Adding capabilities to a non-root user and expecting them to work.** A process that starts as another user has
+  an empty effective set. Capabilities you add are available to root in the container, not automatically to
+  UID 1000.
+- **Mounting the Docker socket or host paths into a container without thought.** A container with
+  `/var/run/docker.sock` can start a privileged container, so it controls the host.
+
+## Recap
+
+- A container is a process on the host. It shares the host's kernel; namespaces only limit what it can see.
+- The host sees every container process, with a host PID and its real user ID.
+- By default the process runs as root, and that is the host's root. Change it with `--user` or `USER` in the
+  Dockerfile.
+- Root's power is split into capabilities. Docker keeps 14 and drops the rest, so default root cannot mount,
+  reboot, set the clock or configure the network.
+- `--cap-add` and `--cap-drop` adjust the set. `--cap-drop ALL` plus a short add list is the safest pattern.
+- `--privileged` grants all capabilities and all devices and turns off the filters. Avoid it.
+- In a Pod the same switches are `runAsUser`, `capabilities` and `privileged` under `securityContext`.
