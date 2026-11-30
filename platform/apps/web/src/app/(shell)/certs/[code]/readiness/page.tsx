@@ -1,3 +1,4 @@
+import { cn } from "@/lib/utils";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { DomainWeightBar, weakestDomain } from "@/components/domain-weight-bar";
@@ -27,7 +28,7 @@ export default async function ReadinessPage({ params }: { params: Promise<{ code
       </nav>
       <header className="mb-6 flex flex-wrap items-end justify-between gap-4">
         <h1 className="text-[30px] font-bold">{cert.code} readiness</h1>
-        <Link href={`/practice?cert=${cert.code}${weakest ? `&domains=${weakest.key}` : ""}`} className={buttonVariants()}>
+        <Link href={`/practice?cert=${cert.code}${weakest ? `&domains=${weakest.key}` : ""}`} className={cn(buttonVariants(), "max-w-full whitespace-normal py-1.5 text-center")}>
           {weakest ? `Practise ${weakest.name}` : `Practise ${cert.code}`}
         </Link>
       </header>

@@ -1,3 +1,4 @@
+import { cn } from "@/lib/utils";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { CheckCircle2, Circle } from "lucide-react";
@@ -142,7 +143,11 @@ function CertCard({ p }: { p: CertProgress }) {
           </p>
           <div className="flex flex-wrap gap-2">
             {weakest ? (
-              <Link href={`/practice?cert=${code}&domains=${weakest.key}`} className={buttonVariants({ size: "sm" })}>
+              // A long domain name must wrap inside the button, or the page scrolls sideways on a phone.
+              <Link
+                href={`/practice?cert=${code}&domains=${weakest.key}`}
+                className={cn(buttonVariants({ size: "sm" }), "max-w-full whitespace-normal py-1.5 text-center")}
+              >
                 Practise {weakest.name}
               </Link>
             ) : (
