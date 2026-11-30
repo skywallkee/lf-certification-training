@@ -1,0 +1,566 @@
+---
+id: cka-init-containers
+title: "Init containers: work that must finish before the app starts"
+summary: "What init containers are, the order and rules the kubelet follows when it runs them, how they hand files to the app, what happens when one fails, and how to write and debug them fast in the exam."
+minutes: 20
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+docs:
+  - title: "Kubernetes docs: Init Containers"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/init-containers/
+  - title: "Kubernetes docs: Configure Pod Initialization"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-pod-initialization/
+  - title: "Kubernetes docs: Debug Init Containers"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-init-containers/
+  - title: "Kubernetes docs: Sidecar Containers"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/
+mock: false
+diagrams:
+  init-sequence:
+    title: "Init containers run first, one at a time"
+    caption: "Each init container must exit with code 0 before the next one starts. Only after the last one do the app containers start, all together."
+    nodes:
+      - { id: sandbox, label: "Pod sandbox", sub: "network and volumes", icon: process, col: 0, row: 0, tone: muted }
+      - { id: wait, label: "Init: wait-for-db", sub: "runs, then exits", icon: container, col: 1, row: 0 }
+      - { id: fetch, label: "Init: fetch-config", sub: "runs, then exits", icon: container, col: 2, row: 0 }
+      - { id: app, label: "Container app", sub: "starts last", icon: container, col: 2, row: 1, tone: primary }
+      - { id: shipper, label: "Container shipper", sub: "starts with app", icon: container, col: 1, row: 1, tone: primary }
+      - { id: ready, label: "Pod Ready", sub: "gets Service traffic", icon: pod, col: 0, row: 1, tone: success }
+    edges:
+      - { from: sandbox, to: wait, label: "first" }
+      - { from: wait, to: fetch, label: "exit 0" }
+      - { from: fetch, to: app, label: "exit 0, start the apps" }
+      - { from: app, to: shipper, label: "together", both: true }
+      - { from: shipper, to: ready, label: "probes" }
+  init-shared-volume:
+    title: "Handing files from an init container to the app"
+    caption: "The two containers have separate filesystems. A volume mounted in both is the only way the init container's work reaches the app."
+    nodes:
+      - { id: repo, label: "Git server", sub: "site content", icon: internet, col: 0, row: 0, tone: muted }
+      - { id: init, label: "Init: fetch-site", sub: "has git, then exits", icon: container, col: 1, row: 0 }
+      - { id: vol, label: "Volume site", sub: "emptyDir", icon: volume, col: 1, row: 1, tone: success }
+      - { id: app, label: "Container nginx", sub: "no git inside", icon: container, col: 2, row: 1, tone: primary }
+    edges:
+      - { from: init, to: repo, label: "clone" }
+      - { from: init, to: vol, label: "writes /work" }
+      - { from: app, to: vol, label: "reads" }
+  init-failure:
+    title: "What happens when an init container fails"
+    caption: "The Pod's restartPolicy decides. With Always or OnFailure the kubelet retries the same init container, waiting longer each time. With Never the Pod fails for good."
+    nodes:
+      - { id: run, label: "Init container", sub: "runs", icon: container, col: 0, row: 0, tone: primary }
+      - { id: ok, label: "Exit code 0", sub: "Completed", icon: generic, col: 1, row: 0, tone: success }
+      - { id: next, label: "Next step", sub: "next init, or the apps", icon: container, col: 2, row: 0 }
+      - { id: retry, label: "Retry", sub: "back-off up to 5 min", icon: process, col: 0, row: 1 }
+      - { id: fail, label: "Exit code not 0", sub: "Error", icon: generic, col: 1, row: 1, tone: warning }
+      - { id: failed, label: "Pod Failed", sub: "Init:Error, no retry", icon: pod, col: 2, row: 1, tone: warning }
+    edges:
+      - { from: run, to: ok }
+      - { from: ok, to: next }
+      - { from: run, to: fail }
+      - { from: fail, to: retry, label: "Always" }
+      - { from: retry, to: run, label: "run it again" }
+      - { from: fail, to: failed, label: "Never" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Init containers"
+      narration: >-
+        Some work has to be finished before your application starts. A database must answer, a configuration file
+        must exist, a folder needs the right owner. In this lesson you will see how init containers do that work,
+        the rules the kubelet follows when it runs them, and how to find out why a Pod is stuck in its init phase.
+      visual:
+        kind: title
+        heading: "Init containers"
+        subheading: "Work that must finish before the app starts"
+    - id: problem
+      title: "Why not do it in the app?"
+      narration: >-
+        You could put the setup in the application's own start script. But then the application image needs extra
+        tools, like git or a database client. It may need a password or root rights that the application should
+        never have. And the same waiting logic gets copied into every image. An init container keeps all of that
+        out of the application.
+      visual:
+        kind: points
+        heading: "Setup inside the app image?"
+        items:
+          - "Possible, but it has a price"
+          - "Extra tools make the image bigger and weaker"
+          - "Setup needs secrets and rights the app should not hold"
+          - "The same wait script copied everywhere"
+          - "Init container: separate image, separate rights"
+    - id: sequence
+      title: "The order of things"
+      narration: >-
+        The kubelet first builds the Pod sandbox, with the network and the volumes. Then it starts the first init
+        container and waits for it to exit. When it exits with code zero, the second init container runs. Only
+        when the last one has finished do the application containers start, all at the same time. From there the
+        Pod can pass its probes and become ready.
+      visual:
+        kind: diagram
+        diagram: init-sequence
+        steps:
+          - [sandbox]
+          - [wait, sandbox-wait]
+          - [fetch, wait-fetch]
+          - [app, shipper, fetch-app, app-shipper]
+          - [ready, shipper-ready]
+    - id: spec
+      title: "Where it goes in the manifest"
+      narration: >-
+        Init containers are a list in the Pod spec, next to the containers list. Each entry looks like a normal
+        container, with a name, an image and a command. The command must end, because an init container that
+        never exits blocks the Pod forever. The order of the list is the order they run in. The application
+        container below stays exactly as it was.
+      visual:
+        kind: code
+        heading: "pod.yaml"
+        lang: yaml
+        code: |
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: web
+          spec:
+            initContainers:
+              - name: wait-for-db
+                image: busybox:1.37
+                command: ["sh", "-c", "until nc -z db 5432; do sleep 2; done"]
+              - name: fetch-config
+                image: busybox:1.37
+                command: ["sh", "-c", "echo fetching config; sleep 3"]
+            containers:
+              - name: app
+                image: nginx:1.29
+        steps:
+          - "6"
+          - "7-8"
+          - "9"
+          - "10-12"
+          - "13-15"
+    - id: shared-volume
+      title: "Passing files to the app"
+      narration: >-
+        An init container has its own filesystem, and that filesystem is thrown away when it exits. To leave
+        something behind, it writes into a volume. Here the init container clones a site from a git server. It
+        saves the files in a volume that lives as long as the Pod. The nginx container mounts the same volume and
+        serves the files, without ever having git installed.
+      visual:
+        kind: diagram
+        diagram: init-shared-volume
+        steps:
+          - [init]
+          - [vol]
+          - [repo, init-repo]
+          - [init-vol]
+          - [app, app-vol]
+    - id: failure
+      title: "When an init container fails"
+      narration: >-
+        An init container runs. If it exits with code zero, the kubelet moves on to the next step. If it exits
+        with an error, the application containers do not start. With the default restart policy, the kubelet runs
+        the same init container again, and waits longer after every failure. With restart policy Never, there is
+        no second try, and the whole Pod is marked as failed.
+      visual:
+        kind: diagram
+        diagram: init-failure
+        steps:
+          - [run]
+          - [ok, next, run-ok, ok-next]
+          - [fail, run-fail]
+          - [retry, fail-retry, retry-run]
+          - [failed, fail-failed]
+    - id: watch
+      title: "Watching a Pod initialise"
+      narration: >-
+        Apply the Pod and list it. The status says init, zero of two: no init container has finished yet. A
+        moment later the first one is done and the status shows one of two. When both are done you see Running.
+        Describe the Pod, and the init containers have their own block, each with a state and an exit code.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl apply -f pod.yaml"
+            out: "pod/web created"
+          - cmd: "kubectl get pod web"
+            out: "NAME   READY   STATUS     RESTARTS   AGE\nweb    0/1     Init:0/2   0          4s"
+          - cmd: "kubectl get pod web"
+            out: "NAME   READY   STATUS     RESTARTS   AGE\nweb    0/1     Init:1/2   0          9s"
+          - cmd: "kubectl get pod web"
+            out: "NAME   READY   STATUS    RESTARTS   AGE\nweb    1/1     Running   0          15s"
+          - cmd: "kubectl describe pod web | grep -A6 'Init Containers'"
+            out: "Init Containers:\n  wait-for-db:\n    Image:      busybox:1.37\n    State:      Terminated\n      Reason:   Completed\n      Exit Code: 0"
+    - id: debug
+      title: "A Pod stuck in Init"
+      narration: >-
+        This Pod has been at init, zero of two, for minutes. Plain kubectl logs does not help, because it asks for
+        the application container, which has not started. Name the init container with the container flag, and
+        you see what it is waiting for. Here the database Service does not exist, so the fix is outside the Pod.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get pod web"
+            out: "NAME   READY   STATUS     RESTARTS   AGE\nweb    0/1     Init:0/2   0          6m"
+          - cmd: "kubectl logs web"
+            out: "Defaulted container \"app\" out of: app, wait-for-db (init), fetch-config (init)\nError from server (BadRequest): container \"app\" in pod \"web\" is waiting to start: PodInitializing"
+          - cmd: "kubectl logs web -c wait-for-db"
+            out: "nc: bad address 'db'\nnc: bad address 'db'"
+          - cmd: "kubectl get svc db"
+            out: "Error from server (NotFound): services \"db\" not found"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Let kubectl write the Pod, then add the init containers block by hand. The fastest way to get that block
+        is to copy the containers block and rename the key. Always read init logs with the container flag. And
+        when a running Pod needs a new init container, export it, edit it, and replace it with force, because
+        that list cannot be changed in place.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "kubectl run web --image=nginx --dry-run=client -o yaml > pod.yaml"
+          - "Copy containers:, rename the copy to initContainers:"
+          - "kubectl logs web -c wait-for-db"
+          - "kubectl replace --force -f pod.yaml"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Init containers run before the application containers, one at a time, in list order. Each must exit with
+        code zero, and a failure blocks everything after it. They pass files to the application through a shared
+        volume. A status that starts with init tells you which one to inspect. Now check what you remember in the
+        quiz below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Before the app, one at a time, in list order"
+          - "Exit 0 or nothing else starts"
+          - "Shared volume to hand over files"
+          - "Init:N/M, then describe and logs -c"
+---
+
+## Why init containers exist
+
+Many applications need something to be true before they start. The schema of the database must be migrated. A
+configuration file must be downloaded or rendered. A directory on a volume must belong to the right user. A Service
+the app depends on must already answer, or the app crashes on its first connection.
+
+You could put all of that in the application's start script. It works, and it costs you three things:
+
+- **A bigger, weaker image.** The app image now ships `git`, `curl`, a database client or a shell, tools an attacker
+  would be glad to find and that the app never uses after the first second.
+- **Too many rights.** The setup step may need a token, a password or root that the long-running application should
+  not hold for its whole life.
+- **Copied logic.** Every team rewrites the same "wait until the database answers" loop inside its own image.
+
+An **init container** takes that work out of the app. It is a container in the same Pod, with its own image and its
+own permissions, that runs **before** the application containers and must **finish** before they start.
+
+<KeyIdea>
+Init containers run one at a time, in the order you list them, and each must exit with code 0. Only then do the
+application containers start. If an init container keeps failing, the application never runs.
+</KeyIdea>
+
+## What an init container is
+
+<Diagram id="init-sequence" />
+
+Init containers are written in `spec.initContainers`, a list right next to `spec.containers`. Each entry uses the
+same fields as a normal container: `name`, `image`, `command`, `args`, `env`, `volumeMounts`, `resources`,
+`securityContext`.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  initContainers:
+    - name: wait-for-db
+      image: busybox:1.37
+      command: ["sh", "-c", "until nc -z db 5432; do echo waiting for db; sleep 2; done"]
+  containers:
+    - name: app
+      image: nginx:1.29
+```
+
+What makes them different is how the kubelet treats them:
+
+| | Init container | App container |
+|---|---|---|
+| Where it is written | `spec.initContainers` | `spec.containers` |
+| When it runs | Before every app container | After the last init container |
+| How they start | One at a time, in list order | All together |
+| Expected to | Exit with code 0 | Keep running (in most Pods) |
+| Probes and `lifecycle` hooks | Not allowed | Allowed |
+| Counted in READY (`1/1`) | No | Yes |
+| Resource requests | The **largest** one counts | They are **added up** |
+
+Three consequences are worth knowing:
+
+- **The command must end.** An init container that runs `sleep infinity`, or a server that never exits, holds the Pod
+  in `Init:0/1` forever. Nothing times out for you.
+- **No probes.** An init container is "ready" when it has exited successfully, so `livenessProbe`, `readinessProbe`,
+  `startupProbe` and `lifecycle` are rejected by the API server.
+- **Names are shared.** A name must be unique across both lists: an init container and an app container cannot both
+  be called `app`.
+
+While init containers run, the Pod's phase is `Pending`, its `Initialized` condition is `False` and it is not
+`Ready`. A Service therefore never sends traffic to a Pod that is still initialising.
+
+## How it works
+
+The kubelet on the node drives the whole sequence:
+
+1. It creates the Pod sandbox, so the network and the volumes exist. Init containers already have the Pod's IP and
+   can use cluster DNS, which is why "wait for a Service" works.
+2. It starts the first init container and waits. Exit code 0 marks it `Completed`.
+3. It starts the next one, and so on down the list.
+4. After the last one, the `Initialized` condition turns `True` and all app containers are started.
+
+<Flow label="STATUS while a Pod with two init containers starts" steps={["Init:0/2", "Init:1/2", "PodInitializing", "Running"]} />
+
+### Passing work to the app
+
+<Diagram id="init-shared-volume" />
+
+Every container has its own root filesystem, and an init container's filesystem is discarded when it exits. Whatever
+it produces has to be written to a **volume that the app container also mounts**. An `emptyDir` is the usual choice:
+it is created empty when the Pod starts and lives as long as the Pod. The two containers may mount it at different
+paths; it is the same directory underneath.
+
+### When an init container fails
+
+<Diagram id="init-failure" />
+
+The Pod's `restartPolicy` decides what happens after a non-zero exit code:
+
+| Pod `restartPolicy` | A failed init container is | What you see |
+|---------------------|----------------------------|--------------|
+| `Always` (default) | restarted until it succeeds | `Init:Error`, then `Init:CrashLoopBackOff` |
+| `OnFailure` | restarted until it succeeds | `Init:Error`, then `Init:CrashLoopBackOff` |
+| `Never` | not restarted; the Pod's phase becomes `Failed` | `Init:Error` |
+
+Retries use the same back-off as any crashing container: 10 seconds, 20, 40, up to five minutes. With `Always`, an
+init container that exits with code 0 is **not** restarted, unlike an app container: for init containers `Always`
+behaves like `OnFailure`.
+
+<DeepDive title="How init containers count for scheduling">
+App containers run at the same time, so their requests are added up. Init containers run alone, one after another, so
+only the largest one matters. The scheduler places the Pod using the **effective request**, per resource:
+
+`effective request = the higher of (largest init container request, sum of all app container requests)`
+
+A Pod whose app asks for 100m of CPU but whose init container asks for 2 CPUs needs a node with 2 free CPUs, and
+keeps that reservation after the init container is gone. If a small Pod stays `Pending` with `Insufficient cpu`, look
+at the requests of its init containers too. Limits work the same way, and the Pod's QoS class is computed from init
+and app containers together.
+</DeepDive>
+
+<DeepDive title="Init containers can run more than once">
+Init containers are not a "once in the life of the Pod" guarantee. They all run again when the Pod's sandbox is
+rebuilt, for example after the node or the container runtime restarts. And a single init container is re-run as
+often as it fails.
+
+So write them to be **idempotent**: running twice must give the same result as running once. A script that writes
+into an `emptyDir` should cope with files that are already there (`git clone` into a non-empty directory fails;
+`wget -O` overwrites and is fine).
+
+Two more rules from the same family:
+
+- `activeDeadlineSeconds` on the Pod covers the init phase as well. A slow init container can get the Pod killed.
+- On a live Pod only the `image` of an init container can be changed, and that change does not restart the Pod.
+</DeepDive>
+
+## Init containers, app containers and sidecars
+
+| You need a container that | Use | Written in |
+|---------------------------|-----|------------|
+| does one job and exits before the app starts | Init container | `initContainers` |
+| is the application itself | App container | `containers` |
+| helps the app for the Pod's whole life, and must be up before it | Sidecar container | `initContainers`, with `restartPolicy: Always` |
+
+A **sidecar** is the one exception to "must exit". It is an entry in `initContainers` that sets its own
+`restartPolicy: Always`. The kubelet starts it in list order like any init container, but does not wait for it to
+exit: once it has started, the sequence goes on, and the sidecar keeps running next to the app until the Pod stops.
+Sidecars may have probes. This has been a stable feature since Kubernetes 1.33, and the lessons on multi-container
+Pods cover it in detail.
+
+<Callout kind="warning" title="A helper that never exits is not an init container">
+If you put a log shipper or a proxy in `initContainers` without `restartPolicy: Always`, the kubelet waits for it to
+finish, it never does, and the Pod hangs in `Init:0/1`. Either give it `restartPolicy: Always` or move it to
+`containers`.
+</Callout>
+
+## Using it
+
+<Example title="Add an init container that prepares a file for the app">
+Task: Pod `web` runs `nginx:1.29`. Before nginx starts, a `busybox:1.37` init container named `make-page` must write
+`index.html` so that nginx serves it.
+
+Generate the Pod, then add the volume, the init container and the mount:
+
+```bash
+kubectl run web --image=nginx:1.29 --dry-run=client -o yaml > web.yaml
+```
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  volumes:
+    - name: site
+      emptyDir: {}
+  initContainers:
+    - name: make-page
+      image: busybox:1.37
+      command: ["sh", "-c", "echo 'Prepared by the init container' > /work/index.html"]
+      volumeMounts:
+        - name: site
+          mountPath: /work
+  containers:
+    - name: web
+      image: nginx:1.29
+      volumeMounts:
+        - name: site
+          mountPath: /usr/share/nginx/html
+```
+
+```bash
+kubectl apply -f web.yaml
+kubectl get pod web                                  # Init:0/1, then Running
+kubectl exec web -- cat /usr/share/nginx/html/index.html
+```
+
+`kubectl exec` goes to the app container. It prints the line the init container wrote, which proves both the order
+and the shared volume.
+</Example>
+
+<Example title="Hold the app back until a Service answers">
+Task: the Pod `api` must not start its application until the Service `db` accepts connections on port 5432.
+
+```yaml
+spec:
+  initContainers:
+    - name: wait-for-db
+      image: busybox:1.37
+      command: ["sh", "-c", "until nc -z db 5432; do echo waiting for db; sleep 2; done"]
+  containers:
+    - name: api
+      image: nginx:1.29
+```
+
+```bash
+kubectl get pod api                    # Init:0/1 for as long as db does not answer
+kubectl logs api -c wait-for-db        # "waiting for db", repeated
+kubectl create service clusterip db --tcp=5432:5432    # plus Pods behind it, in a real case
+```
+
+`until ...; do ...; done` repeats until the test succeeds, and then the script ends with code 0. Choose the test
+with care: `nslookup db` succeeds as soon as the Service **exists**, even with no Pod behind it, while `nc -z db 5432`
+needs something that really accepts the connection.
+</Example>
+
+<Example title="Find out why a Pod is stuck in Init">
+A Pod `orders` in namespace `shop` shows `Init:CrashLoopBackOff`. Work from the outside in:
+
+```bash
+kubectl -n shop get pod orders                       # 1. which init container: Init:1/3 means the 2nd one
+kubectl -n shop describe pod orders                  # 2. "Init Containers:" block: State, Reason, Exit Code; Events
+kubectl -n shop logs orders -c migrate               # 3. the output of that init container
+kubectl -n shop logs orders -c migrate --previous    #    and of the attempt that crashed
+```
+
+| STATUS | Meaning | Where to look |
+|--------|---------|---------------|
+| `Init:N/M` | N of M init containers are done; number N+1 is running or waiting | Logs of that container: what is it waiting for? |
+| `Init:Error` | An init container exited with a non-zero code | `describe` for the exit code, `logs -c` for the reason |
+| `Init:CrashLoopBackOff` | It failed several times and the kubelet is backing off | `logs -c <name> --previous` |
+| `Init:ErrImagePull`, `Init:ImagePullBackOff` | The init container's image cannot be pulled | The image name and tag in `initContainers` |
+| `PodInitializing` | Init is done, the app containers are starting | Normal for a few seconds; longer means a slow image pull |
+| `Pending` | Not scheduled yet; no init container has started | `FailedScheduling` event, the init containers' requests |
+
+Exit code `127` means the command was not found (a typo, or a tool the image lacks) and `1` is the script's own
+error. The fix is usually a wrong command, a wrong image, a missing volume mount or something outside the Pod that the
+init container waits for.
+</Example>
+
+<Example title="Fix an init container in a running workload">
+`initContainers` cannot be edited on a live Pod (only an `image` can). How you fix it depends on who owns the Pod:
+
+```bash
+# A bare Pod: export, edit, delete and recreate in one step
+kubectl get pod web -o yaml > web.yaml
+vi web.yaml
+kubectl replace --force -f web.yaml
+
+# A Deployment: edit the Pod template; the rollout creates new Pods that run the new init container
+kubectl edit deployment api            # spec.template.spec.initContainers
+kubectl rollout status deployment api
+```
+
+In a Deployment, a broken init container makes the rollout stall: the new Pods never become ready, the old ones keep
+serving, and `kubectl rollout status` waits. That is the safety net working.
+</Example>
+
+## Tricks
+
+<Trick title="Copy the containers block">
+`kubectl run` cannot generate init containers. Generate the Pod with `--dry-run=client -o yaml`, copy the whole
+`containers:` block in vim (`yy` on its lines, `p`), rename the copy to `initContainers:` and change name, image and
+command. The indentation is then right by construction, which is where most hand-typed init containers go wrong.
+</Trick>
+
+<Trick title="Read the number in the status">
+`Init:1/3` tells you exactly where to look: one is done, so the **second** entry of `initContainers` is the one
+running or failing. List the names in order with
+`kubectl get pod web -o jsonpath='{.spec.initContainers[*].name}'`.
+</Trick>
+
+<Trick title="Always name the container for logs">
+`kubectl logs web` asks for the app container and fails with `waiting to start: PodInitializing` while init runs.
+Use `-c <init-name>`. `kubectl logs web --all-containers` prints init and app containers together, and
+`kubectl logs web -c <init-name>` still works after the init container has completed.
+</Trick>
+
+<Trick title="Test the command before you wrap it">
+Not sure the wait loop works? Try it in a throwaway Pod first:
+`kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- sh -c 'nc -z db 5432; echo $?'` (0 means the port answered). It takes ten
+seconds and saves a round of `replace --force`.
+</Trick>
+
+<Trick title="Ask kubectl for the fields">
+`kubectl explain pod.spec.initContainers` lists every field, and the documentation page "Init Containers" has a
+complete manifest to copy. Search the docs for "init containers" rather than typing the block from memory.
+</Trick>
+
+## Common mistakes
+
+- **A command that never ends.** An init container must exit. A server, `tail -f` or `sleep infinity` blocks the Pod
+  in `Init:0/1` with no error at all.
+- **Wrong indentation level.** `initContainers` belongs under `spec`, at the same level as `containers`. Nested
+  inside a container or placed at the top level, `kubectl apply` rejects the manifest with an "unknown field" error.
+- **Forgetting the shared volume.** Files written to the init container's own filesystem are gone when it exits. If
+  the app "does not see" the file, check that both containers mount the same volume.
+- **Reading the wrong logs.** Without `-c`, kubectl picks the app container. The message
+  `waiting to start: PodInitializing` is not the error; the init container's log is.
+- **Relying on order between init containers that does not exist in the list.** They run in list order, top to
+  bottom. If one needs the output of another, it must come later in the list.
+- **Adding a probe.** Probes and `lifecycle` hooks are not allowed on init containers; the API server rejects the
+  Pod.
+- **Waiting for the wrong thing.** A DNS lookup proves that a Service exists, not that the application behind it is
+  up.
+
+## Recap
+
+- Init containers live in `spec.initContainers` and run **before** the app containers, **one at a time, in list
+  order**.
+- Each must **exit with code 0**. A failure is retried with back-off (`Always`, `OnFailure`) or fails the Pod
+  (`Never`); the app never starts until all have succeeded.
+- They hand files to the app through a **shared volume**, usually an `emptyDir`.
+- The scheduler uses the **largest** init request or the **sum** of the app requests, whichever is higher.
+- Debug with the status (`Init:N/M`, `Init:Error`, `Init:CrashLoopBackOff`), `kubectl describe pod`, and
+  `kubectl logs <pod> -c <init-container>`.
