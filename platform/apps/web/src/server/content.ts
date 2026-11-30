@@ -309,10 +309,10 @@ export async function certOptions() {
     }));
 }
 
-/** A starting point for a new item: valid in shape, with the blanks an admin fills in. Sample content by default. */
+/** A starting point for a new item: valid in shape, with the blanks an admin fills in. Real content by default (not sample). */
 export function newItemTemplate(type: ItemType): Record<string, unknown> {
   if (type === "lesson") {
-    return { id: "", title: "", summary: "", minutes: 10, competencies: [], docs: [], mock: true, body: "## Overview\n\nWrite the lesson here.\n" };
+    return { id: "", title: "", summary: "", minutes: 10, competencies: [], docs: [], mock: false, body: "## Overview\n\nWrite the lesson here.\n" };
   }
   if (type === "question") {
     return {
@@ -328,11 +328,11 @@ export function newItemTemplate(type: ItemType): Record<string, unknown> {
       ],
       explanation: "",
       source: { title: "", url: "https://kubernetes.io/docs/" },
-      mock: true,
+      mock: false,
     };
   }
   if (type === "quiz-mock") {
-    return { format: "multiple-choice", id: "", title: "", summary: "", cert: "KCNA", minutes: 90, questionCount: 60, passPercent: 75, mock: true };
+    return { format: "multiple-choice", id: "", title: "", summary: "", cert: "KCNA", minutes: 90, questionCount: 60, passPercent: 75, mock: false };
   }
   const task = (n: number, weight: number) => ({
     id: `task-${n}`,
@@ -355,6 +355,6 @@ export function newItemTemplate(type: ItemType): Record<string, unknown> {
     solution: "# commands that solve every task\n",
     tasks: type === "mock" ? [task(1, 25), task(2, 25), task(3, 25), task(4, 25)] : [task(1, 100)],
     ...(type === "mock" ? { passPercent: 66 } : {}),
-    mock: true,
+    mock: false,
   };
 }
