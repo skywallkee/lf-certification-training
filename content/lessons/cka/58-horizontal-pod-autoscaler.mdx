@@ -1,0 +1,633 @@
+---
+id: cka-horizontal-pod-autoscaler
+title: "Horizontal Pod Autoscaler: let the load decide how many Pods run"
+summary: "What a HorizontalPodAutoscaler is, where its numbers come from, the one formula behind every scaling decision, why it scales up fast and down slowly, and the kubectl commands and checks that make it quick in the exam."
+minutes: 20
+competencies:
+  - cka/workloads-scheduling/configure-workload-autoscaling
+docs:
+  - title: "Kubernetes docs: Horizontal Pod Autoscaling"
+    url: https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/
+  - title: "Kubernetes docs: HorizontalPodAutoscaler walkthrough"
+    url: https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale-walkthrough/
+  - title: "kubectl reference: kubectl autoscale"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_autoscale/
+  - title: "API reference: HorizontalPodAutoscaler v2"
+    url: https://kubernetes.io/docs/reference/kubernetes-api/autoscaling/horizontal-pod-autoscaler-v2/
+diagrams:
+  control-loop:
+    title: "The autoscaling loop"
+    caption: "Usage flows from the kubelet to metrics-server and is served by the API server. The HPA controller reads it every 15 seconds and changes only one thing: the replica count of its target. The new Pods change the average, and the loop goes round again."
+    nodes:
+      - { id: kubelet, label: "kubelet", sub: "measures containers", icon: node, col: 0, row: 0 }
+      - { id: ms, label: "metrics-server", sub: "collects from nodes", icon: process, col: 1, row: 0, tone: warning }
+      - { id: api, label: "API server", sub: "metrics.k8s.io", icon: control-plane, col: 2, row: 0 }
+      - { id: hpa, label: "HPA controller", sub: "checks every 15 s", icon: process, col: 2, row: 1, tone: primary }
+      - { id: deploy, label: "Deployment web", sub: "replicas: 3 → 5", icon: deployment, col: 1, row: 1 }
+      - { id: rs, label: "ReplicaSet", sub: "adds 2 Pods", icon: replicaset, col: 0, row: 1 }
+      - { id: pods, label: "Pods", sub: "5 share the load", icon: pod, col: 0, row: 2, tone: success }
+    edges:
+      - { from: kubelet, to: ms, label: "usage" }
+      - { from: ms, to: api, label: "serves" }
+      - { from: api, to: hpa, label: "average CPU" }
+      - { from: hpa, to: deploy, label: "scales" }
+      - { from: deploy, to: rs, label: "owns" }
+      - { from: rs, to: pods, label: "creates" }
+  calculation:
+    title: "One formula decides the replica count"
+    caption: "Three Pods use 90% of their CPU request on average and the target is 60%. The ratio is 1.5, so the HPA wants 3 × 1.5 = 4.5 Pods, rounded up to 5, and then kept between minReplicas and maxReplicas."
+    nodes:
+      - { id: pod-1, label: "Pod", sub: "90% of request", icon: pod, col: 0, row: 0 }
+      - { id: pod-2, label: "Pod", sub: "80% of request", icon: pod, col: 0, row: 1 }
+      - { id: pod-3, label: "Pod", sub: "100% of request", icon: pod, col: 0, row: 2 }
+      - { id: avg, label: "Average 90%", sub: "target is 60%", icon: generic, col: 1, row: 1, tone: warning }
+      - { id: want, label: "5 replicas", sub: "ceil(3 × 90 / 60)", icon: deployment, col: 2, row: 1, tone: primary }
+      - { id: clamp, label: "Limits", sub: "min 2, max 10", icon: policy, col: 2, row: 2, tone: muted }
+    edges:
+      - { from: pod-1, to: avg }
+      - { from: pod-2, to: avg }
+      - { from: pod-3, to: avg }
+      - { from: avg, to: want, label: "× 1.5" }
+      - { from: want, to: clamp, label: "kept within" }
+  pace:
+    title: "Fast up, slow down"
+    caption: "With the default behaviour a scale up happens at the next check. A scale down waits: the HPA uses the highest replica count it has recommended in the last five minutes, so a short dip does not remove Pods."
+    nodes:
+      - { id: rise, label: "Load rises", sub: "ratio above 1.1", icon: internet, col: 0, row: 0, tone: warning }
+      - { id: up, label: "Scale up now", sub: "×2 or +4 Pods per 15 s", icon: deployment, col: 2, row: 0, tone: success }
+      - { id: fall, label: "Load falls", sub: "ratio below 0.9", icon: internet, col: 0, row: 1 }
+      - { id: window, label: "Look back 5 min", sub: "keep the highest value", icon: process, col: 1, row: 1, tone: primary }
+      - { id: down, label: "Scale down", sub: "only when all agree", icon: deployment, col: 2, row: 1, tone: muted }
+    edges:
+      - { from: rise, to: up, label: "no waiting" }
+      - { from: fall, to: window }
+      - { from: window, to: down }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Horizontal Pod Autoscaler"
+      narration: >-
+        A Deployment runs the number of Pods you wrote down, whether the application is idle or overloaded. The
+        Horizontal Pod Autoscaler changes that number for you, as the load changes. In this lesson you will see
+        where its numbers come from, the one formula behind every decision, why it scales up fast and down slowly,
+        and the commands that make it quick in the exam.
+      visual:
+        kind: title
+        heading: "Horizontal Pod Autoscaler"
+        subheading: "Let the load decide how many Pods run"
+    - id: problem
+      title: "The problem it solves"
+      narration: >-
+        A fixed replica count is a guess. Guess too low and the Pods are overloaded at the busiest hour. Guess too
+        high and you pay for Pods that sit idle all night. You could watch the usage and run kubectl scale by hand,
+        but nobody does that at three in the morning. The Horizontal Pod Autoscaler is a controller that watches
+        and scales for you.
+      visual:
+        kind: points
+        heading: "Why not a fixed number?"
+        items:
+          - "replicas is a guess about future load"
+          - "Too few: slow or failing at peak time"
+          - "Too many: idle Pods waste the nodes"
+          - "kubectl scale by hand does not follow the load"
+          - "The HPA watches usage and scales for you"
+    - id: what-it-is
+      title: "What it is"
+      narration: >-
+        The autoscaler is an object of its own, and it holds four things. A target, usually a Deployment. A minimum
+        and a maximum number of replicas. And one or more metrics, each with the value you want to hold, such as
+        average CPU at 60 percent. It never touches Pods itself: it only rewrites the replica count of its target.
+      visual:
+        kind: points
+        heading: "A HorizontalPodAutoscaler holds"
+        items:
+          - "scaleTargetRef: the Deployment or StatefulSet to scale"
+          - "minReplicas and maxReplicas: the limits"
+          - "metrics: what to measure and the target value"
+          - "Its only action: change replicas on the target"
+    - id: loop
+      title: "The autoscaling loop"
+      narration: >-
+        The kubelet on every node measures what each container uses. The metrics server collects those numbers and
+        offers them through the API server. Every 15 seconds the autoscaler's controller reads the usage of the
+        target's Pods and works out an average. If the average is off target, it changes the replica count of the
+        Deployment. The Deployment's ReplicaSet then adds or removes Pods as usual. More Pods share the same load,
+        the average falls, and the loop goes round again.
+      visual:
+        kind: diagram
+        diagram: control-loop
+        steps:
+          - [kubelet]
+          - [ms, api, kubelet-ms, ms-api]
+          - [hpa, api-hpa]
+          - [deploy, hpa-deploy]
+          - [rs, deploy-rs]
+          - [pods, rs-pods]
+    - id: formula
+      title: "The formula"
+      narration: >-
+        Here are three Pods, using 90, 80 and 100 percent of the CPU they requested. The average is 90 percent, and
+        the target is 60. The autoscaler multiplies the current replicas by current over target: three times one and
+        a half is four and a half, rounded up to five. That answer is then kept between the minimum and the maximum.
+      visual:
+        kind: diagram
+        diagram: calculation
+        steps:
+          - [pod-1, pod-2, pod-3]
+          - [avg, pod-1-avg, pod-2-avg, pod-3-avg]
+          - [want, avg-want]
+          - [clamp, want-clamp]
+    - id: requests
+      title: "Utilization needs requests"
+      narration: >-
+        Utilization is a percentage of the CPU request, not of the node and not of the limit. So every container in
+        the target's Pods must have a CPU request. Without one, the target column shows unknown and nothing scales.
+        The same happens when the metrics server is missing. And a difference of less than ten percent from the
+        target is ignored, so the count does not flap.
+      visual:
+        kind: points
+        heading: "Before it can work"
+        items:
+          - "Utilization = usage ÷ request, averaged over the Pods"
+          - "Every container needs resources.requests.cpu"
+          - "No request: TARGETS shows <unknown>"
+          - "No metrics-server: no numbers at all"
+          - "Within 10% of the target: no change"
+    - id: manifest
+      title: "Reading the manifest"
+      narration: >-
+        Here is the manifest, in the autoscaling v2 API group. The scale target names the Deployment to scale, by
+        API version, kind and name. Min replicas and max replicas are the limits the autoscaler can never cross. And
+        the metrics list says to hold the average CPU utilization at 60 percent.
+      visual:
+        kind: code
+        heading: "web-hpa.yaml"
+        lang: yaml
+        code: |
+          apiVersion: autoscaling/v2
+          kind: HorizontalPodAutoscaler
+          metadata:
+            name: web
+            namespace: shop
+          spec:
+            scaleTargetRef:
+              apiVersion: apps/v1
+              kind: Deployment
+              name: web
+            minReplicas: 2
+            maxReplicas: 10
+            metrics:
+              - type: Resource
+                resource:
+                  name: cpu
+                  target:
+                    type: Utilization
+                    averageUtilization: 60
+        steps: ["1-2", "7-10", "11-12", "13-19"]
+    - id: pace
+      title: "Fast up, slow down"
+      narration: >-
+        When the load rises, the autoscaler acts at its next check, and it may double the Pods or add four,
+        whichever is more, every 15 seconds. When the load falls, it is careful. It looks back over the last five
+        minutes and keeps the highest count it recommended in that time. Pods are removed only when every
+        recommendation in that window agrees.
+      visual:
+        kind: diagram
+        diagram: pace
+        steps:
+          - [rise, up, rise-up]
+          - [fall]
+          - [window, fall-window]
+          - [down, window-down]
+    - id: example
+      title: "Create one and watch it"
+      narration: >-
+        First give the container a CPU request, because utilization is measured against it. One command creates the
+        autoscaler: between two and ten replicas, with CPU at 60 percent. Then read it back. The targets column
+        shows current over target, and here the load is far above 60, so the replicas have already grown. Describe
+        shows the events, with the reason for each change.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n shop set resources deployment web --requests=cpu=200m"
+            out: "deployment.apps/web resource requirements updated"
+          - cmd: "kubectl -n shop autoscale deployment web --min=2 --max=10 --cpu=60%"
+            out: "horizontalpodautoscaler.autoscaling/web autoscaled"
+          - cmd: "kubectl -n shop get hpa web"
+            out: "NAME   REFERENCE        TARGETS         MINPODS   MAXPODS   REPLICAS   AGE\nweb    Deployment/web   cpu: 135%/60%   2         10        5          2m"
+          - cmd: "kubectl -n shop describe hpa web | tail -n 3"
+            out: "Events:\n  Normal  SuccessfulRescale  horizontal-pod-autoscaler\n  New size: 5; reason: cpu resource utilization (percentage of request) above target"
+    - id: broken
+      title: "When it does not scale"
+      narration: >-
+        When an autoscaler does nothing, read the targets column first. Unknown means it cannot get a number.
+        Check that the metrics server answers, with kubectl top pods. Then describe the autoscaler: its conditions
+        and events name the cause, such as a missing request for CPU. And check that the scale target points at
+        the right kind and name.
+      visual:
+        kind: points
+        heading: "Troubleshooting order"
+        items:
+          - "kubectl get hpa: is TARGETS <unknown>?"
+          - "kubectl top pods: does metrics-server answer?"
+          - "kubectl describe hpa: conditions and events"
+          - "Missing CPU request on any container?"
+          - "scaleTargetRef: right kind, name and namespace?"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Use kubectl autoscale and add dry run client with output YAML when the task needs more than CPU. The short
+        name is h p a. Use the autoscaling v2 API version when you write a manifest. Never run two autoscalers on
+        the same target. And take replicas out of a Deployment manifest that you keep applying, or every apply
+        fights the autoscaler.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "kubectl autoscale … --dry-run=client -o yaml writes the manifest"
+          - "kubectl get hpa: the short name"
+          - "apiVersion: autoscaling/v2"
+          - "One HPA per workload"
+          - "Drop spec.replicas from manifests you re-apply"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        The Horizontal Pod Autoscaler keeps a metric near a target by changing the replica count of a workload. It
+        needs the metrics server for its numbers and CPU requests for utilization. Desired replicas is current
+        replicas times current over target, rounded up and kept within the limits. It scales up at once and scales
+        down after five quiet minutes. Now create one yourself, put load on the application, and watch the
+        replicas follow.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "HPA changes replicas, nothing else"
+          - "metrics-server + CPU requests, or <unknown>"
+          - "desired = ceil(current × usage ÷ target)"
+          - "Up at once, down after 5 minutes"
+          - "Practise: autoscale, add load, watch"
+---
+
+## Why the Horizontal Pod Autoscaler exists
+
+A Deployment runs exactly the number of Pods in `spec.replicas`. That number is a guess about the future. Guess too
+low and the Pods are overloaded at the busiest hour; guess too high and the nodes carry Pods that do nothing all
+night. You can correct the guess with `kubectl scale`, but only if someone is watching the usage at the right
+moment.
+
+The **HorizontalPodAutoscaler** (HPA) does the watching. You tell it which workload to scale, the smallest and
+largest replica count you accept, and a target such as "average CPU at 60% of what the Pods requested". From then
+on it adjusts `replicas` for you, up when the Pods are busier than the target and down when they are quieter.
+
+"Horizontal" means **more or fewer Pods of the same size**. Giving each Pod more CPU or memory is vertical scaling,
+which the next lessons cover.
+
+<KeyIdea>
+An HPA does one thing: it rewrites the replica count of its target so that a measured value stays near a target
+value. It does not create Pods, pick nodes or change resources. The Deployment and its ReplicaSet do the rest, exactly
+as if you had run `kubectl scale` yourself.
+</KeyIdea>
+
+## What an HPA is made of
+
+An HPA is a namespaced object in the `autoscaling/v2` API group. It must live in the same namespace as the workload
+it scales.
+
+| Field | Meaning | Default |
+|-------|---------|---------|
+| `spec.scaleTargetRef` | The workload to scale: `apiVersion`, `kind` and `name` | required |
+| `spec.minReplicas` | The HPA never goes below this | 1 |
+| `spec.maxReplicas` | The HPA never goes above this | required |
+| `spec.metrics` | What to measure and the target for each metric | 80% average CPU utilization |
+| `spec.behavior` | How fast it may scale up and down | fast up, slow down (see below) |
+
+The target can be anything that has a **scale subresource**, which in practice means a Deployment, a StatefulSet or
+a ReplicaSet. A DaemonSet cannot be autoscaled this way, because it has no replica count: it runs one Pod per node.
+
+### The metric types
+
+| `type` | Measures | Typical target |
+|--------|----------|----------------|
+| `Resource` | CPU or memory of the Pods, from metrics-server | `averageUtilization: 60` (percent of the request) or `averageValue: 200m` |
+| `ContainerResource` | CPU or memory of **one named container** in each Pod | Same as `Resource`, plus `container: app`. Useful when a sidecar would distort the average |
+| `Pods` | A custom metric per Pod, for example requests per second | `averageValue` |
+| `Object` | A custom metric of another object, for example an Ingress | `value` or `averageValue` |
+| `External` | A metric from outside the cluster, for example a queue length | `value` or `averageValue` |
+
+For the CKA, `Resource` on CPU is the case to know by heart. `Pods`, `Object` and `External` need an extra metrics
+adapter (such as the Prometheus adapter) that the exam clusters normally do not have.
+
+## How it works
+
+<Diagram id="control-loop" />
+
+The HPA is not a separate program you install. Its controller runs inside **kube-controller-manager**, next to the
+Deployment and ReplicaSet controllers. What you may have to install is the source of its numbers:
+
+1. The **kubelet** on each node measures the CPU and memory of every container.
+2. **metrics-server**, an add-on that runs as a Deployment in `kube-system`, collects those numbers from every
+   kubelet and serves them through the API server as the `metrics.k8s.io` API. `kubectl top` reads the same API.
+3. Every **15 seconds** the HPA controller asks that API for the usage of the Pods matched by the target's selector.
+4. It computes the desired replica count and, if it differs, writes it to the target's **scale subresource**.
+5. The Deployment controller and the ReplicaSet controller add or remove Pods, the scheduler places them and the
+   kubelet starts them.
+
+Then the loop repeats. More Pods share the same load, the average drops, and the next calculation lands nearer the
+target.
+
+### The formula
+
+<Diagram id="calculation" />
+
+Every decision comes from one line:
+
+```text
+desiredReplicas = ceil( currentReplicas × currentMetricValue / desiredMetricValue )
+```
+
+With three Pods at an average of 90% and a target of 60%, that is `ceil(3 × 90 / 60) = ceil(4.5) = 5`. With six Pods
+at an average of 20% and the same target, it is `ceil(6 × 20 / 60) = 2`. The result is then kept between
+`minReplicas` and `maxReplicas`.
+
+Three details decide whether your mental arithmetic matches the cluster:
+
+- **The result is rounded up.** 4.1 Pods means 5.
+- **Small differences are ignored.** If current ÷ target is within 10% of 1 (between 0.9 and 1.1), nothing changes.
+  At a 60% target, an average anywhere from 54% to 66% leaves the replica count alone.
+- **With several metrics, the largest answer wins.** The HPA calculates a replica count for each metric and takes
+  the highest, so the busiest dimension is always covered.
+
+<Callout kind="warning" title="Utilization is a percentage of the request">
+`averageUtilization: 60` means 60% of the Pods' **CPU request**, not of the node's CPU and not of the limit. A Pod
+that requests `200m` and uses `300m` is at 150%. It follows that **every container** in the target's Pods must set
+`resources.requests.cpu`. If one is missing, the HPA cannot compute a percentage: `TARGETS` shows `<unknown>` and no
+scaling happens.
+</Callout>
+
+### Fast up, slow down
+
+<Diagram id="pace" />
+
+Load that needs more Pods should get them quickly; load that dips for a moment should not cost you Pods you will
+need again in a minute. The default behaviour reflects that:
+
+| Direction | Stabilization window | Speed limit per 15 seconds |
+|-----------|----------------------|----------------------------|
+| Scale up | 0 seconds: acts on the next check | Double the Pods or add 4, whichever is more |
+| Scale down | 300 seconds | May remove all surplus Pods in one step |
+
+The **stabilization window** is the reason an HPA seems slow to shrink. For a scale down, the controller looks at
+every recommendation it made in the last five minutes and uses the **highest**. Only when the load has stayed low
+for the whole window do Pods go away. If a task asks you to prove a scale down, expect to wait about five minutes
+after the load stops.
+
+You can change both directions under `spec.behavior`:
+
+```yaml
+spec:
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 60     # shrink after one quiet minute
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60              # and remove at most one Pod a minute
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 15
+```
+
+When a direction has several policies, `selectPolicy` chooses between them: `Max` (the default) allows the largest
+change, `Min` the smallest, and `Disabled` switches that direction off altogether.
+
+<DeepDive title="Pods that are starting, not ready or missing metrics">
+The average would be wrong if it counted Pods that are not really taking load, so the controller sets some aside:
+
+- Pods that are being deleted and Pods that have failed are ignored.
+- A Pod that is **not ready yet** is left out of a CPU calculation. When the result points to a scale up, such Pods
+  are then counted as using 0%, which makes the scale up smaller. This stops a slow-starting application from
+  causing a runaway scale up.
+- A Pod with **missing metrics** is assumed to use 100% of the target for a scale down and 0% for a scale up. Both
+  assumptions lean towards changing less.
+
+If a metric cannot be read at all, the HPA will still scale **up** on the metrics that work, but it will not scale
+down. Missing data never removes Pods.
+
+The intervals come from kube-controller-manager flags: `--horizontal-pod-autoscaler-sync-period` (15 seconds),
+`--horizontal-pod-autoscaler-tolerance` (0.1) and `--horizontal-pod-autoscaler-downscale-stabilization` (5 minutes).
+On a kubeadm cluster you would change them in `/etc/kubernetes/manifests/kube-controller-manager.yaml`.
+</DeepDive>
+
+<DeepDive title="autoscaling/v1 and autoscaling/v2">
+Both API versions exist and both are stable. `autoscaling/v1` supports only CPU, through the single field
+`targetCPUUtilizationPercentage`. `autoscaling/v2` has the `metrics` list and `behavior`, and it is the one to write.
+
+The API server converts between them, so `kubectl get hpa web -o yaml` shows the object in v2 even if it was created
+as v1. `autoscaling/v2beta1` and `autoscaling/v2beta2` were removed long ago; a manifest that still uses them is
+rejected, and the fix is to change the `apiVersion` to `autoscaling/v2`.
+</DeepDive>
+
+## Using it
+
+<Example title="Check that the metrics pipeline works">
+An HPA on CPU or memory is useless without metrics-server, so check that first:
+
+```bash
+kubectl -n kube-system get deployment metrics-server
+kubectl top nodes
+kubectl -n shop top pods
+```
+
+```text
+NAME                   CPU(cores)   MEMORY(bytes)
+web-6f7c9d5b8c-2xkqp   1m           7Mi
+web-6f7c9d5b8c-hv9lw   1m           7Mi
+```
+
+If `kubectl top` answers `Metrics API not available`, metrics-server is missing or not ready. On clusters built with
+kubeadm it is not installed by default.
+</Example>
+
+<Example title="Create an HPA with one command">
+Keep the Deployment `web` in the namespace `shop` between 2 and 10 replicas, at 60% average CPU.
+
+```bash
+kubectl -n shop set resources deployment web --requests=cpu=200m     # utilization needs a request
+kubectl -n shop autoscale deployment web --min=2 --max=10 --cpu=60%
+kubectl -n shop get hpa web
+```
+
+```text
+NAME   REFERENCE        TARGETS       MINPODS   MAXPODS   REPLICAS   AGE
+web    Deployment/web   cpu: 1%/60%   2         10        2          45s
+```
+
+`TARGETS` reads **current/target**. Right after creation it may show `<unknown>` for up to a minute while the first
+metrics arrive. If it stays that way, something is wrong (see the tricks below).
+
+In kubectl, `--cpu=60%` is the current spelling and it also accepts an absolute value such as `--cpu=500m`; there is
+a matching `--memory` flag. Older kubectl versions only know `--cpu-percent=60`, which still works but is
+deprecated. If one is refused, `kubectl autoscale --help` shows which your version has.
+</Example>
+
+<Example title="Write the manifest when the task asks for more">
+Generate the skeleton, then add what the command cannot express, such as a second metric or a behaviour:
+
+```bash
+kubectl -n shop autoscale deployment web --min=2 --max=10 --cpu=60% \
+  --dry-run=client -o yaml > web-hpa.yaml
+```
+
+```yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: web
+  namespace: shop
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: web
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: AverageValue
+          averageValue: 200Mi
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 120
+```
+
+```bash
+kubectl apply -f web-hpa.yaml
+```
+
+With two metrics the HPA works out a replica count for each and uses the larger one.
+</Example>
+
+<Example title="Put load on it and watch it scale">
+Start a Pod that requests the Service in a loop, and watch the HPA from a second terminal:
+
+```bash
+kubectl -n shop run load --image=busybox:1.36 --restart=Never -- \
+  /bin/sh -c "while true; do wget -q -O- http://web >/dev/null; done"
+
+kubectl -n shop get hpa web --watch
+```
+
+```text
+NAME   REFERENCE        TARGETS         MINPODS   MAXPODS   REPLICAS   AGE
+web    Deployment/web   cpu: 1%/60%     2         10        2          3m
+web    Deployment/web   cpu: 135%/60%   2         10        2          4m
+web    Deployment/web   cpu: 135%/60%   2         10        5          4m
+web    Deployment/web   cpu: 58%/60%    2         10        5          5m
+```
+
+`ceil(2 × 135 / 60) = 5`, and with five Pods the average settles just under the target. Now stop the load:
+
+```bash
+kubectl -n shop delete pod load
+```
+
+`TARGETS` drops within a minute, but `REPLICAS` stays at 5 for about five minutes, the scale-down stabilization
+window, and only then returns to 2. `kubectl describe hpa web` records each step:
+
+```text
+Events:
+  Type    Reason             Age   From                       Message
+  Normal  SuccessfulRescale  7m    horizontal-pod-autoscaler  New size: 5; reason: cpu resource utilization (percentage of request) above target
+  Normal  SuccessfulRescale  1m    horizontal-pod-autoscaler  New size: 2; reason: All metrics below target
+```
+</Example>
+
+## Tricks
+
+<Trick title="Let kubectl write the YAML">
+`kubectl autoscale deployment <name> --min=<n> --max=<n> --cpu=<n>% --dry-run=client -o yaml` produces a valid
+`autoscaling/v2` manifest with the `scaleTargetRef` already filled in. Typing the nested `metrics` block from memory
+is where the indentation mistakes come from. If you do need to look a field up, `kubectl explain
+hpa.spec.metrics.resource.target` is quicker than the documentation.
+</Trick>
+
+<Trick title="Read TARGETS first">
+`kubectl get hpa` answers most questions in one line. `cpu: 135%/60%` with `REPLICAS` equal to `MAXPODS` means the
+HPA wants more Pods than you allow. `cpu: <unknown>/60%` means it has no number to work with, and you should move
+straight to `kubectl describe hpa`.
+</Trick>
+
+<Trick title="The conditions tell you why">
+`kubectl describe hpa <name>` lists three conditions:
+
+| Condition | When it is `False` or notable |
+|-----------|-------------------------------|
+| `AbleToScale` | `False`: the target cannot be found or updated. Check `scaleTargetRef` |
+| `ScalingActive` | `False`: no usable metric. Reasons such as `FailedGetResourceMetric` point to metrics-server or a missing request |
+| `ScalingLimited` | `True`: the HPA wanted more or fewer Pods than `maxReplicas` or `minReplicas` allow |
+
+The events underneath carry the exact message, for example `missing request for cpu in container nginx`.
+</Trick>
+
+<Trick title="Change the limits in place">
+You do not need to recreate an HPA to change its range or its target. `kubectl edit hpa web` works, and so does a
+patch:
+
+```bash
+kubectl -n shop patch hpa web -p '{"spec":{"maxReplicas":15}}'
+```
+</Trick>
+
+<Trick title="Pause autoscaling without deleting the HPA">
+Scale the target to zero: `kubectl scale deployment web --replicas=0`. An HPA whose target has zero replicas stops
+adjusting it (the condition `ScalingActive` becomes `False`) until you scale the target back up by hand. Any other
+manual `kubectl scale` is simply overwritten at the next check.
+</Trick>
+
+## Common mistakes
+
+- **No CPU request on the containers.** The most common cause of `<unknown>`. Add `resources.requests.cpu` to
+  **every** container in the Pod template, sidecars included, or use a `ContainerResource` metric for the one
+  container that matters.
+- **No metrics-server.** The HPA is created without complaint and then never acts. `kubectl top pods` failing is the
+  giveaway.
+- **Reading utilization as a share of the limit or of the node.** It is always usage divided by the request. A small
+  request makes the percentage large and the HPA eager.
+- **Expecting an instant scale down.** Five minutes of patience is the default. A test that stops the load and
+  checks ten seconds later proves nothing.
+- **Leaving `spec.replicas` in a Deployment manifest you keep applying.** Each `kubectl apply` resets the replica
+  count to the value in the file and the HPA has to scale back up. Remove the field from the manifest once an HPA
+  owns it.
+- **A `scaleTargetRef` that does not match.** A wrong `kind`, a typo in the name or an HPA in another namespace
+  gives `AbleToScale=False`. The HPA and its target must be in the same namespace.
+- **Two HPAs on one workload,** or an HPA and a VerticalPodAutoscaler both acting on CPU. They work against each
+  other and the replica count swings.
+- **`maxReplicas` larger than the cluster can hold.** The HPA happily asks for more Pods; if no node has room they
+  stay `Pending`. The HPA adds Pods, not nodes.
+
+## Recap
+
+- A HorizontalPodAutoscaler keeps a metric near a target by changing the **replica count** of a Deployment,
+  StatefulSet or ReplicaSet, between `minReplicas` and `maxReplicas`.
+- Its controller is part of kube-controller-manager and checks every 15 seconds. CPU and memory numbers come from
+  **metrics-server**, and utilization is measured against the Pods' **requests**.
+- `desiredReplicas = ceil(currentReplicas × current / target)`; differences under 10% are ignored, and with several
+  metrics the largest result wins.
+- It scales **up** at the next check and **down** only after a five-minute stabilization window; `spec.behavior`
+  changes both.
+- In the exam: `kubectl autoscale deployment <name> --min --max --cpu`, then `kubectl get hpa` and `kubectl describe
+  hpa`. `<unknown>` means no metrics-server or no CPU request.
