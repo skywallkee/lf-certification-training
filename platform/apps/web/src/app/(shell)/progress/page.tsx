@@ -1,3 +1,4 @@
+import { cn } from "@/lib/utils";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { CheckCircle2, Circle } from "lucide-react";
@@ -142,7 +143,10 @@ function CertCard({ p }: { p: CertProgress }) {
           </p>
           <div className="flex flex-wrap gap-2">
             {weakest ? (
-              <Link href={`/practice?cert=${code}&domains=${weakest.key}`} className={buttonVariants({ size: "sm" })}>
+              <Link
+                href={`/practice?cert=${code}&domains=${weakest.key}`}
+                className={cn(buttonVariants({ size: "sm" }), "max-w-full whitespace-normal py-1 text-left")}
+              >
                 Practise {weakest.name}
               </Link>
             ) : (
