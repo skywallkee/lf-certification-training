@@ -44,7 +44,7 @@ describe.skipIf(!base)("session lifecycle with the fake provider", () => {
     await admin.query("CREATE DATABASE lfct_test_labs");
     await admin.end();
     const curriculum = await loadCurriculum();
-    await migrateAndIngest(url, curriculum, await loadContent(curriculum));
+    await migrateAndIngest(url, curriculum, await loadContent(curriculum, { testFixtures: true }), { testFixtures: true });
     ({ db, pool } = connect(url));
     await migrate(db, {
       migrationsFolder: path.resolve(import.meta.dirname, "../../web/drizzle"),

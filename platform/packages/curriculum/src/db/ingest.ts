@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { and, eq, inArray, ne, notInArray, or } from "drizzle-orm";
+import { and, eq, inArray, like, ne, notInArray, or } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import pg from "pg";
 import { loadContent, type Content } from "../content.ts";
@@ -165,11 +165,18 @@ export const RETIRED_SAMPLE_LESSON_IDS = [
 ];
 
 /**
- * Upserts lessons, questions and labs and deletes rows whose file no longer exists (or that were left out,
- * such as the sample set when includeSample is false). Rows created or edited in the admin editor
- * (origin "app") are never overwritten or deleted: the app's version wins until an admin reverts it to the
- * file. Run after ingestCurriculum: rows reference certification.code. The retired sample lessons
- * (RETIRED_SAMPLE_LESSON_IDS) are the one exception: they are deleted whatever their origin.
+ * The old sample questions, labs and mock exams all have ids starting with this, and set `mock: true`. They moved
+ * out of content/ into the test fixtures (TEST_FIXTURES_DIR). Ingest deletes them from every database that is not
+ * loading the fixtures, including copies an admin edited in the app, as it does for RETIRED_SAMPLE_LESSON_IDS.
+ */
+export const RETIRED_SAMPLE_PREFIX = "sample-";
+
+/**
+ * Upserts lessons, questions and labs and deletes rows whose file no longer exists. Rows created or edited in the
+ * admin editor (origin "app") are never overwritten or deleted: the app's version wins until an admin reverts it to
+ * the file. Run after ingestCurriculum: rows reference certification.code. The retired sample items are the one
+ * exception: the sample lessons (RETIRED_SAMPLE_LESSON_IDS) and any sample question, lab or mock exam
+ * (`mock: true`, id starting with RETIRED_SAMPLE_PREFIX) that this run does not load are deleted whatever their origin.
  */
 export async function ingestContent(db: Db, content: Content): Promise<ContentIngestResult> {
   return db.transaction(async (tx) => {
@@ -256,6 +263,8 @@ export async function ingestContent(db: Db, content: Content): Promise<ContentIn
         .values({ id: m.id, ...values })
         .onConflictDoUpdate({ target: schema.quizMock.id, set: { ...values, updatedAt: new Date() }, setWhere: eq(schema.quizMock.origin, "file") });
     }
+    const retired = (t: typeof schema.question | typeof schema.lab | typeof schema.quizMock) =>
+      and(eq(t.mock, true), like(t.id, `${RETIRED_SAMPLE_PREFIX}%`));
     const lessonIds = content.lessons.map((l) => l.id);
     const questionIds = content.questions.map((q) => q.id);
     const removedLessons = await tx
@@ -269,17 +278,27 @@ export async function ingestContent(db: Db, content: Content): Promise<ContentIn
       .returning({ id: schema.lesson.id });
     const removedQuestions = await tx
       .delete(schema.question)
-      .where(and(eq(schema.question.origin, "file"), questionIds.length > 0 ? notInArray(schema.question.id, questionIds) : undefined))
+      .where(
+        and(
+          questionIds.length > 0 ? notInArray(schema.question.id, questionIds) : undefined,
+          or(eq(schema.question.origin, "file"), retired(schema.question)),
+        ),
+      )
       .returning({ id: schema.question.id });
     const labIds = content.labs.map((l) => l.id);
     const removedLabs = await tx
       .delete(schema.lab)
-      .where(and(eq(schema.lab.origin, "file"), labIds.length > 0 ? notInArray(schema.lab.id, labIds) : undefined))
+      .where(and(labIds.length > 0 ? notInArray(schema.lab.id, labIds) : undefined, or(eq(schema.lab.origin, "file"), retired(schema.lab))))
       .returning({ id: schema.lab.id });
     const quizMockIds = content.quizMocks.map((m) => m.id);
     const removedQuizMocks = await tx
       .delete(schema.quizMock)
-      .where(and(eq(schema.quizMock.origin, "file"), quizMockIds.length > 0 ? notInArray(schema.quizMock.id, quizMockIds) : undefined))
+      .where(
+        and(
+          quizMockIds.length > 0 ? notInArray(schema.quizMock.id, quizMockIds) : undefined,
+          or(eq(schema.quizMock.origin, "file"), retired(schema.quizMock)),
+        ),
+      )
       .returning({ id: schema.quizMock.id });
     return {
       lessons: content.lessons.length,
@@ -315,7 +334,7 @@ export async function migrateAndIngest(
   databaseUrl: string,
   curriculum: Curriculum,
   content?: Content,
-  opts: { includeSample?: boolean } = {},
+  opts: { testFixtures?: boolean } = {},
 ): Promise<IngestResult & { content?: ContentIngestResult }> {
   const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 });
   try {
@@ -323,7 +342,7 @@ export async function migrateAndIngest(
     await migrateCurriculum(db);
     const [run] = await db
       .insert(schema.ingestRun)
-      .values({ includeSample: opts.includeSample ?? true })
+      .values({ includeSample: opts.testFixtures ?? false })
       .returning({ id: schema.ingestRun.id });
     try {
       const result = await ingestCurriculum(db, curriculum);
@@ -358,17 +377,18 @@ export async function migrateAndIngest(
  */
 export async function ingestAll(
   databaseUrl: string,
-  opts: { includeSample?: boolean; curriculumDir?: string } = {},
+  opts: { testFixtures?: boolean; curriculumDir?: string } = {},
 ): Promise<string> {
-  const includeSample = opts.includeSample ?? true;
+  const testFixtures = opts.testFixtures ?? false;
   const curriculum = await loadCurriculum(opts.curriculumDir);
-  const content = await loadContent(curriculum, { includeSample });
-  const result = await migrateAndIngest(databaseUrl, curriculum, content, { includeSample });
+  const content = await loadContent(curriculum, { testFixtures });
+  const result = await migrateAndIngest(databaseUrl, curriculum, content, { testFixtures });
   return (
     `Ingested ${result.certs} certifications: ${result.inserted.length} new curriculum versions, ` +
     `${result.unchanged.length} unchanged. ${result.content?.lessons ?? 0} lessons, ` +
     `${result.content?.questions ?? 0} questions and ${result.content?.labs ?? 0} labs and practical mock exams, ${result.content?.quizMocks ?? 0} multiple-choice mock exams` +
-    `${includeSample ? " (sample set included)" : ""}; removed ${result.content?.removedLessons ?? 0} lessons, ` +
-    `${result.content?.removedQuestions ?? 0} questions and ${result.content?.removedLabs ?? 0} labs.`
+    `${testFixtures ? " (test fixtures included)" : ""}; removed ${result.content?.removedLessons ?? 0} lessons, ` +
+    `${result.content?.removedQuestions ?? 0} questions, ${result.content?.removedLabs ?? 0} labs and practical mock exams and ` +
+    `${result.content?.removedQuizMocks ?? 0} multiple-choice mock exams.`
   );
 }

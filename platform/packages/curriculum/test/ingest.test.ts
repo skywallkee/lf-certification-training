@@ -82,8 +82,8 @@ describe.skipIf(!url)("content ingest", () => {
       )
     ).rows[0];
 
-  // The sample set is counted on its own (items marked `mock: true`), so real content can be added without
-  // touching these tests. It has no lessons since the real CKA lessons replaced the sample ones.
+  // The test fixtures (the old sample questions, labs and mock exams, all `mock: true`) are counted on their own, so
+  // real content can be added without touching these tests. They have no lessons: real CKA lessons replaced those.
   const SAMPLE = { lessons: 0, questions: 74, labs: 8, quizMocks: 3 };
   const sizes = (c: Awaited<ReturnType<typeof loadContent>>) => ({
     lessons: c.lessons.length,
@@ -92,32 +92,32 @@ describe.skipIf(!url)("content ingest", () => {
     quizMocks: c.quizMocks.length,
   });
 
-  it("loads the lessons and the sample questions and records the run", async () => {
+  it("loads the lessons and, for tests, the fixture questions, and records the run", async () => {
     const before = (await counts()).runs;
-    const content = await loadContent(curriculum);
-    const real = sizes(await loadContent(curriculum, { includeSample: false }));
+    const content = await loadContent(curriculum, { testFixtures: true });
+    const real = sizes(await loadContent(curriculum));
     expect(sizes(content)).toEqual({
       lessons: real.lessons + SAMPLE.lessons,
       questions: real.questions + SAMPLE.questions,
       labs: real.labs + SAMPLE.labs,
       quizMocks: real.quizMocks + SAMPLE.quizMocks,
     });
-    const result = await migrateAndIngest(url!, curriculum, content, { includeSample: true });
+    const result = await migrateAndIngest(url!, curriculum, content, { testFixtures: true });
     expect(result.content).toMatchObject(sizes(content));
     expect(await counts()).toEqual({ lessons: content.lessons.length, questions: content.questions.length, runs: before + 1 });
   });
 
-  it("removes the sample set in one step", async () => {
+  it("removes the items marked mock in one step", async () => {
     const db = drizzle(pool, { schema });
-    const real = sizes(await loadContent(curriculum, { includeSample: false }));
+    const real = sizes(await loadContent(curriculum));
     expect(await removeSampleContent(db)).toEqual(SAMPLE);
     expect(await counts()).toMatchObject({ lessons: real.lessons, questions: real.questions });
   });
 
-  it("drops rows that are no longer in the content, such as the sample set when it is left out", async () => {
+  it("drops rows that are no longer in the content, such as the fixtures when they are left out", async () => {
     const db = drizzle(pool, { schema });
-    await ingestContent(db, await loadContent(curriculum));
-    const withoutSample = await loadContent(curriculum, { includeSample: false });
+    await ingestContent(db, await loadContent(curriculum, { testFixtures: true }));
+    const withoutSample = await loadContent(curriculum);
     const result = await ingestContent(db, withoutSample);
     expect(result).toEqual({
       ...sizes(withoutSample),
@@ -130,7 +130,7 @@ describe.skipIf(!url)("content ingest", () => {
 
   it("never overwrites or deletes items created or edited in the admin editor", async () => {
     const db = drizzle(pool, { schema });
-    const content = await loadContent(curriculum);
+    const content = await loadContent(curriculum, { testFixtures: true });
     await ingestContent(db, content);
     const edited = content.questions.find((q) => q.mock)!;
     await db.update(schema.question).set({ stem: "Edited in the app", origin: "app" }).where(eq(schema.question.id, edited.id));
@@ -156,17 +156,35 @@ describe.skipIf(!url)("content ingest", () => {
     await ingestContent(db, content);
     const [questionRow] = await db.select().from(schema.question).where(eq(schema.question.id, edited.id));
     expect(questionRow?.stem).toBe("Edited in the app");
-    const withoutSample = await loadContent(curriculum, { includeSample: false });
+    // Leaving the fixtures out deletes the retired sample items, even the copy edited in the app; the item made in
+    // the app stays although it is marked mock, because its id is not a retired sample id.
+    const withoutSample = await loadContent(curriculum);
     const result = await ingestContent(db, withoutSample);
-    expect(result).toMatchObject({ removedLessons: 0, removedQuestions: SAMPLE.questions - 1 });
+    expect(result).toMatchObject({ removedLessons: 0, removedQuestions: SAMPLE.questions });
     const left = await pool.query("SELECT id FROM lesson UNION ALL SELECT id FROM question");
     const real = [...withoutSample.lessons, ...withoutSample.questions].map((i) => i.id);
-    expect(left.rows.map((r) => r.id).sort()).toEqual(["app-only-question", edited.id, ...real].sort());
+    expect(left.rows.map((r) => r.id).sort()).toEqual(["app-only-question", ...real].sort());
+  });
+
+  it("deletes app-edited copies of the retired sample labs and mock exams when the fixtures are left out", async () => {
+    const db = drizzle(pool, { schema });
+    const content = await loadContent(curriculum, { testFixtures: true });
+    await ingestContent(db, content);
+    const lab = content.labs.find((l) => l.mock)!;
+    const quizMock = content.quizMocks.find((m) => m.mock)!;
+    await db.update(schema.lab).set({ title: "Edited in the app", origin: "app" }).where(eq(schema.lab.id, lab.id));
+    await db.update(schema.quizMock).set({ title: "Edited in the app", origin: "app" }).where(eq(schema.quizMock.id, quizMock.id));
+    // Still loaded with the fixtures: the app's version wins.
+    await ingestContent(db, content);
+    expect((await pool.query("SELECT title FROM lab WHERE id = $1", [lab.id])).rows).toEqual([{ title: "Edited in the app" }]);
+    const result = await ingestContent(db, await loadContent(curriculum));
+    expect(result).toMatchObject({ removedLabs: SAMPLE.labs, removedQuizMocks: SAMPLE.quizMocks });
+    expect((await pool.query("SELECT id FROM lab WHERE mock UNION ALL SELECT id FROM quiz_mock WHERE mock")).rows).toEqual([]);
   });
 
   it("deletes the retired sample lessons from an older database, even copies edited in the app", async () => {
     const db = drizzle(pool, { schema });
-    const content = await loadContent(curriculum);
+    const content = await loadContent(curriculum, { testFixtures: true });
     await ingestContent(db, content);
     const competency = content.questions[0]!.competencies[0]!;
     const row = (id: string, origin: "file" | "app") => ({

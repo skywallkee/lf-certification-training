@@ -46,7 +46,7 @@ function IdField({ value, onChange, isNew }: { value: string; onChange: (v: stri
   );
 }
 
-const SAMPLE_HINT = "Shows the Sample content label. Keep it on while the content format may still change; the whole sample set can be removed in one step.";
+const SAMPLE_HINT = "Shows the Sample content label, for items that are not real study material yet. Switch it off once the item is ready for learners.";
 
 export function LessonForm({ value, onChange, certs, isNew }: FormProps) {
   const set = (patch: Obj) => onChange({ ...value, ...patch });

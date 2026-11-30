@@ -99,8 +99,7 @@ DATABASE_URL=postgres://postgres:postgres@localhost:4432/postgres pnpm curriculu
 
 ### Web app
 
-LF Cert Trainer runs against a local Postgres with the curriculum, the sample content and four sample
-learners:
+LF Cert Trainer runs against a local Postgres with the curriculum, the lessons and four sample learners:
 
 ```sh
 docker run -d --name lfct-pg -e POSTGRES_PASSWORD=postgres -p 4432:5432 postgres:17
@@ -108,7 +107,7 @@ docker exec lfct-pg createdb -U postgres lfct
 cp platform/apps/web/.env.example platform/apps/web/.env.local   # then set BETTER_AUTH_SECRET
 export DATABASE_URL=postgres://postgres:postgres@localhost:4432/lfct
 pnpm --filter @lfct/web db:migrate   # app tables (auth, progress, review)
-pnpm curriculum:ingest               # curriculum, lessons and questions, sample set included
+pnpm curriculum:ingest               # curriculum, lessons, questions, labs and mock exams
 pnpm --filter @lfct/web db:seed      # sample learners
 pnpm --filter @lfct/web dev          # http://localhost:4000
 ```
