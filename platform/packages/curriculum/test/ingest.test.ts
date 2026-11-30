@@ -110,8 +110,8 @@ describe.skipIf(!url)("content ingest", () => {
       { key: "introduction", position: 0, n: 2 },
       { key: "core-concepts", position: 1, n: 23 },
     ]);
-    // Section 3 is filled in lesson by lesson.
-    expect(sections.rows.slice(2).map((r) => r.key)).toEqual(["scheduling"].slice(0, sections.rows.length - 2));
+    // Section 3 (Scheduling) is being written one lesson at a time.
+    expect(sections.rows.slice(2).map((r) => [r.key, r.position])).toEqual(sections.rows.length > 2 ? [["scheduling", 2]] : []);
   });
 
   it("removes the items marked mock in one step", async () => {

@@ -35,17 +35,20 @@ describe("content in the repository", () => {
   it("outlines the CKA course in sections, numbering lessons in file order", async () => {
     const content = await loadContent(curriculum);
     const cka = content.lessonSections.filter((s) => s.cert === "CKA");
-    // Sections 1 and 2 are complete; Section 3 is filled in lesson by lesson, in any merge order.
-    expect(cka.map((s) => [s.position, s.title])).toEqual([[0, "Introduction"], [1, "Core Concepts"], [2, "Scheduling"]].slice(0, cka.length));
-    expect(cka.length).toBeGreaterThanOrEqual(2);
+    // Sections 1 and 2 are complete. Section 3 (Scheduling, files 26 and up) is being written one lesson at a time.
+    expect(cka.slice(0, 2).map((s) => [s.position, s.title])).toEqual([
+      [0, "Introduction"],
+      [1, "Core Concepts"],
+    ]);
+    expect(cka.slice(2).map((s) => [s.position, s.key, s.title])).toEqual(cka.length > 2 ? [[2, "scheduling", "Scheduling"]] : []);
     const files = new Map(content.lessons.map((l) => [l.id, l.file]));
     const ordered = cka.flatMap((s) => s.lessonIds).map((id) => files.get(id)!);
-    expect(ordered.length).toBeGreaterThanOrEqual(25);
-    // Lesson N is the file numbered NN for the first two sections; later files only have to be in number order.
-    ordered.slice(0, 25).forEach((file, i) => expect(file).toMatch(new RegExp(`^lessons/cka/${String(i + 1).padStart(2, "0")}-`)));
-    expect(ordered).toEqual([...ordered].sort());
+    expect(cka.slice(0, 2).flatMap((s) => s.lessonIds)).toHaveLength(25);
+    // Lessons 1 to 25 are the files numbered 01 to 25; later files follow in increasing number order.
+    const numbers = ordered.map((file) => Number(/^lessons\/cka\/(\d{2})-/.exec(file)?.[1]));
+    expect(numbers.slice(0, 25)).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
+    numbers.slice(25).forEach((n, i) => expect(n).toBeGreaterThan(numbers[24 + i]!));
     expect(cka[0]!.lessonIds).toEqual(["cka-course-introduction", "cka-about-cka-certification"]);
-    expect(cka[1]!.lessonIds).toHaveLength(23);
   });
 
   it("gives every CKA lesson a quiz of at least three questions, banked one file per lesson", async () => {
