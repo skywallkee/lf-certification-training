@@ -6,6 +6,7 @@ import { startQuizAction } from "@/app/actions/study";
 import { SampleBadge } from "@/components/status-chip";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
+import { cn } from "@/lib/utils";
 import { en } from "@/messages/en";
 import { competencyPath, lessonPath, lessonPlace, lessonsFor, numberedTitle } from "@/server/catalog";
 import { loadCert } from "@/server/cert-page";
@@ -110,7 +111,7 @@ export default async function CompetencyPage({ params }: { params: Promise<Param
                 <Button type="submit">Practise {Math.min(5, questions)} questions</Button>
               </form>
             ) : (
-              <Link href={`/practice?cert=${cert.code}&domains=${domainKey}`} className={buttonVariants()}>
+              <Link href={`/practice?cert=${cert.code}&domains=${domainKey}`} className={cn(buttonVariants(), "py-1.5 text-center whitespace-normal")}>
                 Practise {domain.name}
               </Link>
             )
