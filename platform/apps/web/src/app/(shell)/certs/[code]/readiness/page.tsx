@@ -3,7 +3,6 @@ import Link from "next/link";
 import { DomainWeightBar, weakestDomain } from "@/components/domain-weight-bar";
 import { ReadinessHistory } from "@/components/readiness-history";
 import { ReadinessRing } from "@/components/readiness-ring";
-import { cn } from "@/lib/utils";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { evidenceSummary, HALF_LIFE_DAYS, MIN_ANSWERS, MIN_DOMAINS } from "@/lib/readiness";
@@ -11,6 +10,7 @@ import { loadCert } from "@/server/cert-page";
 import { getReadiness, getReadinessHistory } from "@/server/progress";
 import { requireUser, getProfile } from "@/server/session";
 import { learnerToday } from "@/server/today";
+import { cn } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Readiness" };
 
