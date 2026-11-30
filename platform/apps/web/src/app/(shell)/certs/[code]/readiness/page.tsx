@@ -10,6 +10,7 @@ import { loadCert } from "@/server/cert-page";
 import { getReadiness, getReadinessHistory } from "@/server/progress";
 import { requireUser, getProfile } from "@/server/session";
 import { learnerToday } from "@/server/today";
+import { cn } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Readiness" };
 
@@ -27,7 +28,7 @@ export default async function ReadinessPage({ params }: { params: Promise<{ code
       </nav>
       <header className="mb-6 flex flex-wrap items-end justify-between gap-4">
         <h1 className="text-[30px] font-bold">{cert.code} readiness</h1>
-        <Link href={`/practice?cert=${cert.code}${weakest ? `&domains=${weakest.key}` : ""}`} className={buttonVariants()}>
+        <Link href={`/practice?cert=${cert.code}${weakest ? `&domains=${weakest.key}` : ""}`} className={cn(buttonVariants(), "py-2 text-center whitespace-normal")}>
           {weakest ? `Practise ${weakest.name}` : `Practise ${cert.code}`}
         </Link>
       </header>
