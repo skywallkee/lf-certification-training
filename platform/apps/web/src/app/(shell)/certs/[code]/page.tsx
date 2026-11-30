@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { BookOpen, CheckCircle2, ChevronRight, FlaskConical, ListChecks, Timer } from "lucide-react";
+import { ChevronRight, FlaskConical, ListChecks, Timer } from "lucide-react";
 import { CoverageBadge } from "@/components/coverage-badge";
 import { weakestDomain } from "@/components/domain-weight-bar";
 import { ExamStatusForm } from "@/components/forms/exam-status-form";
@@ -16,7 +16,9 @@ import { VALIDITY_SOURCE, validityMonths } from "@/lib/validity";
 import { en } from "@/messages/en";
 import { certRefs, competencyPath, coverageOf, lessonOutline, lessonPath, lessonsFor } from "@/server/catalog";
 import { loadCert } from "@/server/cert-page";
-import { getCompletedLessons, getReadiness, getReported, getStatusViews } from "@/server/progress";
+import { getLessonCompletion } from "@/server/lesson-progress";
+import { LessonStatusIcon, lessonStatusText } from "@/components/lesson-status";
+import { getReadiness, getReported, getStatusViews } from "@/server/progress";
 import { listLabs } from "@/server/labs";
 import { listMocks } from "@/server/mocks";
 import { listQuizMocks } from "@/server/quiz-mocks";
@@ -46,7 +48,7 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
   // The course outline: numbered lessons grouped into collapsible sections (content/lessons/<cert>/sections.yaml).
   const outline = lessonOutline(catalog, cert);
   const lessonCount = outline.reduce((n, sec) => n + sec.lessons.length, 0);
-  const completed = user ? await getCompletedLessons(user.id) : new Set<string>();
+  const completion = user ? await getLessonCompletion(user.id) : new Map<string, never>();
   const [labCount, mockCount] = user
     ? await Promise.all([
         listLabs().then((ls) => ls.filter((l) => l.certCode === cert.code).length),
@@ -111,7 +113,7 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
             <ul className="-mx-1 flex flex-col gap-2">
               {outline.map((sec, i) => {
                 const label = sec.number !== null ? `Section ${sec.number}: ${sec.title}` : sec.title;
-                const done = sec.lessons.filter((x) => completed.has(x.lesson.id)).length;
+                const done = sec.lessons.filter((x) => completion.get(x.lesson.id)?.done).length;
                 const minutes = sec.lessons.reduce((n, x) => n + x.lesson.minutes, 0);
                 const numbers = sec.lessons.map((x) => x.number).filter((x) => x !== null);
                 const range = numbers.length === 0 ? "" : numbers.length === 1 ? `Lesson ${numbers[0]}` : `Lessons ${numbers[0]} to ${numbers.at(-1)}`;
@@ -133,17 +135,20 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
                         {sec.lessons.map(({ lesson, number }) => (
                           <li key={lesson.id} className="flex items-baseline justify-between gap-x-3 py-2">
                             <span className="flex min-w-0 items-baseline gap-2">
-                              {completed.has(lesson.id) ? (
-                                <CheckCircle2 aria-label="Done" className="size-4 shrink-0 translate-y-0.5 text-success" />
-                              ) : (
-                                <BookOpen aria-hidden="true" className="size-4 shrink-0 translate-y-0.5 text-primary" />
-                              )}
+                              <LessonStatusIcon status={completion.get(lesson.id)} />
                               <Link href={lessonPath(lesson)} className="font-medium">
                                 {number !== null ? <span className="text-muted-foreground">Lesson {number} · </span> : `${lesson.certCode} · `}
                                 {lesson.title}
                               </Link>
                             </span>
-                            <span className="shrink-0 text-[13px] text-muted-foreground">{lesson.minutes} min</span>
+                            <span className="shrink-0 text-[13px] text-muted-foreground">
+                              {lessonStatusText(completion.get(lesson.id)) ? (
+                                <span className={completion.get(lesson.id)?.done ? "font-medium text-success" : "font-medium text-primary"}>
+                                  {lessonStatusText(completion.get(lesson.id))} ·{" "}
+                                </span>
+                              ) : null}
+                              {lesson.minutes} min
+                            </span>
                           </li>
                         ))}
                       </ol>

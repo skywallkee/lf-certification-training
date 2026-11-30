@@ -1,3 +1,4 @@
+import { cookies } from "next/headers";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { signOutAction } from "@/app/actions/auth";
@@ -7,7 +8,8 @@ import { getActiveSession } from "@/server/labs";
 import { getReviewDue } from "@/server/progress";
 import { getProfile, getUser } from "@/server/session";
 import { ActiveSessionBanner } from "./labs/active-session-banner";
-import { BottomNav, SidebarNav, type NavGroup, type NavItem } from "./nav-links";
+import { SIDEBAR_COOKIE } from "@/lib/sidebar";
+import { BottomNav, Sidebar, type NavGroup, type NavItem } from "./nav-links";
 import { QuickSearch } from "./quick-search";
 import { ThemeToggle } from "./theme-toggle";
 import { cn } from "@/lib/utils";
@@ -17,6 +19,7 @@ import { buttonVariants } from "./ui/button";
 export async function AppShell({ children }: { children: ReactNode }) {
   const user = await getUser();
   const profile = user ? await getProfile(user.id) : null;
+  const sidebarCollapsed = (await cookies()).get(SIDEBAR_COOKIE)?.value === "collapsed";
   const today = todayIn(profile?.timeZone ?? "UTC");
   const [due, active] = user ? await Promise.all([getReviewDue(user.id, today).then((r) => r.count), getActiveSession(user.id)]) : [0, null];
 
@@ -80,12 +83,7 @@ export async function AppShell({ children }: { children: ReactNode }) {
       >
         {en.nav.skip}
       </a>
-      <aside className="sticky top-0 hidden h-dvh w-64 shrink-0 flex-col gap-6 overflow-y-auto border-r bg-card px-4 py-6 lg:flex">
-        <Link href={user ? "/today" : "/"} className="px-3 text-lg font-bold text-foreground no-underline hover:text-foreground">
-          {en.appName}
-        </Link>
-        <SidebarNav groups={groups} secondary={secondary} />
-      </aside>
+      <Sidebar groups={groups} secondary={secondary} home={user ? "/today" : "/"} appName={en.appName} initialCollapsed={sidebarCollapsed} />
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="sticky top-0 z-30 flex min-h-14 items-center gap-1 border-b bg-card/95 px-4 backdrop-blur sm:gap-2 sm:px-6">
           <Link href={user ? "/today" : "/"} className="mr-auto truncate font-bold text-foreground no-underline hover:text-foreground lg:hidden">

@@ -10,6 +10,7 @@ import { answer, bookmark, certStatus, flag, lessonProgress, note, profile, quiz
 import { isIsoDate } from "@/lib/dates";
 import { nextReviewState } from "@/lib/review";
 import { getCatalog } from "@/server/catalog";
+import { resetLessonProgress } from "@/server/lesson-progress";
 import { getReviewDue } from "@/server/progress";
 import { getProfile, requireUser } from "@/server/session";
 import { learnerToday } from "@/server/today";
@@ -93,6 +94,7 @@ export async function completeLessonAction(form: FormData): Promise<void> {
   const db = getDb();
   if (undo) {
     await db.delete(lessonProgress).where(and(eq(lessonProgress.userId, user.id), eq(lessonProgress.lessonId, lessonId)));
+    await resetLessonProgress(user.id, lessonId);
   } else {
     await db.insert(lessonProgress).values({ userId: user.id, lessonId }).onConflictDoNothing();
   }

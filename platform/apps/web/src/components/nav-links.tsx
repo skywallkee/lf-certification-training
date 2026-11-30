@@ -3,9 +3,29 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState } from "react";
-import { BookMarked, CalendarCheck, CalendarRange, FlaskConical, GraduationCap, Home, LogIn, LogOut, Menu, RotateCcw, Settings, Shield, Timer, TrendingUp, UserPlus, X } from "lucide-react";
+import {
+  BookMarked,
+  CalendarCheck,
+  CalendarRange,
+  FlaskConical,
+  GraduationCap,
+  Home,
+  LogIn,
+  LogOut,
+  Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
+  RotateCcw,
+  Settings,
+  Shield,
+  Timer,
+  TrendingUp,
+  UserPlus,
+  X,
+} from "lucide-react";
 import { signOutAction } from "@/app/actions/auth";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { SIDEBAR_COOKIE } from "@/lib/sidebar";
 import { cn } from "@/lib/utils";
 import { en } from "@/messages/en";
 import { ThemeChoice } from "./theme-toggle";
@@ -47,7 +67,48 @@ function isActive(pathname: string, href: string) {
   return pathname === href || pathname.startsWith(`${href}/`);
 }
 
-export function SidebarNav({ groups, secondary }: { groups: NavGroup[]; secondary: NavItem[] }) {
+/**
+ * The large-screen sidebar. It collapses to a rail of icons (each with its name as a tooltip and for screen readers);
+ * the choice is kept in a cookie for a year.
+ */
+export function Sidebar({ groups, secondary, home, appName, initialCollapsed }: { groups: NavGroup[]; secondary: NavItem[]; home: string; appName: string; initialCollapsed: boolean }) {
+  const [collapsed, setCollapsed] = useState(initialCollapsed);
+  const toggle = () => {
+    const next = !collapsed;
+    setCollapsed(next);
+    document.cookie = `${SIDEBAR_COOKIE}=${next ? "collapsed" : "open"}; path=/; max-age=31536000; samesite=lax`;
+  };
+  return (
+    <aside
+      data-collapsed={collapsed ? "true" : "false"}
+      className={cn(
+        "sticky top-0 hidden h-dvh shrink-0 flex-col gap-6 overflow-y-auto border-r bg-card py-6 transition-[width] duration-200 motion-reduce:transition-none lg:flex",
+        collapsed ? "w-[4.5rem] px-2" : "w-64 px-4",
+      )}
+    >
+      <div className={cn("flex items-center gap-1", collapsed ? "flex-col" : "justify-between")}>
+        {collapsed ? null : (
+          <Link href={home} className="truncate px-3 text-lg font-bold text-foreground no-underline hover:text-foreground">
+            {appName}
+          </Link>
+        )}
+        <button
+          type="button"
+          onClick={toggle}
+          aria-expanded={!collapsed}
+          aria-label={collapsed ? "Expand the menu" : "Collapse the menu"}
+          title={collapsed ? "Expand the menu" : "Collapse the menu"}
+          className="inline-flex size-10 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+        >
+          {collapsed ? <PanelLeftOpen aria-hidden="true" className="size-5" /> : <PanelLeftClose aria-hidden="true" className="size-5" />}
+        </button>
+      </div>
+      <SidebarNav groups={groups} secondary={secondary} collapsed={collapsed} />
+    </aside>
+  );
+}
+
+export function SidebarNav({ groups, secondary, collapsed = false }: { groups: NavGroup[]; secondary: NavItem[]; collapsed?: boolean }) {
   const pathname = usePathname();
   const render = (item: NavItem) => {
     const Icon = ICONS[item.key];
@@ -57,21 +118,34 @@ export function SidebarNav({ groups, secondary }: { groups: NavGroup[]; secondar
         <Link
           href={item.href}
           aria-current={active ? "page" : undefined}
+          title={collapsed ? item.label : undefined}
           className={cn(
-            "flex items-start gap-3 rounded-md px-3 py-2 text-sm no-underline",
+            "flex items-start gap-3 rounded-md py-2 text-sm no-underline",
+            collapsed ? "relative justify-center px-2" : "px-3",
             active ? "bg-primary-soft text-primary" : "text-foreground hover:bg-muted hover:text-foreground",
           )}
         >
-          <Icon aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-          <span className="flex min-w-0 flex-1 flex-col">
-            <span className={active ? "font-semibold" : "font-medium"}>{item.label}</span>
-            {item.hint ? <span className={cn("text-xs leading-snug", active ? "text-primary" : "text-muted-foreground")}>{item.hint}</span> : null}
-          </span>
-          {item.badge ? (
-            <span className="mt-0.5 rounded-full bg-primary px-2 text-xs font-semibold text-primary-foreground">
-              {item.badge}
-              <span className="sr-only"> due</span>
+          <Icon aria-hidden="true" className={cn("shrink-0", collapsed ? "size-5" : "mt-0.5 size-4")} />
+          {collapsed ? (
+            <span className="sr-only">{item.label}</span>
+          ) : (
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span className={active ? "font-semibold" : "font-medium"}>{item.label}</span>
+              {item.hint ? <span className={cn("text-xs leading-snug", active ? "text-primary" : "text-muted-foreground")}>{item.hint}</span> : null}
             </span>
+          )}
+          {item.badge ? (
+            collapsed ? (
+              <span className="absolute right-1.5 top-1 min-w-4 rounded-full bg-primary px-1 text-center text-[10px] font-semibold leading-4 text-primary-foreground">
+                {item.badge > 99 ? "99+" : item.badge}
+                <span className="sr-only"> due</span>
+              </span>
+            ) : (
+              <span className="mt-0.5 rounded-full bg-primary px-2 text-xs font-semibold text-primary-foreground">
+                {item.badge}
+                <span className="sr-only"> due</span>
+              </span>
+            )
           ) : null}
         </Link>
       </li>
@@ -83,10 +157,11 @@ export function SidebarNav({ groups, secondary }: { groups: NavGroup[]; secondar
         {groups.map((g, i) => (
           <div key={g.label ?? i} className="flex flex-col gap-1">
             {g.label ? (
-              <h2 id={`nav-${g.label}`} className="px-3 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              <h2 id={`nav-${g.label}`} className={cn("text-[11px] font-semibold uppercase tracking-wider text-muted-foreground", collapsed ? "sr-only" : "px-3")}>
                 {g.label}
               </h2>
             ) : null}
+            {collapsed && i > 0 ? <hr aria-hidden="true" className="mx-2 border-border" /> : null}
             <ul aria-labelledby={g.label ? `nav-${g.label}` : undefined} className="flex flex-col gap-0.5">
               {g.items.map(render)}
             </ul>
