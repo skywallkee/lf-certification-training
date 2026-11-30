@@ -2,7 +2,7 @@ import "server-only";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { eq } from "drizzle-orm";
-import { estimateSeconds, narrationHash, splitSentences, type Diagrams, type Video } from "@lfct/curriculum";
+import { estimateSeconds, narrationHash, splitSentences, spokenText, type Diagrams, type Video } from "@lfct/curriculum";
 import { lesson as lessonTable } from "@lfct/curriculum/db";
 import type { PlayerScene } from "@/components/lesson-video";
 import { getDb } from "@/db";
@@ -37,7 +37,8 @@ export function playerScenes(lessonId: string, video: Video, diagrams: Diagrams)
     sentences: splitSentences(s.narration).map((text) => {
       const hash = narrationHash(video.voice, video.speed, text);
       const query = lessonId === "preview" ? `?${new URLSearchParams({ t: text, v: video.voice, s: String(video.speed) })}` : "";
-      return { text, est: estimateSeconds(text, video.speed) + 0.25, src: narrator ? `/api/narration/${encodeURIComponent(lessonId)}/${hash}${query}` : null };
+      const say = spokenText(text);
+      return { text, ...(say !== text ? { say } : {}), est: estimateSeconds(text, video.speed) + 0.25, src: narrator ? `/api/narration/${encodeURIComponent(lessonId)}/${hash}${query}` : null };
     }),
   }));
 }
@@ -69,7 +70,8 @@ export async function narrate(s: NarratedSentence): Promise<Buffer> {
       const res = await fetch(`${url.replace(/\/$/, "")}/speak`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ text: s.text, voice: s.voice, speed: s.speed }),
+        // The narrator gets the spoken form ("et-see-dee"); captions keep the written word (pronunciation.ts).
+        body: JSON.stringify({ text: spokenText(s.text), voice: s.voice, speed: s.speed }),
         signal: AbortSignal.timeout(120_000),
       }).catch((err: unknown) => {
         throw new NarratorUnavailable(err instanceof Error ? err.message : String(err));

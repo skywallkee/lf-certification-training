@@ -164,6 +164,10 @@ video:
 real nodes, edges and groups, and that no scene has more steps than sentences. In the admin editor, **Draft from the
 lesson** writes a first script from the lesson's sections; rewrite the narration so it sounds spoken.
 
+Write terms as they are spelled (etcd, kubectl, containerd), not as they sound: the narrator's pronunciation lexicon
+(`platform/packages/curriculum/src/pronunciation.ts`) turns them into speech, and the captions show the real word. If
+the narrator says a term wrong, add it to the lexicon with a test instead of misspelling it in the lesson.
+
 ## Questions
 
 A question bank is a YAML file with a list of questions. Each one has:

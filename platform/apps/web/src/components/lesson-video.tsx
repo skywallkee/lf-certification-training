@@ -20,7 +20,10 @@ import { cn } from "@/lib/utils";
  */
 
 export interface PlayerSentence {
+  /** The caption: the sentence as written. */
   text: string;
+  /** What the browser's voice should say when it differs from the caption (the pronunciation lexicon applied). */
+  say?: string;
   /** Narration audio URL, or null to use the browser's voice. */
   src: string | null;
   /** Estimated seconds, for the timeline. */
@@ -273,7 +276,7 @@ export function LessonVideo({ title, scenes, rate: baseRate = 1 }: { title: stri
         return;
       }
       if (mode !== "silent" && typeof window !== "undefined" && "speechSynthesis" in window) {
-        const u = new SpeechSynthesisUtterance(item.text);
+        const u = new SpeechSynthesisUtterance(item.say ?? item.text);
         const v = pickBrowserVoice();
         if (v) u.voice = v;
         u.lang = v?.lang ?? "en-US";
