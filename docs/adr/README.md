@@ -28,3 +28,4 @@ in the code. To change a decision, add a new record that supersedes the old one.
 | [0023](0023-rich-lessons-and-lesson-videos.md) | Rich lessons: diagrams as data, and narrated lesson videos built from the lesson | Proposed |
 | [0024](0024-self-hosting-over-tailscale.md) | Self-hosting on a home server over Tailscale, with a waiting line for lab slots | Accepted |
 | [0025](0025-sample-set-becomes-test-fixtures.md) | The sample questions, labs and mock exams become test fixtures | Accepted |
+| [0026](0026-monitoring-with-gatus.md) | Monitoring with Gatus and a small server-check agent, alerts by email or ntfy | Accepted |

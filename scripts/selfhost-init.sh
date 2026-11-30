@@ -45,6 +45,8 @@ cat > .env <<ENV
 # LF Cert Trainer on this server, over Tailscale. Written by scripts/selfhost-init.sh on $(date -u +%Y-%m-%d).
 # Keep this file private: it holds the secrets. See docs/self-hosting.md.
 COMPOSE_FILE=compose.yaml:compose.selfhost.yaml
+# Monitoring: a status page (https://$host:8446) and alerts when a service or this server has trouble.
+COMPOSE_PROFILES=monitoring
 
 # Browser-facing URLs: tailscale serve (scripts/tailscale-serve.sh) gives each one HTTPS on the tailnet.
 APP_URL=https://$host
@@ -63,6 +65,12 @@ POSTGRES_PASSWORD=$(secret)
 # server only (http://127.0.0.1:4025). Any SMTP provider works, for example a Gmail app password:
 # SMTP_URL=smtps://you%40gmail.com:app-password@smtp.gmail.com:465
 # MAIL_FROM=LF Cert Trainer <you@gmail.com>
+
+# Alerts (docs/self-hosting.md#monitoring-and-alerts). Email goes to ADMIN_EMAILS through SMTP_URL above once it is set.
+# For a push on your phone, install the ntfy app and subscribe to this topic (a random name, so nobody guesses it):
+# ALERT_NTFY_TOPIC=lfct-$(head -c 9 /dev/urandom | od -An -tx1 | tr -d ' \n')
+# An outside check that alerts when this whole server goes quiet, e.g. a free https://healthchecks.io ping URL:
+# MONITOR_HEARTBEAT_URL=
 
 # Labs at once on this machine: sessions, and clusters in all (a 3-cluster mock counts 3). 3 and 6 suit 16 GB.
 LAB_MAX_ACTIVE_SESSIONS=${LAB_MAX_ACTIVE_SESSIONS:-3}

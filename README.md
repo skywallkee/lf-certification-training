@@ -20,6 +20,7 @@ See the [plan](https://claude.ai/artifact/99Eiqhkj36HSbaKaLF61Ye) and the
 | [`platform/apps/lab-controller`](platform/apps/lab-controller) | Starts, grades and deletes lab clusters (k3s in Docker locally) and relays the terminal |
 | [`platform/lab-image`](platform/lab-image) | The lab tools image: workstation terminal (ttyd, tmux, kubectl, helm) and the grader (Chainsaw) |
 | [`platform/narrator`](platform/narrator) | Local text to speech (Kokoro) that narrates lesson videos |
+| [`platform/monitor`](platform/monitor) | Optional monitoring: Gatus checks, status page and alerts, plus a server-check agent ([guide](docs/self-hosting.md#monitoring-and-alerts)) |
 | [`infra/`](infra/README.md) | Terraform for the always-on Azure platform and the budgets on both clouds |
 | [`docs/adr/`](docs/adr/README.md) | Architecture decision records |
 
@@ -38,8 +39,9 @@ the images (including the narrator's 120 MB voice model) and pulls k3s, so give 
 Settings and their defaults are in [`.env.example`](.env.example); copy it to `.env` to change them.
 
 Everything listens on 127.0.0.1 in the 4000s so it stays clear of other local apps: web 4000, lab controller 4001,
-Mailpit 4025 (SMTP 4026), the narrator 4880 and Postgres 4432. Change any of them with `WEB_PORT`, `LAB_CONTROLLER_PORT`, `MAILPIT_PORT`,
-`MAILPIT_SMTP_PORT`, `NARRATOR_PORT` or `POSTGRES_PORT` in `.env`; the app's links follow.
+Mailpit 4025 (SMTP 4026), the narrator 4880 and Postgres 4432, plus the status page on 4090 when monitoring is on
+(`COMPOSE_PROFILES=monitoring`). Change any of them with `WEB_PORT`, `LAB_CONTROLLER_PORT`, `MAILPIT_PORT`,
+`MAILPIT_SMTP_PORT`, `NARRATOR_PORT`, `POSTGRES_PORT` or `MONITOR_PORT` in `.env`; the app's links follow.
 
 Lessons can have a narrated, animated video (see [content/README.md](content/README.md#rich-lessons)). The `narrator`
 service speaks the narration with [Kokoro](https://github.com/thewh1teagle/kokoro-onnx), a small open text-to-speech
