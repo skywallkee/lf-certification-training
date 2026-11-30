@@ -1,0 +1,576 @@
+---
+id: cka-security-contexts
+section: security
+title: "Security contexts: users, capabilities and privileges for Pods"
+summary: "How a securityContext sets the user a container runs as, the Linux capabilities it keeps and whether it may gain more. Pod level against container level, which fields live where, how to prove the result, and the edit-and-recreate routine."
+minutes: 18
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+docs:
+  - title: "Kubernetes docs: Configure a Security Context for a Pod or Container"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/
+  - title: "Kubernetes API reference: Pod security context"
+    url: https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#security-context
+  - title: "Kubernetes docs: Pod Security Standards"
+    url: https://kubernetes.io/docs/concepts/security/pod-security-standards/
+  - title: "Kubernetes docs: Application Security Checklist"
+    url: https://kubernetes.io/docs/concepts/security/application-security-checklist/
+  - title: "Kubernetes docs: Linux kernel security constraints for Pods and containers"
+    url: https://kubernetes.io/docs/concepts/security/linux-kernel-security-constraints/
+mock: false
+diagrams:
+  levels:
+    title: "Two places to write a security context"
+    caption: "The Pod's securityContext is the default for every container. A container's own securityContext wins for the fields it sets. Some fields exist only at one of the two levels."
+    nodes:
+      - { id: pod, label: "Pod securityContext", sub: "runAsUser: 1000", icon: pod, col: 0, row: 0, tone: primary }
+      - { id: app, label: "Container app", sub: "no own setting", icon: container, col: 1, row: 0 }
+      - { id: appuid, label: "Runs as 1000", sub: "inherited", icon: process, col: 2, row: 0, tone: success }
+      - { id: side, label: "Container sidecar", sub: "runAsUser: 2000", icon: container, col: 1, row: 1, tone: warning }
+      - { id: sideuid, label: "Runs as 2000", sub: "container wins", icon: process, col: 2, row: 1, tone: success }
+      - { id: podonly, label: "Pod only", sub: "fsGroup, sysctls", icon: volume, col: 0, row: 1, tone: muted }
+      - { id: ctronly, label: "Container only", sub: "capabilities, privileged", icon: policy, col: 0, row: 2, tone: muted }
+    edges:
+      - { from: pod, to: app, label: "default" }
+      - { from: app, to: appuid }
+      - { from: pod, to: side, label: "default", dashed: true }
+      - { from: side, to: sideuid }
+  path:
+    title: "From a YAML field to a process on the node"
+    caption: "Kubernetes enforces nothing by itself. The kubelet passes the security context to the container runtime, and the Linux kernel enforces the user and the capabilities on the process."
+    nodes:
+      - { id: you, label: "Pod manifest", sub: "securityContext", icon: file, col: 0, row: 0 }
+      - { id: api, label: "API server", sub: "admission checks", icon: control-plane, col: 1, row: 0, tone: primary }
+      - { id: kubelet, label: "kubelet", sub: "runAsNonRoot check", icon: node, col: 2, row: 0 }
+      - { id: cri, label: "Container runtime", sub: "containerd, runc", icon: container, col: 2, row: 1 }
+      - { id: proc, label: "Process", sub: "uid 1000, few caps", icon: process, col: 1, row: 1, tone: success }
+      - { id: kernel, label: "Linux kernel", sub: "says yes or no", icon: policy, col: 0, row: 1, tone: warning }
+    edges:
+      - { from: you, to: api, label: "apply" }
+      - { from: api, to: kubelet, label: "scheduled" }
+      - { from: kubelet, to: cri, label: "create" }
+      - { from: cri, to: proc, label: "start" }
+      - { from: proc, to: kernel, label: "syscalls" }
+  hardening:
+    title: "Four switches that shrink what a container can do"
+    caption: "Each switch removes one kind of power. Together they are most of the restricted Pod Security Standard, and they cost an ordinary web application nothing."
+    nodes:
+      - { id: start, label: "Default container", sub: "root, 14 capabilities", icon: container, col: 0, row: 0, tone: warning }
+      - { id: user, label: "runAsNonRoot", sub: "plus runAsUser", icon: user, col: 1, row: 0, tone: primary }
+      - { id: caps, label: "drop: [ALL]", sub: "add back only needs", icon: policy, col: 2, row: 0, tone: primary }
+      - { id: esc, label: "No escalation", sub: "allowPrivilegeEscalation", icon: process, col: 2, row: 1, tone: primary }
+      - { id: ro, label: "Read-only root", sub: "readOnlyRootFilesystem", icon: file, col: 1, row: 1, tone: primary }
+      - { id: done, label: "Hardened container", sub: "little left to abuse", icon: container, col: 0, row: 1, tone: success }
+    edges:
+      - { from: start, to: user }
+      - { from: user, to: caps }
+      - { from: caps, to: esc }
+      - { from: esc, to: ro }
+      - { from: ro, to: done }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Security contexts"
+      narration: >-
+        By default a container often runs as root, with a set of Linux capabilities it never uses. A security
+        context changes that. In this lesson you will set the user, the group and the capabilities of a container,
+        and check from inside that the settings really took effect.
+      visual:
+        kind: title
+        heading: "Security contexts"
+        subheading: "Who a container runs as, and what it may do"
+    - id: why
+      title: "Why it matters"
+      narration: >-
+        Every container on a node shares the same Linux kernel. If an attacker breaks into a process running as
+        root with extra capabilities, the step to the node is small. A security context is how you hand the
+        runtime the same switches you saw in Docker. Only the spelling changes: a flag becomes a field in the Pod.
+      visual:
+        kind: points
+        heading: "One kernel, many containers"
+        items:
+          - "All containers on a node share one kernel"
+          - "Root plus capabilities is a short path to the node"
+          - "Docker flags become securityContext fields"
+    - id: levels
+      title: "Pod level and container level"
+      narration: >-
+        You can write a security context in two places. The one on the Pod is the default for every container. A
+        container without its own setting inherits it. A container that sets the same field wins. And some fields
+        live only on one level: file system groups on the Pod, capabilities on the container.
+      visual:
+        kind: diagram
+        diagram: levels
+        steps:
+          - [pod]
+          - [app, pod-app, appuid, app-appuid]
+          - [side, pod-side, sideuid, side-sideuid]
+          - [podonly, ctronly]
+    - id: manifest
+      title: "A Pod with both levels"
+      narration: >-
+        Here is a Pod with both. On the Pod, every container runs as user one thousand, with group three thousand.
+        The file system group makes mounted volumes writable for that group. The container then drops all
+        capabilities and adds back one. It also forbids gaining new privileges.
+      visual:
+        kind: code
+        heading: "Pod and container securityContext"
+        lang: yaml
+        code: |
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: web
+          spec:
+            securityContext:
+              runAsUser: 1000
+              runAsGroup: 3000
+              fsGroup: 2000
+            containers:
+              - name: web
+                image: nginxinc/nginx-unprivileged:1.27
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: ["ALL"]
+                    add: ["NET_BIND_SERVICE"]
+        steps: ["1-17", "6-8", "9", "13,15-17", "14"]
+    - id: path
+      title: "Who enforces it"
+      narration: >-
+        Kubernetes itself enforces none of this. The API server stores the Pod and admission may reject it. The
+        kubelet checks the non root rule before it starts a container. The runtime creates the process with the
+        user and the capabilities you asked for. And from then on, the Linux kernel says yes or no to every call.
+      visual:
+        kind: diagram
+        diagram: path
+        steps:
+          - [you, api, you-api]
+          - [kubelet, api-kubelet]
+          - [cri, kubelet-cri, proc, cri-proc]
+          - [kernel, proc-kernel]
+    - id: check
+      title: "Prove it from inside"
+      narration: >-
+        Never trust the YAML alone, check the process. The id command shows the user and the groups. Process one's
+        status file shows the capability masks. And a quick test of a forbidden action, such as setting the clock,
+        shows the kernel saying no.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl exec web -- id"
+            out: "uid=1000 gid=3000 groups=2000,3000"
+          - cmd: "kubectl exec web -- grep CapEff /proc/1/status"
+            out: "CapEff:\t0000000000000000"
+          - cmd: "kubectl exec web -- date -s 12:00"
+            out: "date: can't set date: Operation not permitted"
+    - id: hardening
+      title: "Four switches"
+      narration: >-
+        A default container is root with about fourteen capabilities. First, run as a user that is not root. Then
+        drop every capability, and add back only what the application needs. Forbid privilege escalation, so no
+        program can become root again. Make the root file system read only. What is left has very little to abuse.
+      visual:
+        kind: diagram
+        diagram: hardening
+        steps:
+          - [start]
+          - [user, start-user]
+          - [caps, user-caps]
+          - [esc, caps-esc]
+          - [ro, esc-ro]
+          - [done, ro-done]
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        You cannot change the security context of a running Pod, so export it, edit the file, and replace it with
+        force. Capabilities are written without the cap prefix. They only exist on the container level, so put
+        them there. And the run as non root rule fails at start up, so read the events when a Pod will not start.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "get -o yaml, edit, kubectl replace --force -f"
+          - "Capabilities: NET_ADMIN, not CAP_NET_ADMIN"
+          - "capabilities live under the container"
+          - "CreateContainerConfigError: read describe"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A security context sets the user, the groups, the capabilities and the privilege rules of a container. The
+        Pod level is the default and the container level wins. Capabilities and privileged only exist on
+        containers. Check the result with id and the proc status file, and now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "User, groups, capabilities, privilege rules"
+          - "Pod is the default, container wins"
+          - "Capabilities only on containers"
+          - "Prove it with id and /proc/1/status"
+---
+
+## Why security contexts exist
+
+The previous lesson showed what separates a container from its host: very little. Every container on a node runs
+on the **same Linux kernel**. Namespaces hide the other processes and files, but a process that runs as root, keeps
+a set of Linux capabilities and may gain more is one bug away from the node itself. Docker gave you flags such as
+`--user`, `--cap-add` and `--privileged` to control this.
+
+A **security context** is the Kubernetes spelling of those flags. It is a block called `securityContext` in a Pod,
+in each container, or in both. The kubelet hands it to the container runtime, and the runtime starts the process
+with exactly that user, those groups and those capabilities. Without one, the container runs as whatever user its
+image says, which is very often root, with the runtime's default capabilities.
+
+<KeyIdea>
+A security context is not a Kubernetes feature that "protects" anything by itself. It is a set of instructions to
+the container runtime, and the **Linux kernel** enforces them on the process. If the process has no capability to
+change the clock, no YAML and no root user inside the container can change the clock.
+</KeyIdea>
+
+## How it works
+
+### Two levels: the Pod and the container
+
+<Diagram id="levels" />
+
+You can write `securityContext` in two places, and they are two different types with overlapping fields:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: demo
+spec:
+  securityContext:          # PodSecurityContext: the default for every container
+    runAsUser: 1000
+  containers:
+    - name: app             # no securityContext: inherits runAsUser 1000
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+    - name: sidecar
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      securityContext:      # SecurityContext: wins over the Pod for fields it sets
+        runAsUser: 2000
+```
+
+The rule is simple: **the container's value wins** when both set the same field. A field set only on the Pod
+applies to every container, including init containers. A field set nowhere falls back to the image (for the user)
+or to the runtime's default (for everything else).
+
+Some fields exist on only one level, and putting them on the wrong one is a validation error:
+
+| Field | Pod | Container | What it does |
+|-------|:---:|:---------:|--------------|
+| `runAsUser` | yes | yes | The UID of the container's first process. Overrides the image's `USER` |
+| `runAsGroup` | yes | yes | The primary GID of the process. Without it, the GID is the image's, often `0` |
+| `runAsNonRoot` | yes | yes | The kubelet refuses to start the container if it would run as UID 0 |
+| `seccompProfile` | yes | yes | Which system calls are allowed: `RuntimeDefault`, `Localhost` or `Unconfined` |
+| `seLinuxOptions`, `appArmorProfile` | yes | yes | Labels and profiles for the Linux security modules |
+| `fsGroup` | yes | no | A group that owns mounted volumes, and is added to every process |
+| `supplementalGroups` | yes | no | More GIDs added to every process |
+| `sysctls` | yes | no | Namespaced kernel parameters for the Pod, such as `net.ipv4.ip_unprivileged_port_start` |
+| `capabilities` | no | yes | Linux capabilities to `add` and `drop` |
+| `privileged` | no | yes | Almost every capability and access to the host's devices |
+| `allowPrivilegeEscalation` | no | yes | Whether a child process may gain more privileges than its parent |
+| `readOnlyRootFilesystem` | no | yes | Mounts the image's file system read only |
+
+<Callout kind="warning" title="Capabilities are container-only">
+`spec.securityContext.capabilities` does not exist. `kubectl apply` fails with `unknown field
+"spec.securityContext.capabilities"` (or silently drops it with older clients). When a task says "add the
+capability", it goes under `spec.containers[].securityContext`.
+</Callout>
+
+### Users and groups
+
+`runAsUser` sets the UID, `runAsGroup` the primary GID, and the image's own `USER` instruction is only used when
+neither the container nor the Pod sets `runAsUser`. The UID does not need to exist in the image's `/etc/passwd`:
+Linux only cares about numbers. `whoami` may print "unknown uid 1000", and that is fine.
+
+`runAsNonRoot: true` is a check, not a setting. Before the kubelet starts the container it works out the UID: the
+`runAsUser` value if there is one, otherwise the image's `USER`. If that UID is `0`, or the image names a user that
+the kubelet cannot prove is not root (a name such as `nginx` instead of a number), the container is not started:
+
+```text
+Warning  Failed  kubelet  Error: container has runAsNonRoot and image will run as root (pod: "web", container: web)
+```
+
+The Pod shows `CreateContainerConfigError`. The fix is to add `runAsUser` with a non-zero UID, or to use an image
+built to run as a non-root user.
+
+`fsGroup` solves a different problem: volumes. A process running as UID 1000 often cannot write into a fresh
+volume owned by root. With `fsGroup: 2000`, the kubelet makes supported volumes (emptyDir, most persistent volumes,
+projected Secrets and ConfigMaps) group-owned by 2000, writable for the group, and adds 2000 to the groups of every
+process in the Pod. `fsGroupChangePolicy: OnRootMismatch` skips the slow recursive change when the top directory
+already has the right owner, which matters for large volumes.
+
+### Capabilities
+
+Root's power in Linux is split into about forty **capabilities**. `NET_ADMIN` configures interfaces and routes,
+`SYS_TIME` sets the clock, `NET_BIND_SERVICE` binds ports below 1024, `CHOWN` changes file owners, and `SYS_ADMIN`
+is the catch-all that is almost as good as full root. A container runtime starts containers with a small default
+set (containerd's has 14, including `CHOWN`, `NET_BIND_SERVICE`, `SETUID` and `NET_RAW`), and you change it per
+container:
+
+```yaml
+securityContext:
+  capabilities:
+    drop: ["ALL"]                  # start from nothing
+    add: ["NET_BIND_SERVICE"]      # and add back exactly what the app needs
+```
+
+Write capability names **without** the `CAP_` prefix the kernel uses. `drop` is applied first, so `drop: ["ALL"]`
+with an `add` list always means "only these". Capabilities apply to the container's processes as root; a non-root
+process does not get them in its effective set unless the image grants file capabilities, which is one more reason
+to combine a non-root user with `drop: ["ALL"]`.
+
+### Privileged and privilege escalation
+
+`privileged: true` turns nearly every protection off: all capabilities, access to the host's devices under `/dev`,
+no seccomp or AppArmor confinement. The process is root on the node in all but name. Only node-level tools such as
+some CNI and storage plugins need it.
+
+`allowPrivilegeEscalation: false` sets the kernel's `no_new_privs` flag on the process, so a child can never gain
+more privileges than its parent: a `setuid` binary such as `sudo` or `ping` (on some images) cannot make it root.
+It is `true` by default, and Kubernetes treats it as always `true` when the container is privileged or has
+`SYS_ADMIN`, so the API rejects `privileged: true` together with `allowPrivilegeEscalation: false`.
+
+### Who enforces what
+
+<Diagram id="path" />
+
+- The **API server** validates the fields and runs admission. With Pod Security Admission, a namespace labelled
+  `pod-security.kubernetes.io/enforce: restricted` rejects Pods whose security context is not tight enough, with
+  an error that names every missing field.
+- The **kubelet** resolves the user and performs the `runAsNonRoot` check, and applies `fsGroup` to volumes.
+- The **container runtime** creates the process with the UID, the GIDs, the capability sets, the seccomp profile
+  and the read-only mount.
+- The **kernel** enforces all of it, on every system call, for the life of the process.
+
+<DeepDive title="Hardening beyond the basics">
+<Diagram id="hardening" />
+
+- **The restricted Pod Security Standard** asks for `runAsNonRoot: true`, `allowPrivilegeEscalation: false`,
+  `capabilities.drop: ["ALL"]` (only `NET_BIND_SERVICE` may be added back) and `seccompProfile.type:
+  RuntimeDefault` or `Localhost`. Writing those four into every Pod template makes it pass. Pod Security Admission
+  and the standards are a CKS topic; for the CKA, recognise the error message and add the fields it lists.
+- **`seccompProfile: RuntimeDefault`** blocks about fifty rarely used system calls, such as loading kernel modules.
+  It is not the default for a Pod unless the kubelet is configured with `--seccomp-default`.
+- **`readOnlyRootFilesystem: true`** stops an attacker from dropping tools into the image. Most applications need
+  one writable place, so mount an `emptyDir` at `/tmp` or wherever the app writes.
+- **User namespaces** (`spec.hostUsers: false`) map root inside the container to an unprivileged UID on the node,
+  so even a container that runs as root is nobody on the host. It needs support from the node's kernel and runtime.
+- **Host namespaces** are not part of the security context but sit next to it: `hostNetwork`, `hostPID` and
+  `hostIPC` on the Pod spec share the node's network, process list or IPC with the container. Treat them like
+  `privileged`.
+- **Windows** containers use `windowsOptions.runAsUserName` instead of UIDs; the Linux fields are ignored there.
+</DeepDive>
+
+## Using it
+
+<Example title="Run an existing Pod as a different user">
+Task: "The Pod `ubuntu-sleeper` in namespace `default` runs as root. Make it run with user ID 1010."
+
+First check what you have:
+
+```bash
+kubectl exec ubuntu-sleeper -- whoami
+```
+
+```text
+root
+```
+
+The security context of a running Pod cannot be changed in place. `kubectl edit` would save your change to a
+temporary file and refuse it with `spec: Forbidden: pod updates may not change fields other than ...`. So export,
+edit and replace:
+
+```bash
+kubectl get pod ubuntu-sleeper -o yaml > sleeper.yaml
+vi sleeper.yaml
+```
+
+```yaml
+spec:
+  securityContext:
+    runAsUser: 1010
+  containers:
+    - name: ubuntu
+      image: ubuntu
+      command: ["sleep", "4800"]
+```
+
+```bash
+kubectl replace --force -f sleeper.yaml       # deletes the old Pod and creates the new one
+kubectl exec ubuntu-sleeper -- id
+```
+
+```text
+pod "ubuntu-sleeper" deleted
+pod/ubuntu-sleeper replaced
+uid=1010 gid=0(root) groups=0(root)
+```
+
+The GID is still `0` because only the user was asked for. Add `runAsGroup` when a task wants the group changed
+too. In a Deployment the same edit goes into `spec.template.spec`, and `kubectl edit deployment` works because the
+change only rolls out new Pods.
+</Example>
+
+<Example title="Add capabilities to one container">
+Task: "Update the Pod `ubuntu-sleeper` to run as root with the `SYS_TIME` capability, and also `NET_ADMIN`."
+
+```yaml
+spec:
+  containers:
+    - name: ubuntu
+      image: ubuntu
+      command: ["sleep", "4800"]
+      securityContext:
+        capabilities:
+          add: ["SYS_TIME", "NET_ADMIN"]
+```
+
+Remove any `runAsUser` you added earlier (root is wanted here), replace the Pod, then prove that the capability
+works:
+
+```bash
+kubectl replace --force -f sleeper.yaml
+kubectl exec ubuntu-sleeper -- date -s '19 APR 2026 11:14:00'
+```
+
+```text
+Sun Apr 19 11:14:00 UTC 2026
+```
+
+Without `SYS_TIME` the same command prints `date: cannot set date: Operation not permitted`, even as root. That is
+the kernel enforcing the capability set, not Kubernetes.
+</Example>
+
+<Example title="Write a hardened Pod from scratch">
+Task: "Create a Pod `secure` with image `busybox:1.37` that runs `sleep 3600` as user 1000 and group 3000, cannot
+gain privileges, has no capabilities, and has a writable `/data` directory."
+
+`kubectl run` has no flags for a security context, so let it write the rest:
+
+```bash
+kubectl run secure --image=busybox:1.37 --dry-run=client -o yaml -- sleep 3600 > secure.yaml
+```
+
+Then add the security context and the volume:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: secure
+spec:
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 3000
+    runAsNonRoot: true
+    fsGroup: 2000
+  volumes:
+    - name: data
+      emptyDir: {}
+  containers:
+    - name: secure
+      image: busybox:1.37
+      args: ["sleep", "3600"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+```
+
+```bash
+kubectl apply -f secure.yaml
+kubectl exec secure -- sh -c 'id; touch /data/ok && ls -ln /data; touch /oops'
+```
+
+```text
+uid=1000 gid=3000 groups=2000,3000
+total 0
+-rw-r--r--    1 1000     2000             0 Nov 30 10:12 ok
+touch: /oops: Read-only file system
+command terminated with exit code 1
+```
+
+The file in `/data` belongs to group 2000 because of `fsGroup`, and the write to `/` fails because of
+`readOnlyRootFilesystem`. Both lines prove a field worked.
+</Example>
+
+<Example title="Fix a Pod that will not start">
+A Deployment's Pods sit in `CreateContainerConfigError`:
+
+```bash
+kubectl describe pod web-7c9f5d8b6-x2kqp | tail -3
+```
+
+```text
+  Warning  Failed     4s (x3 over 20s)  kubelet  Error: container has runAsNonRoot and image will run as root (pod: "web-7c9f5d8b6-x2kqp_default(…)", container: web)
+```
+
+The template says `runAsNonRoot: true`, but the image (plain `nginx`) runs as root. Either give the container a
+non-root UID with `runAsUser` and an image that can run that way, or switch to an image built for it, such as
+`nginxinc/nginx-unprivileged`, which listens on 8080. Removing `runAsNonRoot` also "fixes" it, but undoes what the
+author wanted, so do that only when the task says so.
+</Example>
+
+## Tricks
+
+<Trick title="Replace with force instead of fighting kubectl edit">
+For a bare Pod: `kubectl get pod NAME -o yaml > p.yaml`, edit, `kubectl replace --force -f p.yaml`. If you did use
+`kubectl edit`, it saves the rejected version under `/tmp/kubectl-edit-*.yaml` and prints the path: run
+`kubectl replace --force -f` on that file and nothing is lost.
+</Trick>
+
+<Trick title="Let explain find the level for you">
+`kubectl explain pod.spec.securityContext` and `kubectl explain pod.spec.containers.securityContext` list the fields
+of each level. If `capabilities` is not in the first list, you know where it goes. Add `--recursive` to see all
+nested fields at once.
+</Trick>
+
+<Trick title="Three commands that prove a security context">
+`kubectl exec POD -- id` for the user and the groups. `kubectl exec POD -- grep Cap /proc/1/status` for the
+capability masks: `CapEff: 0000000000000000` means none. And one action the setting should forbid, such as
+`touch /x` for a read-only root or `date -s` for `SYS_TIME`. Use `-c NAME` when the Pod has several containers.
+</Trick>
+
+<Trick title="Copy the example, then delete">
+The documentation page "Configure a Security Context for a Pod or Container" has complete Pods with both levels.
+Copying one and deleting the fields you do not need is faster than typing nested lists, and the indentation is
+already right.
+</Trick>
+
+## Common mistakes
+
+- **Putting `capabilities` or `privileged` on the Pod.** They only exist under a container.
+- **Writing `CAP_SYS_TIME`.** Kubernetes wants `SYS_TIME`. The runtime may reject or ignore the prefixed name.
+- **Trying to edit a running Pod's security context.** The change is forbidden. Recreate the Pod.
+- **Setting `runAsNonRoot` without a user.** With an image that runs as root, the Pod never starts.
+- **Forgetting the group.** `runAsUser` alone leaves the primary GID at the image's value, often `0`.
+- **Setting the field on the wrong container.** In a Pod with a sidecar, check the container name in the task.
+- **Trusting the YAML.** A typo in a field name inside a file applied with an old client, or the wrong container,
+  goes unnoticed until you run `id` inside.
+- **Expecting `readOnlyRootFilesystem` to keep working apps working.** Give the app an `emptyDir` for the paths it
+  writes.
+
+## Recap
+
+- A `securityContext` tells the container runtime the user, the groups, the capabilities and the privilege rules of
+  a container. The kernel enforces them.
+- The Pod level is the default for all containers; the container level wins for fields it sets.
+- `fsGroup`, `supplementalGroups` and `sysctls` are Pod-only. `capabilities`, `privileged`,
+  `allowPrivilegeEscalation` and `readOnlyRootFilesystem` are container-only.
+- `runAsNonRoot` is a check by the kubelet; a root image then fails with `CreateContainerConfigError`.
+- Capabilities are written without `CAP_`, and `drop: ["ALL"]` plus a short `add` list means "only these".
+- A running Pod's security context cannot change: export, edit, `kubectl replace --force`.
+- Prove the result with `id`, `/proc/1/status` and one action that must be refused.
