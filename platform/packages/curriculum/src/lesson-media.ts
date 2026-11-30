@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import * as z from "zod";
+import { spokenText } from "./pronunciation.ts";
 import { KeySchema } from "./schema.ts";
 
 /**
@@ -201,9 +202,12 @@ export function splitSentences(text: string): string[] {
     .filter(Boolean);
 }
 
-/** Content address of one narrated sentence: the narrator's cache key and part of its URL. */
+/**
+ * Content address of one narrated sentence: the narrator's cache key and part of its URL. It hashes what is *said*
+ * (the pronunciation lexicon applied), so a lexicon change re-narrates only the sentences it changes.
+ */
 export function narrationHash(voice: string, speed: number, sentence: string): string {
-  return createHash("sha256").update(`${voice}|${speed.toFixed(2)}|${sentence}`).digest("hex").slice(0, 32);
+  return createHash("sha256").update(`${voice}|${speed.toFixed(2)}|${spokenText(sentence)}`).digest("hex").slice(0, 32);
 }
 
 /** Spoken length estimate (about 15 characters a second at speed 1), for the timeline before audio has loaded. */
