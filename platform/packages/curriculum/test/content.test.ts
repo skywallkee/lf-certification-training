@@ -32,18 +32,22 @@ describe("content in the repository", () => {
     expect(TEST_FIXTURES_DIR.endsWith(path.join("test", "fixtures", "sample-content"))).toBe(true);
   });
 
-  it("outlines the CKA course in two sections, numbering lessons 1 to 25 in file order", async () => {
+  it("outlines the CKA course in sections, numbering lessons in file order", async () => {
     const content = await loadContent(curriculum);
     const cka = content.lessonSections.filter((s) => s.cert === "CKA");
-    expect(cka.map((s) => [s.position, s.title])).toEqual([
+    expect(cka.slice(0, 2).map((s) => [s.position, s.title])).toEqual([
       [0, "Introduction"],
       [1, "Core Concepts"],
     ]);
+    // Section 3 is being written lesson by lesson, so it may hold any number of lessons 26 and up.
+    expect(cka.slice(2).map((s) => [s.position, s.key, s.title])).toEqual(cka.length > 2 ? [[2, "scheduling", "Scheduling"]] : []);
     const files = new Map(content.lessons.map((l) => [l.id, l.file]));
     const ordered = cka.flatMap((s) => s.lessonIds).map((id) => files.get(id)!);
-    expect(ordered).toHaveLength(25);
-    // Lesson N is the file numbered NN.
-    ordered.forEach((file, i) => expect(file).toMatch(new RegExp(`^lessons/cka/${String(i + 1).padStart(2, "0")}-`)));
+    expect(cka.slice(0, 2).flatMap((s) => s.lessonIds)).toHaveLength(25);
+    // Lessons 1 to 25 are the files numbered 01 to 25; later lessons follow in increasing file number.
+    ordered.slice(0, 25).forEach((file, i) => expect(file).toMatch(new RegExp(`^lessons/cka/${String(i + 1).padStart(2, "0")}-`)));
+    const numbers = ordered.map((file) => Number(/^lessons\/cka\/(\d+)-/.exec(file)?.[1]));
+    numbers.forEach((n, i) => expect(n, ordered[i]).toBeGreaterThan(i === 0 ? 0 : numbers[i - 1]!));
     expect(cka[0]!.lessonIds).toEqual(["cka-course-introduction", "cka-about-cka-certification"]);
   });
 
