@@ -16,6 +16,7 @@ describe("pronunciation lexicon", () => {
     ["Ask /readyz and livez.", "Ask ready Z and live Z."],
     ["The cluster CA signs it.", "The cluster C A signs it."],
     ["Docker vs. containerd", "Docker versus container D"],
+    ["The kubelet reads them through cAdvisor.", "The kube let reads them through C advisor."],
   ])("says %s", (written, said) => {
     expect(spokenText(written)).toBe(said);
   });
