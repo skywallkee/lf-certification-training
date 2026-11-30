@@ -42,6 +42,8 @@ export interface AuthoringContext {
   competencies: ReadonlySet<string>;
   /** Exam style per cert code, for multiple-choice mocks (which only fit multiple-choice certs). */
   certs?: ReadonlyMap<string, { examStyle: string }>;
+  /** Cert code per lesson id, to check the lesson a question is tied to. Left out, the lesson is not checked. */
+  lessons?: ReadonlyMap<string, string>;
 }
 
 function issues(error: z.ZodError): string[] {
@@ -68,6 +70,13 @@ export function validateQuestion(input: unknown, ctx: AuthoringContext): Validat
   const parsed = QuestionSchema.safeParse(rest);
   if (!parsed.success) return { ok: false, problems: issues(parsed.error) };
   const problems = refProblems(ctx, "competencies", parsed.data.competencies);
+  const lesson = parsed.data.lesson;
+  if (lesson !== undefined && ctx.lessons) {
+    const cert = ctx.lessons.get(lesson);
+    const own = parsed.data.competencies[0]?.split("/")[0]?.toUpperCase();
+    if (cert === undefined) problems.push(`lesson: unknown lesson "${lesson}"`);
+    else if (own && cert !== own) problems.push(`lesson: "${lesson}" is a ${cert} lesson, but the question is ${own}`);
+  }
   return problems.length ? { ok: false, problems } : { ok: true, value: { ...parsed.data, mock: flags.data.mock } };
 }
 

@@ -17,6 +17,8 @@ export interface CertOption {
   name: string;
   examStyle?: "performance" | "multiple-choice";
   domains: { key: string; name: string; competencies: CompetencyOption[] }[];
+  /** The cert's lessons, for tying a question to a lesson's quiz. */
+  lessons?: { id: string; title: string }[];
 }
 
 export function Field({ label, hint, children, className }: { label: string; hint?: ReactNode; children: (id: string) => ReactNode; className?: string }) {

@@ -77,6 +77,12 @@ export const QuestionSchema = z
     explanation: z.string().trim().min(1),
     source: DocLinkSchema,
     /**
+     * The lesson this question checks (a lesson id of the same cert). Lesson questions make up the short quiz at
+     * the end of that lesson, and still count everywhere else (practice, review, readiness). A bank can set
+     * `lesson` once for all of its questions.
+     */
+    lesson: KeySchema.optional(),
+    /**
      * A known problem with the item. The sample set uses it for one deliberately broken question so the
      * admin flag queue has something in it; the ingest opens a flag for every item that has one.
      */
@@ -96,6 +102,8 @@ export const QuestionSchema = z
 
 export const QuestionBankSchema = z.strictObject({
   mock: z.boolean().default(false),
+  /** Default lesson for every question in the bank that sets none (content/questions/<cert>/NN-slug.yaml per lesson). */
+  lesson: KeySchema.optional(),
   questions: z.array(QuestionSchema).min(1),
 });
 
@@ -399,7 +407,17 @@ export async function loadContent(curriculum: Curriculum, opts: LoadContentOptio
       if (questionIds.has(q.id)) problems.push(`${file}: questions.${i}: duplicate question id ${q.id}`);
       questionIds.add(q.id);
       checkRefs(file, `questions.${i}.competencies`, q.competencies);
-      questions.push({ ...q, cert: certOf(q.competencies[0]!), mock: bank.mock, file, hash: hashOf(q) });
+      const item = { ...q, lesson: q.lesson ?? bank.lesson };
+      if (item.lesson === undefined) delete item.lesson;
+      questions.push({ ...item, cert: certOf(q.competencies[0]!), mock: bank.mock, file, hash: hashOf(item) });
+      if (item.lesson !== undefined) {
+        const target = lessons.find((l) => l.id === item.lesson);
+        const where = q.lesson !== undefined ? `questions.${i}.lesson` : "lesson";
+        if (!target) problems.push(`${file}: ${where}: unknown lesson "${item.lesson}"`);
+        else if (target.cert !== certOf(q.competencies[0]!)) {
+          problems.push(`${file}: questions.${i}: "${q.id}" is a ${certOf(q.competencies[0]!)} question but lesson "${item.lesson}" is ${target.cert}`);
+        }
+      }
     }
   }
 

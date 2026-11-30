@@ -71,6 +71,14 @@ describe("authoring: editor JSON, validation and file export", () => {
     expect(!bad.ok && bad.problems.join()).toContain("exactly 1 correct option");
   });
 
+  it("checks the lesson a question is tied to when the context knows the lessons", () => {
+    const q = editOf("question", content.questions.find((x) => x.lesson === "cka-pods") as unknown as Record<string, unknown>);
+    const withLessons = { ...ctx, lessons: new Map(content.lessons.map((l) => [l.id, l.cert])) };
+    expect(validateQuestion(q, withLessons).ok).toBe(true);
+    expect(validateQuestion({ ...q, lesson: "nope" }, withLessons)).toEqual({ ok: false, problems: ['lesson: unknown lesson "nope"'] });
+    expect(validateQuestion({ ...q, lesson: "nope" }, ctx).ok).toBe(true);
+  });
+
   it("only accepts multiple-choice mocks for multiple-choice certs", () => {
     const m = editOf("quiz-mock", content.quizMocks[0] as unknown as Record<string, unknown>);
     expect(validateItem("quiz-mock", { ...m, cert: "CKA" }, ctx)).toEqual({ ok: false, problems: ["cert: CKA is a hands-on exam; write a practical mock exam for it instead"] });
@@ -92,7 +100,8 @@ describe("authoring: editor JSON, validation and file export", () => {
     try {
       await cp(path.join(curriculum.contentDir, "curriculum"), path.join(dir, "curriculum"), { recursive: true });
       const lesson = { ...editOf("lesson", content.lessons[0] as unknown as Record<string, unknown>), id: "exported-lesson" };
-      const question = { ...editOf("question", content.questions[0] as unknown as Record<string, unknown>), id: "exported-question" };
+      // A fixture question: real ones name their lesson, which this temporary content folder does not have.
+      const question = { ...editOf("question", content.questions.find((q) => q.mock) as unknown as Record<string, unknown>), id: "exported-question" };
       const mockLab = content.labs.find((l) => l.kind === "mock")!;
       const mock = { ...editOf("mock", mockLab as unknown as Record<string, unknown>), id: "exported-mock" };
       const quizMock = { ...editOf("quiz-mock", content.quizMocks[0] as unknown as Record<string, unknown>), id: "exported-quiz-mock" };

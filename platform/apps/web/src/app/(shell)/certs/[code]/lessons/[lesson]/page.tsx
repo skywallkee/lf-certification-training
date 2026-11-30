@@ -8,6 +8,7 @@ import { completeLessonAction } from "@/app/actions/study";
 import { Discussion } from "@/components/discussions/discussion";
 import { BookmarkButton, FlagButton, NoteEditor } from "@/components/item-tools";
 import { LessonBody } from "@/components/lesson-body";
+import { LessonQuizCard } from "@/components/lesson-quiz-card";
 import { LessonProgressBar, LessonProgressProvider } from "@/components/lesson-progress";
 import { LessonVideo } from "@/components/lesson-video";
 import { SampleBadge } from "@/components/status-chip";
@@ -17,6 +18,7 @@ import { competencyPath, getCatalog, lessonPath, lessonPlace, numberedTitle } fr
 import { loadCert } from "@/server/cert-page";
 import { getItemState } from "@/server/items";
 import { getLessonActivity } from "@/server/lesson-progress";
+import { getLessonQuizState } from "@/server/lesson-quiz";
 import { EMPTY_ACTIVITY } from "@/lib/lesson-progress";
 import { getCompletedLessons } from "@/server/progress";
 import { playerScenes } from "@/server/narration";
@@ -48,6 +50,7 @@ export default async function LessonPage({ params }: { params: Promise<Params> }
   const completed = user ? await getCompletedLessons(user.id) : new Set<string>();
   const state = user ? await getItemState(user.id, "lesson", [l.id]) : null;
   const activity = user ? await getLessonActivity(user.id, l.id) : EMPTY_ACTIVITY;
+  const quizState = await getLessonQuizState(user?.id ?? null, l.id);
   const scenes = l.video ? playerScenes(l.id, l.video, l.diagrams) : null;
   const done = completed.has(l.id);
   const back = lessonPath(meta);
@@ -131,6 +134,7 @@ export default async function LessonPage({ params }: { params: Promise<Params> }
               </section>
             ) : null}
           </div>
+          <LessonQuizCard lessonId={l.id} state={quizState} signedIn={Boolean(user)} back={back} />
           {user ? (
             <div className="mt-8 flex max-w-[72ch] flex-col gap-4 rounded-lg border bg-card p-5">
               <div className="flex flex-wrap items-center gap-3">
