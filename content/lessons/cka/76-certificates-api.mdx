@@ -1,0 +1,671 @@
+---
+id: cka-certificates-api
+section: security
+title: "Certificates API: getting certificates signed through the cluster"
+summary: "How the CertificateSigningRequest object replaces copying the CA key around: who creates a request, who approves it, which controller signs it, and the exam routine for giving a new user a client certificate."
+minutes: 18
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+  - cka/troubleshooting/troubleshoot-cluster-components
+docs:
+  - title: "Kubernetes docs: Certificates and Certificate Signing Requests"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/certificate-signing-requests/
+  - title: "Kubernetes docs: Issue a Certificate for a Kubernetes API Client Using a CertificateSigningRequest"
+    url: https://kubernetes.io/docs/tasks/tls/certificate-issue-client-csr/
+  - title: "Kubernetes API reference: CertificateSigningRequest"
+    url: https://kubernetes.io/docs/reference/kubernetes-api/certificates/certificate-signing-request-v1/
+  - title: "Kubernetes docs: TLS bootstrapping"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/kubelet-tls-bootstrapping/
+  - title: "Kubernetes docs: Manage TLS Certificates in a Cluster"
+    url: https://kubernetes.io/docs/tasks/tls/managing-tls-in-a-cluster/
+mock: false
+diagrams:
+  csr-flow:
+    title: "From a private key to a signed certificate"
+    caption: "The private key never leaves the user and the CA key never leaves the control plane. Only the request and the finished certificate travel, and both travel through the API."
+    nodes:
+      - { id: jane, label: "Jane", sub: "jane.key + jane.csr", icon: user, col: 0, row: 0 }
+      - { id: csr, label: "CSR object", sub: "Pending", icon: file, col: 1, row: 0, tone: warning }
+      - { id: admin, label: "Approver", sub: "approve or deny", icon: user, col: 2, row: 0 }
+      - { id: signer, label: "Controller manager", sub: "signs with ca.key", icon: control-plane, col: 2, row: 1, tone: primary }
+      - { id: cert, label: "Certificate", sub: "status.certificate", icon: secret, col: 1, row: 1, tone: success }
+      - { id: config, label: "kubeconfig", sub: "jane.crt + jane.key", icon: config, col: 0, row: 1 }
+    edges:
+      - { from: jane, to: csr, label: "create" }
+      - { from: csr, to: admin, label: "review" }
+      - { from: admin, to: signer, label: "Approved" }
+      - { from: signer, to: cert, label: "issues" }
+      - { from: cert, to: config, label: "decode" }
+  signers:
+    title: "Three built-in signers, two kinds of approval"
+    caption: "The signerName on a request says what kind of certificate is wanted. Only the kubelet's client certificate is approved automatically; the other two wait for a person or an add-on."
+    nodes:
+      - { id: user-req, label: "User client cert", sub: "kube-apiserver-client", icon: user, col: 0, row: 0 }
+      - { id: kubelet-req, label: "Kubelet client cert", sub: "...-client-kubelet", icon: node, col: 0, row: 1 }
+      - { id: serving-req, label: "Kubelet serving cert", sub: "kubelet-serving", icon: node, col: 0, row: 2 }
+      - { id: person, label: "You", sub: "kubectl certificate", icon: user, col: 1, row: 0, tone: warning }
+      - { id: auto, label: "csrapproving", sub: "approves by itself", icon: process, col: 1, row: 1, tone: success }
+      - { id: person2, label: "You or an add-on", sub: "never automatic", icon: user, col: 1, row: 2, tone: warning }
+      - { id: signing, label: "csrsigning", sub: "signs with cluster CA", icon: control-plane, col: 2, row: 1, tone: primary }
+    edges:
+      - { from: user-req, to: person, label: "waits" }
+      - { from: kubelet-req, to: auto, label: "checked" }
+      - { from: serving-req, to: person2, label: "waits" }
+      - { from: person, to: signing, label: "Approved" }
+      - { from: auto, to: signing, label: "auto" }
+      - { from: person2, to: signing, label: "Approved" }
+  ca-key:
+    title: "Where the CA key is used, and where it is trusted"
+    caption: "kube-controller-manager signs with the CA pair it is given in its flags. The API server accepts the result because it trusts the same CA certificate for client logins."
+    nodes:
+      - { id: ca, label: "ca.crt + ca.key", sub: "/etc/kubernetes/pki", icon: secret, col: 0, row: 0, tone: warning }
+      - { id: kcm, label: "Controller manager", sub: "--cluster-signing-*", icon: control-plane, col: 1, row: 0, tone: primary }
+      - { id: cert, label: "jane.crt", sub: "CN=jane", icon: file, col: 2, row: 0, tone: success }
+      - { id: cafile, label: "ca.crt", sub: "public half only", icon: file, col: 0, row: 1 }
+      - { id: api, label: "API server", sub: "--client-ca-file", icon: control-plane, col: 1, row: 1 }
+      - { id: login, label: "kubectl as jane", sub: "presents jane.crt", icon: user, col: 2, row: 1 }
+    edges:
+      - { from: ca, to: kcm, label: "mounted" }
+      - { from: kcm, to: cert, label: "signs" }
+      - { from: cert, to: login, label: "used by" }
+      - { from: login, to: api, label: "TLS" }
+      - { from: cafile, to: api, label: "trusts" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Certificates API"
+      narration: >-
+        In the last lessons you signed certificates by hand, with the cluster's CA key in front of you. That works
+        for one administrator, but it does not scale. In this lesson you will see how Kubernetes lets anyone ask
+        for a certificate through the API, and how you approve that request with one command.
+      visual:
+        kind: title
+        heading: "Certificates API"
+        subheading: "Getting certificates signed through the cluster"
+    - id: problem
+      title: "The problem with signing by hand"
+      narration: >-
+        Whoever holds the CA key can create any identity in the cluster, including a cluster admin. So the key
+        must stay on the control plane, and few people should be able to read it. But new users still need
+        certificates, and certificates expire. Somebody would have to log in to the control plane every time. The
+        Certificates API removes that step.
+      visual:
+        kind: points
+        heading: "Signing by hand does not scale"
+        items:
+          - "The CA key can mint any identity, even an admin"
+          - "It must stay on the control plane"
+          - "New users and expiring certificates keep coming"
+          - "Every signature would need a login to that machine"
+          - "The Certificates API turns signing into an API request"
+    - id: flow
+      title: "The request travels, the keys stay"
+      narration: >-
+        Jane creates a private key and a signing request on her own machine. The request is wrapped in an object
+        called a CertificateSigningRequest and sent to the API server, where it waits as Pending. An approver reviews
+        it and approves or denies it. If it is approved, the controller manager signs it with the CA key. The
+        finished certificate appears in the status of the same object. Jane decodes it and puts it in her
+        kubeconfig next to her private key.
+      visual:
+        kind: diagram
+        diagram: csr-flow
+        steps:
+          - [jane]
+          - [csr, jane-csr]
+          - [admin, csr-admin]
+          - [signer, admin-signer]
+          - [cert, signer-cert]
+          - [config, cert-config]
+    - id: object
+      title: "The CertificateSigningRequest object"
+      narration: >-
+        Here is the whole object. It has no namespace, because certificates belong to the cluster. The request
+        field holds the signing request file, encoded in base64 on a single line. The signer name says which kind
+        of certificate you want, and for a user it is the API server client signer. Expiration seconds asks for a
+        lifetime, here one day. And usages must contain client auth for a user certificate.
+      visual:
+        kind: code
+        heading: "A request for a user certificate"
+        lang: yaml
+        code: |
+          apiVersion: certificates.k8s.io/v1
+          kind: CertificateSigningRequest
+          metadata:
+            name: jane
+          spec:
+            request: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURSBSRVFVRVNULS0t...
+            signerName: kubernetes.io/kube-apiserver-client
+            expirationSeconds: 86400
+            usages:
+              - client auth
+        steps: ["1-10", "3-4", "6", "7", "8", "9-10"]
+    - id: approve
+      title: "Approve and collect"
+      narration: >-
+        After you apply the object, the list shows it as Pending. Read who asked and what they asked for, then
+        approve it by name. The condition changes to Approved and Issued. The certificate now sits in the status,
+        still in base64, so decode it into a file.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get csr"
+            out: "NAME   AGE   SIGNERNAME                            REQUESTOR          REQUESTEDDURATION   CONDITION\njane   6s    kubernetes.io/kube-apiserver-client   kubernetes-admin   24h                 Pending"
+          - cmd: "kubectl certificate approve jane"
+            out: "certificatesigningrequest.certificates.k8s.io/jane approved"
+          - cmd: "kubectl get csr jane"
+            out: "NAME   AGE   SIGNERNAME                            REQUESTOR          REQUESTEDDURATION   CONDITION\njane   31s   kubernetes.io/kube-apiserver-client   kubernetes-admin   24h                 Approved,Issued"
+          - cmd: "kubectl get csr jane -o jsonpath='{.status.certificate}' | base64 -d > jane.crt"
+    - id: signers
+      title: "Signers and automatic approval"
+      narration: >-
+        Kubernetes has three signers that you will meet. A request for a user certificate always waits for a
+        person. A kubelet asking for its client certificate when it joins the cluster is checked and approved
+        automatically. A kubelet asking for a serving certificate waits again, for you or for an add-on. Once a
+        request is approved, the same signing controller issues the certificate.
+      visual:
+        kind: diagram
+        diagram: signers
+        steps:
+          - [user-req, kubelet-req, serving-req]
+          - [person, user-req-person]
+          - [auto, kubelet-req-auto]
+          - [person2, serving-req-person2]
+          - [signing, person-signing, auto-signing, person2-signing]
+    - id: ca-key
+      title: "Who actually signs"
+      narration: >-
+        The signing is done by the kube-controller-manager. Two of its flags point at the CA certificate and the CA
+        key, which kubeadm keeps in the pki folder. It signs the request and writes the certificate back. When
+        Jane later connects with that certificate, the API server accepts it, because it trusts the same CA for
+        client logins. If a request stays approved but never becomes issued, look at the controller manager first.
+      visual:
+        kind: diagram
+        diagram: ca-key
+        steps:
+          - [kcm]
+          - [ca, ca-kcm]
+          - [cert, kcm-cert]
+          - [login, api, cafile, cert-login, login-api, cafile-api]
+          - [kcm]
+    - id: limits
+      title: "What approval does not give"
+      narration: >-
+        A certificate proves who Jane is, and nothing more. She can do nothing until a Role and a RoleBinding give
+        her permissions. A decision is final: an approved request cannot be denied later, and a denied one cannot
+        be approved. And Kubernetes cannot revoke a certificate, so keep lifetimes short and remove the
+        permissions when somebody leaves.
+      visual:
+        kind: points
+        heading: "Know the limits"
+        items:
+          - "A certificate is identity, not permission"
+          - "Access comes from RBAC bindings"
+          - "Approve and deny are final: delete and recreate to retry"
+          - "No revocation: short lifetimes, remove bindings"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        First, encode the request with base64 and the no wrap option, so it is a single line. Second, copy the
+        manifest from the documentation page about issuing a client certificate instead of typing it. Third, use
+        the short name CSR with kubectl. And last, always check the condition column before you move on.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "base64 -w 0 gives one line"
+          - "Copy the manifest from the docs task page"
+          - "kubectl get csr, kubectl describe csr"
+          - "Check CONDITION: Approved,Issued"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A CertificateSigningRequest carries a signing request into the cluster. The signer name and the usages say
+        what kind of certificate is wanted. You approve or deny it with kubectl certificate. The controller
+        manager signs approved requests with the cluster CA, and the certificate appears in the status. After
+        that, the user still needs RBAC, and now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "CSR object: request in base64, cluster-scoped"
+          - "signerName and usages define the certificate"
+          - "kubectl certificate approve or deny"
+          - "kube-controller-manager signs, result in status.certificate"
+          - "Identity only: add RBAC afterwards"
+---
+
+## Why it exists
+
+In the Certificate Creation lesson you made certificates by hand: generate a key, write a signing request, and sign
+it with `openssl x509 -req -CA ca.crt -CAkey ca.key`. That last step needs the cluster's **CA private key**, and
+whoever can read that key can mint any identity in the cluster, including a member of `system:masters`.
+
+That is fine while you are the only administrator. It stops working as soon as the cluster has more people and more
+machines:
+
+- Every new user needs a certificate, and every certificate expires and must be renewed.
+- Every new node needs certificates for its kubelet.
+- The CA key should stay on the control plane, readable by as few people as possible.
+
+If signing means "log in to the control plane node and run openssl as root", then either one person becomes a
+bottleneck or the CA key starts travelling. The **Certificates API** solves this by turning signing into an ordinary
+API request: anyone may *ask* for a certificate, someone with the right permission *approves*, and a controller
+that already sits next to the CA key *signs*.
+
+<KeyIdea>
+A CertificateSigningRequest moves the request to the CA instead of moving the CA key to the requester. Creating a
+request, approving it and signing it are three separate steps, done by three different parties.
+</KeyIdea>
+
+## What it is
+
+The API group is `certificates.k8s.io`, and its main resource is the **CertificateSigningRequest**, short name
+`csr`. It is cluster-scoped: there is no namespace, because a certificate identifies someone to the whole cluster.
+
+<Diagram id="csr-flow" />
+
+Do not confuse the two things that are both called "CSR":
+
+| Name | What it is | Where it lives |
+|------|------------|----------------|
+| The CSR **file** (`jane.csr`) | A PEM file made by `openssl req -new`: a public key plus the requested subject, signed with the private key | On the requester's machine |
+| The CSR **object** | A Kubernetes resource that carries that file in `spec.request` and tracks approval and the result | In etcd, behind the API server |
+
+A request for a user certificate looks like this:
+
+```yaml
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: jane
+spec:
+  request: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURSBSRVFVRVNULS0t...   # base64 of jane.csr, one line
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 86400                                  # one day; optional
+  usages:
+    - client auth
+```
+
+| Field | Meaning |
+|-------|---------|
+| `metadata.name` | A name for the request. It is only a label for the object; it does **not** become the user name |
+| `spec.request` | The CSR file, base64-encoded on a single line. The user name and groups come from here: `CN` is the user, each `O` is a group |
+| `spec.signerName` | Which signer should issue the certificate. Required, and it decides the rules for everything else |
+| `spec.usages` | What the certificate may be used for. A user certificate needs `client auth` |
+| `spec.expirationSeconds` | The lifetime you ask for, at least 600 (ten minutes). The signer may give less, never more than its own maximum |
+| `spec.username`, `spec.groups`, `spec.uid` | Filled in **by the API server** with the identity of whoever created the object. You cannot set them, which is what makes the REQUESTOR column trustworthy |
+| `status.conditions` | `Approved`, `Denied` or `Failed`. Empty means Pending |
+| `status.certificate` | The signed certificate, base64-encoded. Present only after approval and signing |
+
+## How it works
+
+### Three roles
+
+1. **The requester** creates the key pair and the CSR file locally, then creates the CSR object. The private key
+   never leaves their machine. Kubernetes never sees it and cannot give it back to you if you lose it.
+2. **The approver** decides whether the request is legitimate. Approval only adds a condition to the object; it
+   signs nothing. An approver can be a person running `kubectl certificate approve` or a controller.
+3. **The signer** watches for approved requests with its `signerName`, creates the certificate and writes it to
+   `status.certificate`.
+
+Splitting approval from signing is deliberate. The approver needs judgement but no access to key material; the
+signer needs the CA key but makes no decisions.
+
+### Signers
+
+The `signerName` is how a request says what kind of certificate it wants. Each signer has its own rules about
+subjects, usages and lifetime, and its own answer to "who approves?".
+
+<Diagram id="signers" />
+
+| `signerName` | Issues | Approved automatically? | Required shape |
+|--------------|--------|-------------------------|----------------|
+| `kubernetes.io/kube-apiserver-client` | Client certificates the API server accepts: users and other clients | **Never** | `usages` must include `client auth`, and nothing beyond `digital signature`, `key encipherment`, `client auth` |
+| `kubernetes.io/kube-apiserver-client-kubelet` | The client certificate a kubelet uses to talk to the API server | **Yes**, by the `csrapproving` controller, when the request has the right shape | Subject `CN=system:node:<node>`, `O=system:nodes` |
+| `kubernetes.io/kubelet-serving` | The serving certificate for the kubelet's own HTTPS endpoint (port 10250) | **Never** by kube-controller-manager | Usages include `server auth`; the names must be the node's own DNS names and IPs |
+| `example.com/anything` | Whatever a custom signer you install decides | Up to that signer | Up to that signer |
+
+There is also `kubernetes.io/legacy-unknown`, a leftover from the old beta API. The stable `certificates.k8s.io/v1`
+API does not accept it, so you will not use it.
+
+<Callout kind="note" title="This is how nodes join a cluster">
+When you run `kubeadm join`, the kubelet uses a short-lived bootstrap token to create a CSR for the
+`kube-apiserver-client-kubelet` signer. The `csrapproving` controller approves it, `csrsigning` signs it, and the
+kubelet has its permanent identity seconds later. The same mechanism renews the certificate before it expires.
+`kubectl get csr` right after a join shows these requests, with names such as `csr-7fkxq` and a requestor such as
+`system:bootstrap:abcdef`.
+</Callout>
+
+### Who actually signs: kube-controller-manager
+
+The built-in signers are not a separate service. They are controllers inside **kube-controller-manager**:
+
+| Controller | Job |
+|------------|-----|
+| `csrapproving` | Approves kubelet client certificate requests that pass its checks |
+| `csrsigning` | Signs approved requests for the built-in signers |
+| `csrcleaner` | Deletes old CSR objects |
+
+`csrsigning` needs a CA to sign with, and it gets one from two flags:
+
+```bash
+grep cluster-signing /etc/kubernetes/manifests/kube-controller-manager.yaml
+```
+
+```text
+    - --cluster-signing-cert-file=/etc/kubernetes/pki/ca.crt
+    - --cluster-signing-key-file=/etc/kubernetes/pki/ca.key
+```
+
+<Diagram id="ca-key" />
+
+A certificate signed this way works as a login because the API server trusts the same CA for client certificates
+(`--client-ca-file=/etc/kubernetes/pki/ca.crt`). This is the link to remember when something breaks: if a request
+is `Approved` but never becomes `Approved,Issued`, the approval worked and the **signing** did not. Check that
+kube-controller-manager is running and that both flags point at files that exist inside its Pod.
+
+### Lifetime
+
+The certificate lives for the **shorter** of two values: `spec.expirationSeconds` on the request and
+`--cluster-signing-duration` on kube-controller-manager, which defaults to one year (`8760h`). Asking for ten years
+gets you one year. Asking for less than 600 seconds is rejected when you create the object.
+
+### The life of a CSR object
+
+`kubectl get csr` shows the state in the CONDITION column:
+
+| CONDITION | Meaning |
+|-----------|---------|
+| `Pending` | Nobody has decided yet |
+| `Approved` | Approved, but not signed yet. For more than a few seconds, this is a signing problem |
+| `Approved,Issued` | Signed. `status.certificate` holds the certificate |
+| `Denied` | Refused. No certificate will be issued |
+| `Approved,Failed` | Approved, but the signer could not issue it, for example because the usages do not fit the signer |
+
+Two rules about these conditions surprise people:
+
+- **A decision is final.** `Approved` and `Denied` exclude each other and cannot be removed. You cannot deny a
+  request you approved, or approve one you denied. To try again, delete the object and create a new one.
+- **CSR objects are temporary.** The `csrcleaner` controller deletes approved, denied and failed requests after
+  about an hour, and pending ones after 24 hours. The issued certificate keeps working after the object is gone,
+  but you can no longer fetch it from the API. Extract it straight after approval.
+
+### What approval does not give
+
+<Callout kind="warning" title="A certificate is identity, not permission">
+After approval, `jane` can prove to the API server who she is. She still gets `Forbidden` on every request until
+a Role or ClusterRole is bound to the user `jane` or to one of her groups. An exam task that says "create the user
+and allow her to list Pods" needs both halves: the CSR, then the RBAC objects.
+</Callout>
+
+There is one more limit. **Kubernetes cannot revoke a certificate.** There is no revocation list. A certificate
+that has been issued stays valid until it expires, even if you delete the CSR object. To lock a user out early,
+remove their RBAC bindings, and to make leaks less harmful, issue short-lived certificates with
+`expirationSeconds`.
+
+<DeepDive title="Who may create, approve and sign">
+The three roles map to three sets of permissions in the `certificates.k8s.io` group:
+
+| To | You need |
+|----|----------|
+| Create a request | `create` on `certificatesigningrequests` |
+| Approve or deny | `get`, `list`, `watch` on `certificatesigningrequests`; `update` on `certificatesigningrequests/approval`; and `approve` on the resource `signers` with the signer's name as resource name |
+| Sign | `update` on `certificatesigningrequests/status`; and `sign` on `signers` for that signer name |
+
+The `approve` and `sign` verbs on `signers` are checked by two admission plugins, `CertificateApproval` and
+`CertificateSigning`. They let you say "this team may approve requests for `example.com/*` but not for
+`kubernetes.io/kube-apiserver-client`".
+
+A third plugin, `CertificateSubjectRestriction`, protects you from the most dangerous request: it rejects any CSR
+for the `kube-apiserver-client` signer whose subject asks for the group `system:masters`. Other powerful groups
+are not blocked, so reading the subject before you approve is still your job.
+</DeepDive>
+
+<DeepDive title="Why the kubelet's serving certificate is not auto-approved">
+A client certificate request from a kubelet is easy to check: the subject must be `system:node:<name>` in the
+group `system:nodes`, and nothing else. A serving certificate contains DNS names and IP addresses, and
+kube-controller-manager has no reliable way to know which addresses really belong to a node. Approving a wrong one
+would let a node impersonate another machine. So when `serverTLSBootstrap: true` is set in the kubelet
+configuration, each kubelet creates a `kubernetes.io/kubelet-serving` request that waits for you, or for an add-on
+that knows your infrastructure, to approve it. Until then the kubelet serves a self-signed certificate.
+</DeepDive>
+
+## By hand or through the API?
+
+| | Signing with openssl | Certificates API |
+|---|----------------------|------------------|
+| Who touches `ca.key` | The person signing, on the control plane node | Only kube-controller-manager |
+| Access needed | Root on a control plane node | An API permission (`approve` for a signer) |
+| Record of who asked and who approved | None | The CSR object, events and the audit log |
+| Automation | Scripts you write | Built in for kubelets; controllers can approve |
+| Lifetime | Whatever `-days` says | Capped by `--cluster-signing-duration` |
+| Works without a running control plane | Yes | No |
+
+The last row matters. The control plane's own certificates (API server, etcd, front proxy) are **not** issued
+through this API. kubeadm creates them from the CA files directly and renews them with `kubeadm certs renew`,
+because they must exist before any API server can answer a request.
+
+## Using it
+
+<Example title="Give a new user a client certificate">
+The task: create a certificate for the user `jane`, a member of the group `developers`.
+
+**1. Create a key and a CSR file.** `CN` becomes the user name and `O` the group:
+
+```bash
+openssl genrsa -out jane.key 2048
+openssl req -new -key jane.key -subj "/CN=jane/O=developers" -out jane.csr
+```
+
+**2. Encode the CSR file on one line and create the object:**
+
+```bash
+cat jane.csr | base64 -w 0
+```
+
+```yaml
+# jane-csr.yaml
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: jane
+spec:
+  request: <paste the base64 output here>
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 86400
+  usages:
+    - client auth
+```
+
+```bash
+kubectl apply -f jane-csr.yaml
+kubectl get csr
+```
+
+```text
+NAME   AGE   SIGNERNAME                            REQUESTOR          REQUESTEDDURATION   CONDITION
+jane   6s    kubernetes.io/kube-apiserver-client   kubernetes-admin   24h                 Pending
+```
+
+**3. Approve it and collect the certificate:**
+
+```bash
+kubectl certificate approve jane
+kubectl get csr jane                         # CONDITION: Approved,Issued
+kubectl get csr jane -o jsonpath='{.status.certificate}' | base64 -d > jane.crt
+openssl x509 -in jane.crt -noout -subject -enddate
+```
+
+```text
+subject=O=developers, CN=jane
+notAfter=Dec  1 11:52:07 2026 GMT
+```
+
+`jane.crt` and `jane.key` together are Jane's login. The KubeConfig lesson shows how to put them in a kubeconfig;
+the short version is `kubectl config set-credentials jane --client-certificate=jane.crt --client-key=jane.key`.
+</Example>
+
+<Example title="Do it without a file: one command">
+When the CSR file already exists, a heredoc saves the editor round trip. The shell fills in the base64 text:
+
+```bash
+cat <<EOF | kubectl apply -f -
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: jane
+spec:
+  request: $(base64 -w 0 < jane.csr)
+  signerName: kubernetes.io/kube-apiserver-client
+  usages:
+    - client auth
+EOF
+```
+
+Without `expirationSeconds` the certificate gets the signer's maximum, one year by default.
+</Example>
+
+<Example title="Review before you approve, and deny what looks wrong">
+A request called `new-dev` is pending. Its name tells you nothing, so look inside it:
+
+```bash
+kubectl describe csr new-dev
+```
+
+```text
+Name:               new-dev
+Requesting User:    bob
+Signer:             kubernetes.io/kube-apiserver-client
+Requested Duration: 24h
+Status:             Pending
+Subject:
+  Common Name:    bob
+  Organization:   cluster-admins
+```
+
+`kubectl describe` decodes the subject for you. Bob is asking for membership of a group that, in this cluster, is
+bound to `cluster-admin`. Refuse it:
+
+```bash
+kubectl certificate deny new-dev
+kubectl get csr new-dev                      # CONDITION: Denied
+kubectl delete csr new-dev                   # tidy up; a denied request cannot be approved later
+```
+
+To read the full request, including usages and extensions, decode it yourself:
+
+```bash
+kubectl get csr new-dev -o jsonpath='{.spec.request}' | base64 -d | openssl req -noout -text
+```
+</Example>
+
+<Example title="Finish the job: let jane do something">
+The certificate alone gives no access. Bind a Role, then test without switching user:
+
+```bash
+kubectl create role pod-reader --verb=get,list,watch --resource=pods -n dev
+kubectl create rolebinding jane-pod-reader --role=pod-reader --user=jane -n dev
+kubectl auth can-i list pods -n dev --as jane          # yes
+kubectl auth can-i delete pods -n dev --as jane        # no
+```
+
+To prove the certificate itself works, use it directly:
+
+```bash
+kubectl get pods -n dev --client-certificate=jane.crt --client-key=jane.key \
+  --server=https://controlplane:6443 --certificate-authority=/etc/kubernetes/pki/ca.crt
+```
+</Example>
+
+<Example title="Troubleshoot a request that is approved but never issued">
+```text
+NAME   AGE   SIGNERNAME                            REQUESTOR          REQUESTEDDURATION   CONDITION
+jane   4m    kubernetes.io/kube-apiserver-client   kubernetes-admin   24h                 Approved
+```
+
+Approved without `Issued` for minutes means the signer is not doing its work. The signer is
+kube-controller-manager:
+
+```bash
+kubectl -n kube-system get pods -l component=kube-controller-manager
+kubectl -n kube-system logs kube-controller-manager-controlplane | grep -i -E "sign|certificate"
+grep cluster-signing /etc/kubernetes/manifests/kube-controller-manager.yaml
+ls -l /etc/kubernetes/pki/ca.crt /etc/kubernetes/pki/ca.key
+```
+
+Typical causes: the controller manager Pod is not running, a `--cluster-signing-*` flag points at a path that does
+not exist, or the `pki` folder is not mounted where the flag says. Fix the static Pod manifest, wait for the kubelet
+to restart the Pod, and the pending signature completes by itself. You do not need to approve again.
+</Example>
+
+## Tricks
+
+<Trick title="One line of base64, or nothing works">
+Plain `base64` wraps its output every 76 characters, and a wrapped value breaks the YAML. Use `base64 -w 0`, or
+`base64 | tr -d '\n'` where `-w` is not available. If the API answers with an error about a PEM block or illegal
+base64 data, the cause is nearly always wrapping, a missing character from copying, or encoding the wrong file
+(the key or the certificate instead of the `.csr`).
+</Trick>
+
+<Trick title="Copy the manifest from the docs">
+The exam allows the Kubernetes documentation. Search for "certificate signing request" and open the task page
+*Issue a Certificate for a Kubernetes API Client Using a CertificateSigningRequest*. It has the complete manifest
+and every command of this lesson in order. Copy it, then change the name and the request.
+</Trick>
+
+<Trick title="Let kubectl explain the fields">
+`kubectl explain csr.spec` lists the fields, and `kubectl explain csr.spec.signerName` names the built-in signers
+in its description. That is quicker than searching when you only forgot how a signer is spelled.
+</Trick>
+
+<Trick title="Approve several requests at once">
+`kubectl certificate approve` takes more than one name, and `-f` with a file. After adding nodes with serving
+certificate bootstrap, list only the waiting kubelet requests and check them before approving:
+
+```bash
+kubectl get csr --field-selector spec.signerName=kubernetes.io/kubelet-serving
+kubectl certificate approve csr-8b2xq csr-ttz4m
+```
+</Trick>
+
+<Trick title="Read the REQUESTOR column, not the name">
+The object name is free text; anybody can call a request `jane`. The REQUESTOR column is set by the API server
+from the login of whoever created the object, and the subject inside the request says which identity the
+certificate will carry. Compare those two before you approve.
+</Trick>
+
+<Trick title="Check the result in ten seconds">
+`kubectl get csr jane -o jsonpath='{.status.certificate}' | base64 -d | openssl x509 -noout -subject -dates` shows
+the user, the groups and the expiry in one line, without writing a file.
+</Trick>
+
+## Common mistakes
+
+- **Encoding the wrong file.** `spec.request` takes the `.csr` file. The private key must never be pasted into a
+  manifest, and a `.crt` is rejected.
+- **Base64 with line breaks,** or encoding twice. The value must be one line that starts with `LS0tLS1CRUdJTiBDRVJU`.
+- **Leaving out `signerName` or `usages`.** Both are required in `certificates.k8s.io/v1`. A user certificate
+  needs `kubernetes.io/kube-apiserver-client` and `client auth`.
+- **Asking for `server auth` from the client signer.** The usages do not fit the signer, so no certificate is
+  issued.
+- **Using the old API version.** `certificates.k8s.io/v1beta1` is gone. Old blog posts and notes still show it.
+- **Expecting the object name to be the user name.** The user comes from `CN` in the CSR file. A request named
+  `jane` whose subject says `CN=admin` produces a certificate for `admin`.
+- **Forgetting RBAC.** The user authenticates and then gets `Forbidden` everywhere.
+- **Waiting too long to fetch the certificate.** The object is deleted about an hour after approval.
+- **Trying to undo a decision.** Approve and deny are final. Delete the request and create it again.
+- **Looking for a namespace.** CSRs are cluster-scoped; `-n` has no effect.
+
+## Recap
+
+- A **CertificateSigningRequest** carries a CSR file, base64-encoded in `spec.request`, to the cluster, so the CA
+  key never has to leave the control plane.
+- `signerName` and `usages` say what kind of certificate is wanted. For a user:
+  `kubernetes.io/kube-apiserver-client` with `client auth`.
+- `kubectl certificate approve <name>` or `deny <name>` decides. The decision is final.
+- **kube-controller-manager** signs approved requests with the CA from `--cluster-signing-cert-file` and
+  `--cluster-signing-key-file`; the certificate lands in `status.certificate`.
+- The certificate is identity only. Add RBAC, keep lifetimes short, and remember that certificates cannot be
+  revoked.

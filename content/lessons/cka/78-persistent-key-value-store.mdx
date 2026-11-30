@@ -1,0 +1,630 @@
+---
+id: cka-persistent-key-value-store
+section: security
+title: "The persistent key/value store: keeping etcd safe"
+summary: "Why etcd is the most sensitive part of the cluster, how mutual TLS and a separate certificate authority limit who can reach it, which files on the node give the same access, and how to check and repair all of it."
+minutes: 16
+competencies:
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+  - cka/troubleshooting/troubleshoot-cluster-components
+  - cka/workloads-scheduling/configmaps-secrets-configure-applications
+docs:
+  - title: "Kubernetes docs: Operating etcd clusters for Kubernetes (Securing etcd clusters)"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/#securing-etcd-clusters
+  - title: "Kubernetes docs: PKI certificates and requirements"
+    url: https://kubernetes.io/docs/setup/best-practices/certificates/
+  - title: "Kubernetes docs: Securing a Cluster"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/securing-a-cluster/
+  - title: "Kubernetes docs: Certificate Management with kubeadm"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/
+  - title: "Kubernetes docs: Encrypting Confidential Data at Rest"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/
+diagrams:
+  two-doors:
+    title: "Two ways to the same data"
+    caption: "Requests through the API server are authenticated, authorized and checked. A client that reaches etcd directly meets none of that: a certificate from the etcd CA is all it needs."
+    nodes:
+      - { id: user, label: "User or Pod", sub: "token or certificate", icon: user, col: 0, row: 0 }
+      - { id: api, label: "kube-apiserver", sub: "authn, RBAC, admission", icon: control-plane, col: 1, row: 0, tone: primary }
+      - { id: etcd, label: "etcd", sub: "every object and Secret", icon: database, col: 2, row: 0, tone: success }
+      - { id: cert, label: "etcd client cert", sub: "signed by the etcd CA", icon: secret, col: 0, row: 1, tone: warning }
+      - { id: direct, label: "etcdctl", sub: "straight to port 2379", icon: process, col: 1, row: 1, tone: warning }
+    edges:
+      - { from: user, to: api, label: "request" }
+      - { from: api, to: etcd, label: "allowed" }
+      - { from: cert, to: direct, label: "used by", dashed: true }
+      - { from: direct, to: etcd, label: "no RBAC, no audit" }
+  mutual-tls:
+    title: "Mutual TLS between the API server and etcd"
+    caption: "Each side shows a certificate and checks the other one against the etcd CA. The connection is encrypted, and etcd refuses clients that have no certificate from its own CA."
+    nodes:
+      - { id: api, label: "kube-apiserver", sub: "the client", icon: control-plane, col: 0, row: 0, tone: primary }
+      - { id: etcd, label: "etcd", sub: "--client-cert-auth", icon: database, col: 2, row: 0, tone: success }
+      - { id: clientcert, label: "Client certificate", sub: "apiserver-etcd-client", icon: secret, col: 0, row: 1 }
+      - { id: ca, label: "etcd CA", sub: "pki/etcd/ca.crt", icon: secret, col: 1, row: 1, tone: warning }
+      - { id: servercert, label: "Server certificate", sub: "pki/etcd/server.crt", icon: secret, col: 2, row: 1 }
+    edges:
+      - { from: api, to: etcd, label: "TLS :2379", both: true }
+      - { from: ca, to: clientcert, label: "signs" }
+      - { from: ca, to: servercert, label: "signs" }
+      - { from: clientcert, to: api, label: "shown by", dashed: true }
+      - { from: servercert, to: etcd, label: "shown by", dashed: true }
+  ways-in:
+    title: "Every way to the data, and its lock"
+    caption: "The network ports are locked with certificates. The files are locked with file permissions only, so access to the control plane node itself is part of etcd's security."
+    nodes:
+      - { id: client, label: "Client port 2379", sub: "client cert required", icon: proxy, col: 0, row: 0 }
+      - { id: api, label: "kube-apiserver", sub: "can encrypt Secrets", icon: control-plane, col: 1, row: 0, tone: primary }
+      - { id: peer, label: "Peer port 2380", sub: "peer cert required", icon: proxy, col: 2, row: 0 }
+      - { id: etcd, label: "etcd", sub: "all cluster state", icon: database, col: 1, row: 1, tone: success }
+      - { id: data, label: "/var/lib/etcd", sub: "mode 700, root only", icon: volume, col: 0, row: 2, tone: warning }
+      - { id: keys, label: "pki/etcd/*.key", sub: "the CA key mints access", icon: secret, col: 1, row: 2, tone: warning }
+      - { id: snap, label: "Snapshot files", sub: "a full copy of the data", icon: file, col: 2, row: 2, tone: warning }
+    edges:
+      - { from: client, to: etcd }
+      - { from: api, to: etcd }
+      - { from: peer, to: etcd }
+      - { from: data, to: etcd, dashed: true }
+      - { from: keys, to: etcd, dashed: true }
+      - { from: snap, to: etcd, dashed: true }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "The persistent key/value store"
+      narration: >-
+        You already know etcd as the place where the cluster keeps its state. In this lesson you look at it the way
+        an attacker would, and the way a security minded administrator should. You will see who can reach etcd, what
+        stops everyone else, and how to check each lock on an exam cluster.
+      visual:
+        kind: title
+        heading: "The persistent key/value store"
+        subheading: "Keeping etcd safe"
+    - id: stakes
+      title: "What is at stake"
+      narration: >-
+        Everything you configure in this security section ends up as keys in etcd. Roles and role bindings are
+        stored there. Secrets and service account data are stored there too. Whoever can read etcd can read all of
+        it. And whoever can write to etcd can change the cluster without asking anyone.
+      visual:
+        kind: points
+        heading: "Why etcd is the prize"
+        items:
+          - "All security settings are keys in etcd"
+          - "RBAC roles and bindings live there"
+          - "So do Secrets"
+          - "Read etcd: read everything"
+          - "Write etcd: own the cluster"
+    - id: two-doors
+      title: "The front door and the back door"
+      narration: >-
+        Here is the front door. A user or a Pod sends a request to the API server, which authenticates it, checks
+        role based access control and runs admission. Only then does the API server touch etcd. Now the back door.
+        A client holding a certificate from the etcd certificate authority connects straight to etcd, and none of
+        those checks exist there.
+      visual:
+        kind: diagram
+        diagram: two-doors
+        steps:
+          - [user]
+          - [api, user-api]
+          - [etcd, api-etcd]
+          - [cert]
+          - [direct, cert-direct, direct-etcd]
+    - id: mutual-tls
+      title: "Mutual TLS"
+      narration: >-
+        So the connection between the API server and etcd is protected with mutual TLS. The etcd certificate
+        authority signs a server certificate for etcd. It also signs a client certificate for the API server. The
+        API server shows its certificate when it connects, and etcd turns away any client without one. In return,
+        etcd shows its own certificate, so the API server knows it is talking to the real etcd.
+      visual:
+        kind: diagram
+        diagram: mutual-tls
+        steps:
+          - [api, etcd, api-etcd]
+          - [ca, servercert, ca-servercert]
+          - [clientcert, ca-clientcert]
+          - [clientcert-api]
+          - [servercert-etcd]
+    - id: flags
+      title: "The flags on both sides"
+      narration: >-
+        This is what it looks like in the two manifests. On the etcd side, the first two flags are the server
+        certificate and its key. The next two say that every client must present a certificate, and which
+        certificate authority it must come from. The peer flags do the same for traffic between etcd members. On the
+        API server side, three flags name the etcd certificate authority and the client pair.
+      visual:
+        kind: code
+        heading: "etcd.yaml and kube-apiserver.yaml"
+        lang: yaml
+        code: |
+          # /etc/kubernetes/manifests/etcd.yaml
+          - --cert-file=/etc/kubernetes/pki/etcd/server.crt
+          - --key-file=/etc/kubernetes/pki/etcd/server.key
+          - --client-cert-auth=true
+          - --trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt
+          - --peer-client-cert-auth=true
+          - --peer-trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt
+
+          # /etc/kubernetes/manifests/kube-apiserver.yaml
+          - --etcd-servers=https://127.0.0.1:2379
+          - --etcd-cafile=/etc/kubernetes/pki/etcd/ca.crt
+          - --etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt
+          - --etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key
+        steps: ["1-12", "2-3", "4-5", "6-7", "9-13"]
+    - id: own-ca
+      title: "Why etcd has its own CA"
+      narration: >-
+        Kubernetes does not use user names or roles inside etcd. Any certificate signed by the trusted certificate
+        authority gets full access. That is why kubeadm gives etcd a certificate authority of its own. If etcd
+        trusted the cluster CA, every kubelet and every administrator certificate would open the database.
+      visual:
+        kind: points
+        heading: "One CA, one job"
+        items:
+          - "No users or roles inside etcd"
+          - "A valid certificate means full access"
+          - "kubeadm creates a separate etcd CA"
+          - "The cluster CA must never be trusted by etcd"
+    - id: ways-in
+      title: "Every way in"
+      narration: >-
+        Certificates lock the network, but there are other ways in. The client port needs a client certificate. The
+        peer port needs a peer certificate. The data directory on the node is a plain file tree, protected only by
+        file permissions. The private keys are files too, and the key of the etcd CA can create new access at any
+        time. A snapshot is a full copy of everything. And the API server can encrypt Secrets before it stores
+        them, so that a stolen copy is not readable.
+      visual:
+        kind: diagram
+        diagram: ways-in
+        steps:
+          - [etcd]
+          - [client, client-etcd]
+          - [peer, peer-etcd]
+          - [data, data-etcd]
+          - [keys, keys-etcd]
+          - [snap, snap-etcd]
+          - [api, api-etcd]
+    - id: check
+      title: "Check the locks"
+      narration: >-
+        Here is how you check it. First, read the security flags from the etcd manifest. Then ask etcd for its
+        health without a certificate, and watch it fail. Repeat the command with a certificate pair from the etcd
+        CA, and it answers. Finally, check that the data directory is closed to everyone but root.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "sudo grep -E 'cert-auth|trusted-ca' /etc/kubernetes/manifests/etcd.yaml"
+            out: "    - --client-cert-auth=true\n    - --peer-client-cert-auth=true\n    - --peer-trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt\n    - --trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt"
+          - cmd: "sudo etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt endpoint health"
+            out: "https://127.0.0.1:2379 is unhealthy: failed to commit proposal: context deadline exceeded\nError: unhealthy cluster"
+          - cmd: "sudo etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/healthcheck-client.crt --key=/etc/kubernetes/pki/etcd/healthcheck-client.key endpoint health"
+            out: "https://127.0.0.1:2379 is healthy: successfully committed proposal: took = 9.1ms"
+          - cmd: "sudo stat -c '%a %U %n' /var/lib/etcd"
+            out: "700 root /var/lib/etcd"
+    - id: broken
+      title: "When the API server cannot reach etcd"
+      narration: >-
+        A wrong certificate on this connection takes the whole API down. Kubectl stops answering, so you work on the
+        control plane node with crictl. The API server log shows a handshake error that mentions x509. The usual
+        cause is a flag that points at the cluster CA instead of the etcd CA. Fix the path in the manifest, and the
+        kubelet restarts the API server.
+      visual:
+        kind: points
+        heading: "API server down, x509 in the log"
+        items:
+          - "The API server needs etcd to start"
+          - "kubectl is dead: use crictl ps -a and crictl logs"
+          - "Look for 'authentication handshake failed: x509'"
+          - "Usual cause: pki/ca.crt instead of pki/etcd/ca.crt"
+          - "Fix the manifest, the kubelet restarts the Pod"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        If a file is used to talk to etcd, its path contains the word etcd. Flags that begin with etcd belong to the
+        API server, and flags that begin with peer belong to etcd itself. Use kubeadm to see when the etcd
+        certificates expire. And never leave a snapshot in a place where others can read it.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "etcd files have 'etcd' in the path"
+          - "--etcd-* is the API server, --peer-* is etcd"
+          - "kubeadm certs check-expiration"
+          - "A snapshot is the whole cluster: lock it away"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        The API server's security checks all happen in front of etcd, not inside it. Mutual TLS and a separate
+        certificate authority keep every other client out. The files on the control plane node give the same access
+        as the network, so guard the node. Encryption at rest protects Secrets in copies of the data. Next, you
+        return to the API itself and look at API groups.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "etcd has no RBAC: the checks are in the API server"
+          - "Mutual TLS with a separate etcd CA"
+          - "Node access is etcd access"
+          - "Encrypt Secrets at rest for stolen copies"
+          - "Next: API groups"
+---
+
+## Why the store needs protecting
+
+You have met etcd three times already: as a key-value store, as the place where Kubernetes keeps its state, and
+through `etcdctl`. This lesson is in the Security section because of one consequence of that design. Everything you
+are learning to configure here, such as certificate requests, kubeconfig users, roles and role bindings, service
+accounts and Secrets, is in the end **data in etcd**.
+
+That makes etcd the one place where all of the cluster's protection can be skipped at once.
+
+<Diagram id="two-doors" />
+
+A request that comes through the API server is authenticated, checked against RBAC, passed through admission and
+written to the audit log. A client that connects to etcd directly meets none of this. etcd does not know what a
+Role is. It sees keys and values, and it answers whoever it has let in.
+
+| With direct access to etcd, someone can | Because |
+|---|---|
+| Read every Secret in every namespace | Secrets are stored as values, in clear text unless encryption at rest is on |
+| Read service account data and configuration of every workload | Every API object is a key under `/registry` |
+| Give themselves `cluster-admin` | A ClusterRoleBinding is just one more key that can be written |
+| Delete the cluster | `etcdctl del --prefix /registry` needs no confirmation from the API server |
+| Leave no trace | Audit logging happens in the API server, which was never asked |
+
+<KeyIdea>
+The API server's security checks happen in front of etcd, not inside it. Access to etcd, over the network or
+through its files, is the same as full control of the cluster, so the store has to be locked on its own.
+</KeyIdea>
+
+## What protects it
+
+There is no single setting called "etcd security". There are several ways to the data, and each one has its own
+lock.
+
+<Diagram id="ways-in" />
+
+| Way in | Lock | Where you check it |
+|---|---|---|
+| Client port **2379** | TLS, and a client certificate signed by the etcd CA | `--client-cert-auth`, `--trusted-ca-file` in `etcd.yaml` |
+| Peer port **2380** | TLS, and a peer certificate signed by the etcd CA | `--peer-client-cert-auth`, `--peer-trusted-ca-file` |
+| The network path to both ports | Listen addresses and a firewall: only control plane nodes need to reach etcd | `--listen-client-urls`, host firewall rules |
+| The data directory `/var/lib/etcd` | File permissions: mode `700`, owned by root on a kubeadm cluster | `stat /var/lib/etcd` |
+| The private keys in `/etc/kubernetes/pki` | File permissions: mode `600`, owned by root | `ls -l /etc/kubernetes/pki/etcd` |
+| Snapshot files | Whatever you do with them: they hold everything the database holds | Where your backups are written and copied |
+| Any copy of the data | Encryption at rest, done by the API server before it writes | `--encryption-provider-config` in `kube-apiserver.yaml` |
+
+Notice that only the first two locks are cryptographic. The rest depend on who can log in to a control plane node
+and who can read your backups. That is why "who has root on the control plane" and "who can read etcd" are the same
+question.
+
+## How the API server and etcd trust each other
+
+<Diagram id="mutual-tls" />
+
+The connection uses **mutual TLS**. In ordinary TLS only the server proves who it is. Here both sides do:
+
+1. The API server connects to `https://127.0.0.1:2379`.
+2. etcd shows its **server certificate** (`pki/etcd/server.crt`). The API server checks it against the CA named in
+   `--etcd-cafile`. This stops the API server from sending the cluster's data to something that only pretends to
+   be etcd.
+3. etcd asks for a **client certificate**, because it runs with `--client-cert-auth=true`. The API server shows
+   `apiserver-etcd-client.crt`. etcd checks it against the CA named in `--trusted-ca-file`.
+4. Only when both checks pass is the encrypted connection set up. Everything after that, including every Secret
+   that travels between the two, is encrypted in transit.
+
+These are the certificates kubeadm creates for etcd, all signed by the etcd CA:
+
+| File under `/etc/kubernetes/pki` | Used by | For |
+|---|---|---|
+| `etcd/ca.crt`, `etcd/ca.key` | Everything below | The etcd certificate authority |
+| `etcd/server.crt`, `.key` | etcd | Serving clients on port 2379 |
+| `etcd/peer.crt`, `.key` | etcd | Talking to other members on port 2380, in both directions |
+| `etcd/healthcheck-client.crt`, `.key` | `etcdctl`, health checks | A client pair with no other job |
+| `apiserver-etcd-client.crt`, `.key` | kube-apiserver | The API server's client pair (one folder up, next to its other certificates) |
+
+And these are the flags that put them to work:
+
+```yaml
+# /etc/kubernetes/manifests/etcd.yaml
+- --cert-file=/etc/kubernetes/pki/etcd/server.crt
+- --key-file=/etc/kubernetes/pki/etcd/server.key
+- --client-cert-auth=true
+- --trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt
+- --peer-cert-file=/etc/kubernetes/pki/etcd/peer.crt
+- --peer-key-file=/etc/kubernetes/pki/etcd/peer.key
+- --peer-client-cert-auth=true
+- --peer-trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt
+
+# /etc/kubernetes/manifests/kube-apiserver.yaml
+- --etcd-servers=https://127.0.0.1:2379
+- --etcd-cafile=/etc/kubernetes/pki/etcd/ca.crt
+- --etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt
+- --etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key
+```
+
+### Why etcd has its own certificate authority
+
+With `--client-cert-auth`, the question etcd asks a client is only this: *is your certificate signed by a CA I
+trust?* In a Kubernetes cluster there are no user names or roles behind that question. Every certificate that
+passes gets full read and write access.
+
+Now imagine etcd trusted the cluster CA, `pki/ca.crt`. That CA signs the certificate of every kubelet, of the
+scheduler, of the controller manager, and of every user you create with the Certificates API. Each of them could
+then open etcd and read every Secret. A separate CA that signs only a handful of certificates keeps the list of
+"who may talk to etcd" short enough to read in one `ls`.
+
+<Callout kind="warning" title="The etcd CA key is the master key">
+Whoever can read `/etc/kubernetes/pki/etcd/ca.key` can sign a new client certificate at any time, and etcd will
+accept it. The same is true, with less effort, for any existing key in that folder and for
+`apiserver-etcd-client.key`. A Pod that mounts `/etc/kubernetes/pki` with a `hostPath` volume on a control plane
+node gets all of them. Being allowed to create such a Pod is being allowed to read etcd.
+</Callout>
+
+<DeepDive title="Does etcd have users and roles of its own?">
+It does. etcd can be run with its own authentication, with users, roles and permissions on key ranges, and with
+`--client-cert-auth` it can take the user name from the certificate's common name. Kubernetes does not use any of
+it, and the Kubernetes documentation states that etcd authentication is not planned for Kubernetes. The API server
+needs the whole `/registry` tree anyway, and it is meant to be the only client. So in a cluster the model stays
+simple: the etcd CA decides who gets in, and whoever gets in can do everything.
+</DeepDive>
+
+<DeepDive title="What is still reachable without a certificate">
+- **The metrics port.** kubeadm starts etcd with `--listen-metrics-urls=http://127.0.0.1:2381`. It is plain HTTP,
+  but it listens on localhost only and serves health and metrics, not keys. The Pod's probes use it.
+- **The client port from other machines.** kubeadm lists the node's own address in `--listen-client-urls`, next to
+  `127.0.0.1`, so port 2379 is reachable from the network. A caller still needs a certificate, but a firewall that
+  admits only the control plane nodes to 2379 and 2380 removes the chance to try.
+- **The peer port.** Members replicate everything to each other on 2380, so it carries the same data. It is
+  protected by the peer flags, the same way the client port is protected by the client flags. On a cluster with a
+  single member nobody connects to it, and the flags are set all the same.
+</DeepDive>
+
+## Protection at rest: files, snapshots and encryption
+
+TLS protects data while it travels. It does nothing for data that sits on a disk.
+
+**The data directory.** `/var/lib/etcd` holds the database file. Anyone who can copy that folder has the cluster's
+state, and can read it offline on their own machine with no certificate at all. kubeadm creates it with mode `700`
+for root, and that is the whole protection.
+
+**Snapshots.** A snapshot made with `etcdctl snapshot save` is the same database in one file. It usually leaves the
+node: to a backup server, to object storage, sometimes to a laptop. Treat it like the root password of the
+cluster. Write it to a folder only root can read, and encrypt it wherever it is stored.
+
+**Encryption at rest.** The last layer makes a stolen copy less useful. The API server can encrypt chosen
+resources, normally Secrets, before it writes them to etcd, using keys from a file named in
+`--encryption-provider-config`. etcd never sees the clear text and never has the key. The lesson
+*Encrypting Secret Data at Rest* in the Application Lifecycle Management section shows how to set it up. What
+matters here is where it fits:
+
+| Layer | Protects against | Does not protect against |
+|---|---|---|
+| Mutual TLS, separate etcd CA | Other machines and components connecting to etcd | Someone with root on a control plane node |
+| File permissions on the node | Ordinary users on the node | Root, or a Pod with a `hostPath` mount |
+| Encryption at rest | Reading Secrets from a stolen disk, data directory or snapshot | Anyone who also has the encryption key file, or who can ask the API server |
+| RBAC | API users reading Secrets they should not see | Anyone who gets around the API server |
+
+<Callout kind="note" title="Encryption at rest is not on by default">
+A kubeadm cluster starts without an encryption configuration. Until you add one, a Secret in etcd is stored as it
+was sent, and base64 in `kubectl get secret -o yaml` is an encoding, not encryption.
+</Callout>
+
+## Using it
+
+<Example title="Audit how etcd is protected, in one minute">
+A task asks whether etcd accepts unauthenticated clients, or which CA it trusts. Read it, do not guess. On the
+control plane node:
+
+```bash
+sudo grep -E 'cert-auth|trusted-ca|listen-(client|peer|metrics)' /etc/kubernetes/manifests/etcd.yaml
+```
+
+```text
+    - --client-cert-auth=true
+    - --listen-client-urls=https://127.0.0.1:2379,https://192.168.56.10:2379
+    - --listen-metrics-urls=http://127.0.0.1:2381
+    - --listen-peer-urls=https://192.168.56.10:2380
+    - --peer-client-cert-auth=true
+    - --peer-trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt
+    - --trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt
+```
+
+What to look for: both `cert-auth` flags are `true`, both CA flags name the **etcd** CA, and the client and peer
+URLs start with `https`. Then the API server's half and the files:
+
+```bash
+sudo grep -- '--etcd-' /etc/kubernetes/manifests/kube-apiserver.yaml
+sudo stat -c '%a %U %n' /var/lib/etcd /etc/kubernetes/pki/etcd/*.key
+```
+
+```text
+700 root /var/lib/etcd
+600 root /etc/kubernetes/pki/etcd/ca.key
+600 root /etc/kubernetes/pki/etcd/healthcheck-client.key
+600 root /etc/kubernetes/pki/etcd/peer.key
+600 root /etc/kubernetes/pki/etcd/server.key
+```
+</Example>
+
+<Example title="Prove that etcd turns strangers away">
+First try without a client certificate. The CA is given, so `etcdctl` trusts the server, but it has nothing to
+show:
+
+```bash
+sudo etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt endpoint health
+```
+
+```text
+https://127.0.0.1:2379 is unhealthy: failed to commit proposal: context deadline exceeded
+Error: unhealthy cluster
+```
+
+etcd is not unhealthy. It refused the handshake, and `etcdctl` kept retrying until it ran out of time. Now a pair
+signed by the wrong CA, the cluster's own:
+
+```bash
+sudo etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/apiserver-kubelet-client.crt \
+  --key=/etc/kubernetes/pki/apiserver-kubelet-client.key endpoint health
+```
+
+The result is the same, even though that certificate makes the API server a full administrator towards every
+kubelet. For etcd it comes from an unknown CA. Finally, a pair from the etcd CA:
+
+```bash
+sudo etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/healthcheck-client.crt \
+  --key=/etc/kubernetes/pki/etcd/healthcheck-client.key endpoint health
+```
+
+```text
+https://127.0.0.1:2379 is healthy: successfully committed proposal: took = 9.1ms
+```
+
+To test a certificate without connecting at all, ask `openssl` whether the etcd CA signed it:
+
+```bash
+sudo openssl verify -CAfile /etc/kubernetes/pki/etcd/ca.crt /etc/kubernetes/pki/apiserver-etcd-client.crt
+```
+
+```text
+/etc/kubernetes/pki/apiserver-etcd-client.crt: OK
+```
+</Example>
+
+<Example title="See what a reader of etcd gets">
+Create a Secret, then read it the way someone with etcd access would, without going through the API:
+
+```bash
+kubectl -n shop create secret generic db-password --from-literal=password=S3cr3t-Value
+kubectl -n kube-system exec etcd-controlplane -- etcdctl \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/healthcheck-client.crt \
+  --key=/etc/kubernetes/pki/etcd/healthcheck-client.key \
+  get /registry/secrets/shop/db-password | strings | grep -i -A1 password
+```
+
+```text
+db-password
+--
+password
+S3cr3t-Value
+```
+
+No RBAC rule was consulted, and the audit log has no entry for this read. If the value had been encrypted at rest,
+the output would instead begin with `k8s:enc:` and the name of the provider, followed by unreadable bytes.
+
+Notice also what made this possible: the right to `exec` into a Pod in `kube-system`. Keep that right, and the
+right to create Pods there, for cluster administrators only.
+</Example>
+
+<Example title="Repair an API server that etcd no longer accepts">
+`kubectl` answers `The connection to the server 192.168.56.10:6443 was refused`. On the control plane node:
+
+```bash
+sudo crictl ps -a --name 'kube-apiserver|etcd'
+```
+
+```text
+CONTAINER      IMAGE          STATE     NAME             ATTEMPT
+3f1c0a9d2b7e   6f2d1e0c4a5b   Exited    kube-apiserver   7
+b82e4d6f0a13   a9e1f3c5d7b2   Running   etcd             0
+```
+
+etcd runs, the API server keeps exiting. Its log says why:
+
+```bash
+sudo crictl logs 3f1c0a9d2b7e 2>&1 | tail -5
+```
+
+```text
+... "transport: authentication handshake failed: tls: failed to verify certificate: x509: certificate signed by unknown authority"
+```
+
+The API server does not trust the certificate etcd shows, so `--etcd-cafile` is the suspect:
+
+```bash
+sudo grep -- '--etcd-' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+```text
+    - --etcd-cafile=/etc/kubernetes/pki/ca.crt
+    - --etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt
+    - --etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key
+    - --etcd-servers=https://127.0.0.1:2379
+```
+
+The CA is the cluster's, not etcd's. Change the path to `/etc/kubernetes/pki/etcd/ca.crt`, save, and the kubelet
+starts a new API server within a minute. Watch it with `sudo crictl ps --name kube-apiserver`.
+
+The mirror image of this fault looks different. If the API server's **client** pair is wrong or expired, the API
+server log shows a handshake failure with `bad certificate`, and the etcd log (`crictl logs` on the etcd
+container) shows a rejected connection from `127.0.0.1`. Then check `--etcd-certfile` and `--etcd-keyfile`, and
+the dates with `sudo kubeadm certs check-expiration`.
+</Example>
+
+## Tricks
+
+<Trick title="If it talks to etcd, the path says etcd">
+Every file used on this connection has `etcd` in its path or name: `pki/etcd/ca.crt`, `pki/etcd/server.crt`,
+`pki/apiserver-etcd-client.crt`. A flag on this connection that names `pki/ca.crt` or `pki/apiserver.crt` is the
+bug you were asked to find.
+</Trick>
+
+<Trick title="Read the flag prefix to know whose flag it is">
+`--etcd-cafile`, `--etcd-certfile` and `--etcd-keyfile` belong to the **API server**. `--cert-file`,
+`--trusted-ca-file` and everything starting with `--peer-` belong to **etcd**. Knowing which manifest to open saves
+a search.
+</Trick>
+
+<Trick title="Check the etcd certificates' dates with kubeadm">
+The certificates kubeadm issues are valid for one year. `sudo kubeadm certs check-expiration` lists all of them,
+with `apiserver-etcd-client`, `etcd-server`, `etcd-peer` and `etcd-healthcheck-client` among them, and
+`sudo kubeadm certs renew apiserver-etcd-client` renews one. The static Pods must be restarted to load a renewed
+certificate.
+</Trick>
+
+<Trick title="Use the health check pair for etcdctl">
+Any pair signed by the etcd CA works, and many guides pass `server.crt`. The pair kubeadm made for this purpose is
+`healthcheck-client`. It is a client-only certificate, so you are not handing etcd's serving key to a command line
+or a backup script.
+</Trick>
+
+<Trick title="Write snapshots where only root can read them">
+`sudo install -d -m 700 /var/backups/etcd` once, then save snapshots there. A snapshot in `/tmp` with default
+permissions is every Secret of the cluster, readable by every user on the node.
+</Trick>
+
+## Common mistakes
+
+- **Believing RBAC protects etcd.** RBAC decides what the API server will do for a caller. It has no effect on a
+  client that reaches port 2379 or reads `/var/lib/etcd`.
+- **Pointing an etcd flag at the cluster CA.** `--etcd-cafile=/etc/kubernetes/pki/ca.crt` stops the API server
+  with "certificate signed by unknown authority". `--trusted-ca-file=/etc/kubernetes/pki/ca.crt` on etcd is worse:
+  it locks the API server out and lets every component certificate in.
+- **Turning off `--client-cert-auth` to make a command work.** The command works, and so does everybody else's.
+  Pass the three TLS flags to `etcdctl` instead.
+- **Forgetting the peer flags.** Members send each other the full data on port 2380. Peer TLS needs its own
+  `--peer-*` flags.
+- **Treating base64 as protection.** Without encryption at rest, a Secret is readable in etcd, in the data
+  directory and in every snapshot.
+- **Guarding the cluster but not the backups.** A snapshot on a shared drive gives away what all the certificates
+  were protecting.
+- **Letting workloads mount control plane paths.** A Pod with a `hostPath` to `/etc/kubernetes/pki` or
+  `/var/lib/etcd` on a control plane node has etcd.
+
+## Recap
+
+- All of the API server's checks (authentication, RBAC, admission, audit) sit in front of etcd. Direct access to
+  etcd skips them all.
+- The API server and etcd use mutual TLS on port 2379. etcd accepts only certificates signed by its own CA, and
+  every accepted certificate has full access.
+- The flags are `--client-cert-auth`, `--trusted-ca-file` and the `--peer-*` set on etcd, and `--etcd-cafile`,
+  `--etcd-certfile`, `--etcd-keyfile` on the API server.
+- The data directory, the private keys and every snapshot give the same access as the network. Access to a control
+  plane node is access to etcd.
+- Encryption at rest, set up on the API server, keeps Secrets unreadable in stolen copies of the data.

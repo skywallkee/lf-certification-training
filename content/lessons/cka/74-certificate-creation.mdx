@@ -1,0 +1,688 @@
+---
+id: cka-certificate-creation
+section: security
+title: "Certificate creation: making the cluster's certificates with OpenSSL"
+summary: "How every certificate in a cluster is made with the same three steps (key, signing request, signed certificate), which names to put in client and server certificates, and how to create or repair one by hand or with kubeadm."
+minutes: 18
+competencies:
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+  - cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+  - cka/troubleshooting/troubleshoot-cluster-components
+docs:
+  - title: "Kubernetes docs: Generate Certificates Manually"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/certificates/
+  - title: "Kubernetes docs: PKI certificates and requirements"
+    url: https://kubernetes.io/docs/setup/best-practices/certificates/
+  - title: "Kubernetes docs: Certificate Management with kubeadm"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/
+  - title: "Kubernetes docs: Authenticating (X.509 client certificates)"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/authentication/#x509-client-certificates
+mock: false
+diagrams:
+  three-steps:
+    title: "Every certificate is made in three steps"
+    caption: "The private key never leaves its owner. Only the signing request travels to the CA, and the CA answers with a certificate signed by its own private key."
+    nodes:
+      - { id: key, label: "admin.key", sub: "private, never shared", icon: secret, col: 0, row: 0, tone: warning }
+      - { id: csr, label: "admin.csr", sub: "public key + names", icon: file, col: 1, row: 0 }
+      - { id: ca, label: "CA", sub: "ca.crt + ca.key", icon: secret, col: 2, row: 0, tone: primary }
+      - { id: crt, label: "admin.crt", sub: "signed, expires", icon: file, col: 2, row: 1, tone: success }
+      - { id: client, label: "kubectl", sub: "sends crt, proves key", icon: user, col: 1, row: 1 }
+    edges:
+      - { from: key, to: csr, label: "req -new" }
+      - { from: csr, to: ca, label: "send" }
+      - { from: ca, to: crt, label: "x509 -req signs" }
+      - { from: crt, to: client, label: "use" }
+      - { from: key, to: client, label: "stays with owner", dashed: true }
+  identity:
+    title: "A client certificate is an identity"
+    caption: "The API server trusts any certificate signed by its client CA. It reads the user name from the CN field and the groups from the O fields, and RBAC then decides what that user may do."
+    nodes:
+      - { id: crt, label: "admin.crt", sub: "signed by the CA", icon: file, col: 0, row: 1 }
+      - { id: api, label: "kube-apiserver", sub: "--client-ca-file", icon: control-plane, col: 1, row: 1, tone: primary }
+      - { id: user, label: "User", sub: "CN=kube-admin", icon: user, col: 2, row: 0 }
+      - { id: rbac, label: "RBAC", sub: "allow or deny", icon: policy, col: 2, row: 1, tone: success }
+      - { id: group, label: "Group", sub: "O=system:masters", icon: user, col: 2, row: 2 }
+    edges:
+      - { from: crt, to: api, label: "TLS" }
+      - { from: api, to: user, label: "reads CN" }
+      - { from: api, to: group, label: "reads O" }
+      - { from: user, to: rbac }
+      - { from: group, to: rbac }
+  server-names:
+    title: "A server certificate must list every name clients use"
+    caption: "Clients reach the API server by Service name, by Service IP, by node IP and by host name. Each client checks that the address it dialled is in the certificate's subject alternative names."
+    nodes:
+      - { id: pod, label: "Pod", sub: "kubernetes.default.svc", icon: pod, col: 0, row: 0 }
+      - { id: admin, label: "kubectl", sub: "https://192.168.1.10", icon: user, col: 0, row: 1 }
+      - { id: kubelet, label: "kubelet", sub: "https://controlplane", icon: node, col: 0, row: 2 }
+      - { id: crt, label: "apiserver.crt", sub: "SAN lists every name", icon: file, col: 1, row: 1, tone: primary }
+      - { id: api, label: "kube-apiserver", sub: "--tls-cert-file", icon: control-plane, col: 2, row: 1 }
+    edges:
+      - { from: pod, to: crt, label: "name or 10.96.0.1" }
+      - { from: admin, to: crt, label: "by IP" }
+      - { from: kubelet, to: crt, label: "by host name" }
+      - { from: crt, to: api, label: "held by" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Certificate creation"
+      narration: >-
+        You now know which certificates a cluster needs. In this lesson you will make them yourself with OpenSSL.
+        The good news is that every certificate, for every component, is made with the same three steps.
+      visual:
+        kind: title
+        heading: "Certificate creation"
+        subheading: "Key, signing request, signed certificate"
+    - id: three-steps
+      title: "Three steps"
+      narration: >-
+        First, the owner creates a private key, and that key never leaves the owner. Second, the owner writes a
+        certificate signing request, which holds the public key and the names it wants. Third, the request goes
+        to the certificate authority. The CA signs it with its own private key and returns a certificate. From
+        then on, the owner presents the certificate and proves that it holds the matching key.
+      visual:
+        kind: diagram
+        diagram: three-steps
+        steps:
+          - [key]
+          - [csr, key-csr]
+          - [ca, csr-ca]
+          - [crt, ca-crt]
+          - [client, crt-client, key-client]
+    - id: ca
+      title: "The certificate authority"
+      narration: >-
+        Everything starts with the CA. Generate a key for it. Then create a certificate that the CA signs with
+        its own key, which is called self-signed. Look at the result: the subject and the issuer are the same
+        name. Every component receives a copy of this certificate, and the CA key is the most sensitive file
+        in the cluster.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "openssl genrsa -out ca.key 2048"
+          - cmd: "openssl req -x509 -new -nodes -key ca.key -subj \"/CN=kubernetes-ca\" -days 3650 -out ca.crt"
+          - cmd: "openssl x509 -in ca.crt -noout -subject -issuer"
+            out: "subject=CN = kubernetes-ca\nissuer=CN = kubernetes-ca"
+    - id: admin
+      title: "A client certificate"
+      narration: >-
+        Now a client certificate for an administrator. Generate a key. Write a signing request, and put the
+        identity in the subject. Then let the CA sign the request, and give the certificate a lifetime in days.
+        OpenSSL repeats the subject it signed, so you can check it at once.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "openssl genrsa -out admin.key 2048"
+          - cmd: "openssl req -new -key admin.key -subj \"/CN=kube-admin/O=system:masters\" -out admin.csr"
+          - cmd: "openssl x509 -req -in admin.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out admin.crt -days 365"
+            out: "Certificate request self-signature ok\nsubject=CN = kube-admin, O = system:masters"
+    - id: identity
+      title: "The subject is the identity"
+      narration: >-
+        Kubernetes has no user database, so the certificate is the account. The API server accepts any
+        certificate signed by its client CA. It takes the user name from the common name. It takes the groups
+        from the organization fields. Then RBAC decides what that user and those groups may do.
+      visual:
+        kind: diagram
+        diagram: identity
+        steps:
+          - [crt]
+          - [api, crt-api]
+          - [user, api-user]
+          - [group, api-group]
+          - [rbac, user-rbac, group-rbac]
+    - id: component-names
+      title: "Names for the components"
+      narration: >-
+        The control plane components are clients too, and their names are fixed. The scheduler must be called
+        system kube scheduler. The controller manager and kube-proxy follow the same pattern. A kubelet is
+        called system node, followed by its node name, in the group system nodes. Built-in permissions are
+        bound to exactly these names, so a typo gives you a component that is forbidden to do its job.
+      visual:
+        kind: points
+        heading: "Client names that must match exactly"
+        items:
+          - "Scheduler: CN=system:kube-scheduler"
+          - "Controller manager: CN=system:kube-controller-manager"
+          - "kube-proxy: CN=system:kube-proxy"
+          - "Kubelet: CN=system:node:node01, O=system:nodes"
+          - "Wrong name: authenticated, then forbidden"
+    - id: server-names
+      title: "Server certificates need every name"
+      narration: >-
+        Server certificates have a different rule. A Pod reaches the API server by its Service name or Service
+        address. You reach it with kubectl by the node address. A kubelet may use the host name. Every one of
+        those names must be listed in the certificate as a subject alternative name. If one is missing, that
+        client refuses the connection.
+      visual:
+        kind: diagram
+        diagram: server-names
+        steps:
+          - [crt, api, crt-api]
+          - [pod, pod-crt]
+          - [admin, admin-crt]
+          - [kubelet, kubelet-crt]
+          - [crt]
+          - [pod, admin, kubelet]
+    - id: san-config
+      title: "Listing the names"
+      narration: >-
+        The names go in a small OpenSSL configuration file. The request section points to a block of extensions.
+        That block marks the certificate for server use and points to the list of alternative names. The list
+        holds the Service names, the host name, the first address of the Service range and the address of the
+        node.
+      visual:
+        kind: code
+        heading: "openssl.cnf for the API server"
+        lang: ini
+        code: |
+          [ req ]
+          prompt = no
+          distinguished_name = dn
+          req_extensions = v3_req
+
+          [ dn ]
+          CN = kube-apiserver
+
+          [ v3_req ]
+          basicConstraints = CA:FALSE
+          keyUsage = critical, digitalSignature, keyEncipherment
+          extendedKeyUsage = serverAuth
+          subjectAltName = @alt_names
+
+          [ alt_names ]
+          DNS.1 = kubernetes
+          DNS.2 = kubernetes.default
+          DNS.3 = kubernetes.default.svc
+          DNS.4 = kubernetes.default.svc.cluster.local
+          DNS.5 = controlplane
+          IP.1 = 10.96.0.1
+          IP.2 = 192.168.1.10
+        steps: ["1-21", "1-4", "9-13", "15-22"]
+    - id: san-trap
+      title: "The trap when signing"
+      narration: >-
+        Here is the trap. Create the request with the configuration file, and the names are in the request. But
+        when the CA signs, OpenSSL drops them unless you pass the extensions again. So name the file and the
+        section in the signing command. Then print the alternative names of the finished certificate, every
+        time.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "openssl req -new -key apiserver.key -out apiserver.csr -config openssl.cnf"
+          - cmd: "openssl x509 -req -in apiserver.csr -CA ca.crt -CAkey ca.key -out apiserver.crt -days 365"
+            out: "# signs, but the certificate has no alternative names"
+          - cmd: "openssl x509 -req -in apiserver.csr -CA ca.crt -CAkey ca.key -out apiserver.crt -days 365 -extensions v3_req -extfile openssl.cnf"
+          - cmd: "openssl x509 -in apiserver.crt -noout -ext subjectAltName"
+            out: "X509v3 Subject Alternative Name:\n    DNS:kubernetes, DNS:kubernetes.default, DNS:kubernetes.default.svc,\n    DNS:kubernetes.default.svc.cluster.local, DNS:controlplane,\n    IP Address:10.96.0.1, IP Address:192.168.1.10"
+    - id: kubeadm
+      title: "What kubeadm does for you"
+      narration: >-
+        On a kubeadm cluster you rarely type any of this. Kubeadm runs the same three steps when the cluster is
+        created, and it stores the results under etc kubernetes pki. One command shows when each certificate
+        expires. Another renews them all. After a renewal, restart the control plane Pods so they load the new
+        files.
+      visual:
+        kind: points
+        heading: "kubeadm and certificates"
+        items:
+          - "Files live in /etc/kubernetes/pki"
+          - "kubeadm certs check-expiration"
+          - "kubeadm certs renew all"
+          - "Restart the static Pods afterwards"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        First, sign with the cluster CA in etc kubernetes pki, not with a CA you just made. Second, quote the
+        subject and start it with a slash. Third, always set the days, because the default lifetime is only
+        thirty days. And last, read the subject and the dates of the new certificate before you use it.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "Sign with /etc/kubernetes/pki/ca.crt and ca.key"
+          - "Quote the subject: \"/CN=jane/O=dev\""
+          - "Always pass -days (default is 30)"
+          - "Check: openssl x509 -noout -subject -dates"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Every certificate is a key, a signing request and a signature from the CA. For a client, the common name
+        is the user and the organization is the group. For a server, the alternative names must cover every
+        address clients use. Pass the extensions again when you sign. Kubeadm automates all of it, but the exam
+        expects you to do it by hand. Now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Key, CSR, signed certificate: always the same"
+          - "Client: CN is the user, O is the group"
+          - "Server: SANs for every name and IP"
+          - "Signing drops CSR extensions unless you pass them"
+          - "kubeadm automates it; know the manual way"
+---
+
+## What certificate creation is
+
+The previous lesson listed the certificates a cluster needs: a server certificate for everything that listens, a
+client certificate for everything that connects, and a certificate authority (CA) that all of them trust. This
+lesson is about making those files. You will do it with `openssl`, the tool that is installed on every exam
+machine, and then see how kubeadm does the same work for you.
+
+There are about twenty certificates in a kubeadm cluster, but there is only one recipe.
+
+<KeyIdea>
+Every certificate is made in three steps: generate a **private key**, write a **certificate signing request** (CSR)
+that holds the public key and the names you want, and have the **CA sign** it. The only things that change from one
+certificate to the next are the names inside it.
+</KeyIdea>
+
+<Diagram id="three-steps" />
+
+So the real skill is not the commands, which never change. It is knowing **which names** each certificate must
+carry, because Kubernetes gives those names a meaning.
+
+## How it works
+
+### Step 0: the certificate authority
+
+A CA is nothing more than a key pair whose certificate everybody has agreed to trust. Its certificate is
+**self-signed**: the CA signs it with its own key, because there is nobody above it.
+
+```bash
+openssl genrsa -out ca.key 2048
+openssl req -x509 -new -nodes -key ca.key -subj "/CN=kubernetes-ca" -days 3650 -out ca.crt
+```
+
+| Part | Meaning |
+|------|---------|
+| `genrsa -out ca.key 2048` | Create a 2048-bit RSA private key |
+| `req -x509 -new` | Create a new self-signed certificate instead of a request |
+| `-nodes` | Do not encrypt the key with a passphrase |
+| `-key ca.key` | The key that both owns and signs this certificate |
+| `-subj "/CN=kubernetes-ca"` | The name of the CA. Any name works; it only has to be recognisable |
+| `-days 3650` | Valid for ten years, the same as kubeadm's default for a CA |
+
+You now have the two files that everything else depends on:
+
+- **`ca.crt`** is public. Every component and every client gets a copy, so that it can verify certificates signed
+  by this CA.
+- **`ca.key`** is the most sensitive file in the cluster. Whoever holds it can create a certificate for any user,
+  including an administrator.
+
+<DeepDive title="The three-command version of the CA">
+Many courses create the CA in the same three steps as every other certificate, using `-signkey` to self-sign:
+
+```bash
+openssl genrsa -out ca.key 2048
+openssl req -new -key ca.key -subj "/CN=KUBERNETES-CA" -out ca.csr
+openssl x509 -req -in ca.csr -signkey ca.key -out ca.crt -days 3650
+```
+
+Both versions give a working CA. The one-command version, which is the one in the Kubernetes documentation, also
+writes the extension `CA:TRUE` into the certificate, which states plainly that this certificate is allowed to sign
+others. You can see it with `openssl x509 -in ca.crt -noout -text | grep -A1 "Basic Constraints"`.
+</DeepDive>
+
+### Steps 1 to 3: a client certificate
+
+Here is the full recipe for an administrator's certificate.
+
+```bash
+# 1. Private key
+openssl genrsa -out admin.key 2048
+
+# 2. Signing request: the public key plus the identity
+openssl req -new -key admin.key -subj "/CN=kube-admin/O=system:masters" -out admin.csr
+
+# 3. The CA signs the request
+openssl x509 -req -in admin.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out admin.crt -days 365
+```
+
+```text
+Certificate request self-signature ok
+subject=CN = kube-admin, O = system:masters
+```
+
+The third command is where trust is created. `-CA` and `-CAkey` name the authority that signs, `-CAcreateserial`
+lets OpenSSL create the file `ca.srl` in which it keeps track of serial numbers, and `-days` sets the lifetime.
+The `.csr` file has done its job after signing and can be deleted.
+
+### The subject is the identity
+
+Kubernetes has no table of users. For a client certificate, **the certificate is the account**.
+
+<Diagram id="identity" />
+
+When a client connects, the API server checks that the certificate was signed by the CA named in its
+`--client-ca-file` flag. If so, it reads the identity straight from the subject:
+
+| Subject field | Becomes | Example |
+|---------------|---------|---------|
+| `CN` (common name) | The **user name** | `CN=kube-admin` |
+| `O` (organization) | A **group**. Repeat it for several groups | `O=dev/O=qa` |
+
+Nothing else is looked up. RBAC then decides what that user name and those groups may do. This is why the subject
+in the example contains `O=system:masters`: that group is a built-in superuser group, so the certificate is an
+administrator without any further configuration.
+
+<Callout kind="warning" title="system:masters cannot be taken back">
+The group `system:masters` bypasses authorization completely, and Kubernetes cannot revoke a certificate once it
+is signed. A certificate in that group is an administrator until it expires. For this reason kubeadm now signs its
+everyday `admin.conf` with the group `kubeadm:cluster-admins`, which gets its rights through an ordinary RBAC
+binding that you can remove, and keeps `system:masters` for a separate emergency file, `super-admin.conf`. Use
+`system:masters` when a task asks for it, keep such certificates short-lived, and prefer your own group plus a
+RoleBinding for real users.
+</Callout>
+
+### Client certificates for the components
+
+The control plane components and the kubelets are clients of the API server too. Their certificates are made with
+exactly the same three commands. Only the subject changes, and here the names are **not** free to choose: the
+built-in RBAC roles and the Node authorizer are bound to these exact strings.
+
+| Client | `CN` | `O` |
+|--------|------|-----|
+| kube-scheduler | `system:kube-scheduler` | none |
+| kube-controller-manager | `system:kube-controller-manager` | none |
+| kube-proxy | `system:kube-proxy` | none |
+| kubelet on `node01` | `system:node:node01` | `system:nodes` |
+| API server, when it calls a kubelet | `kube-apiserver-kubelet-client` | an administrators group |
+| API server, when it calls etcd | `kube-apiserver-etcd-client` | none (signed by the etcd CA) |
+
+For example, the scheduler:
+
+```bash
+openssl genrsa -out scheduler.key 2048
+openssl req -new -key scheduler.key -subj "/CN=system:kube-scheduler" -out scheduler.csr
+openssl x509 -req -in scheduler.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out scheduler.crt -days 365
+```
+
+A wrong name does not fail when you sign. It fails later and confusingly: the component authenticates, because the
+signature is valid, and is then **forbidden** to do its work, because no role is bound to the name you typed.
+
+```text
+User "system:kube-schedular" cannot list resource "pods" in API group "" at the cluster scope
+```
+
+### Server certificates: every name must be listed
+
+A server certificate answers a different question. The client asks: "I dialled this address. Is the certificate
+really for this address?" The answer is in the certificate's **subject alternative names** (SANs), a list of DNS
+names and IP addresses.
+
+<Diagram id="server-names" />
+
+The API server is reached in many ways, and each one must be in the list:
+
+- `kubernetes`, `kubernetes.default`, `kubernetes.default.svc` and `kubernetes.default.svc.cluster.local`, the names
+  of the `kubernetes` Service that Pods use.
+- The cluster IP of that Service, which is the first address of the Service range (`10.96.0.1` by default).
+- The host name and the IP address of each control plane node, plus the load balancer address if there is one.
+
+A `-subj` string cannot hold a list, so the names go in a small configuration file:
+
+```ini
+# openssl.cnf
+[ req ]
+prompt = no
+distinguished_name = dn
+req_extensions = v3_req
+
+[ dn ]
+CN = kube-apiserver
+
+[ v3_req ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = @alt_names
+
+[ alt_names ]
+DNS.1 = kubernetes
+DNS.2 = kubernetes.default
+DNS.3 = kubernetes.default.svc
+DNS.4 = kubernetes.default.svc.cluster.local
+DNS.5 = controlplane
+IP.1 = 10.96.0.1
+IP.2 = 192.168.1.10
+```
+
+```bash
+openssl genrsa -out apiserver.key 2048
+openssl req -new -key apiserver.key -out apiserver.csr -config openssl.cnf
+openssl x509 -req -in apiserver.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -out apiserver.crt -days 365 -extensions v3_req -extfile openssl.cnf
+```
+
+<Callout kind="warning" title="Signing drops the names unless you pass them again">
+`openssl x509 -req` does **not** copy extensions from the request into the certificate. If you leave out
+`-extensions v3_req -extfile openssl.cnf`, the command succeeds and the certificate has no alternative names at
+all. Always check the result:
+
+```bash
+openssl x509 -in apiserver.crt -noout -ext subjectAltName
+```
+</Callout>
+
+The other servers follow the same pattern with their own names:
+
+| Server | Names its certificate needs |
+|--------|------------------------------|
+| etcd (server) | Host name and IP of the etcd member, `localhost`, `127.0.0.1` |
+| etcd (peer) | The same, for traffic between etcd members |
+| kubelet | The node's name and IP. One certificate per node, named after the node |
+
+### Where the files go
+
+A certificate does nothing until a component is told to use it. Each one is wired in with a flag (or a field in a
+configuration file), always as a pair of certificate and key, plus the CA that the component should trust.
+
+| Component | Flags |
+|-----------|-------|
+| kube-apiserver, as a server | `--tls-cert-file`, `--tls-private-key-file`, `--client-ca-file` |
+| kube-apiserver, as a client of etcd | `--etcd-cafile`, `--etcd-certfile`, `--etcd-keyfile` |
+| kube-apiserver, as a client of kubelets | `--kubelet-client-certificate`, `--kubelet-client-key` |
+| etcd | `--cert-file`, `--key-file`, `--trusted-ca-file`, and the `--peer-...` versions |
+| Scheduler, controller manager, kubelet, kube-proxy, kubectl | A kubeconfig file that holds the client certificate, the key and the CA |
+
+The last row matters: a client does not take its certificate on the command line in daily use. It is stored in a
+**kubeconfig** file, which a later lesson covers. For a quick test you can pass the three files directly:
+
+```bash
+kubectl get pods --server https://192.168.1.10:6443 \
+  --certificate-authority ca.crt --client-certificate admin.crt --client-key admin.key
+
+curl https://192.168.1.10:6443/api/v1/namespaces/default/pods \
+  --cacert ca.crt --cert admin.crt --key admin.key
+```
+
+### What kubeadm does for you
+
+`kubeadm init` runs these same three steps for every certificate and puts the results in `/etc/kubernetes/pki`.
+You can run that stage on its own, and manage the results later:
+
+| Command | What it does |
+|---------|--------------|
+| `kubeadm init phase certs all` | Creates every missing CA and certificate. Existing files are kept |
+| `kubeadm init phase certs apiserver` | Creates only the API server certificate |
+| `kubeadm certs check-expiration` | Lists every certificate with its expiry date and its CA |
+| `kubeadm certs renew all` | Issues new certificates with the same names and a fresh lifetime |
+| `kubeadm kubeconfig user --client-name jane` | Prints a kubeconfig with a new client certificate for a user |
+
+kubeadm certificates live for one year and its CAs for ten. Three separate CAs are created: one for the cluster,
+one for etcd and one for the front proxy. That is why `/etc/kubernetes/pki/etcd/` has its own `ca.crt`, and why an
+etcd certificate signed with the cluster CA is rejected.
+
+<DeepDive title="sa.key and sa.pub are not certificates">
+Next to the certificates in `/etc/kubernetes/pki` you will find `sa.key` and `sa.pub`. This is a bare key pair with
+no certificate and no CA. The controller manager signs ServiceAccount tokens with the private key, and the API
+server verifies them with the public key. Nobody needs to check a name or an expiry date on it, so a certificate
+would add nothing. `kubeadm certs check-expiration` does not list it, because a key alone never expires.
+</DeepDive>
+
+## Using it
+
+<Example title="Create a certificate for a new user">
+A colleague, Jane, needs access as the user `jane` in the group `dev`. On a kubeadm control plane node, sign with
+the cluster's own CA:
+
+```bash
+openssl genrsa -out jane.key 2048
+openssl req -new -key jane.key -subj "/CN=jane/O=dev" -out jane.csr
+sudo openssl x509 -req -in jane.csr \
+  -CA /etc/kubernetes/pki/ca.crt -CAkey /etc/kubernetes/pki/ca.key -CAcreateserial \
+  -out jane.crt -days 90
+```
+
+Register the pair as a user entry in your kubeconfig, then ask the API server who it thinks this certificate is:
+
+```bash
+kubectl config set-credentials jane --client-certificate jane.crt --client-key jane.key
+kubectl auth whoami --user jane
+```
+
+```text
+ATTRIBUTE   VALUE
+Username    jane
+Groups      [dev system:authenticated]
+```
+
+The identity is accepted, but Jane can do nothing yet. Authentication is finished; authorization is a separate
+step that you complete with a Role and a RoleBinding for the user `jane` or the group `dev`.
+
+This route needs the CA key, so it only works on a control plane node. The Certificates API, covered two lessons
+from now, lets you sign a request through the API server instead.
+</Example>
+
+<Example title="Add a missing name to the API server certificate">
+`kubectl` fails from a new address with:
+
+```text
+tls: failed to verify certificate: x509: certificate is valid for 10.96.0.1, 192.168.1.10, not 192.168.1.50
+```
+
+The address is not in the certificate's alternative names. On a kubeadm cluster, let kubeadm make a new
+certificate. It only creates files that are missing, so move the old pair away first:
+
+```bash
+cd /etc/kubernetes/pki
+sudo mkdir -p /root/pki-backup && sudo mv apiserver.crt apiserver.key /root/pki-backup/
+sudo kubeadm init phase certs apiserver --apiserver-cert-extra-sans=192.168.1.50
+openssl x509 -in apiserver.crt -noout -ext subjectAltName
+```
+
+The API server reads its certificate at start, so restart its static Pod. Moving the manifest out of the folder
+and back in does it:
+
+```bash
+sudo mv /etc/kubernetes/manifests/kube-apiserver.yaml /tmp/
+sleep 20
+sudo mv /tmp/kube-apiserver.yaml /etc/kubernetes/manifests/
+```
+</Example>
+
+<Example title="A server certificate without a configuration file">
+With OpenSSL 3, which current distributions ship, you can put the names on the command line and tell the signing
+step to copy them from the request:
+
+```bash
+openssl genrsa -out etcd-server.key 2048
+openssl req -new -key etcd-server.key -subj "/CN=etcd-server" \
+  -addext "subjectAltName=DNS:controlplane,DNS:localhost,IP:192.168.1.10,IP:127.0.0.1" \
+  -out etcd-server.csr
+openssl x509 -req -in etcd-server.csr \
+  -CA /etc/kubernetes/pki/etcd/ca.crt -CAkey /etc/kubernetes/pki/etcd/ca.key -CAcreateserial \
+  -out etcd-server.crt -days 365 -copy_extensions copy
+openssl x509 -in etcd-server.crt -noout -ext subjectAltName
+```
+
+Note the CA: etcd certificates are signed by the **etcd CA** in `/etc/kubernetes/pki/etcd/`, not by the cluster CA.
+</Example>
+
+<Example title="Check that a key and a certificate belong together">
+A component that is given a certificate and a key from two different pairs refuses to start. Compare the public key
+inside each file. The two hashes must be identical:
+
+```bash
+openssl x509 -in admin.crt -noout -pubkey | openssl sha256
+openssl pkey -in admin.key -pubout | openssl sha256
+```
+
+And check that a certificate really was signed by the CA you expect:
+
+```bash
+openssl verify -CAfile ca.crt admin.crt
+```
+
+```text
+admin.crt: OK
+```
+</Example>
+
+## Tricks
+
+<Trick title="Sign with the cluster's CA, not a new one">
+The most common exam mistake is to create a fresh `ca.key` and sign with it. The certificate looks perfect and the
+API server rejects it, because it only trusts the CA in its `--client-ca-file`. On kubeadm clusters that is
+`/etc/kubernetes/pki/ca.crt`, with the key next to it. Read the flag from
+`/etc/kubernetes/manifests/kube-apiserver.yaml` if you are unsure.
+</Trick>
+
+<Trick title="Quote the subject and start it with a slash">
+`-subj "/CN=jane/O=dev"` has a leading slash, a slash between fields and no spaces. Without the leading slash
+OpenSSL rejects the subject. Without the quotes, a name such as `system:node:node01` is still fine, but a space or
+a special character in a name will split the argument.
+</Trick>
+
+<Trick title="Always pass -days">
+`openssl x509 -req` gives a certificate 30 days of life when you say nothing. That is long enough to pass every
+test today and to break the cluster next month. Pass `-days` every time, and match what the task asks for.
+</Trick>
+
+<Trick title="Read the certificate back before you use it">
+One line shows the three things that go wrong: who it is, who signed it and how long it lasts.
+
+```bash
+openssl x509 -in jane.crt -noout -subject -issuer -dates
+```
+
+For a server certificate add `-ext subjectAltName`. The next lesson reads certificates in full.
+</Trick>
+
+<Trick title="Let kubeadm write a user's certificate">
+`kubeadm kubeconfig user --client-name jane --org dev` prints a complete kubeconfig for a new user, with a freshly
+signed certificate inside. It is the fastest route when a task does not insist on `openssl`.
+</Trick>
+
+## Common mistakes
+
+- **Typing a component name wrong.** `system:kube-scheduler`, `system:kube-controller-manager`, `system:kube-proxy`
+  and `system:node:<node name>` must match exactly, or the component authenticates and is then forbidden.
+- **Forgetting `O=system:nodes` on a kubelet certificate.** The Node authorizer requires both the group and the
+  `system:node:` prefix on the name.
+- **Losing the alternative names when signing.** Pass `-extensions` and `-extfile` (or `-copy_extensions copy`) to
+  `openssl x509 -req`, then check with `-ext subjectAltName`.
+- **Leaving out the Service IP.** Without `10.96.0.1` (or the first address of your Service range) in the API
+  server certificate, every Pod that talks to the API fails, while `kubectl` from outside still works.
+- **Signing an etcd certificate with the cluster CA.** etcd trusts only its own CA.
+- **Mixing up `openssl req` and `openssl x509`.** `req` creates requests (and, with `-x509`, a self-signed
+  certificate). `x509 -req` turns a request into a certificate signed by a CA.
+- **Expecting a new certificate to take effect by itself.** The component must point at the file and be restarted.
+- **Handing out `ca.key`, or a `system:masters` certificate, to a user.** Neither can be revoked.
+
+## Recap
+
+- Every certificate is a private key, a signing request and a signature from the CA:
+  `openssl genrsa`, `openssl req -new`, `openssl x509 -req -CA -CAkey`.
+- The CA is a self-signed certificate. `ca.crt` goes everywhere; `ca.key` stays locked away.
+- In a client certificate `CN` is the user and `O` is the group. Component names such as
+  `system:kube-scheduler` and `system:node:<name>` with `O=system:nodes` are fixed.
+- A server certificate must list every DNS name and IP that clients use as subject alternative names, including
+  the `kubernetes` Service names and its cluster IP for the API server.
+- Signing drops the request's extensions unless you pass them again. Always pass `-days`, and read the result back.
+- kubeadm does all of this in `/etc/kubernetes/pki`: `kubeadm init phase certs`, `kubeadm certs check-expiration`
+  and `kubeadm certs renew`.

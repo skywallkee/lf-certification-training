@@ -1,0 +1,647 @@
+---
+id: cka-image-security
+section: security
+title: "Image security: private registries and image pull secrets"
+summary: "What an image name really points to, how a node logs in to a private registry with an image pull secret, how a ServiceAccount hands that secret to every Pod, and how to read and fix ErrImagePull and ImagePullBackOff."
+minutes: 16
+competencies:
+  - cka/workloads-scheduling/configmaps-secrets-configure-applications
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+docs:
+  - title: "Kubernetes docs: Images"
+    url: https://kubernetes.io/docs/concepts/containers/images/
+  - title: "Kubernetes docs: Pull an Image from a Private Registry"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/
+  - title: "Kubernetes docs: Add ImagePullSecrets to a service account"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#add-imagepullsecrets-to-a-service-account
+  - title: "Kubernetes docs: Docker config Secrets"
+    url: https://kubernetes.io/docs/concepts/configuration/secret/#docker-config-secrets
+mock: false
+diagrams:
+  image-name:
+    title: "What the short name nginx really means"
+    caption: "An image name has up to four parts. Leave one out and the container runtime fills in a default: Docker Hub, the library account, and the tag latest."
+    nodes:
+      - { id: short, label: "image: nginx", sub: "what you wrote", icon: file, col: 0, row: 1 }
+      - { id: registry, label: "docker.io", sub: "registry (default)", icon: internet, col: 1, row: 0, tone: warning }
+      - { id: repo, label: "library/nginx", sub: "account / repository", icon: database, col: 1, row: 1 }
+      - { id: tag, label: ":latest", sub: "tag (default)", icon: generic, col: 1, row: 2, tone: warning }
+      - { id: full, label: "Full reference", sub: "docker.io/library/nginx:latest", icon: container, col: 2, row: 1, tone: primary }
+    edges:
+      - { from: short, to: registry, label: "no host given" }
+      - { from: short, to: repo, label: "expands" }
+      - { from: short, to: tag, label: "no tag given" }
+      - { from: registry, to: full }
+      - { from: repo, to: full }
+      - { from: tag, to: full }
+  pull-flow:
+    title: "How a private image reaches the node"
+    caption: "The login is stored as a Secret. The Pod names it, the kubelet reads it and passes the username and password to the container runtime, and the runtime presents them to the registry."
+    nodes:
+      - { id: you, label: "You", sub: "create the Secret", icon: user, col: 0, row: 0 }
+      - { id: secret, label: "Secret regcred", sub: "dockerconfigjson", icon: secret, col: 1, row: 0, tone: warning }
+      - { id: pod, label: "Pod api", sub: "imagePullSecrets", icon: pod, col: 2, row: 0, tone: primary }
+      - { id: kubelet, label: "kubelet", sub: "reads the Secret", icon: node, col: 2, row: 1 }
+      - { id: runtime, label: "containerd", sub: "pulls with the login", icon: process, col: 1, row: 1 }
+      - { id: reg, label: "Private registry", sub: "registry.example.com", icon: database, col: 0, row: 1, tone: success }
+    edges:
+      - { from: you, to: secret, label: "create" }
+      - { from: pod, to: secret, label: "names", dashed: true }
+      - { from: pod, to: kubelet, label: "assigned to node" }
+      - { from: kubelet, to: runtime, label: "CRI" }
+      - { from: runtime, to: reg, label: "login" }
+  sa-inject:
+    title: "A ServiceAccount adds the pull secret for you"
+    caption: "When a Pod is created without imagePullSecrets, the API server copies the list from its ServiceAccount. A Pod that brings its own list is left alone."
+    nodes:
+      - { id: plain, label: "Pod web", sub: "no imagePullSecrets", icon: pod, col: 0, row: 0 }
+      - { id: adm, label: "API server", sub: "ServiceAccount admission", icon: control-plane, col: 1, row: 0, tone: primary }
+      - { id: filled, label: "Pod web", sub: "regcred added", icon: pod, col: 2, row: 0, tone: success }
+      - { id: sa, label: "ServiceAccount", sub: "imagePullSecrets: regcred", icon: user, col: 1, row: 1, tone: warning }
+      - { id: own, label: "Pod batch", sub: "lists other-cred", icon: pod, col: 0, row: 2 }
+      - { id: kept, label: "Pod batch", sub: "keeps other-cred only", icon: pod, col: 2, row: 2, tone: muted }
+    edges:
+      - { from: plain, to: adm, label: "create" }
+      - { from: sa, to: adm, label: "looked up", dashed: true }
+      - { from: adm, to: filled, label: "adds" }
+      - { from: own, to: kept, label: "unchanged" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Image security"
+      narration: >-
+        Every container starts from an image, and every image comes from somewhere. In this lesson you will see what
+        an image name really points to, how a cluster logs in to a private registry, and how to fix a Pod that cannot
+        pull its image.
+      visual:
+        kind: title
+        heading: "Image security"
+        subheading: "Private registries and image pull secrets"
+    - id: name
+      title: "What an image name means"
+      narration: >-
+        You write image, nginx. That short name hides three defaults. There is no registry host, so the runtime uses
+        Docker Hub. There is no account, so it uses the account called library, where the official images live. And
+        there is no tag, so it uses latest. The full reference is docker dot I O, slash library, slash nginx, colon
+        latest.
+      visual:
+        kind: diagram
+        diagram: image-name
+        steps:
+          - [short]
+          - [registry, short-registry]
+          - [repo, short-repo]
+          - [tag, short-tag]
+          - [full, registry-full, repo-full, tag-full]
+    - id: private
+      title: "A private registry"
+      narration: >-
+        Public images can be pulled by anyone. Your own applications usually live in a private registry, and a
+        private registry wants a login. Here the Pod names an image on a private registry, and nothing else. The
+        pull is refused, and the Pod shows Err Image Pull, and then Image Pull Back Off.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl run api --image=registry.example.com/shop/api:2.4"
+            out: "pod/api created"
+          - cmd: "kubectl get pod api"
+            out: "NAME   READY   STATUS             RESTARTS   AGE\napi    0/1     ImagePullBackOff   0          40s"
+          - cmd: "kubectl describe pod api | grep Failed"
+            out: "Warning  Failed  kubelet  Failed to pull image \"registry.example.com/shop/api:2.4\": ... pull access denied, repository does not exist or may require authorization"
+    - id: secret
+      title: "Store the login as a Secret"
+      narration: >-
+        The cluster needs the login, and a login belongs in a Secret. One command creates it. The Secret type is
+        docker registry, and you give it the registry server, a username and a password. Kubernetes stores this with
+        the type docker config JSON. Create it in the same namespace as the Pod, because a Pod can only use Secrets
+        from its own namespace.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl create secret docker-registry regcred --docker-server=registry.example.com --docker-username=deploy --docker-password='S3cret!'"
+            out: "secret/regcred created"
+          - cmd: "kubectl get secret regcred"
+            out: "NAME      TYPE                             DATA   AGE\nregcred   kubernetes.io/dockerconfigjson   1      5s"
+    - id: pod
+      title: "Name the Secret in the Pod"
+      narration: >-
+        Now tell the Pod to use it. Image pull secrets sits directly under spec, next to the containers, not inside
+        a container. It is a list, and every entry has a name. With these two lines the same image pulls without an
+        error.
+      visual:
+        kind: code
+        heading: "A Pod that pulls a private image"
+        lang: yaml
+        code: |
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: api
+          spec:
+            containers:
+              - name: api
+                image: registry.example.com/shop/api:2.4
+            imagePullSecrets:
+              - name: regcred
+        steps: ["1-10", "8", "9-10", "1-10"]
+    - id: flow
+      title: "Who uses the Secret"
+      narration: >-
+        Here is what happens behind those two lines. You create the Secret. The Pod names it. When the Pod is
+        assigned to a node, the kubelet on that node reads the Secret. It passes the username and password to the
+        container runtime. The runtime logs in to the registry and downloads the image. The container itself never
+        sees the login.
+      visual:
+        kind: diagram
+        diagram: pull-flow
+        steps:
+          - [you, secret, you-secret]
+          - [pod, pod-secret]
+          - [kubelet, pod-kubelet]
+          - [runtime, kubelet-runtime]
+          - [reg, runtime-reg]
+    - id: serviceaccount
+      title: "Let the ServiceAccount do it"
+      narration: >-
+        Adding the same two lines to every Pod is easy to forget. A ServiceAccount can carry the list instead. When
+        a Pod is created without image pull secrets, the API server copies the list from the ServiceAccount of the
+        Pod. A Pod that brings its own list is left unchanged. Patch the default ServiceAccount of a namespace, and
+        every new Pod there can pull from your registry.
+      visual:
+        kind: diagram
+        diagram: sa-inject
+        steps:
+          - [plain]
+          - [adm, plain-adm]
+          - [sa, sa-adm]
+          - [filled, adm-filled]
+          - [own, kept, own-kept]
+    - id: policy
+      title: "When the image is pulled"
+      narration: >-
+        The pull policy decides when the kubelet asks for the image. Always contacts the registry at every container
+        start. If not present pulls only when the node has no copy. Never uses only a local copy. If you leave the
+        field out, the tag decides. The tag latest, or no tag, gives Always. Any other tag, or a digest, gives if not
+        present.
+      visual:
+        kind: points
+        heading: "imagePullPolicy"
+        items:
+          - "Always: ask the registry at every start"
+          - "IfNotPresent: pull only if the node has no copy"
+          - "Never: local copy or fail"
+          - "Default: Always for :latest or no tag, otherwise IfNotPresent"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        First, read the events with describe before you change anything. The message tells you whether the name is
+        wrong or the login is missing. Second, check that the Secret is in the namespace of the Pod. Third, decode
+        the Secret and compare the server with the host in the image name. And last, in a Deployment the list
+        belongs in the Pod template, under template, spec.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "kubectl describe pod: read the Failed event first"
+          - "Secret and Pod in the same namespace"
+          - "Decode .dockerconfigjson and compare the server"
+          - "Deployment: spec.template.spec.imagePullSecrets"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        An image name is a registry, a repository, and a tag or digest. Missing parts default to Docker Hub, library
+        and latest. A private registry needs a docker registry Secret in the namespace of the Pod. The Pod names it
+        under image pull secrets, or its ServiceAccount does. The kubelet hands the login to the runtime. And Image
+        Pull Back Off means read the events. Now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "nginx = docker.io/library/nginx:latest"
+          - "Login lives in a docker-registry Secret"
+          - "Pod: spec.imagePullSecrets, same namespace"
+          - "Or attach the Secret to the ServiceAccount"
+          - "ImagePullBackOff: describe the Pod, read the events"
+---
+
+## What image security is about
+
+A Pod is only as trustworthy as the image it runs. Two questions decide that:
+
+1. **Where does the image come from?** The image name answers this. It names a registry, a repository inside it,
+   and one version of the image.
+2. **Is the node allowed to fetch it?** Public images need no login. Images in a private registry do, and the
+   cluster has to hold that login somewhere safe and present it at the right moment.
+
+For the CKA exam the second question is the practical one. You must be able to create an **image pull secret**,
+attach it to a Pod or to a ServiceAccount, and repair a Pod that is stuck in `ImagePullBackOff`. This lesson also
+shows how to pin an exact image version, because "which image did I actually run?" is part of the same topic.
+
+<KeyIdea>
+The image is pulled by the **node**, not by the Pod. The kubelet reads the login from a Secret and hands it to the
+container runtime, which logs in to the registry. The Pod only says which Secret to use.
+</KeyIdea>
+
+## How it works
+
+### Reading an image name
+
+<Diagram id="image-name" />
+
+A full image reference has this shape:
+
+```text
+registry.example.com:5000/shop/api:2.4
+└────────┬──────────────┘ └──┬───┘ └┬┘
+     registry host       repository  tag
+```
+
+| Part | Example | If you leave it out |
+|------|---------|---------------------|
+| Registry host (and optional port) | `registry.example.com:5000` | Docker Hub, `docker.io` |
+| Repository path | `shop/api` | A single name such as `nginx` on Docker Hub becomes `library/nginx` |
+| Tag | `:2.4` | `:latest` |
+| Digest (instead of a tag) | `@sha256:4f5c…` | The tag is used |
+
+So `image: nginx` means `docker.io/library/nginx:latest`, and `image: bitnami/kubectl` means
+`docker.io/bitnami/kubectl:latest`. The `library` account holds Docker Hub's official images. Other public
+registries you will meet are `registry.k8s.io` (the Kubernetes components themselves), `quay.io`, `ghcr.io` and the
+registries of the cloud providers.
+
+The first part of a name counts as a registry host only when it contains a dot or a colon, or is `localhost`.
+That is why `shop/api` is read as "account shop on Docker Hub", while `registry.example.com/shop/api` is read as
+"repository shop/api on registry.example.com".
+
+**A tag can move; a digest cannot.** A tag is a label that the image's publisher can point at a new image at any
+time. `nginx:1.29` today and `nginx:1.29` next month may be different files. A digest is the hash of the image
+content, so `nginx@sha256:…` always means exactly the same image. `latest` is not special: it is an ordinary tag
+that happens to be the default, and it does not mean "newest".
+
+### Why a private image fails without a login
+
+When the kubelet starts a container it asks the container runtime (containerd on most clusters) to pull the image.
+The runtime contacts the registry. For a private repository the registry answers "not authorised", the pull fails,
+and the Pod reports it in two steps:
+
+- **`ErrImagePull`**: the pull was tried and failed.
+- **`ImagePullBackOff`**: the kubelet is waiting before the next try. The wait doubles after each failure, up to
+  five minutes.
+
+Neither status tells you the cause. The cause is in the Pod's events:
+
+```text
+Events:
+  Type     Reason   From     Message
+  Normal   Pulling  kubelet  Pulling image "registry.example.com/shop/api:2.4"
+  Warning  Failed   kubelet  Failed to pull image "registry.example.com/shop/api:2.4": failed to resolve
+                             reference "registry.example.com/shop/api:2.4": pull access denied, repository
+                             does not exist or may require authorization
+  Warning  Failed   kubelet  Error: ErrImagePull
+  Normal   BackOff  kubelet  Back-off pulling image "registry.example.com/shop/api:2.4"
+  Warning  Failed   kubelet  Error: ImagePullBackOff
+```
+
+Notice that the registry does not say whether the repository is missing or merely private. That is deliberate: a
+registry should not reveal which private repositories exist. You have to work out which case you are in.
+
+### The image pull secret
+
+With Docker on your laptop you would run `docker login registry.example.com` once, and Docker would save the login
+in `~/.docker/config.json`. Kubernetes stores the same file content in a Secret of type
+**`kubernetes.io/dockerconfigjson`**. The Secret has one key, `.dockerconfigjson`, and its decoded value looks like
+this:
+
+```json
+{
+  "auths": {
+    "registry.example.com": {
+      "username": "deploy",
+      "password": "S3cret!",
+      "auth": "ZGVwbG95OlMzY3JldCE="
+    }
+  }
+}
+```
+
+The key under `auths` is the registry host. The kubelet uses a login only for images whose name starts with that
+host, so a Secret for `registry.example.com` does nothing for an image on `ghcr.io`. The `auth` value is
+`username:password` in base64. Like every Secret, this is encoded, not encrypted: anyone who may read the Secret
+may read the password.
+
+You do not write this JSON by hand. `kubectl create secret docker-registry` builds it from three flags.
+
+### From Secret to pulled image
+
+<Diagram id="pull-flow" />
+
+1. You create the Secret in the Pod's namespace.
+2. The Pod lists it under `spec.imagePullSecrets`.
+3. The Pod is assigned to a node. That node's kubelet reads the listed Secrets from the API server.
+4. The kubelet picks the login whose registry host matches the image name and sends it, with the pull request, to
+   the container runtime over the CRI.
+5. The runtime authenticates to the registry and downloads the layers.
+
+Three consequences follow from this path:
+
+- **The Secret must be in the same namespace as the Pod.** A Pod cannot refer to a Secret in another namespace.
+  One registry login used by three namespaces means three Secrets.
+- **A missing Secret does not block the Pod.** The API server does not check that the name exists. The kubelet
+  logs a `FailedToRetrieveImagePullSecret` warning and tries the pull without a login, which then fails for a
+  private image. A typo in the Secret name therefore looks just like a wrong password, except for that one event.
+- **The container never sees the login.** Pull secrets are not mounted into the Pod and are not environment
+  variables. They are used by the node and nowhere else.
+
+`imagePullSecrets` is a list, so one Pod can pull from several private registries. It covers every container in
+the Pod, including init containers.
+
+### Letting the ServiceAccount carry the secret
+
+<Diagram id="sa-inject" />
+
+Every Pod runs as a ServiceAccount (`default` if you name none). A ServiceAccount has its own `imagePullSecrets`
+list. When a Pod is created **without** `imagePullSecrets`, the ServiceAccount admission controller in the API
+server copies the ServiceAccount's list into the Pod. You can see the result in the stored Pod:
+
+```bash
+kubectl get pod web -o jsonpath='{.spec.imagePullSecrets}'
+# [{"name":"regcred"}]
+```
+
+Two details matter:
+
+- The copy happens **once, when the Pod is created**. Pods that already exist are not changed, so a Pod stuck in
+  `ImagePullBackOff` must be deleted and recreated after you fix the ServiceAccount.
+- A Pod that lists its own `imagePullSecrets` gets nothing added. The two lists are not merged.
+
+### When the image is pulled: imagePullPolicy
+
+Each container has an `imagePullPolicy`:
+
+| Policy | What the kubelet does at container start |
+|--------|------------------------------------------|
+| `Always` | Asks the runtime to contact the registry every time. Layers already on the node are not downloaded again, but the registry must be reachable and the login must be valid |
+| `IfNotPresent` | Pulls only if the node has no copy of that image |
+| `Never` | Never pulls. Uses a copy that is already on the node, or fails with `ErrImageNeverPull` |
+
+If you leave the field out, the API server fills it in when the object is created:
+
+| Image written as | Default policy |
+|------------------|----------------|
+| `nginx` (no tag) or `nginx:latest` | `Always` |
+| `nginx:1.29` (any other tag) | `IfNotPresent` |
+| `nginx@sha256:…` (digest) | `IfNotPresent` |
+
+The default is set once. If you later edit a Deployment from `nginx:latest` to `nginx:1.29`, the policy that was
+written at creation (`Always`) stays.
+
+<Callout kind="warning" title="A cached private image used to be open to every Pod on the node">
+With `IfNotPresent`, an image that is already on a node is not pulled again. In older clusters that meant any Pod
+scheduled to that node could run a private image without having the pull secret, because nobody asked the
+registry. From Kubernetes v1.35 the kubelet closes this gap by default: it remembers which credentials pulled an
+image and makes a Pod without matching credentials go back to the registry. On older clusters the usual answer was
+the `AlwaysPullImages` admission controller, which forces `imagePullPolicy: Always` on every Pod.
+</Callout>
+
+<DeepDive title="Other ways a node can get registry credentials">
+An image pull secret is the method to know for the exam, but it is not the only one.
+
+- **Runtime configuration on the node.** An administrator can put a registry login in the containerd
+  configuration. Every Pod on that node can then pull from the registry, and no Pod needs `imagePullSecrets`. This
+  is simple, but it is all or nothing.
+- **Kubelet credential provider plugins.** Managed clusters use these. The kubelet runs a small program that
+  fetches a short-lived token for the cloud's own registry using the node's identity. This is why Pods on a
+  managed cluster can usually pull from that cloud's registry with no Secret at all.
+- **Pre-pulled images.** The image is put on the node in advance and the Pod uses `imagePullPolicy: Never` or
+  `IfNotPresent`. Useful for air-gapped clusters.
+
+All of them end in the same place: the container runtime holds a credential when it talks to the registry.
+</DeepDive>
+
+<DeepDive title="Allowing only trusted registries">
+Pull secrets control whether the cluster **can** fetch an image. They do not stop someone from running
+`image: some-stranger/miner` from a public registry. Restricting **which** images may run is a job for admission
+control, which you met in the Scheduling section. A ValidatingAdmissionPolicy can reject Pods whose images do not
+come from your registry with an expression such as:
+
+```text
+object.spec.containers.all(c, c.image.startsWith('registry.example.com/'))
+```
+
+Checking image signatures and scanning images for known vulnerabilities go further in the same direction. They are
+CKS topics, not CKA ones.
+</DeepDive>
+
+## Using it
+
+<Example title="Pull a private image with a Pod-level secret">
+Create the Secret in the namespace where the Pod will run:
+
+```bash
+kubectl create secret docker-registry regcred \
+  --docker-server=registry.example.com \
+  --docker-username=deploy \
+  --docker-password='S3cret!' \
+  -n shop
+```
+
+`--docker-email` exists but is optional. For Docker Hub the server is `https://index.docker.io/v1/`.
+
+Generate the Pod and add the last two lines:
+
+```bash
+kubectl run api -n shop --image=registry.example.com/shop/api:2.4 --dry-run=client -o yaml > api.yaml
+```
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+  namespace: shop
+spec:
+  containers:
+    - name: api
+      image: registry.example.com/shop/api:2.4
+  imagePullSecrets:             # same level as containers
+    - name: regcred
+```
+
+```bash
+kubectl apply -f api.yaml
+kubectl get pod api -n shop
+kubectl describe pod api -n shop | grep -A6 Events
+```
+
+A successful pull shows `Pulling` followed by `Pulled`, `Created` and `Started`.
+</Example>
+
+<Example title="Fix a Deployment stuck in ImagePullBackOff">
+The Deployment `api` in namespace `shop` shows `0/3` ready. Start with the events of one Pod:
+
+```bash
+kubectl get pods -n shop
+kubectl describe pod -n shop -l app=api | grep -E "Failed|Secret"
+```
+
+The message says `pull access denied ... may require authorization`, and the image name is spelled correctly, so
+the login is missing. Check what the Pod template lists and what exists:
+
+```bash
+kubectl get deploy api -n shop -o jsonpath='{.spec.template.spec.imagePullSecrets}'   # empty
+kubectl get secrets -n shop                                                           # regcred exists
+```
+
+Add the list to the Pod template. `kubectl edit` works, and so does one patch:
+
+```bash
+kubectl patch deployment api -n shop \
+  -p '{"spec":{"template":{"spec":{"imagePullSecrets":[{"name":"regcred"}]}}}}'
+kubectl rollout status deployment api -n shop
+```
+
+Changing the Pod template starts a rollout, so the new Pods are created with the secret and the broken ones are
+removed. A bare Pod is different: `imagePullSecrets` cannot be changed on a live Pod, so you would recreate it
+with `kubectl replace --force -f`.
+</Example>
+
+<Example title="Give every Pod in a namespace the pull secret">
+Attach the Secret to the namespace's `default` ServiceAccount:
+
+```bash
+kubectl patch serviceaccount default -n shop \
+  -p '{"imagePullSecrets":[{"name":"regcred"}]}'
+kubectl get serviceaccount default -n shop -o yaml
+```
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: default
+  namespace: shop
+imagePullSecrets:               # top level, not under spec
+  - name: regcred
+```
+
+Now a Pod with no `imagePullSecrets` of its own gets them at creation:
+
+```bash
+kubectl run web -n shop --image=registry.example.com/shop/web:1.0
+kubectl get pod web -n shop -o jsonpath='{.spec.imagePullSecrets}'    # [{"name":"regcred"}]
+```
+
+If a workload runs as another ServiceAccount (`spec.serviceAccountName`), patch that one instead.
+</Example>
+
+<Example title="Check what is inside a pull secret">
+When the secret exists and the pull is still refused, look inside it:
+
+```bash
+kubectl get secret regcred -n shop -o jsonpath='{.data.\.dockerconfigjson}' | base64 -d
+```
+
+```json
+{"auths":{"registry.example.org":{"username":"deploy","password":"S3cret!","auth":"ZGVwbG95OlMzY3JldCE="}}}
+```
+
+Here the server is `registry.example.org` but the image is on `registry.example.com`. The hosts do not match, so
+the kubelet never uses this login. A Secret's type cannot be changed and editing base64 by hand is slow, so delete
+and recreate it:
+
+```bash
+kubectl delete secret regcred -n shop
+kubectl create secret docker-registry regcred -n shop \
+  --docker-server=registry.example.com --docker-username=deploy --docker-password='S3cret!'
+kubectl delete pod api -n shop        # or wait for the next back-off retry
+```
+
+The kubelet reads the Secret again on the next pull attempt, so a Pod in back-off recovers on its own within a few
+minutes. Deleting it is only quicker.
+</Example>
+
+<Example title="Pin an image by digest">
+Find the digest of the image a running Pod actually uses, then use it in the manifest:
+
+```bash
+kubectl get pod api -n shop -o jsonpath='{.status.containerStatuses[0].imageID}'
+# registry.example.com/shop/api@sha256:9b7c1d0e...
+```
+
+```yaml
+containers:
+  - name: api
+    image: registry.example.com/shop/api@sha256:9b7c1d0e...
+```
+
+Every node now runs byte-for-byte the same image, whatever happens to the tag `2.4` in the registry.
+</Example>
+
+## Tricks
+
+<Trick title="Let the Failed event name the cause">
+`kubectl describe pod` and read the `Failed` event before you change anything.
+
+| The message contains | Most likely cause |
+|----------------------|-------------------|
+| `pull access denied`, `authorization failed`, `401 Unauthorized` | No login, a wrong login, or a typo in the repository name |
+| `not found` after the image and tag | The repository is fine but the tag does not exist |
+| `no such host`, `i/o timeout`, `connection refused` | Wrong registry host, or the node cannot reach it |
+| `FailedToRetrieveImagePullSecret` (its own event) | The Secret named in the Pod does not exist in that namespace |
+</Trick>
+
+<Trick title="Search the docs for 'private registry'">
+The task page "Pull an Image from a Private Registry" on kubernetes.io has the `create secret docker-registry`
+command and a Pod with `imagePullSecrets`, ready to copy. `kubectl create secret docker-registry -h` shows the
+same flags without leaving the terminal.
+</Trick>
+
+<Trick title="Get the YAML path from kubectl explain">
+`kubectl explain pod.spec.imagePullSecrets` and `kubectl explain serviceaccount.imagePullSecrets` confirm where
+the field goes. In a Pod it is under `spec`. In a ServiceAccount it is at the top level. In a Deployment it is
+under `spec.template.spec`.
+</Trick>
+
+<Trick title="Build the Secret from a file you already have">
+If a task gives you a Docker config file instead of a username and password, use it directly:
+
+```bash
+kubectl create secret docker-registry regcred --from-file=.dockerconfigjson=/root/config.json
+```
+</Trick>
+
+<Trick title="Test the login from the node">
+When you can reach the node, `crictl pull --creds deploy:'S3cret!' registry.example.com/shop/api:2.4` tries the
+pull with the runtime directly. If that works, the login is good and the problem is in the Secret or the Pod.
+`crictl images` lists what the node already has.
+</Trick>
+
+## Common mistakes
+
+- **Creating the Secret in the wrong namespace.** It must be in the namespace of the Pod. Forgetting `-n` puts it
+  in `default`.
+- **Putting `imagePullSecrets` inside a container.** It belongs to the Pod: `spec.imagePullSecrets`, at the same
+  level as `containers`. In a Deployment that is `spec.template.spec.imagePullSecrets`, not `spec.imagePullSecrets`.
+- **Writing a string instead of a list of names.** The value is `- name: regcred`, not `imagePullSecrets: regcred`.
+- **Using `kubectl create secret generic`.** That makes an `Opaque` Secret, which the kubelet does not accept as a
+  registry login. Use `docker-registry`, or `generic` with `--type=kubernetes.io/dockerconfigjson` and the key
+  `.dockerconfigjson`.
+- **A server that does not match the image.** The `--docker-server` host must be the host in the image name.
+- **Expecting a ServiceAccount change to repair existing Pods.** The secret is added only when a Pod is created.
+- **Trusting `latest`.** It is a moving tag, and with the default `Always` policy each node may fetch a different
+  image on the next restart. Use a version tag or a digest.
+
+## Recap
+
+- An image name is `registry/repository:tag` or `registry/repository@digest`. Missing parts default to
+  `docker.io`, `library/` and `:latest`.
+- The node pulls the image. For a private registry, the kubelet takes the login from an **image pull secret** and
+  gives it to the container runtime.
+- Create the secret with `kubectl create secret docker-registry NAME --docker-server=… --docker-username=…
+  --docker-password=…`, in the Pod's namespace. Its type is `kubernetes.io/dockerconfigjson`.
+- Use it with `spec.imagePullSecrets` in the Pod (or Pod template), or attach it to the ServiceAccount so new Pods
+  get it automatically.
+- `imagePullPolicy` defaults to `Always` for `:latest` or no tag and to `IfNotPresent` otherwise.
+- `ErrImagePull` and `ImagePullBackOff` only say that the pull failed. The `Failed` event in
+  `kubectl describe pod` says why.

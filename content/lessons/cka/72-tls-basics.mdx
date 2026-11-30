@@ -1,0 +1,655 @@
+---
+id: cka-tls-basics
+section: security
+title: "TLS basics: keys, certificates and certificate authorities"
+summary: "How TLS protects a connection: symmetric and asymmetric encryption, key pairs, what a certificate proves, how a certificate authority signs one, and the openssl commands that create, sign and check them."
+minutes: 20
+competencies:
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+  - cka/troubleshooting/troubleshoot-cluster-components
+docs:
+  - title: "Kubernetes docs: Generate Certificates Manually"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/certificates/
+  - title: "Kubernetes docs: PKI certificates and requirements"
+    url: https://kubernetes.io/docs/setup/best-practices/certificates/
+  - title: "Kubernetes docs: Manage TLS Certificates in a Cluster"
+    url: https://kubernetes.io/docs/tasks/tls/managing-tls-in-a-cluster/
+  - title: "Kubernetes docs: Controlling Access to the Kubernetes API (transport security)"
+    url: https://kubernetes.io/docs/concepts/security/controlling-access/
+mock: false
+diagrams:
+  key-pair:
+    title: "One key pair, two jobs"
+    caption: "The public key can be handed to anyone. What it locks, only the private key opens; what the private key signs, anyone with the public key can check."
+    nodes:
+      - { id: sender, label: "Anyone", sub: "has the public key", icon: user, col: 0, row: 0 }
+      - { id: cipher, label: "Encrypted data", sub: "unreadable in transit", icon: file, col: 1, row: 0, tone: muted }
+      - { id: owner, label: "Key owner", sub: "private key opens it", icon: secret, col: 2, row: 0, tone: primary }
+      - { id: signer, label: "Key owner", sub: "private key signs", icon: secret, col: 0, row: 1, tone: primary }
+      - { id: sig, label: "Signature", sub: "travels with the data", icon: file, col: 1, row: 1, tone: warning }
+      - { id: checker, label: "Anyone", sub: "public key checks it", icon: user, col: 2, row: 1, tone: success }
+    edges:
+      - { from: sender, to: cipher, label: "encrypt" }
+      - { from: cipher, to: owner, label: "decrypt" }
+      - { from: signer, to: sig, label: "sign" }
+      - { from: sig, to: checker, label: "verify" }
+  handshake:
+    title: "What happens when a TLS connection opens"
+    caption: "The certificate proves who the server is. A fresh session key, agreed by both sides and never sent, then encrypts the traffic."
+    nodes:
+      - { id: server, label: "Server", sub: "private key + cert", icon: process, col: 2, row: 0 }
+      - { id: cert, label: "Certificate", sub: "name + public key", icon: file, col: 1, row: 0, tone: warning }
+      - { id: client, label: "Client", sub: "browser, curl, kubectl", icon: user, col: 0, row: 0 }
+      - { id: trust, label: "Trusted CA list", sub: "CA certificates", icon: config, col: 0, row: 1 }
+      - { id: session, label: "Session key", sub: "agreed, never sent", icon: secret, col: 1, row: 1, tone: primary }
+      - { id: data, label: "Encrypted traffic", sub: "symmetric and fast", icon: internet, col: 2, row: 1, tone: success }
+    edges:
+      - { from: server, to: cert, label: "sends" }
+      - { from: cert, to: client, label: "received" }
+      - { from: client, to: trust, label: "signed by a CA I trust?" }
+      - { from: trust, to: session, label: "yes" }
+      - { from: session, to: data, label: "encrypts" }
+  signing:
+    title: "How a certificate is issued"
+    caption: "The private key never leaves the server. Only the request travels to the CA, and the CA's signature is what clients later check."
+    nodes:
+      - { id: admin, label: "Server admin", sub: "makes a key pair", icon: user, col: 0, row: 0 }
+      - { id: csr, label: "Signing request", sub: "public key + name", icon: file, col: 1, row: 0 }
+      - { id: ca, label: "The CA", sub: "signs with its key", icon: policy, col: 2, row: 0, tone: primary }
+      - { id: crt, label: "Certificate", sub: "signed by the CA", icon: file, col: 2, row: 1, tone: success }
+      - { id: srv, label: "Server", sub: "cert + private key", icon: process, col: 1, row: 1 }
+      - { id: cli, label: "Client", sub: "has the CA cert", icon: user, col: 0, row: 1 }
+    edges:
+      - { from: admin, to: csr, label: "creates" }
+      - { from: csr, to: ca, label: "sent" }
+      - { from: ca, to: crt, label: "checks, then signs" }
+      - { from: crt, to: srv, label: "install" }
+      - { from: srv, to: cli, label: "presents" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "TLS basics"
+      narration: >-
+        Every component of a Kubernetes cluster talks to the others over TLS. Before you look at the cluster's
+        certificates, you need to know what a certificate is. In this lesson you will learn the few ideas that all
+        of TLS is built from.
+      visual:
+        kind: title
+        heading: "TLS basics"
+        subheading: "Keys, certificates and certificate authorities"
+    - id: promises
+      title: "Three promises"
+      narration: >-
+        TLS makes three promises about a connection. Nobody on the network can read the traffic. Nobody can change
+        it without being noticed. And you are really talking to the server you asked for.
+      visual:
+        kind: points
+        heading: "What TLS gives you"
+        items:
+          - "A connection with three guarantees"
+          - "Privacy: outsiders cannot read it"
+          - "Integrity: changes are detected"
+          - "Identity: the server is who it claims to be"
+    - id: symmetric
+      title: "One shared key"
+      narration: >-
+        The simplest encryption uses one key. The same key locks the data and unlocks it. It is very fast, so it is
+        what protects the actual traffic. But it has one problem: both sides need the key, and sending the key over
+        the network gives it to anyone who is listening.
+      visual:
+        kind: points
+        heading: "Symmetric encryption"
+        items:
+          - "One key for both sides"
+          - "The same key encrypts and decrypts"
+          - "Fast: used for the traffic itself"
+          - "Problem: how do you share the key safely?"
+    - id: key-pair
+      title: "A key pair"
+      narration: >-
+        Asymmetric encryption uses two keys that belong together, and anyone may have the public one. Data encrypted
+        with it can only be opened with the private key, which the owner never shares. The pair also works the other
+        way round: the owner signs with the private key. Anyone can then check the signature with the public key.
+      visual:
+        kind: diagram
+        diagram: key-pair
+        steps:
+          - [sender]
+          - [cipher, sender-cipher, owner, cipher-owner]
+          - [signer, sig, signer-sig]
+          - [checker, sig-checker]
+    - id: impostor
+      title: "The impostor problem"
+      narration: >-
+        A key pair alone is not enough. An attacker can sit between you and the server and offer a key pair of their
+        own. The encryption would work perfectly, with the wrong party. So the client needs proof of who owns the
+        public key. That proof is a certificate.
+      visual:
+        kind: points
+        heading: "Encrypted, but with whom?"
+        items:
+          - "Keys alone do not prove identity"
+          - "An attacker can present their own key"
+          - "The traffic is encrypted, to the attacker"
+          - "The client needs proof of ownership"
+          - "A certificate is that proof"
+    - id: certificate
+      title: "Inside a certificate"
+      narration: >-
+        Here is a certificate, printed as text. The issuer is the authority that signed it. The validity gives the
+        dates between which it may be used. The subject names the owner. The public key is the owner's key. And the
+        subject alternative names list every hostname and address the certificate is valid for.
+      visual:
+        kind: code
+        heading: "openssl x509 -in web.crt -noout -text"
+        lang: text
+        code: |
+          Certificate:
+              Issuer: CN = practice-ca
+              Validity
+                  Not Before: Nov 30 11:34:24 2026 GMT
+                  Not After : Feb 28 11:34:24 2027 GMT
+              Subject: CN = web.example.com
+              Subject Public Key Info:
+                  Public-Key: (2048 bit)
+              X509v3 Subject Alternative Name:
+                  DNS:web.example.com
+              Signature Algorithm: sha256WithRSAEncryption
+        steps: ["1-11", "2", "3-5", "6", "7-8", "9-10"]
+    - id: signing
+      title: "How a certificate is issued"
+      narration: >-
+        The server admin creates a key pair. From it they build a signing request, which holds the public key and the
+        name. The request goes to a certificate authority. The authority checks the name and signs the request with
+        its own private key, and the result is the certificate. The admin installs it on the server next to the
+        private key. Clients that hold the authority's certificate can now check the signature.
+      visual:
+        kind: diagram
+        diagram: signing
+        steps:
+          - [admin]
+          - [csr, admin-csr]
+          - [ca, csr-ca]
+          - [crt, ca-crt]
+          - [srv, crt-srv]
+          - [cli, srv-cli]
+    - id: handshake
+      title: "Opening a connection"
+      narration: >-
+        Now put it together. When a client connects, the server sends its certificate. The client checks that an
+        authority it trusts signed it, and that the name matches. Then both sides agree on a fresh session key
+        without ever sending it. From then on, fast symmetric encryption protects the traffic.
+      visual:
+        kind: diagram
+        diagram: handshake
+        steps:
+          - [client]
+          - [server, cert, server-cert, cert-client]
+          - [trust, client-trust]
+          - [session, trust-session]
+          - [data, session-data]
+    - id: commands
+      title: "Building it by hand"
+      narration: >-
+        You can build all of this in four commands. First, a private key and a self-signed certificate for your own
+        certificate authority. Second, a private key and a signing request for the server. Third, the authority signs
+        the request. And last, verify the result against the authority's certificate.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "openssl genrsa -out ca.key 2048 && openssl req -x509 -new -noenc -key ca.key -subj \"/CN=practice-ca\" -out ca.crt"
+            out: ""
+          - cmd: "openssl genrsa -out web.key 2048 && openssl req -new -key web.key -subj \"/CN=web.example.com\" -out web.csr"
+            out: ""
+          - cmd: "openssl x509 -req -in web.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out web.crt"
+            out: "Certificate request self-signature ok\nsubject=CN = web.example.com"
+          - cmd: "openssl verify -CAfile ca.crt web.crt"
+            out: "web.crt: OK"
+    - id: files
+      title: "Which file is which"
+      narration: >-
+        File names are only a convention, but a useful one. A file ending in crt or pem usually holds a certificate,
+        which is public. A file with the word key in its name holds a private key, and must stay secret. A file
+        ending in csr is a signing request. When in doubt, read the first line of the file, because it says what is
+        inside.
+      visual:
+        kind: points
+        heading: "Reading file names"
+        items:
+          - "Names are a convention, not a rule"
+          - "server.crt, server.pem: certificate, public"
+          - "server.key, server-key.pem: private key, secret"
+          - "server.csr: signing request"
+          - "The BEGIN line names the content"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Symmetric encryption is fast but needs a shared key. A key pair solves the sharing, and also lets its owner
+        sign. A certificate ties a public key to a name, and a certificate authority signs it. A client trusts a
+        certificate when it trusts the authority and the name matches. The next lesson applies all of this to the
+        components of a cluster.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Symmetric: one shared key, fast"
+          - "Key pair: public encrypts and verifies, private decrypts and signs"
+          - "Certificate: public key + name, signed by a CA"
+          - "Trust = known CA + matching name + valid dates"
+          - "Next: TLS in Kubernetes"
+---
+
+## Why TLS exists
+
+Every request in a cluster crosses a network: `kubectl` to the API server, the API server to etcd, the kubelet to the
+API server. A network is a shared place. Anyone who can see the packets can read a password or a token sent in clear
+text, and anyone who can sit in the path can change a request or answer in the server's place.
+
+**TLS** (Transport Layer Security) is the protocol that closes those three holes. It is what the "S" in HTTPS stands
+on, and its older versions were called SSL, which is why the tool is still named `openssl`. A TLS connection promises:
+
+| Promise | Meaning | Provided by |
+|---------|---------|-------------|
+| **Confidentiality** | Nobody on the path can read the traffic | Encryption with a session key |
+| **Integrity** | Nobody can change the traffic unnoticed | A check value on every record |
+| **Authentication** | The server is the one you asked for (and, optionally, so is the client) | Certificates |
+
+<KeyIdea>
+Encryption alone only proves that *someone* is at the other end. A certificate is what tells you *who*: it ties a
+public key to a name, and a certificate authority you already trust has signed that statement.
+</KeyIdea>
+
+Kubernetes does not invent anything here. The cluster's security is ordinary TLS used very thoroughly, so every idea
+in this lesson returns in the next four: which certificates a cluster has, how to create them, how to read them and
+how to have the cluster sign new ones.
+
+## What TLS is built from
+
+There are only four building blocks. Each one exists because the one before it leaves a problem open.
+
+### 1. Symmetric encryption: one shared key
+
+With **symmetric** encryption the same key encrypts and decrypts. It is fast enough to protect gigabytes of traffic,
+and it is what actually carries your data in every TLS connection (AES and ChaCha20 are the usual algorithms).
+
+The open problem: both sides need the key. If the client sends the key over the network, an eavesdropper has it too,
+and everything encrypted with it is readable.
+
+### 2. Asymmetric encryption: a key pair
+
+**Asymmetric** encryption uses two keys that are generated together:
+
+- The **private key** stays with its owner and is never sent anywhere.
+- The **public key** is derived from the private key and can be given to anyone.
+
+<Diagram id="key-pair" />
+
+The pair does two different jobs, and TLS uses both:
+
+| Job | Who uses which key | What it gives |
+|-----|--------------------|---------------|
+| **Encrypt** | Anyone encrypts with the public key; only the private key decrypts | Secrecy towards the key owner |
+| **Sign** | The owner signs with the private key; anyone verifies with the public key | Proof that the owner produced the data, and that it has not changed |
+
+You already use a key pair if you log in to servers with SSH. `ssh-keygen` writes `id_ed25519` (private) and
+`id_ed25519.pub` (public). You copy the public key into `~/.ssh/authorized_keys` on each server, and at login your
+client signs a challenge with the private key. The server checks the signature with the public key it has on file.
+No password crosses the network, and a stolen `authorized_keys` file is useless to an attacker.
+
+Asymmetric operations are slow, so TLS never encrypts the traffic with them. It uses them for a few seconds at the
+start, to prove identity and to set up the symmetric key.
+
+The open problem: how do you know that a public key belongs to the server you meant to reach? An attacker in the
+path can send you their own public key. You would then set up perfectly encrypted traffic with the attacker.
+
+### 3. Certificates: a public key with a name on it
+
+A **certificate** is a small public document in a standard format called X.509. It says "this public key belongs to
+this name", and it carries a signature from whoever vouches for that statement.
+
+| Field | Example | What to read from it |
+|-------|---------|----------------------|
+| Subject | `CN = web.example.com` | Who the certificate was issued to |
+| Subject Alternative Name (SAN) | `DNS:web.example.com, IP Address:10.0.0.5` | Every hostname and IP the certificate is valid for |
+| Public key | `Public-Key: (2048 bit)` | The owner's public key |
+| Issuer | `CN = practice-ca` | Who signed it |
+| Validity | `Not Before`, `Not After` | The dates between which it may be used |
+| Signature | `sha256WithRSAEncryption` | The issuer's signature over all of the above |
+
+A certificate contains no secret. A server sends it to every client that connects. What makes it usable only by its
+owner is the matching **private key**, which the server keeps on its own disk and uses during the handshake to prove
+that the certificate is really its own.
+
+The open problem: anyone can write a certificate that says "I am web.example.com" and sign it themselves. Such a
+**self-signed** certificate proves nothing to a stranger.
+
+### 4. Certificate authorities: someone both sides trust
+
+A **certificate authority (CA)** is the party whose signature clients accept. A CA is nothing more than a key pair
+and a certificate of its own. Its whole value is that clients have its certificate in advance, in a **trust store**:
+
+- Operating systems and browsers ship with around a hundred public CA certificates (on Linux, under
+  `/etc/ssl/certs`). That is why `https://kubernetes.io` works without any setup.
+- An organisation can run its **own private CA** and hand its certificate to its own machines. This costs nothing and
+  works for names that no public CA would sign, such as `kube-apiserver` or `10.96.0.1`. A Kubernetes cluster does
+  exactly this: it has its own CA, and every component is given the CA certificate.
+
+A CA's certificate is called a **root certificate**. Nobody stands above the CA, so a root certificate is signed with
+the CA's own key: its subject and issuer are the same. A root certificate is therefore always self-signed, and it is
+trusted only because it was put into the trust store by hand.
+
+## How it works
+
+### Getting a certificate signed
+
+<Diagram id="signing" />
+
+1. The server's admin generates a key pair. The private key stays on the server.
+2. The admin creates a **certificate signing request (CSR)**: the public key plus the name the certificate should
+   carry. The CSR is signed with the server's private key, which proves that the requester holds that key.
+3. The CA checks that the requester may use that name. A public CA checks that you control the domain. For a
+   private CA, the check is whatever its owner decides.
+4. The CA signs with **its** private key and returns the certificate. Signing means: hash the certificate's content,
+   then sign that hash with the CA's private key, so anyone holding the CA's public key can check it.
+5. The admin installs the certificate next to the private key and configures the server to use both.
+
+The private key never travelled. Only the CSR and the certificate did, and both are public.
+
+### Opening a connection: the handshake
+
+<Diagram id="handshake" />
+
+When a client connects, the two sides run a short exchange called the **handshake** before any data flows:
+
+1. The client says hello and lists the TLS versions and algorithms it supports.
+2. The server answers with its certificate, and signs part of the handshake with its private key.
+3. The client verifies the certificate. All four checks must pass:
+   - The signature was made by a CA in the client's trust store.
+   - Today lies between `Not Before` and `Not After`.
+   - The name the client connected to appears in the certificate's SANs.
+   - The server's handshake signature matches the public key in the certificate, so the server really holds the
+     private key.
+4. Both sides derive the same **session key**, and symmetric encryption takes over.
+
+<DeepDive title="How do both sides get the session key without sending it?">
+There are two answers, and courses often teach only the older one.
+
+- **The older way (RSA key exchange).** The client invents the session key, encrypts it with the server's public key
+  from the certificate, and sends it. Only the server's private key can open it. This is easy to picture, but it has
+  a flaw: someone who records the traffic today and steals the server's private key next year can decrypt everything
+  they recorded.
+- **The current way (ephemeral Diffie-Hellman).** Each side creates a throwaway key pair for this one connection and
+  sends only the public half. From its own private half and the other side's public half, each side computes the same
+  secret. The secret itself is never sent, and the throwaway keys are deleted afterwards, so recorded traffic stays
+  safe even if the server's private key leaks later. This property is called **forward secrecy**.
+
+TLS 1.3 allows only the second way. The server's certificate key is then used for one thing only: signing the
+handshake to prove identity. Kubernetes components are written in Go, whose TLS library defaults to TLS 1.2 as the
+minimum and prefers 1.3, so in a current cluster you can expect the modern handshake.
+</DeepDive>
+
+### Chains of certificates
+
+Public CAs keep their root key offline and sign with **intermediate** CAs instead. A server then sends a chain: its
+own certificate (the **leaf**) and the intermediate that signed it. The client follows the chain from the leaf
+upward until it reaches a certificate in its trust store. If a link is missing, verification fails even though every
+certificate is valid by itself.
+
+A kubeadm cluster keeps this simple. Its CAs sign leaf certificates directly, so chains are one step long.
+
+### Client certificates: TLS in both directions
+
+In ordinary HTTPS only the server shows a certificate; the user proves who they are later, with a password. TLS can
+also ask the **client** for a certificate. The client then proves its identity in the same way the server did, and
+the server reads the client's name from the certificate's subject. This is **mutual TLS (mTLS)**.
+
+Browsers rarely use it. Kubernetes uses it everywhere: the admin's `kubectl`, the kubelet, the scheduler and the
+controller manager all present client certificates to the API server, and the API server takes the user name from
+the certificate's `CN` and the groups from its `O` field. Which key a certificate may be used for is written into
+it: `extendedKeyUsage` says `serverAuth`, `clientAuth` or both.
+
+## Types and file names
+
+### Three kinds of certificate
+
+| Kind | Held by | Proves | Signed by |
+|------|---------|--------|-----------|
+| **Root (CA) certificate** | The CA; copies go to every client's trust store | "Signatures made by this CA can be trusted" | Itself |
+| **Server certificate** | A server, with its private key | "I am the server with these names" | A CA |
+| **Client certificate** | A user or a component, with its private key | "I am this user, in these groups" | A CA |
+
+### Reading file names
+
+File extensions are a convention and nothing enforces them. Most files are in **PEM** format: Base64 text between a
+`BEGIN` and an `END` line. The `BEGIN` line is the reliable way to tell what a file holds.
+
+| Typical names | Content | First line | Secret? |
+|---------------|---------|------------|---------|
+| `server.crt`, `server.pem`, `ca.crt` | Certificate | `-----BEGIN CERTIFICATE-----` | No |
+| `server.key`, `server-key.pem`, `ca.key` | Private key | `-----BEGIN PRIVATE KEY-----` (or `RSA PRIVATE KEY`, `EC PRIVATE KEY`) | **Yes** |
+| `server.pub` | Public key alone | `-----BEGIN PUBLIC KEY-----` | No |
+| `server.csr` | Signing request | `-----BEGIN CERTIFICATE REQUEST-----` | No |
+
+The rule of thumb: a file with **key** in its name is private. Everything else can be shown to the world.
+
+<Callout kind="warning" title="A CA's private key is the most valuable file there is">
+Whoever holds `ca.key` can issue a certificate for any name, and every client that trusts the CA will accept it. In a
+cluster that means a certificate for any user, including a cluster administrator. A leaked server key exposes one
+server; a leaked CA key exposes everything that trusts the CA.
+</Callout>
+
+## Using it
+
+All examples use `openssl`, which is installed on the exam nodes. They run on any Linux machine, with no cluster
+needed, so try them now: the next lessons use the same commands on real cluster files.
+
+<Example title="See both jobs of a key pair">
+Generate a private key and extract its public key:
+
+```bash
+openssl genrsa -out web.key 2048
+openssl rsa -in web.key -pubout -out web.pub
+```
+
+Encrypt with the public key, decrypt with the private key:
+
+```bash
+echo hello > msg.txt
+openssl pkeyutl -encrypt -pubin -inkey web.pub -in msg.txt -out msg.enc
+openssl pkeyutl -decrypt -inkey web.key -in msg.enc         # prints: hello
+```
+
+Sign with the private key, verify with the public key:
+
+```bash
+openssl dgst -sha256 -sign web.key -out msg.sig msg.txt
+openssl dgst -sha256 -verify web.pub -signature msg.sig msg.txt   # prints: Verified OK
+```
+
+Change one character in `msg.txt` and verify again: the answer becomes `Verification failure`. That is the integrity
+promise at work.
+</Example>
+
+<Example title="Create your own CA and sign a server certificate">
+First the CA: a private key and a self-signed root certificate.
+
+```bash
+openssl genrsa -out ca.key 2048
+openssl req -x509 -new -noenc -key ca.key -subj "/CN=practice-ca" -days 365 -out ca.crt
+```
+
+`-x509` makes `req` write a self-signed certificate instead of a request. `-noenc` leaves the key without a
+passphrase (OpenSSL before 3.0 spells it `-nodes`).
+
+Then the server: a private key and a signing request. The name goes into the subject and, more importantly, into the
+SAN.
+
+```bash
+openssl genrsa -out web.key 2048
+openssl req -new -key web.key -subj "/CN=web.example.com" \
+  -addext "subjectAltName=DNS:web.example.com" -out web.csr
+```
+
+Now act as the CA and sign the request:
+
+```bash
+openssl x509 -req -in web.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -copy_extensions copy -days 90 -out web.crt
+```
+
+```text
+Certificate request self-signature ok
+subject=CN = web.example.com
+```
+
+`-copy_extensions copy` carries the SAN from the request into the certificate. Without it the SAN is silently
+dropped, which is the most common reason a freshly signed certificate is rejected. On OpenSSL older than 3.0, pass
+the extensions in a file with `-extfile` instead, as the Kubernetes documentation does.
+</Example>
+
+<Example title="Check a certificate the way a client would">
+Verify the signature against a CA certificate:
+
+```bash
+openssl verify -CAfile ca.crt web.crt        # web.crt: OK
+openssl verify web.crt                       # without the CA: fails
+```
+
+```text
+CN = web.example.com
+error 20 at 0 depth lookup: unable to get local issuer certificate
+error web.crt: verification failed
+```
+
+The second command fails because `practice-ca` is not in the system trust store. Nothing is wrong with the
+certificate: the client simply does not know its CA. Read the fields that matter:
+
+```bash
+openssl x509 -in web.crt -noout -subject -issuer -dates -ext subjectAltName
+```
+
+```text
+subject=CN = web.example.com
+issuer=CN = practice-ca
+notBefore=Nov 30 11:34:24 2026 GMT
+notAfter=Feb 28 11:34:24 2027 GMT
+X509v3 Subject Alternative Name:
+    DNS:web.example.com
+```
+
+For the root certificate, subject and issuer are the same, which is how you recognise a self-signed certificate:
+
+```bash
+openssl x509 -in ca.crt -noout -subject -issuer
+```
+
+```text
+subject=CN = practice-ca
+issuer=CN = practice-ca
+```
+</Example>
+
+<Example title="Watch the three client checks fail and pass">
+Serve the certificate on a local port, then connect with `curl`:
+
+```bash
+openssl s_server -accept 8443 -cert web.crt -key web.key -www &
+curl --resolve web.example.com:8443:127.0.0.1 https://web.example.com:8443/
+```
+
+```text
+curl: (60) SSL certificate problem: unable to get local issuer certificate
+```
+
+The CA is unknown to `curl`. Give it the CA certificate and the request succeeds:
+
+```bash
+curl --cacert ca.crt --resolve web.example.com:8443:127.0.0.1 https://web.example.com:8443/
+```
+
+Now use a name that is not in the SAN. The CA is trusted, but the certificate is for someone else:
+
+```bash
+curl --cacert ca.crt --resolve other.example.com:8443:127.0.0.1 https://other.example.com:8443/
+```
+
+```text
+curl: (60) SSL: no alternative certificate subject name matches target host name 'other.example.com'
+```
+
+These are the two messages you will meet most often in a cluster, in kubectl's words: `x509: certificate signed by
+unknown authority` and `x509: certificate is valid for ..., not ...`. Stop the server with `kill %1`.
+</Example>
+
+## Tricks
+
+<Trick title="Let the first line tell you what a file is">
+`head -n 1 file` answers "certificate, key or request?" faster than any guess from the file name. Then pick the
+matching reader: `openssl x509 -in` for a certificate, `openssl req -in` for a request, `openssl pkey -in` for a
+key. Using the wrong one gives a confusing `Could not read ...` error.
+</Trick>
+
+<Trick title="Print only the fields you need">
+`openssl x509 -in file.crt -noout -text` prints two screens. For a quick answer, name the fields:
+`-subject`, `-issuer`, `-dates`, `-enddate`, `-ext subjectAltName`. Or filter the full text:
+`openssl x509 -in file.crt -noout -text | grep -A1 "Alternative Name"`.
+</Trick>
+
+<Trick title="Does this key belong to this certificate?">
+Compare the public key from each side. If the two hashes match, the pair belongs together:
+
+```bash
+openssl x509 -in web.crt -noout -pubkey | openssl sha256
+openssl pkey -in web.key -pubout | openssl sha256
+```
+
+A server that is given a certificate with the wrong key refuses to start, usually with "private key does not match
+public key".
+</Trick>
+
+<Trick title="Read the certificate of a running server">
+`openssl s_client` opens a TLS connection and shows what the server sent, without needing any file from it:
+
+```bash
+echo | openssl s_client -connect 127.0.0.1:8443 -servername web.example.com 2>/dev/null \
+  | openssl x509 -noout -subject -issuer -dates
+```
+
+Add `-CAfile ca.crt` to the first command and look for `Verify return code: 0 (ok)`.
+</Trick>
+
+<Trick title="Will it expire soon?">
+`openssl x509 -in web.crt -noout -checkend 86400` exits with status 1 if the certificate expires within the next
+86,400 seconds (one day), and prints `Certificate will expire`. It is a one-line health check for scripts.
+</Trick>
+
+## Common mistakes
+
+- **Sharing or copying the wrong file.** The certificate (`.crt`) is public; the key (`.key`) never leaves its
+  machine. If you are asked to send "the certificate" to someone, the key is not part of it.
+- **Thinking a self-signed certificate is not encrypted.** The traffic is encrypted just as well. What is missing is
+  proof of identity, because no trusted CA stands behind the name.
+- **Turning verification off to make an error go away.** `curl -k` and `kubectl --insecure-skip-tls-verify` remove
+  the identity check, and with it the protection against an impostor. Fix the trust instead: give the client the
+  right CA certificate.
+- **Putting the name only in the `CN`.** Current clients, including everything written in Go, ignore the `CN` for
+  hostnames and read only the SAN list. A server certificate without SANs is rejected.
+- **Losing the SAN while signing.** `openssl x509 -req` does not copy extensions from the request unless you ask it
+  to. Check the result with `-ext subjectAltName` before you install it.
+- **Blaming the certificate when the clock is wrong.** "Certificate is not yet valid" or "has expired" on a new
+  certificate usually means the machine's date is off. Compare `date -u` with the `Not Before` line.
+- **Verifying against the wrong CA.** A certificate is valid only relative to the CA that signed it. A cluster has
+  more than one CA, so `unable to get local issuer certificate` often just means you picked the wrong `ca.crt`.
+
+## Recap
+
+- TLS gives confidentiality, integrity and authentication. Symmetric encryption carries the data; key pairs and
+  certificates set it up.
+- A key pair: the public key encrypts and verifies, the private key decrypts and signs. The private key is never
+  shared.
+- A certificate ties a public key to a name (subject and SANs) and is signed by a CA. A CSR is how you ask for one.
+- A client accepts a certificate when it trusts the signing CA, the dates are valid and the name matches a SAN.
+- Files with `key` in the name are secret; `.crt`, `.pem`, `.csr` and `.pub` are not. `head -n 1` tells you which
+  is which.

@@ -1,0 +1,651 @@
+---
+id: cka-authorization
+section: security
+title: "Authorization: what an authenticated user may do"
+summary: "How the API server decides whether a request is allowed: the request attributes it looks at, the authorization modes (Node, RBAC, ABAC, Webhook, AlwaysAllow, AlwaysDeny), how the modes are chained, and how to check and debug access with kubectl auth can-i."
+minutes: 18
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+  - cka/troubleshooting/troubleshoot-cluster-components
+docs:
+  - title: "Kubernetes docs: Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/authorization/
+  - title: "Kubernetes docs: Controlling Access to the Kubernetes API"
+    url: https://kubernetes.io/docs/concepts/security/controlling-access/
+  - title: "Kubernetes docs: Using Node Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/node/
+  - title: "Kubernetes docs: Using RBAC Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+  - title: "Kubernetes docs: Webhook Mode"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/webhook/
+  - title: "kubectl reference: kubectl auth can-i"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_auth/kubectl_auth_can-i/
+mock: false
+diagrams:
+  request-path:
+    title: "Where authorization sits in a request"
+    caption: "Every request passes the same three gates in the same order. Authorization is the second: it never asks who you are, only whether that identity may do this one action."
+    nodes:
+      - { id: client, label: "kubectl", sub: "delete pod web", icon: user, col: 0, row: 0 }
+      - { id: authn, label: "Authentication", sub: "who are you? else 401", icon: secret, col: 1, row: 0 }
+      - { id: authz, label: "Authorization", sub: "may you? else 403", icon: policy, col: 2, row: 0, tone: primary }
+      - { id: adm, label: "Admission", sub: "change or reject", icon: process, col: 2, row: 1 }
+      - { id: etcd, label: "etcd", sub: "change is stored", icon: database, col: 1, row: 1, tone: success }
+    edges:
+      - { from: client, to: authn, label: "request" }
+      - { from: authn, to: authz, label: "jane" }
+      - { from: authz, to: adm, label: "allowed" }
+      - { from: adm, to: etcd, label: "write" }
+  chain:
+    title: "The authorizer chain: Node, then RBAC"
+    caption: "Each authorizer answers allow, deny or no opinion. The first allow or deny ends the check. If every authorizer has no opinion, the request is refused with 403 Forbidden."
+    nodes:
+      - { id: req, label: "Request", sub: "jane: delete pods", icon: user, col: 0, row: 0 }
+      - { id: node, label: "Node authorizer", sub: "only for kubelets", icon: node, col: 1, row: 0 }
+      - { id: rbac, label: "RBAC", sub: "Roles and bindings", icon: policy, col: 2, row: 0, tone: primary }
+      - { id: ok, label: "Allowed", sub: "on to admission", icon: process, col: 1, row: 1, tone: success }
+      - { id: no, label: "403 Forbidden", sub: "nobody said yes", icon: generic, col: 2, row: 1, tone: warning }
+    edges:
+      - { from: req, to: node, label: "first" }
+      - { from: node, to: rbac, label: "pass on" }
+      - { from: node, to: ok, label: "allow" }
+      - { from: rbac, to: ok, label: "allow" }
+      - { from: rbac, to: no, label: "no opinion" }
+  node-authorizer:
+    title: "What the Node authorizer gives a kubelet"
+    caption: "A kubelet authenticates as system:node:<name> in the group system:nodes. The Node authorizer lets it read only what the Pods bound to its own node need."
+    nodes:
+      - { id: kubelet, label: "kubelet node01", sub: "system:node:node01", icon: node, col: 0, row: 1 }
+      - { id: auth, label: "Node authorizer", sub: "checks Pod bindings", icon: policy, col: 1, row: 1, tone: primary }
+      - { id: own, label: "Pods on node01", sub: "and their Secrets", icon: pod, col: 2, row: 0, tone: success }
+      - { id: self, label: "Node node01", sub: "status, lease, events", icon: node, col: 2, row: 1, tone: success }
+      - { id: other, label: "Other Secrets", sub: "not used on node01", icon: secret, col: 2, row: 2, tone: warning }
+    edges:
+      - { from: kubelet, to: auth, label: "asks" }
+      - { from: auth, to: own, label: "allow" }
+      - { from: auth, to: self, label: "allow" }
+      - { from: auth, to: other, label: "refused", dashed: true }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Authorization"
+      narration: >-
+        Authentication tells the API server who you are. Authorization decides what you may do. In this lesson you
+        will see how that decision is made, which authorization modes exist, and how to test access yourself before
+        anything breaks.
+      visual:
+        kind: title
+        heading: "Authorization"
+        subheading: "What an authenticated user may do"
+    - id: gates
+      title: "The second gate"
+      narration: >-
+        Every request to the API server starts with a client, here kubectl asking to delete a Pod. The first gate is
+        authentication, which turns a certificate or a token into a user name and groups. The second gate is
+        authorization, which asks one question: may this user do this action? If the answer is yes, the request
+        moves on to admission. Only then is the change written to etcd.
+      visual:
+        kind: diagram
+        diagram: request-path
+        steps:
+          - [client]
+          - [authn, client-authn]
+          - [authz, authn-authz]
+          - [adm, authz-adm]
+          - [etcd, adm-etcd]
+    - id: attributes
+      title: "What the authorizer sees"
+      narration: >-
+        An authorizer never sees your YAML. It sees a short list of attributes. Who is asking: the user and the
+        groups. What they want to do: a verb such as get, list, create or delete. And what they want to do it to:
+        the API group, the resource, the namespace and sometimes a name. Every permission in Kubernetes is written
+        in these same words.
+      visual:
+        kind: points
+        heading: "The request, as the authorizer sees it"
+        items:
+          - "The request body is not part of the decision"
+          - "Who: user name and groups"
+          - "Verb: get, list, watch, create, update, patch, delete"
+          - "What: API group, resource, namespace, name"
+          - "Rules are written with the same attributes"
+    - id: modes
+      title: "The authorization modes"
+      narration: >-
+        The API server can use six authorization modes. Node authorizes kubelets. RBAC, role based access control,
+        authorizes people and service accounts, and it is the one you will work with every day. ABAC is the old
+        way, with rules in a file on the control plane. Webhook asks a service outside the cluster. Always allow and
+        always deny do exactly what their names say.
+      visual:
+        kind: points
+        heading: "Six modes"
+        items:
+          - "Six values for --authorization-mode"
+          - "Node: kubelets, limited to their own node"
+          - "RBAC: Roles and bindings, stored in the API"
+          - "ABAC: a policy file on the control plane"
+          - "Webhook: an external service decides"
+          - "AlwaysAllow and AlwaysDeny: no checks, or no access"
+    - id: find-modes
+      title: "Which modes does this cluster use?"
+      narration: >-
+        On a kubeadm cluster the API server is a static Pod, so its settings are in a manifest file on the control
+        plane node. Search that file for the authorization mode flag. Almost every cluster answers Node, then RBAC.
+        You can read the same flag from the running Pod with kubectl describe.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "grep authorization-mode /etc/kubernetes/manifests/kube-apiserver.yaml"
+            out: "    - --authorization-mode=Node,RBAC"
+          - cmd: "kubectl -n kube-system describe pod kube-apiserver-controlplane | grep authorization-mode"
+            out: "      --authorization-mode=Node,RBAC"
+    - id: chain
+      title: "How the chain decides"
+      narration: >-
+        With more than one mode, the authorizers are asked in the order you listed them. A request from Jane goes to
+        the Node authorizer first. Jane is not a kubelet, so the Node authorizer has no opinion and passes the
+        request on to RBAC. If RBAC finds a rule that matches, the request is allowed and the chain stops. If no
+        authorizer says yes, the answer is 403 Forbidden.
+      visual:
+        kind: diagram
+        diagram: chain
+        steps:
+          - [req]
+          - [req, node, req-node]
+          - [rbac, node-rbac]
+          - [ok, rbac-ok]
+          - [no, rbac-no]
+    - id: node
+      title: "The Node authorizer"
+      narration: >-
+        Why does a kubelet need its own authorizer? A kubelet must read the Pods bound to its node, and the Secrets
+        and ConfigMaps those Pods use. A fixed RBAC rule cannot say that, because the list changes with every Pod.
+        The Node authorizer follows the bindings instead, so a kubelet can read what its own Pods need. It can also
+        update its own Node object. Everything else is refused, which limits the damage if one node is compromised.
+      visual:
+        kind: diagram
+        diagram: node-authorizer
+        steps:
+          - [kubelet]
+          - [kubelet, auth, kubelet-auth]
+          - [auth]
+          - [own, auth-own]
+          - [self, auth-self]
+          - [other, auth-other]
+    - id: can-i
+      title: "Testing access with can-i"
+      narration: >-
+        You do not have to guess what someone may do. Kubectl auth can-i asks the API server and prints yes or no.
+        Add the as flag to ask on behalf of another user, which is how an administrator checks someone else's
+        access. A service account has a long user name that contains its namespace and its name. And with the list
+        flag you get every permission the identity has in a namespace.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl auth can-i create deployments -n dev"
+            out: "yes"
+          - cmd: "kubectl auth can-i delete pods -n dev --as jane"
+            out: "no"
+          - cmd: "kubectl auth can-i list secrets -n dev --as system:serviceaccount:dev:builder"
+            out: "no"
+          - cmd: "kubectl auth can-i --list -n dev --as jane"
+            out: "Resources   Non-Resource URLs   Resource Names   Verbs\npods        []                  []               [get list watch]\n..."
+    - id: forbidden
+      title: "Reading a Forbidden error"
+      narration: >-
+        When authorization fails, the error message repeats the attributes of your request. It names the user, the
+        verb, the resource, the API group and the namespace. That is everything you need to write the missing rule.
+        Compare it with 401 Unauthorized, which means the API server does not know who you are, so no permission
+        would help.
+      visual:
+        kind: code
+        heading: "403: known user, missing permission"
+        lang: text
+        code: |
+          $ kubectl delete pod web -n dev --as jane
+          Error from server (Forbidden): pods "web" is forbidden:
+            User "jane" cannot delete resource "pods"
+            in API group "" in the namespace "dev"
+
+          401 Unauthorized  ->  fix the credentials
+          403 Forbidden     ->  fix the permissions
+        steps: ["1-4", "3-4", "1-4", "6-7"]
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        First, run can-i with the as flag before and after you create a role, so you know your change did what the
+        task asked. Second, copy the verb, the resource and the namespace from the Forbidden message instead of
+        typing them. Third, when you edit the authorization mode, keep Node and RBAC in the list, or the cluster
+        stops working. And last, always back up the manifest before you change the API server.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "kubectl auth can-i ... --as, before and after"
+          - "Copy verb, resource and namespace from the 403 message"
+          - "Keep Node,RBAC in --authorization-mode"
+          - "Back up kube-apiserver.yaml before editing"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Authorization is the second gate of the API server, after authentication and before admission. It decides
+        from a few attributes: the user, the verb and the resource. The modes are asked in order, and the first
+        allow or deny wins. If nobody allows the request, it is forbidden. Clusters built with kubeadm use Node and
+        RBAC, and kubectl auth can-i tells you the outcome in one line. Now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Second gate: after authentication, before admission"
+          - "Decides on user, verb and resource, not on the body"
+          - "Modes run in order; first allow or deny wins"
+          - "No allow from anyone means 403 Forbidden"
+          - "kubeadm default: Node,RBAC; test with kubectl auth can-i"
+---
+
+## What authorization is
+
+The Authentication lesson ended with the API server knowing **who** sent a request: a user name, and the groups that
+user belongs to. That is all authentication does. It gives no permissions at all. A perfectly valid certificate for
+the user `jane` lets Jane do nothing until something says she may.
+
+**Authorization** is that something. For every request, the API server asks one question:
+
+> May this identity perform this action on this resource?
+
+The answer is yes or no. There is no "partly". If it is no, the API server answers `403 Forbidden` and the request
+goes no further.
+
+<KeyIdea>
+Authentication answers "who are you?" and fails with **401**. Authorization answers "may you do this?" and fails with
+**403**. Kubernetes denies by default: a request is refused unless some rule explicitly allows it.
+</KeyIdea>
+
+<Diagram id="request-path" />
+
+Why does a cluster need this? Because very different identities use the same API:
+
+- **Administrators** may do everything, in every namespace.
+- **Developers** should deploy to their own namespace, and perhaps only read the others.
+- **Applications** (service accounts) usually need to read one or two kinds of object, nothing more.
+- **Cluster components** such as the kubelet, the scheduler and the controller manager each need a specific set of
+  permissions to do their job.
+
+Without authorization, every one of them could delete every Pod, read every Secret and change every node. With it,
+each identity gets the smallest set of permissions it needs. This is called **least privilege**, and it limits the
+damage of a mistake or of a stolen credential.
+
+## How it works
+
+### The request, reduced to attributes
+
+An authorizer does not read the YAML you send. It gets a short description of the request, built from the URL and
+the HTTP method:
+
+| Attribute | Example | Where it comes from |
+|-----------|---------|---------------------|
+| User | `jane` | Authentication |
+| Groups | `developers`, `system:authenticated` | Authentication |
+| Verb | `get`, `list`, `watch`, `create`, `update`, `patch`, `delete`, `deletecollection` | HTTP method and URL |
+| API group | `""` (core), `apps`, `batch` | URL |
+| Resource | `pods`, `deployments`, `secrets` | URL |
+| Subresource | `log`, `exec`, `status`, `scale` | URL |
+| Namespace | `dev` | URL, empty for cluster-scoped resources |
+| Name | `web` | URL, empty for `list` and `create` |
+
+A few requests are not about a resource at all, for example `GET /healthz` or `GET /version`. For these the
+authorizer sees a **non-resource URL**: the path and the HTTP method.
+
+So `kubectl delete pod web -n dev` as Jane becomes: *user `jane`, verb `delete`, API group `""`, resource `pods`,
+namespace `dev`, name `web`*. Every permission rule in Kubernetes, in every mode, is a statement about these same
+attributes. This is why the API Groups lesson matters here: a rule for `deployments` must name the group `apps`, or
+it matches nothing.
+
+<Callout kind="note" title="The verb is not always the HTTP method">
+`GET` on one object is the verb `get`. `GET` on a collection is `list`, and with `?watch=true` it is `watch`. `PUT`
+is `update`, `PATCH` is `patch`. `kubectl logs` is `get` on the subresource `pods/log`, and `kubectl exec` is
+`create` on `pods/exec`. Being allowed to `get pods` does not let you read logs.
+</Callout>
+
+### The authorization modes
+
+The API server has six built-in authorization modes. You choose them with the `--authorization-mode` flag.
+
+| Mode | Who decides | Where the rules live | Typical use |
+|------|-------------|----------------------|-------------|
+| `Node` | A special-purpose authorizer for kubelets | Built in; follows which Pods are bound to which node | Every cluster |
+| `RBAC` | Role-based access control | Role, ClusterRole, RoleBinding and ClusterRoleBinding objects in the API | Every cluster |
+| `ABAC` | Attribute-based access control | A JSON policy file on the control plane node | Legacy clusters |
+| `Webhook` | An external HTTP service | In that service | Managed clouds, central policy engines |
+| `AlwaysAllow` | Nobody: every request is allowed | Nowhere | Throwaway test clusters only |
+| `AlwaysDeny` | Nobody: every request is refused | Nowhere | Testing |
+
+**Node** authorizes requests made by kubelets. It gets its own section below.
+
+**RBAC** is the mode you will use for people and applications. You describe a set of permissions once as a
+**Role** ("may get, list and watch Pods") and then give it to users, groups or service accounts with a
+**RoleBinding**. Rules are ordinary API objects, so you change them with `kubectl` and they take effect at once.
+The next two lessons, Role Based Access Controls and Cluster Roles, cover it in depth.
+
+**ABAC** was the earlier approach. Each line of a policy file gives one user or group access to something:
+
+```json
+{"apiVersion": "abac.authorization.kubernetes.io/v1beta1", "kind": "Policy", "spec": {"user": "jane", "namespace": "dev", "resource": "pods", "readonly": true}}
+```
+
+The file is passed with `--authorization-policy-file`. Every change means editing a file on each control plane node
+and restarting the API server, and there is no way to group permissions into reusable roles. That is why RBAC
+replaced it. You need to recognise ABAC, not use it.
+
+**Webhook** hands the decision to a service you run. The API server sends it a `SubjectAccessReview` object
+containing the request attributes, and the service answers allowed or not. Managed Kubernetes services use this to
+connect cluster access to their cloud's identity system, and policy engines can use it for rules RBAC cannot
+express.
+
+**AlwaysAllow** switches authorization off, and **AlwaysDeny** blocks everyone except the built-in superuser group.
+`AlwaysAllow` is also what the `kube-apiserver` binary uses when you configure nothing, which is one more reason to
+check the flag on any cluster you inherit.
+
+### Several modes: the chain
+
+You can list more than one mode, separated by commas. The API server then asks the authorizers **in the order you
+wrote them**:
+
+```text
+--authorization-mode=Node,RBAC
+```
+
+Each authorizer gives one of three answers:
+
+- **Allow.** The request is authorized. No later authorizer is asked.
+- **Deny.** The request is refused at once. No later authorizer is asked.
+- **No opinion.** "I have no rule about this." The next authorizer is asked.
+
+If every authorizer has no opinion, the request is **refused**. This is the deny-by-default rule in practice.
+
+<Diagram id="chain" />
+
+Follow Jane's `delete pods` through `Node,RBAC`. The Node authorizer only knows about kubelets; Jane is not one, so
+it has no opinion. RBAC then looks for a binding that gives Jane a role with `delete` on `pods` in `dev`. If it
+finds one, the request is allowed. If not, RBAC has no opinion either, the chain is exhausted, and Jane gets a 403.
+
+Two consequences are worth remembering:
+
+- **RBAC cannot deny.** RBAC rules only ever add permissions. There is no "deny" rule, so you cannot write "everyone
+  except Jane". To take a permission away you remove the binding that grants it. Of the built-in modes only a
+  webhook (and `AlwaysDeny`) can return an explicit deny.
+- **Order matters only when an authorizer can allow or deny.** `--authorization-mode=AlwaysAllow,RBAC` behaves
+  exactly like `AlwaysAllow`: the first authorizer allows everything, and RBAC is never asked.
+
+### The Node authorizer
+
+A kubelet is an API client like any other. It needs to read the Pods assigned to its node, and the Secrets,
+ConfigMaps and volume claims those Pods use, and it needs to write its own Node status and its Pods' status.
+
+Plain RBAC is a poor fit for this. A Role can say "may read Secrets", but not "may read only the Secrets used by
+Pods that are currently bound to this node". A rule that broad would let one compromised node read every Secret in
+the cluster.
+
+<Diagram id="node-authorizer" />
+
+The **Node authorizer** closes that gap. It recognises a kubelet by its identity: the user name
+`system:node:<nodeName>` in the group `system:nodes`. This is exactly what the kubelet's client certificate says
+(you saw those certificates in the TLS lessons). For such a user it follows the object graph: this node, the Pods
+bound to it, and the objects those Pods reference. Anything on that graph is allowed. Anything else is not.
+
+It works together with the **NodeRestriction** admission plugin, which limits what a kubelet may *write*: only its
+own Node object and the Pods bound to it. The authorizer limits reads, the admission plugin limits writes. On a
+kubeadm cluster both are on by default.
+
+### Where the modes are configured
+
+On a kubeadm cluster the API server runs as a static Pod, so the flag is in its manifest:
+
+```yaml
+# /etc/kubernetes/manifests/kube-apiserver.yaml
+spec:
+  containers:
+    - command:
+        - kube-apiserver
+        - --authorization-mode=Node,RBAC
+        - --enable-admission-plugins=NodeRestriction
+```
+
+When you save a change to this file, the kubelet restarts the API server with the new flags. For a minute or so
+`kubectl` cannot connect. If the API server does not come back, the flag value is wrong: restore your backup of the
+file.
+
+On a cluster built by hand, the same flag is in the systemd unit file of the `kube-apiserver` service.
+
+<DeepDive title="The newer way: an authorization configuration file">
+Since Kubernetes 1.32 the chain can also be described in a file, passed with `--authorization-config`:
+
+```yaml
+apiVersion: apiserver.config.k8s.io/v1
+kind: AuthorizationConfiguration
+authorizers:
+  - type: Node
+    name: node
+  - type: RBAC
+    name: rbac
+  - type: Webhook
+    name: policy-service
+    webhook:
+      timeout: 3s
+      subjectAccessReviewVersion: v1
+      matchConditionSubjectAccessReviewVersion: v1
+      failurePolicy: NoOpinion
+      authorizedTTL: 5m
+      unauthorizedTTL: 30s
+      connectionInfo:
+        type: InClusterConfig
+```
+
+The file can do things the flag cannot: several webhooks, a failure policy for each one, and conditions that decide
+which requests a webhook sees at all. The API server also reloads the file when it changes. You must choose one
+approach: setting both `--authorization-config` and `--authorization-mode` makes the API server exit at startup.
+kubeadm still writes the `--authorization-mode` flag, and that is what you will meet in the exam.
+</DeepDive>
+
+<DeepDive title="system:masters skips authorization entirely">
+The group `system:masters` is hard-coded in the API server as a superuser group. A request from a member is allowed
+before any authorizer is asked, so no mode, no missing RBAC rule and no webhook can refuse it. It cannot be revoked
+either, except by letting the certificate expire.
+
+For that reason kubeadm no longer puts everyday administrators in it. Since v1.29, `/etc/kubernetes/admin.conf`
+holds a certificate for the group `kubeadm:cluster-admins`, which is bound to the `cluster-admin` ClusterRole by
+ordinary RBAC and can be unbound. The break-glass credential in `system:masters` is kept separately in
+`/etc/kubernetes/super-admin.conf`. It still works if RBAC is broken or removed from the chain.
+</DeepDive>
+
+<DeepDive title="The kubelet has its own authorization">
+The kubelet serves an API too, on port 10250. `kubectl logs` and `kubectl exec` end there. It has its own setting in
+the kubelet configuration file:
+
+```yaml
+# /var/lib/kubelet/config.yaml
+authorization:
+  mode: Webhook
+```
+
+With `Webhook`, the kubelet asks the API server (with a SubjectAccessReview) whether the caller may reach
+`nodes/proxy`, `nodes/log` and similar subresources. The other value, `AlwaysAllow`, lets any authenticated caller
+run commands in every container on the node. kubeadm sets `Webhook`.
+</DeepDive>
+
+## Using it
+
+<Example title="Find the authorization modes of a cluster">
+A common exam question is simply "which authorization modes are configured?". On the control plane node:
+
+```bash
+grep authorization-mode /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+```text
+    - --authorization-mode=Node,RBAC
+```
+
+Without shell access to the node, read the flag from the running Pod:
+
+```bash
+kubectl -n kube-system get pod -l component=kube-apiserver \
+  -o jsonpath='{.items[0].spec.containers[0].command}' | tr ',' '\n' | grep authorization
+```
+
+If neither `--authorization-mode` nor `--authorization-config` appears, the API server is running with its default,
+`AlwaysAllow`.
+</Example>
+
+<Example title="Check your own access, and someone else's">
+`kubectl auth can-i` asks the API server to run the authorizer chain for a request without performing it:
+
+```bash
+kubectl auth can-i create deployments                 # in the current namespace
+kubectl auth can-i delete nodes                       # a cluster-scoped resource
+kubectl auth can-i get pods --subresource=log -n dev  # may I read logs?
+kubectl auth can-i '*' '*' --all-namespaces           # am I a cluster admin?
+```
+
+Each prints `yes` or `no`. As an administrator, add `--as` to ask for another identity:
+
+```bash
+kubectl auth can-i list pods -n dev --as jane
+kubectl auth can-i list pods -n dev --as jane --as-group developers
+kubectl auth can-i get secrets -n dev --as system:serviceaccount:dev:builder
+```
+
+The user name of a service account is always `system:serviceaccount:<namespace>:<name>`. To see everything an
+identity may do in a namespace:
+
+```bash
+kubectl auth can-i --list -n dev --as jane
+```
+
+```text
+Resources                                       Non-Resource URLs   Resource Names   Verbs
+selfsubjectaccessreviews.authorization.k8s.io   []                  []               [create]
+selfsubjectrulesreviews.authorization.k8s.io    []                  []               [create]
+pods                                            []                  []               [get list watch]
+                                                [/healthz]          []               [get]
+                                                [/version]          []               [get]
+```
+</Example>
+
+<Example title="Read a Forbidden error and turn it into a fix">
+Jane tries to delete a Pod:
+
+```bash
+kubectl delete pod web -n dev --as jane
+```
+
+```text
+Error from server (Forbidden): pods "web" is forbidden: User "jane" cannot delete resource "pods"
+in API group "" in the namespace "dev"
+```
+
+Read the message as a list of attributes: user `jane`, verb `delete`, resource `pods`, API group `""` (core),
+namespace `dev`. Those are exactly the values the missing rule needs. With RBAC, the fix is a Role and a
+RoleBinding carrying the same words:
+
+```bash
+kubectl create role pod-deleter -n dev --verb=delete --resource=pods
+kubectl create rolebinding jane-pod-deleter -n dev --role=pod-deleter --user=jane
+kubectl auth can-i delete pods -n dev --as jane        # yes
+```
+
+The next lesson explains these two objects properly. The point here is the method: the 403 message tells you what to
+grant.
+</Example>
+
+<Example title="See the Node authorizer at work">
+Use a kubelet's own credentials to see what it may and may not do. On a kubeadm node:
+
+```bash
+export KUBECONFIG=/etc/kubernetes/kubelet.conf
+kubectl auth whoami
+```
+
+```text
+ATTRIBUTE   VALUE
+Username    system:node:node01
+Groups      [system:nodes system:authenticated]
+```
+
+```bash
+kubectl get node node01                  # allowed: its own Node object
+kubectl get secrets -A                   # Forbidden: it may not list Secrets
+kubectl get secret db-pass -n prod       # Forbidden, unless a Pod on node01 uses it
+```
+
+```text
+Error from server (Forbidden): secrets "db-pass" is forbidden: User "system:node:node01" cannot get resource
+"secrets" in API group "" in the namespace "prod": no relationship found between node 'node01' and this object
+```
+
+"No relationship found" is the Node authorizer speaking: nothing on this node uses that Secret. Run
+`unset KUBECONFIG` when you are done.
+</Example>
+
+## Tricks
+
+<Trick title="Test before and after with can-i">
+Before you create a Role for a task, run `kubectl auth can-i <verb> <resource> -n <ns> --as <user>` and expect `no`.
+Run it again afterwards and expect `yes`. Also test one thing the task did **not** ask for, to check you did not
+grant too much. It takes ten seconds and catches a wrong namespace, a wrong verb and a missing API group.
+</Trick>
+
+<Trick title="401 or 403? They need different fixes">
+`Unauthorized` (401) means the API server could not identify you: look at the kubeconfig, the certificate or the
+token. `Forbidden` (403) means it knows you and no rule allows the action: look at roles and bindings. Changing RBAC
+never fixes a 401.
+</Trick>
+
+<Trick title="Use can-i in scripts with -q">
+`kubectl auth can-i delete pods -q` prints nothing and sets the exit code: 0 for yes, 1 for no. That makes it usable
+in a shell condition: `kubectl auth can-i create pods -q && kubectl apply -f pod.yaml`.
+</Trick>
+
+<Trick title="Who am I, exactly?">
+`kubectl auth whoami` shows the user name and groups the API server derived from your credentials. When `can-i`
+gives a surprising answer, check this first: permissions are often bound to a group you assumed you were in.
+</Trick>
+
+<Trick title="Back up the manifest outside the manifests folder">
+Before editing the API server flags: `cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak`.
+Never keep the copy inside `/etc/kubernetes/manifests`, because the kubelet would try to run it as a second static
+Pod. If the API server does not return, `crictl ps -a | grep kube-apiserver` and `crictl logs <id>` show the reason.
+</Trick>
+
+## Common mistakes
+
+- **Confusing authentication with authorization.** A valid certificate proves who you are. It grants nothing. A new
+  user can log in and still be forbidden everything.
+- **Expecting a deny rule in RBAC.** RBAC is purely additive. To restrict someone, remove the binding that gives
+  them access; you cannot add a rule that takes it away.
+- **Removing `Node` or `RBAC` from the chain.** Without `Node`, kubelets depend on wider RBAC permissions or lose
+  access. Without `RBAC`, almost every user, controller and service account is forbidden everything. Change the
+  list only when a task explicitly asks for it.
+- **Setting `AlwaysAllow` "to make it work".** It turns every authenticated identity, including every service
+  account in every Pod, into a cluster admin.
+- **Forgetting the API group or the namespace.** `can-i list deployments` checks the current namespace and the
+  `apps` group. A rule in another namespace, or one written for the core group, does not match.
+- **Assuming `get pods` covers logs and exec.** Those are the separate subresources `pods/log` and `pods/exec`.
+- **Using `--as` without the right to impersonate.** Impersonation is itself a permission (the verb `impersonate`).
+  Cluster admins have it; an ordinary user who tries `--as` gets a 403 of their own.
+
+## Recap
+
+- Authorization is the second gate in the API server: after authentication (401), before admission. It fails with
+  `403 Forbidden`.
+- The decision uses request attributes only: user, groups, verb, API group, resource, subresource, namespace, name.
+- Six modes: `Node`, `RBAC`, `ABAC`, `Webhook`, `AlwaysAllow`, `AlwaysDeny`, set with `--authorization-mode` in
+  `/etc/kubernetes/manifests/kube-apiserver.yaml`. kubeadm uses `Node,RBAC`.
+- Modes are asked in order. Each answers allow, deny or no opinion; the first allow or deny wins, and no opinion
+  from everyone means the request is refused.
+- The Node authorizer limits each kubelet (`system:node:<name>`, group `system:nodes`) to the objects its own Pods
+  need. RBAC handles people and service accounts and can only add permissions.
+- `kubectl auth can-i <verb> <resource> [--as <user>] [-n <ns>]` tests a permission; `--list` shows them all, and
+  the 403 message lists exactly what is missing.
