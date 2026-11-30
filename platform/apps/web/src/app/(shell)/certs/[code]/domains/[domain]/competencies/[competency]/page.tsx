@@ -5,7 +5,6 @@ import { LessonStatusIcon, lessonStatusText } from "@/components/lesson-status";
 import { startQuizAction } from "@/app/actions/study";
 import { SampleBadge } from "@/components/status-chip";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
 import { Card, CardTitle } from "@/components/ui/card";
 import { en } from "@/messages/en";
 import { competencyPath, lessonPath, lessonPlace, lessonsFor, numberedTitle } from "@/server/catalog";
@@ -13,6 +12,7 @@ import { loadCert } from "@/server/cert-page";
 import { getLessonCompletion } from "@/server/lesson-progress";
 import { labsForCompetency } from "@/server/labs";
 import { getUser } from "@/server/session";
+import { cn } from "@/lib/utils";
 
 type Params = { code: string; domain: string; competency: string };
 
@@ -111,7 +111,7 @@ export default async function CompetencyPage({ params }: { params: Promise<Param
                 <Button type="submit">Practise {Math.min(5, questions)} questions</Button>
               </form>
             ) : (
-              <Link href={`/practice?cert=${cert.code}&domains=${domainKey}`} className={cn(buttonVariants(), "whitespace-normal py-1.5 text-center")}>
+              <Link href={`/practice?cert=${cert.code}&domains=${domainKey}`} className={cn(buttonVariants(), "h-auto max-w-full whitespace-normal py-2 text-left")}>
                 Practise {domain.name}
               </Link>
             )
