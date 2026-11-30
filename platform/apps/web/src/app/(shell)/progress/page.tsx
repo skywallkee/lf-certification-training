@@ -10,12 +10,12 @@ import { buttonVariants } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { formatLong } from "@/lib/dates";
 import { pct } from "@/lib/readiness";
-import { cn } from "@/lib/utils";
 import { getCatalog } from "@/server/catalog";
 import { getDashboard, type CertProgress } from "@/server/dashboard";
 import { getStreak } from "@/server/progress";
 import { requireOnboarded } from "@/server/session";
 import { learnerToday } from "@/server/today";
+import { cn } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Progress" };
 
@@ -143,8 +143,7 @@ function CertCard({ p }: { p: CertProgress }) {
           </p>
           <div className="flex flex-wrap gap-2">
             {weakest ? (
-              // A domain name can be long ("Cluster Architecture, Installation and Configuration"): let it wrap on a phone.
-              <Link href={`/practice?cert=${code}&domains=${weakest.key}`} className={cn(buttonVariants({ size: "sm" }), "whitespace-normal py-1")}>
+              <Link href={`/practice?cert=${code}&domains=${weakest.key}`} className={cn(buttonVariants({ size: "sm" }), "h-auto max-w-full whitespace-normal py-1.5 text-left")}>
                 Practise {weakest.name}
               </Link>
             ) : (
