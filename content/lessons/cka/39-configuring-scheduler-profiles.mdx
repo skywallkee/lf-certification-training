@@ -1,0 +1,605 @@
+---
+id: cka-configuring-scheduler-profiles
+title: "Scheduler profiles: several scheduling behaviours from one kube-scheduler"
+summary: "What a scheduler profile is, how plugins and extension points make up a profile, how to write a KubeSchedulerConfiguration with several profiles, and how to load and verify it on a kubeadm cluster."
+minutes: 20
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+  - cka/troubleshooting/troubleshoot-cluster-components
+docs:
+  - title: "Kubernetes docs: Scheduler Configuration"
+    url: https://kubernetes.io/docs/reference/scheduling/config/
+  - title: "Kubernetes docs: Scheduling Framework"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/scheduling-framework/
+  - title: "Kubernetes docs: kube-scheduler Configuration (v1)"
+    url: https://kubernetes.io/docs/reference/config-api/kube-scheduler-config.v1/
+  - title: "Kubernetes docs: Resource Bin Packing"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/resource-bin-packing/
+  - title: "Kubernetes docs: Configure Multiple Schedulers"
+    url: https://kubernetes.io/docs/tasks/extend-kubernetes/configure-multiple-schedulers/
+mock: false
+diagrams:
+  one-process:
+    title: "One scheduler, two profiles"
+    caption: "Both profiles live in the same kube-scheduler process and share its queue and its view of the nodes. The Pod's schedulerName picks the profile."
+    nodes:
+      - { id: web, label: "Pod web", sub: "no schedulerName", icon: pod, col: 0, row: 0 }
+      - { id: batch, label: "Pod batch", sub: "asks for bin-packing", icon: pod, col: 0, row: 1 }
+      - { id: default, label: "default-scheduler", sub: "default plugins", icon: process, col: 1, row: 0, tone: primary }
+      - { id: packing, label: "bin-packing", sub: "prefers full nodes", icon: process, col: 1, row: 1, tone: warning }
+      - { id: node-1, label: "node-1", sub: "almost empty", icon: node, col: 2, row: 0 }
+      - { id: node-2, label: "node-2", sub: "almost full", icon: node, col: 2, row: 1 }
+    edges:
+      - { from: web, to: default, label: "default" }
+      - { from: batch, to: packing, label: "by name" }
+      - { from: default, to: node-1, label: "spread" }
+      - { from: packing, to: node-2, label: "pack" }
+    groups:
+      - { id: scheduler, label: "kube-scheduler (one process)", nodes: [default, packing] }
+  plugins-points:
+    title: "Plugins plug into extension points"
+    caption: "A plugin implements one or more extension points. A profile is the list of which plugins run at each point, and with what weight."
+    nodes:
+      - { id: taint, label: "TaintToleration", sub: "filter and score", icon: file, col: 0, row: 0 }
+      - { id: fit, label: "NodeResourcesFit", sub: "filter and score", icon: file, col: 0, row: 1, tone: primary }
+      - { id: image, label: "ImageLocality", sub: "score only", icon: file, col: 0, row: 2 }
+      - { id: filter, label: "filter", sub: "can the Pod run here?", icon: process, col: 1, row: 0, tone: warning }
+      - { id: score, label: "score", sub: "how good is this node?", icon: process, col: 1, row: 2, tone: success }
+      - { id: out, label: "Nodes removed", sub: "hard yes or no", icon: node, col: 2, row: 0, tone: muted }
+      - { id: rank, label: "Nodes ranked", sub: "weighted total wins", icon: node, col: 2, row: 2 }
+    edges:
+      - { from: taint, to: filter }
+      - { from: fit, to: filter }
+      - { from: fit, to: score }
+      - { from: image, to: score }
+      - { from: taint, to: score, dashed: true }
+      - { from: filter, to: out, label: "no" }
+      - { from: score, to: rank, label: "0-100" }
+  config-path:
+    title: "How the configuration reaches the scheduler"
+    caption: "On a kubeadm cluster the scheduler is a static Pod. The file must exist on the control plane node, be mounted into the container, and be named by the --config flag."
+    nodes:
+      - { id: file, label: "scheduler-config.yaml", sub: "in /etc/kubernetes", icon: file, col: 0, row: 0, tone: primary }
+      - { id: manifest, label: "Static Pod manifest", sub: "kube-scheduler.yaml", icon: file, col: 1, row: 0 }
+      - { id: kubelet, label: "kubelet", sub: "restarts the Pod", icon: process, col: 2, row: 0 }
+      - { id: mount, label: "hostPath volume", sub: "file, read only", icon: database, col: 0, row: 1, tone: muted }
+      - { id: sched, label: "kube-scheduler", sub: "--config=<file>", icon: container, col: 1, row: 1, tone: success }
+      - { id: profiles, label: "Profiles", sub: "one per schedulerName", icon: process, col: 2, row: 1, tone: warning }
+    edges:
+      - { from: file, to: mount, label: "mounted as" }
+      - { from: manifest, to: kubelet, label: "watched" }
+      - { from: kubelet, to: sched, label: "starts" }
+      - { from: mount, to: sched, label: "read" }
+      - { from: sched, to: profiles, label: "builds" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Scheduler profiles"
+      narration: >-
+        Not every workload wants the same scheduling. Web Pods like to be spread out, while batch Pods are cheaper
+        when they are packed together. Scheduler profiles let one kube-scheduler serve both. In this lesson you will
+        see what a profile is made of, how to write one, and how to load it on a kubeadm cluster.
+      visual:
+        kind: title
+        heading: "Scheduler profiles"
+        subheading: "Several scheduling behaviours from one kube-scheduler"
+    - id: why
+      title: "Why profiles exist"
+      narration: >-
+        You could run a second scheduler for the second behaviour. But two schedulers do not know about each other,
+        so both can promise the same free space on a node. They also mean two Pods to run, patch and watch. A profile
+        gives you a second behaviour inside the scheduler you already have.
+      visual:
+        kind: points
+        heading: "A second scheduler, or a second profile?"
+        items:
+          - "A second scheduler is a second program to run"
+          - "Two schedulers can promise the same space twice"
+          - "Two Pods to run, patch and watch"
+          - "A profile: a second behaviour, same process"
+    - id: one-process
+      title: "One process, many names"
+      narration: >-
+        A profile is a named set of scheduling rules. The Pod called web has no scheduler name, so it gets the
+        profile called default scheduler. The Pod called batch asks for the bin packing profile by name. Both
+        profiles run in the same process and share one queue and one picture of the nodes. Here the default profile
+        spreads Pods onto the emptier node, and the bin packing profile fills the fuller one.
+      visual:
+        kind: diagram
+        diagram: one-process
+        steps:
+          - [default, packing, scheduler]
+          - [web, web-default]
+          - [batch, batch-packing]
+          - [scheduler]
+          - [node-1, node-2, default-node-1, packing-node-2]
+    - id: plugins
+      title: "Plugins and extension points"
+      narration: >-
+        Scheduling runs in stages, called extension points, and the work in each stage is done by plugins. Filter
+        plugins remove nodes that cannot run the Pod. Score plugins rank the nodes that are left, each with a weight.
+        One plugin can serve several stages, so node resources fit both filters and scores. A profile simply says
+        which plugins run at which stage.
+      visual:
+        kind: diagram
+        diagram: plugins-points
+        steps:
+          - [filter, score]
+          - [taint, fit, taint-filter, fit-filter, filter-out, out]
+          - [image, fit-score, image-score, taint-score, score-rank, rank]
+          - [fit, fit-filter, fit-score]
+          - [taint, fit, image]
+    - id: config-file
+      title: "The configuration file"
+      narration: >-
+        Profiles are written in a kube-scheduler configuration file. Client connection tells the scheduler where
+        its kubeconfig is. The first profile keeps the name default scheduler and changes nothing. The second profile
+        is called bin packing. Its plugin config sets the scoring strategy of node resources fit to most allocated,
+        so fuller nodes score higher.
+      visual:
+        kind: code
+        heading: "/etc/kubernetes/scheduler-config.yaml"
+        lang: yaml
+        code: |
+          apiVersion: kubescheduler.config.k8s.io/v1
+          kind: KubeSchedulerConfiguration
+          clientConnection:
+            kubeconfig: /etc/kubernetes/scheduler.conf
+          profiles:
+            - schedulerName: default-scheduler
+            - schedulerName: bin-packing
+              pluginConfig:
+                - name: NodeResourcesFit
+                  args:
+                    scoringStrategy:
+                      type: MostAllocated
+                      resources:
+                        - { name: cpu, weight: 1 }
+                        - { name: memory, weight: 1 }
+        steps: ["1-2", "3-4", "6", "7", "8-15"]
+    - id: plugins-yaml
+      title: "Turning plugins on and off"
+      narration: >-
+        Under plugins, each extension point has an enabled list and a disabled list. Here the image locality plugin
+        is switched off for scoring. Taint toleration is disabled and enabled again, which is how you give a default
+        plugin a new weight. A star in a disabled list switches off every default plugin at that stage.
+      visual:
+        kind: code
+        heading: "A profile with its own scoring"
+        lang: yaml
+        code: |
+          profiles:
+            - schedulerName: custom-scoring
+              plugins:
+                score:
+                  disabled:
+                    - name: ImageLocality
+                    - name: TaintToleration
+                  enabled:
+                    - name: TaintToleration
+                      weight: 5
+                preScore:
+                  disabled:
+                    - name: "*"
+        steps: ["3-4", "5-6", "7-10", "11-13"]
+    - id: load
+      title: "Loading it on a kubeadm cluster"
+      narration: >-
+        On a kubeadm cluster the scheduler is a static Pod, so the file has to get inside its container. Put the
+        file on the control plane node and mount it with a host path volume. Then add the config flag to the command
+        in the static Pod manifest. The kubelet sees the manifest change and restarts the scheduler, which builds
+        one profile for each scheduler name.
+      visual:
+        kind: diagram
+        diagram: config-path
+        steps:
+          - [sched]
+          - [file, mount, file-mount, mount-sched]
+          - [manifest]
+          - [kubelet, manifest-kubelet, kubelet-sched, profiles, sched-profiles]
+    - id: verify
+      title: "Using and checking a profile"
+      narration: >-
+        First check that the scheduler came back and is running. Then create a Pod that names the new profile. The
+        Scheduled event shows which profile placed it, because each profile reports under its own name. If the Pod
+        stays Pending with no events, the name in the Pod matches no profile.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n kube-system get pods -l component=kube-scheduler"
+            out: "NAME                          READY   STATUS    RESTARTS\nkube-scheduler-controlplane   1/1     Running   0"
+          - cmd: "kubectl run batch --image=busybox:1.37 --overrides='{\"spec\":{\"schedulerName\":\"bin-packing\"}}' -- sleep 3600"
+            out: "pod/batch created"
+          - cmd: "kubectl describe pod batch | tail -n 3"
+            out: "Events:\n  Type    Reason     From         Message\n  Normal  Scheduled  bin-packing  Successfully assigned default/batch to node-2"
+          - cmd: "kubectl get pods --field-selector spec.nodeName="
+            out: "No resources found in default namespace."
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Always keep a profile named default scheduler, or Pods without a scheduler name are never placed. Back up the
+        manifest outside the manifests folder before you edit it. If the scheduler does not come back, read its
+        container logs with C R I control, because a wrong plugin name stops every profile. And prove your work with
+        a test Pod and its Scheduled event.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "Keep a profile named default-scheduler"
+          - "Back up the manifest outside the manifests folder"
+          - "Scheduler gone? crictl logs tells you why"
+          - "Prove it: test Pod, then read the Scheduled event"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A profile is a named set of plugins inside one kube-scheduler. Pods choose a profile with scheduler name.
+        Plugins are enabled, disabled and weighted per extension point, and tuned with plugin config. The file is
+        passed with the config flag and must be mounted into the static Pod. Now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Profile: a named plugin set in one scheduler"
+          - "Pods pick it with spec.schedulerName"
+          - "plugins: enabled, disabled, weight"
+          - "pluginConfig: arguments for a plugin"
+          - "--config plus a mounted file on kubeadm"
+---
+
+## Why profiles exist
+
+The default scheduler treats every Pod the same way: filter out the nodes that cannot run it, then prefer the node
+with the most free resources. That is a good default for long-running services, because it spreads load. It is a
+poor fit for other workloads. Batch jobs are cheaper when they are **packed** onto as few nodes as possible, so the
+empty nodes can be removed. Some teams want image locality to count for more, or do not want it to count at all.
+
+One answer is to run a second scheduler, which is what the Multiple Schedulers lesson shows. It works, but it has a
+price: a second Deployment to run and upgrade, a second set of permissions, and two programs that each keep their
+own picture of the cluster. Two schedulers can both decide that the last free CPU on a node is theirs to give away;
+one of the two Pods is then rejected by the kubelet.
+
+**Scheduler profiles** solve the same problem inside the scheduler you already have. One kube-scheduler process can
+serve several scheduler names, each with its own set of rules.
+
+<KeyIdea>
+A profile is a named configuration of the scheduler's plugins. One kube-scheduler can hold many profiles, and a Pod
+picks one with `spec.schedulerName`. A Pod that names nothing gets the profile called `default-scheduler`.
+</KeyIdea>
+
+## What a profile is
+
+<Diagram id="one-process" />
+
+A profile has three parts:
+
+| Part | Field | What it does |
+|------|-------|--------------|
+| A name | `schedulerName` | The name Pods use in `spec.schedulerName`. Must be unique in the file |
+| Which plugins run | `plugins` | Per extension point, lists of plugins to enable or disable, with weights for scoring |
+| Plugin arguments | `pluginConfig` | Settings for a single plugin, such as the scoring strategy of `NodeResourcesFit` |
+
+Everything you leave out keeps its default. A profile that only has a `schedulerName` behaves exactly like the
+default scheduler under another name.
+
+Profiles are not separate schedulers. They share one process, one queue of pending Pods, one cache of the nodes and
+one leader election lock. That is why they cannot double-book a node the way two independent schedulers can.
+
+| | Several profiles | Several schedulers |
+|---|---|---|
+| Processes to run | One | One per scheduler |
+| View of free capacity | Shared, always consistent | Separate, can conflict |
+| Custom code | Only plugins compiled into kube-scheduler | Any scheduler binary you like |
+| How a Pod chooses | `spec.schedulerName` | `spec.schedulerName` |
+| A broken configuration stops | Every profile | Only that scheduler |
+
+## How it works: plugins and extension points
+
+The scheduler does not have one big algorithm. It walks each Pod through a fixed series of stages, called
+**extension points**, and at each stage it calls the **plugins** registered there:
+
+<Flow label="One Pod through the extension points" steps={["queueSort", "preFilter", "filter", "postFilter", "preScore", "score", "reserve", "permit", "preBind", "bind", "postBind"]} />
+
+<Diagram id="plugins-points" />
+
+| Extension point | What its plugins do | Default plugins you will recognise |
+|-----------------|---------------------|-------------------------------------|
+| `queueSort` | Order the pending Pods. Exactly one plugin | `PrioritySort` |
+| `preFilter`, `filter` | Remove nodes that cannot run the Pod | `NodeResourcesFit`, `TaintToleration`, `NodeAffinity`, `NodeUnschedulable`, `NodePorts`, `NodeName` |
+| `postFilter` | Run only when no node passed | `DefaultPreemption` |
+| `preScore`, `score` | Give each remaining node 0 to 100 points, times the plugin's weight | `NodeResourcesFit`, `NodeResourcesBalancedAllocation`, `ImageLocality`, `TaintToleration`, `NodeAffinity`, `PodTopologySpread`, `InterPodAffinity` |
+| `reserve`, `permit`, `preBind` | Hold resources, delay or prepare the binding | `VolumeBinding` |
+| `bind` | Write the node into the Pod. At least one plugin | `DefaultBinder` |
+
+A plugin can serve several extension points. `NodeResourcesFit` is both a filter (do the requests fit?) and a score
+(how full would the node be?). `TaintToleration` filters on `NoSchedule` taints and scores on `PreferNoSchedule`
+taints. These are the same features you configure on Pods and nodes in the rest of this section; a profile decides
+whether each one runs and how much its score counts.
+
+The node's final score is the weighted sum over all score plugins:
+
+```text
+total(node) = Σ  weight(plugin) × score(plugin, node)        score is 0 to 100
+```
+
+So there are three ways to change scheduling behaviour in a profile: **disable** a plugin, change its **weight**, or
+change its **arguments**.
+
+<DeepDive title="multiPoint: one switch for all of a plugin's extension points">
+A plugin such as `PodTopologySpread` is registered at four extension points. Listing it four times is tedious, so
+the `plugins` block also accepts a `multiPoint` list. A plugin enabled under `multiPoint` is registered at every
+extension point it implements, and the default plugins are themselves configured this way.
+
+```yaml
+profiles:
+  - schedulerName: no-spread
+    plugins:
+      multiPoint:
+        disabled:
+          - name: PodTopologySpread      # off at preFilter, filter, preScore and score
+```
+
+Precedence is: settings on a specific extension point first, then your own `multiPoint` entries, then the defaults.
+So you can enable a plugin everywhere with `multiPoint` and still switch it off for `score` alone.
+</DeepDive>
+
+## Writing the configuration
+
+Profiles are written in a **KubeSchedulerConfiguration** file. It is a configuration file for the kube-scheduler
+binary, not an API object: you cannot `kubectl apply` it. The scheduler reads it once, at start, from the path given
+with `--config`.
+
+```yaml
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+clientConnection:
+  kubeconfig: /etc/kubernetes/scheduler.conf      # needed: --kubeconfig is ignored when --config is set
+profiles:
+  - schedulerName: default-scheduler              # unchanged defaults, for every Pod that names no scheduler
+  - schedulerName: bin-packing
+    pluginConfig:
+      - name: NodeResourcesFit
+        args:
+          scoringStrategy:
+            type: MostAllocated                   # default is LeastAllocated
+            resources:
+              - name: cpu
+                weight: 1
+              - name: memory
+                weight: 1
+```
+
+Enabling and disabling plugins happens under `plugins`, one block per extension point:
+
+```yaml
+profiles:
+  - schedulerName: custom-scoring
+    plugins:
+      score:
+        disabled:
+          - name: ImageLocality                   # stop preferring nodes that have the image
+          - name: TaintToleration
+        enabled:
+          - name: TaintToleration                 # disabled and enabled again: same plugin, new weight
+            weight: 5
+      preScore:
+        disabled:
+          - name: "*"                             # every default plugin at this extension point
+```
+
+The rules that matter:
+
+- `disabled` removes default plugins; `- name: "*"` removes all of them for that extension point.
+- `enabled` adds plugins, in the order they are called. `weight` only means something for `score`.
+- To change the weight of a default plugin, disable it and enable it again with the new weight.
+- Plugin names are case sensitive and must exist in the binary. Only plugins compiled into kube-scheduler can be
+  named; a profile cannot load new code.
+
+<Callout kind="warning" title="All profiles share one queue">
+There is only one queue of pending Pods, so every profile must use the **same** `queueSort` plugin with the same
+arguments. A file whose profiles disagree on `queueSort` is rejected and the scheduler does not start.
+</Callout>
+
+<Callout kind="warning" title="Disabling a filter removes a safety check">
+A profile with the `TaintToleration` filter disabled places Pods on tainted nodes, and one without
+`NodeResourcesFit` overcommits nodes. Disable score plugins freely, but treat filter plugins as guard rails.
+</Callout>
+
+## Loading it on a kubeadm cluster
+
+<Diagram id="config-path" />
+
+On a kubeadm cluster the scheduler runs as a static Pod, in a container that only sees the files mounted into it.
+Three things have to line up: the file exists on the control plane node, the manifest mounts it, and the command
+names it.
+
+```yaml
+# /etc/kubernetes/manifests/kube-scheduler.yaml (only the lines you add)
+spec:
+  containers:
+    - name: kube-scheduler
+      command:
+        - kube-scheduler
+        - --config=/etc/kubernetes/scheduler-config.yaml
+        # the existing flags stay as they are
+      volumeMounts:
+        - name: scheduler-config
+          mountPath: /etc/kubernetes/scheduler-config.yaml
+          readOnly: true
+  volumes:
+    - name: scheduler-config
+      hostPath:
+        path: /etc/kubernetes/scheduler-config.yaml
+        type: File
+```
+
+When you save the manifest, the kubelet recreates the scheduler Pod within a few seconds. The scheduler reads the
+file once. A later change to the configuration file alone does nothing until the scheduler restarts.
+
+<Callout kind="note" title="Flags and the file">
+Once `--config` is set, the old flag `--kubeconfig` is ignored, which is why the file carries
+`clientConnection.kubeconfig`. The leader election flags (`--leader-elect`) and the
+`--authentication-kubeconfig` and `--authorization-kubeconfig` flags that kubeadm sets keep working.
+</Callout>
+
+## Using it
+
+<Example title="Add a bin-packing profile to the cluster's scheduler">
+You are asked to add a profile named `bin-packing` that prefers the fullest node, without changing how other Pods
+are scheduled. Work on the control plane node.
+
+```bash
+ssh controlplane
+sudo cp /etc/kubernetes/manifests/kube-scheduler.yaml /root/kube-scheduler.yaml.bak   # backup OUTSIDE manifests
+sudo vi /etc/kubernetes/scheduler-config.yaml
+```
+
+```yaml
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+clientConnection:
+  kubeconfig: /etc/kubernetes/scheduler.conf
+profiles:
+  - schedulerName: default-scheduler
+  - schedulerName: bin-packing
+    pluginConfig:
+      - name: NodeResourcesFit
+        args:
+          scoringStrategy:
+            type: MostAllocated
+            resources:
+              - name: cpu
+                weight: 1
+              - name: memory
+                weight: 1
+```
+
+Now edit the manifest: add the `--config` flag, the `volumeMount` and the `hostPath` volume shown in the section
+above.
+
+```bash
+sudo vi /etc/kubernetes/manifests/kube-scheduler.yaml
+watch sudo crictl ps --name kube-scheduler          # wait for a new container that stays Running
+kubectl -n kube-system get pods -l component=kube-scheduler
+```
+</Example>
+
+<Example title="Schedule a Pod with the new profile and prove it">
+Only one line in the Pod chooses the profile:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: batch
+spec:
+  schedulerName: bin-packing
+  containers:
+    - name: batch
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      resources:
+        requests:
+          cpu: 100m
+          memory: 64Mi
+```
+
+Each profile reports events under its own name, so the `Scheduled` event tells you which one placed the Pod:
+
+```bash
+kubectl apply -f batch.yaml
+kubectl get events --field-selector involvedObject.name=batch,reason=Scheduled \
+  -o custom-columns=FROM:.reportingComponent,MESSAGE:.message
+```
+
+```text
+FROM          MESSAGE
+bin-packing   Successfully assigned default/batch to node-2
+```
+
+Give the test Pod resource requests. `MostAllocated` and `LeastAllocated` score nodes by requested CPU and memory, so
+they can only tell nodes apart when requests are set.
+</Example>
+
+<Example title="Repair a scheduler that does not start after a configuration change">
+After the edit, new Pods stay Pending with no events, and the scheduler Pod is missing or restarting. Ask the
+container runtime why, because `kubectl logs` may have nothing to show:
+
+```bash
+sudo crictl ps -a --name kube-scheduler                     # newest container: Exited?
+sudo crictl logs <container-id> 2>&1 | tail -n 5
+sudo journalctl -u kubelet --since "5 min ago" | grep -i scheduler
+```
+
+Read the last lines of the log and match them to the usual causes:
+
+| What the log or the kubelet says | Cause | Fix |
+|----------------------------------|-------|-----|
+| `no such file or directory` for the config path | The file is not mounted, or the paths differ | Make `--config`, `mountPath` and `hostPath.path` agree |
+| A plugin `does not exist` | Misspelled plugin name (names are case sensitive) | Correct the name in `plugins` or `pluginConfig` |
+| No kubeconfig, or it tries to use in-cluster configuration | `clientConnection.kubeconfig` is missing | Add it to the configuration file |
+| An error about `queueSort` | Profiles use different queue sort plugins | Use the same one in every profile |
+| The kubelet cannot parse the manifest | Broken YAML indentation in the manifest | Fix the manifest, or restore your backup |
+
+If you run out of time, restore the backup. A working default scheduler is worth more than a half-finished profile:
+
+```bash
+sudo cp /root/kube-scheduler.yaml.bak /etc/kubernetes/manifests/kube-scheduler.yaml
+```
+</Example>
+
+## Tricks
+
+<Trick title="Start from the docs page, not from memory">
+Search the Kubernetes docs for "Scheduler Configuration". The page has ready-made `KubeSchedulerConfiguration`
+blocks with profiles, the list of extension points and the list of plugin names. Copy a block and change the names
+instead of typing `kubescheduler.config.k8s.io/v1` by hand.
+</Trick>
+
+<Trick title="Always keep a default-scheduler profile">
+As soon as you write a `profiles` list, only the names in it exist. If none of them is `default-scheduler`, every Pod
+that does not set `schedulerName` (which is almost all of them, including the ones created by Deployments) stays
+Pending with no events.
+</Trick>
+
+<Trick title="Find Pods that no profile serves">
+`kubectl get pods -A --field-selector spec.nodeName=` lists Pods without a node. Add
+`-o custom-columns=NAME:.metadata.name,SCHEDULER:.spec.schedulerName` to see which name each one asked for, and
+compare it with the `schedulerName` values in the configuration file.
+</Trick>
+
+<Trick title="Check which file the running scheduler uses">
+`kubectl -n kube-system get pod -l component=kube-scheduler -o yaml | grep -e --config -e mountPath` shows the
+`--config` path and the mounts in one go. If `--config` is absent, the scheduler runs with built-in defaults and has
+only the `default-scheduler` profile.
+</Trick>
+
+## Common mistakes
+
+- **Trying to `kubectl apply` the configuration.** `KubeSchedulerConfiguration` is a file for the scheduler binary,
+  not a resource in the API. It is read from disk through `--config`.
+- **Creating the file but not mounting it.** The scheduler container cannot see the node's file system. Without the
+  `hostPath` volume and the `volumeMount`, the scheduler exits because the file does not exist.
+- **Forgetting `clientConnection.kubeconfig`.** With `--config` set, the `--kubeconfig` flag in the kubeadm manifest
+  no longer counts, and the scheduler cannot sign in to the API server.
+- **Editing the file and expecting an immediate effect.** The file is read at start. Restart the scheduler, for
+  example by moving the manifest out of `/etc/kubernetes/manifests` and back.
+- **Misspelling the profile name in the Pod.** A `schedulerName` that matches no profile gives a Pod that is Pending
+  for ever with no events. `schedulerName` cannot be edited on a live Pod; recreate it.
+- **Assuming one broken profile only hurts its own Pods.** All profiles live in one process. A configuration error
+  in any profile keeps the whole scheduler down, and nothing in the cluster is scheduled.
+- **Using profiles to run custom code.** A profile can only arrange plugins that are compiled into the scheduler.
+  For your own scheduling logic you need your own scheduler binary, run as a second scheduler.
+
+## Recap
+
+- A **profile** is a named set of plugin settings inside one kube-scheduler; Pods choose it with
+  `spec.schedulerName`.
+- Scheduling runs through **extension points**; **plugins** do the work at each one. A profile enables, disables and
+  weights them under `plugins`, and tunes them under `pluginConfig`.
+- Profiles share one process, one queue and one view of the nodes, so they must agree on `queueSort` and they fail
+  together.
+- The file is a `KubeSchedulerConfiguration` passed with `--config`; on kubeadm, mount it into the static Pod and set
+  `clientConnection.kubeconfig`.
+- Verify with a test Pod: the `Scheduled` event is reported under the profile's name.
