@@ -1,0 +1,628 @@
+---
+id: cka-multi-container-pods-design-pattern
+title: "Multi-container Pod design patterns: sidecar, adapter, ambassador"
+summary: "The three classic ways to put a helper container next to an application, how each one uses the Pod's shared network and volumes, how Kubernetes runs a real sidecar, and how to add one fast in the exam."
+minutes: 20
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+  - cka/troubleshooting/manage-evaluate-container-output-streams
+docs:
+  - title: "Kubernetes docs: Sidecar Containers"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/
+  - title: "Kubernetes docs: Pods"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/
+  - title: "Kubernetes docs: Logging Architecture"
+    url: https://kubernetes.io/docs/concepts/cluster-administration/logging/
+  - title: "Kubernetes docs: Init Containers"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/init-containers/
+  - title: "Kubernetes docs: Communicate Between Containers in the Same Pod Using a Shared Volume"
+    url: https://kubernetes.io/docs/tasks/access-application-cluster/communicate-containers-same-pod-shared-volume/
+mock: false
+diagrams:
+  sidecar-pattern:
+    title: "Sidecar: add a feature next to the app"
+    caption: "The application only writes a file. The sidecar reads the same volume and ships the lines away. The app does not know the sidecar exists."
+    nodes:
+      - { id: app, label: "Container app", sub: "writes app.log", icon: container, col: 0, row: 0, tone: primary }
+      - { id: logs, label: "Volume logs", sub: "emptyDir", icon: volume, col: 1, row: 0, tone: success }
+      - { id: shipper, label: "Sidecar shipper", sub: "tails the file", icon: container, col: 2, row: 0 }
+      - { id: store, label: "Log store", sub: "outside the Pod", icon: database, col: 2, row: 1, tone: muted }
+    edges:
+      - { from: app, to: logs, label: "writes" }
+      - { from: shipper, to: logs, label: "reads" }
+      - { from: shipper, to: store, label: "ships" }
+    groups:
+      - { id: pod, label: "Pod web", nodes: [app, logs, shipper] }
+  adapter-pattern:
+    title: "Adapter: one standard face for the outside"
+    caption: "Each application reports its status in its own format. An adapter in every Pod translates it, so the monitoring system reads all Pods the same way."
+    nodes:
+      - { id: monitor, label: "Prometheus", sub: "scrapes /metrics", icon: process, col: 0, row: 0, tone: muted }
+      - { id: adapter-a, label: "Adapter exporter", sub: "serves :9113", icon: container, col: 1, row: 0 }
+      - { id: app-a, label: "Container nginx", sub: "stub_status", icon: container, col: 2, row: 0, tone: primary }
+      - { id: adapter-b, label: "Adapter exporter", sub: "serves :9121", icon: container, col: 1, row: 1 }
+      - { id: app-b, label: "Container redis", sub: "INFO command", icon: container, col: 2, row: 1, tone: primary }
+    edges:
+      - { from: monitor, to: adapter-a, label: "scrape" }
+      - { from: adapter-a, to: app-a, label: "asks" }
+      - { from: monitor, to: adapter-b, label: "scrape" }
+      - { from: adapter-b, to: app-b, label: "asks" }
+    groups:
+      - { id: pod-a, label: "Pod web", nodes: [adapter-a, app-a] }
+      - { id: pod-b, label: "Pod cache", nodes: [adapter-b, app-b] }
+  ambassador-pattern:
+    title: "Ambassador: a local door to the outside"
+    caption: "The application always calls localhost. The ambassador knows where the real service is, and handles routing, retries or encryption on the way out."
+    nodes:
+      - { id: app, label: "Container app", sub: "calls localhost:6379", icon: container, col: 0, row: 0, tone: primary }
+      - { id: proxy, label: "Ambassador proxy", sub: "listens on :6379", icon: proxy, col: 1, row: 0 }
+      - { id: shard-a, label: "redis-0", sub: "shard 1", icon: database, col: 2, row: 0, tone: muted }
+      - { id: shard-b, label: "redis-1", sub: "shard 2", icon: database, col: 2, row: 1, tone: muted }
+    edges:
+      - { from: app, to: proxy, label: "calls" }
+      - { from: proxy, to: shard-a, label: "routes" }
+      - { from: proxy, to: shard-b, label: "routes" }
+    groups:
+      - { id: pod, label: "Pod shop", nodes: [app, proxy] }
+  sidecar-lifecycle:
+    title: "The life of a native sidecar"
+    caption: "A sidecar is an init container with restartPolicy Always. It starts before the application, keeps running beside it, and is stopped only after the application has stopped."
+    nodes:
+      - { id: init, label: "Init container", sub: "runs, then exits", icon: container, col: 0, row: 0, tone: muted }
+      - { id: sidecar, label: "Sidecar", sub: "starts, keeps running", icon: container, col: 1, row: 0, tone: success }
+      - { id: app, label: "App container", sub: "starts last", icon: container, col: 2, row: 0, tone: primary }
+      - { id: app-stop, label: "App container", sub: "stops first", icon: container, col: 2, row: 1, tone: warning }
+      - { id: sidecar-stop, label: "Sidecar", sub: "stops last", icon: container, col: 1, row: 1, tone: warning }
+    edges:
+      - { from: init, to: sidecar, label: "then" }
+      - { from: sidecar, to: app, label: "then" }
+      - { from: app, to: app-stop, label: "Pod deleted", dashed: true }
+      - { from: app-stop, to: sidecar-stop, label: "then" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Multi-container Pod design patterns"
+      narration: >-
+        You already know that a Pod can hold more than one container. This lesson is about why you would do that.
+        There are three classic designs: the sidecar, the adapter and the ambassador. You will see what each one
+        is for, how Kubernetes runs a real sidecar, and how to add one quickly in the exam.
+      visual:
+        kind: title
+        heading: "Multi-container Pod design patterns"
+        subheading: "Sidecar, adapter, ambassador"
+    - id: problem
+      title: "Why add a second container"
+      narration: >-
+        An application should do one job. But in production it also needs its logs shipped, its metrics exposed
+        and its connections secured. You could build all of that into every application, in every language. Or
+        you write it once, as a small helper container, and place it next to any application. The Pod makes this
+        possible, because its containers share one network and can share files.
+      visual:
+        kind: points
+        heading: "One job per container"
+        items:
+          - "The app does the business work"
+          - "A helper does logs, metrics or proxying"
+          - "They talk over localhost or a shared volume"
+          - "The helper is reused across applications"
+    - id: sidecar
+      title: "The sidecar pattern"
+      narration: >-
+        The sidecar adds a feature to the application. Here the application only writes a log file. The file
+        lives on a volume that both containers mount. The sidecar tails that file and ships every line to a log
+        store outside the Pod. The application was not changed, and it does not even know that the sidecar is
+        there.
+      visual:
+        kind: diagram
+        diagram: sidecar-pattern
+        steps:
+          - [pod, app]
+          - [logs, app-logs]
+          - [shipper, shipper-logs]
+          - [store, shipper-store]
+    - id: adapter
+      title: "The adapter pattern"
+      narration: >-
+        The adapter gives different applications the same face. Your monitoring system wants one metrics format.
+        But nginx reports its status one way, and redis another way. So each Pod gets an adapter. It asks its
+        application over localhost, translates the answer, and serves it in the standard format. The monitoring
+        system now reads every Pod in the same way.
+      visual:
+        kind: diagram
+        diagram: adapter-pattern
+        steps:
+          - [monitor]
+          - [pod-a, app-a]
+          - [adapter-a, adapter-a-app-a, monitor-adapter-a]
+          - [pod-b, app-b, adapter-b, adapter-b-app-b, monitor-adapter-b]
+    - id: ambassador
+      title: "The ambassador pattern"
+      narration: >-
+        The ambassador speaks to the outside world for the application. The application always connects to
+        localhost, on the usual port. The ambassador listens there and forwards each request to the right place.
+        It can pick a database shard, retry a failed call, or encrypt the traffic. When the outside world changes,
+        you change the ambassador and leave the application alone.
+      visual:
+        kind: diagram
+        diagram: ambassador-pattern
+        steps:
+          - [pod, app]
+          - [proxy, app-proxy]
+          - [shard-a, proxy-shard-a]
+          - [shard-b, proxy-shard-b]
+    - id: compare
+      title: "Telling the three apart"
+      narration: >-
+        Kubernetes has no field for a pattern. All three are just containers in one Pod, and the name describes
+        the role. Ask which way the help points. A sidecar extends the application itself. An adapter changes
+        what the outside sees when it looks in. An ambassador changes what the application sees when it looks
+        out.
+      visual:
+        kind: points
+        heading: "Which way does the help point?"
+        items:
+          - "Sidecar: extends the app"
+          - "Adapter: the outside looks in"
+          - "Ambassador: the app looks out"
+          - "All three are plain containers in one Pod"
+    - id: native
+      title: "How Kubernetes runs a sidecar"
+      narration: >-
+        You can list the helper under containers, next to the application. That works, but Kubernetes then treats
+        both as equals. A real sidecar is written under init containers, with restart policy Always on that
+        container. This one line tells the kubelet to start it first, keep it running, and restart it whenever it
+        exits.
+      visual:
+        kind: code
+        heading: "A native sidecar"
+        lang: yaml
+        code: |
+          spec:
+            initContainers:
+              - name: shipper
+                image: busybox:1.37
+                restartPolicy: Always      # this makes it a sidecar
+                command: ["sh", "-c", "tail -n+1 -F /var/log/app/app.log"]
+                volumeMounts:
+                  - { name: logs, mountPath: /var/log/app }
+            containers:
+              - name: app
+                image: registry.example.com/app:1.4
+                volumeMounts:
+                  - { name: logs, mountPath: /var/log/app }
+            volumes:
+              - name: logs
+                emptyDir: {}
+    - id: lifecycle
+      title: "Start first, stop last"
+      narration: >-
+        Here is the order. Regular init containers run one by one and exit. A sidecar starts in that same
+        sequence, but Kubernetes does not wait for it to finish. As soon as it has started, the next container
+        begins. The application starts last. When the Pod is deleted, the order turns around. The application
+        stops first, and the sidecar stops after it, so the last log lines are still shipped.
+      visual:
+        kind: diagram
+        diagram: sidecar-lifecycle
+        steps:
+          - [init]
+          - [sidecar, init-sidecar]
+          - [app, sidecar-app]
+          - [app-stop, app-app-stop]
+          - [sidecar-stop, app-stop-sidecar-stop]
+    - id: demo
+      title: "Working with the containers"
+      narration: >-
+        Create the Pod and look at the ready column. Two of two means the sidecar counts as well. Logs and exec
+        need to know which container you mean, so name it with dash c. The sidecar prints the lines the
+        application wrote to the file. And describe shows the sidecar under init containers, in state Running.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl apply -f web.yaml"
+            out: "pod/web created"
+          - cmd: "kubectl get pod web"
+            out: "NAME   READY   STATUS    RESTARTS   AGE\nweb    2/2     Running   0          12s"
+          - cmd: "kubectl logs web -c shipper --tail=2"
+            out: "Mon Nov 30 10:15:02 UTC 2026 request served\nMon Nov 30 10:15:07 UTC 2026 request served"
+          - cmd: "kubectl exec web -c app -- ls /var/log/app"
+            out: "app.log"
+          - cmd: "kubectl describe pod web | grep -A3 'Init Containers'"
+            out: "Init Containers:\n  shipper:\n    Image:   busybox:1.37\n    State:   Running"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        To recap. A helper container shares the network and the volumes of its Pod. A sidecar extends the
+        application, an adapter standardises what goes out, and an ambassador handles the way to the outside. A
+        native sidecar is an init container with restart policy Always. It starts first and stops last. And with
+        several containers, always name the one you want.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Helpers share localhost and volumes"
+          - "Sidecar, adapter, ambassador are roles"
+          - "Native sidecar: initContainers + restartPolicy: Always"
+          - "Starts first, stops last"
+          - "Use -c to pick a container"
+---
+
+## Why design patterns for Pods
+
+The previous lesson showed **that** a Pod can run several containers, and what they share: one IP address, one
+`localhost`, and any volume both of them mount. This lesson is about **why** you would use that, and the answer is
+almost always the same: to keep the application container small and focused, and to put everything around it
+into a separate, reusable helper.
+
+Think about what a production application needs besides its own code: its logs must reach a central store, its
+metrics must be readable by the monitoring system, its outgoing connections may need encryption, retries or
+routing. You can build all of that into every application, in every programming language your teams use, and
+update every one of them when the log store changes. Or you build each concern **once**, as a small container
+image, and place that container next to any application that needs it.
+
+Three shapes of that idea come back so often that they have names: **sidecar**, **adapter** and **ambassador**.
+They come from the paper "Design patterns for container-based distributed systems" by Brendan Burns and David
+Oppenheimer, two of the people behind Kubernetes.
+
+<KeyIdea>
+A pattern is a role, not a Kubernetes feature. All three are ordinary containers in one Pod that work with the
+application through `localhost` or a shared volume. The name only says which way the help points: the sidecar
+extends the app, the adapter changes how the outside sees the app, and the ambassador changes how the app sees the
+outside.
+</KeyIdea>
+
+## The three patterns
+
+### Sidecar: add a feature next to the app
+
+<Diagram id="sidecar-pattern" />
+
+A **sidecar** extends or improves the main container without changing it. The application does its work and is
+not aware of the helper.
+
+The standard example is logging. Many older applications write to a log file instead of standard output, so
+`kubectl logs` shows nothing. A sidecar that mounts the same volume can tail the file to its own standard output
+(now `kubectl logs -c` works and the node's log collector picks it up), or ship the lines straight to a log
+store.
+
+Other sidecars you will meet:
+
+- a **config reloader** that watches a ConfigMap volume and tells the application to reload,
+- a **content puller** that keeps a directory in sync with a Git repository while nginx serves it,
+- a **service mesh proxy** (Envoy in Istio, the Linkerd proxy) that handles all traffic in and out of the Pod.
+
+### Adapter: one standard face for the outside
+
+<Diagram id="adapter-pattern" />
+
+An **adapter** takes what the application produces and translates it into the format the rest of your platform
+expects. The outside world looks **in**, and the adapter makes every Pod look the same.
+
+The standard example is monitoring. Prometheus wants every target to serve metrics as text on an HTTP endpoint.
+nginx reports its numbers on a `stub_status` page, Redis answers the `INFO` command, a Java application exposes
+JMX. An **exporter** container in each Pod asks its application over `localhost`, converts the answer and serves
+it in the Prometheus format. The same idea works for logs: an adapter rewrites the log lines of very different
+applications into one common format before they are collected.
+
+### Ambassador: a local door to the outside
+
+<Diagram id="ambassador-pattern" />
+
+An **ambassador** is a proxy for the application's **outgoing** connections. The application looks **out**, and
+always sees something simple: a server on `localhost`.
+
+The application connects to `localhost:6379` as if a single Redis were running beside it. The ambassador listens
+on that port and does the hard part: it finds the right shard, opens a TLS connection, retries, or sends the
+request to a different database in the test environment than in production. Real examples are the Cloud SQL Auth
+Proxy, which lets an application reach a managed database on `localhost`, and a `kubectl proxy` container that
+lets an application call the Kubernetes API on `localhost:8001` without handling tokens and certificates.
+
+### Telling them apart
+
+| | Sidecar | Adapter | Ambassador |
+|---|---------|---------|------------|
+| What it does | Adds a feature to the app | Translates the app's output | Proxies the app's outgoing calls |
+| Direction | Beside the app | Outside looks in | App looks out |
+| Talks to the app through | A shared volume or `localhost` | `localhost` or a shared volume | `localhost` |
+| Typical example | Log shipper, config reloader | Prometheus exporter, log formatter | Database proxy, API proxy |
+| The app knows about it? | No | No | Only as "a server on localhost" |
+
+The borders are soft. A service mesh proxy is a sidecar that also acts as an ambassador for outgoing traffic, and
+many people call every helper container "a sidecar". In the exam, the pattern name in a task tells you the
+**purpose**; the YAML you write is the same kind of thing every time: a second container plus a shared volume or a
+port.
+
+## How it works
+
+Nothing in the Pod spec says "pattern". The patterns work because of two things every Pod gives its containers.
+
+**One network namespace.** All containers in a Pod share the same IP address and port space. A helper reaches the
+application on `localhost:<port>`, with no Service, no DNS name and no network hop. This is what adapters and
+ambassadors use. The price is that two containers cannot listen on the same port.
+
+**Shared volumes.** Each container has its own filesystem, so a file written by one is invisible to the other.
+A volume declared once in `spec.volumes` and mounted by both (usually an `emptyDir`, which lives as long as the
+Pod) gives them a common directory. This is what a logging sidecar uses. The mount paths may differ per
+container; the volume name is what links them.
+
+<Flow label="Building any helper container" steps={["Pick the link: shared volume or localhost", "Declare the volume once in the Pod", "Mount it in both containers", "Add the helper container", "Check with logs -c and exec -c"]} />
+
+### Two ways to write the helper
+
+**The classic way** lists the helper under `spec.containers`, next to the application. Kubernetes treats all
+entries there as equals: it starts them in list order without waiting for one to be ready before starting the
+next, and stops them all at once. That is enough for many cases, and it is the only way on old clusters.
+
+**The native way** lists the helper under `spec.initContainers` and gives that container `restartPolicy: Always`.
+Kubernetes calls this a **sidecar container**. The feature is on by default since Kubernetes 1.29 and stable
+since 1.33.
+
+<Diagram id="sidecar-lifecycle" />
+
+That one field changes the container's life:
+
+- **It starts before the application.** Init containers start in list order. A regular init container must
+  finish before the next one starts; a sidecar only has to be **started** (and pass its `startupProbe`, if it has
+  one). The application containers start after all init containers have had their turn.
+- **It keeps running.** A regular init container runs to completion. A sidecar stays up for the whole life of the
+  Pod and is restarted whenever it exits, even if the Pod's own `restartPolicy` is `Never` or `OnFailure`.
+- **It stops last.** When the Pod is deleted, the kubelet stops the application containers first, then the
+  sidecars, in the reverse of their start order. A log shipper still gets the application's final lines, and a
+  proxy is still there while the application closes its connections.
+- **It does not block completion.** In a Job, the Pod is finished when the application containers are done; the
+  sidecar is then shut down. With a classic helper under `containers`, the Job would never complete, because the
+  helper never exits.
+- **It can have probes.** Unlike regular init containers, a sidecar supports `startupProbe`, `readinessProbe` and
+  `livenessProbe`, and its readiness counts for the Pod's readiness.
+
+| | Classic (`containers`) | Native sidecar (`initContainers` + `restartPolicy: Always`) |
+|---|------------------------|--------------------------------------------------------------|
+| Start order | With the app, no waiting | Before the app |
+| Stop order | Together with the app | After the app |
+| In a Job | Keeps the Pod running forever | Does not block completion |
+| Restart rule | The Pod's `restartPolicy` | Always |
+| Counted in READY | Yes | Yes |
+
+<Callout kind="warning" title="restartPolicy on a container means sidecar, and only Always is accepted there">
+`restartPolicy` exists at two levels. On the **Pod** (`spec.restartPolicy`) it accepts `Always`, `OnFailure` or
+`Never` and applies to the application containers and regular init containers. On an **init container**
+(`spec.initContainers[].restartPolicy`) the value `Always` turns that container into a sidecar. Put the line under
+the wrong container, or indent it to Pod level, and you get a different Pod than the task asked for.
+</Callout>
+
+<DeepDive title="What a sidecar costs">
+A helper is not free, and it is repeated in **every replica**.
+
+- **Resources.** The scheduler adds the requests of a sidecar to the requests of the application containers,
+  because they run at the same time. (A regular init container is different: it runs alone, so only the largest
+  one counts.) A proxy that asks for 100m CPU costs 5 CPUs across 50 replicas.
+- **Readiness.** The Pod is Ready only when every container is ready, sidecars included. A broken helper takes the
+  Pod out of its Service, even when the application is fine. READY `1/2` usually points here.
+- **Coupling.** You cannot scale, update or restart the helper apart from the application. Changing the helper's
+  image rolls out every Pod of the Deployment.
+
+That is why cluster-wide concerns are often solved **per node** instead: one log collector per node in a
+DaemonSet reads the standard output of all containers, with no helper in any Pod. Use a helper container when
+the work truly belongs to one application: its own log files, its own metrics format, its own outgoing
+connections. A different application that the first one merely talks to, such as its database, belongs in its own
+Pod behind a Service.
+</DeepDive>
+
+## Using it
+
+<Example title="Sidecar: make a log file readable with kubectl logs">
+The application writes to `/var/log/app/app.log`, not to standard output. Add a native sidecar that streams the
+file.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  initContainers:
+    - name: shipper
+      image: busybox:1.37
+      restartPolicy: Always
+      command: ["sh", "-c", "tail -n+1 -F /var/log/app/app.log"]
+      volumeMounts:
+        - name: logs
+          mountPath: /var/log/app
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "while true; do echo \"$(date) request served\" >> /var/log/app/app.log; sleep 5; done"]
+      volumeMounts:
+        - name: logs
+          mountPath: /var/log/app
+  volumes:
+    - name: logs
+      emptyDir: {}
+```
+
+```bash
+kubectl apply -f web.yaml
+kubectl get pod web                      # READY 2/2: the sidecar counts
+kubectl logs web -c shipper              # the lines the app wrote to the file
+kubectl logs web -c app                  # empty: the app prints nothing itself
+```
+
+`tail -F` (capital F) keeps retrying until the file exists, which matters because the sidecar starts **before**
+the application creates it. `-n+1` prints the file from its first line.
+</Example>
+
+<Example title="Exam style: add a sidecar to an existing Deployment">
+The task: "Deployment `legacy` in namespace `apps` writes its log to `/var/log/legacy/app.log`. Add a co-located
+container `sidecar` with image `busybox:1.37` that runs `tail -n+1 -F /var/log/legacy/app.log`, sharing the log
+directory through a volume."
+
+```bash
+kubectl -n apps edit deployment legacy
+```
+
+Add three things to the Pod template (`spec.template.spec`):
+
+```yaml
+      containers:
+        - name: legacy                 # the existing container
+          image: registry.example.com/legacy:2.1
+          volumeMounts:                # 1. mount the volume in the app
+            - name: logs
+              mountPath: /var/log/legacy
+        - name: sidecar                # 2. the new container
+          image: busybox:1.37
+          command: ["sh", "-c", "tail -n+1 -F /var/log/legacy/app.log"]
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/legacy
+      volumes:                         # 3. the shared volume
+        - name: logs
+          emptyDir: {}
+```
+
+```bash
+kubectl -n apps rollout status deployment legacy
+kubectl -n apps logs deploy/legacy -c sidecar --tail=5
+```
+
+Saving the edit changes the Pod template, so the Deployment rolls out new Pods by itself. Listing the helper
+under `containers` answers "co-located container". If the task says "sidecar container that starts before the
+application" or names `restartPolicy: Always`, write the same container under `initContainers` with that field.
+</Example>
+
+<Example title="Adapter: expose nginx status as Prometheus metrics">
+nginx can report its connection counts on a status page, but not in the Prometheus format. The exporter container
+reads the page over `localhost` and serves `/metrics` on port 9113.
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nginx-status
+data:
+  status.conf: |
+    server {
+      listen 8080;
+      location /stub_status { stub_status; }
+    }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-metrics
+spec:
+  containers:
+    - name: nginx
+      image: nginx:1.29
+      volumeMounts:
+        - name: conf
+          mountPath: /etc/nginx/conf.d/status.conf
+          subPath: status.conf
+    - name: exporter
+      image: nginx/nginx-prometheus-exporter:1.4
+      args: ["--nginx.scrape-uri=http://localhost:8080/stub_status"]
+      ports:
+        - containerPort: 9113
+  volumes:
+    - name: conf
+      configMap:
+        name: nginx-status
+```
+
+```bash
+kubectl exec web-metrics -c nginx -- curl -s localhost:8080/stub_status   # nginx's own format
+kubectl exec web-metrics -c nginx -- curl -s localhost:9113/metrics       # the adapter's translation
+```
+
+Both `curl` commands run in the nginx container, and the second one still reaches the exporter: port 9113 belongs
+to the Pod, not to one container.
+</Example>
+
+<Example title="Ambassador: reach a remote database on localhost">
+The application is configured once, with `localhost:6379`. The ambassador forwards that port to wherever Redis
+really lives; here a `socat` container does it in one line.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: shop
+spec:
+  containers:
+    - name: app
+      image: redis:8                   # stands in for an app; it brings redis-cli
+      command: ["sleep", "infinity"]
+    - name: ambassador
+      image: alpine/socat:1.8.0.3
+      args: ["TCP-LISTEN:6379,fork,reuseaddr", "TCP:redis.data.svc.cluster.local:6379"]
+```
+
+```bash
+kubectl exec shop -c app -- redis-cli -h localhost ping     # PONG, answered by the remote Redis
+```
+
+To point the application at another Redis, change the ambassador's argument. The application's own configuration
+never changes, in any environment.
+</Example>
+
+## Tricks
+
+<Trick title="Generate one container, copy it for the second">
+`kubectl run web --image=busybox:1.37 --dry-run=client -o yaml -- sh -c "sleep 3600" > web.yaml` gives a valid
+Pod with one container. Duplicate the container block in `vi`, rename it, then add `volumes` and `volumeMounts`.
+kubectl has no flag that adds a second container, so this is the fastest route.
+</Trick>
+
+<Trick title="Always name the container">
+With several containers, `kubectl logs web` and `kubectl exec web` use the first application container (or the
+one named in the `kubectl.kubernetes.io/default-container` annotation) and print a notice. Do not guess: use
+`-c <name>`. `kubectl logs web --all-containers --prefix` shows every container's lines with its name in front.
+</Trick>
+
+<Trick title="List the containers of a Pod in one line">
+`kubectl get pod web -o jsonpath='{.spec.initContainers[*].name} {.spec.containers[*].name}'` prints all names.
+In `kubectl describe pod`, a native sidecar appears under **Init Containers** with `State: Running`; a regular
+init container shows `Terminated` with reason `Completed`.
+</Trick>
+
+<Trick title="Prove the link before you move on">
+A shared volume is easy to get almost right. Check it from both sides: `kubectl exec web -c app -- ls
+/var/log/app` and `kubectl exec web -c shipper -- ls /var/log/app` must show the same files. For a `localhost`
+link, call the port from the other container, as in the adapter example.
+</Trick>
+
+<Trick title="A bare Pod cannot take a new container">
+The container list of a running Pod cannot be changed. For a bare Pod: `kubectl get pod web -o yaml > web.yaml`,
+add the container, then `kubectl replace --force -f web.yaml`. For a Deployment, `kubectl edit` is enough,
+because the controller creates new Pods from the changed template.
+</Trick>
+
+## Common mistakes
+
+- **Mounting the volume in one container only.** The volume is declared once, but each container that needs the
+  files must have its own `volumeMounts` entry. Without it, the helper looks at its own empty filesystem.
+- **Different volume names, same path.** Two containers that each mount their own `emptyDir` at `/var/log/app` do
+  not share anything. The **volume name** is what makes it one directory.
+- **Putting `restartPolicy: Always` in the wrong place.** Under `spec` it is the Pod's policy (and already the
+  default). It makes a sidecar only on an entry of `initContainers`.
+- **A helper in `initContainers` without `restartPolicy: Always`.** A long-running command there never completes,
+  so the application never starts and the Pod hangs in `Init:0/1`.
+- **Two containers on one port.** They share the port space. An ambassador on 6379 next to a local Redis on 6379
+  means one of them fails to bind and crash-loops.
+- **A classic sidecar in a Job.** The helper never exits, so the Pod never completes. Use a native sidecar.
+- **Using `tail -f` on a file that does not exist yet.** It exits at once and the helper restarts in a loop.
+  `tail -F` waits for the file.
+- **Putting separate applications in one Pod.** A web application and its database scale and fail differently.
+  They are two Pods and a Service, not a pattern.
+
+## Recap
+
+- Helper containers work because a Pod's containers share **`localhost`** and can share **volumes**.
+- **Sidecar** extends the app (log shipper), **adapter** standardises what the outside reads (metrics exporter),
+  **ambassador** proxies what the app calls (database proxy). Kubernetes itself does not know these names.
+- A **native sidecar** is an entry in `initContainers` with `restartPolicy: Always`: it starts before the app,
+  runs beside it, stops after it, and does not keep a Job from completing.
+- A helper under `containers` also works; it simply starts and stops together with the app.
+- In the exam: declare the volume once, mount it in both containers, check READY `2/2`, and use `-c` with `logs`
+  and `exec`.
