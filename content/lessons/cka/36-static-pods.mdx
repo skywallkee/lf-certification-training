@@ -1,0 +1,590 @@
+---
+id: cka-static-pods
+title: "Static Pods: Pods that the kubelet runs from a file, with no scheduler involved"
+summary: "What a static Pod is, how the kubelet turns a manifest file into a running Pod without the API server or the scheduler, what the mirror Pod is for, and how to create, change, find and repair static Pods on a kubeadm cluster."
+minutes: 20
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+  - cka/troubleshooting/troubleshoot-cluster-components
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+docs:
+  - title: "Kubernetes docs: Create static Pods"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/static-pod/
+  - title: "Kubernetes docs: Static Pods (concept)"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/static-pods/
+  - title: "Kubernetes docs: Kubelet configuration (v1beta1)"
+    url: https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/
+  - title: "Kubernetes docs: DaemonSet, alternatives"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/
+  - title: "Kubernetes docs: Debugging Kubernetes nodes with crictl"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/
+mock: false
+diagrams:
+  two-paths:
+    title: "Two ways a Pod reaches a node"
+    caption: "A normal Pod is stored in the API server, placed by the scheduler and then picked up by the kubelet. A static Pod skips all of that: the kubelet reads it from a file on its own disk."
+    nodes:
+      - { id: api, label: "API server", sub: "stores the Pod", icon: control-plane, col: 0, row: 0, tone: muted }
+      - { id: sched, label: "Scheduler", sub: "picks the node", icon: process, col: 1, row: 0, tone: muted }
+      - { id: file, label: "Manifest file", sub: "web.yaml on disk", icon: file, col: 0, row: 2, tone: warning }
+      - { id: kubelet, label: "kubelet", sub: "on node01", icon: process, col: 1, row: 1, tone: primary }
+      - { id: pod, label: "Containers", sub: "via containerd", icon: container, col: 2, row: 1, tone: success }
+    edges:
+      - { from: sched, to: api, label: "binds" }
+      - { from: api, to: kubelet, label: "normal Pods" }
+      - { from: file, to: kubelet, label: "static Pods" }
+      - { from: kubelet, to: pod, label: "starts" }
+    groups:
+      - { id: node, label: "node01", nodes: [file, kubelet, pod] }
+  mirror-pod:
+    title: "The static Pod and its mirror"
+    caption: "The real Pod lives on the node and is defined by the file. The mirror Pod is a read-only copy in the API server, there so that kubectl, the scheduler and Services can see the Pod."
+    nodes:
+      - { id: file, label: "web.yaml", sub: "the source of truth", icon: file, col: 0, row: 0, tone: warning }
+      - { id: kubelet, label: "kubelet", sub: "on node01", icon: process, col: 1, row: 0, tone: primary }
+      - { id: real, label: "Static Pod", sub: "real containers", icon: pod, col: 2, row: 0, tone: success }
+      - { id: user, label: "kubectl", sub: "get, logs, exec", icon: user, col: 0, row: 1, tone: muted }
+      - { id: mirror, label: "Mirror web-node01", sub: "in the API server", icon: pod, col: 1, row: 1 }
+      - { id: sched, label: "Scheduler", sub: "counts its requests", icon: process, col: 2, row: 1, tone: muted }
+    edges:
+      - { from: file, to: kubelet, label: "reads" }
+      - { from: kubelet, to: real, label: "runs" }
+      - { from: kubelet, to: mirror, label: "creates and updates" }
+      - { from: user, to: mirror, label: "sees" }
+      - { from: sched, to: mirror, label: "sees", dashed: true }
+  file-changes:
+    title: "What each change to the folder does"
+    caption: "The folder is the whole interface. The kubelet reacts to files that appear, change or disappear, usually within a few seconds."
+    nodes:
+      - { id: add, label: "File appears", sub: "cp, tee, mv in", icon: file, col: 0, row: 0 }
+      - { id: edit, label: "File changes", sub: "vi, sed", icon: file, col: 0, row: 1 }
+      - { id: remove, label: "File disappears", sub: "rm, mv out", icon: file, col: 0, row: 2 }
+      - { id: kubelet, label: "kubelet", sub: "watches the folder", icon: process, col: 1, row: 1, tone: primary }
+      - { id: started, label: "Pod started", sub: "plus a mirror Pod", icon: pod, col: 2, row: 0, tone: success }
+      - { id: recreated, label: "Pod recreated", sub: "old one is killed", icon: pod, col: 2, row: 1, tone: warning }
+      - { id: stopped, label: "Pod stopped", sub: "mirror removed", icon: pod, col: 2, row: 2, tone: muted }
+    edges:
+      - { from: add, to: kubelet }
+      - { from: edit, to: kubelet }
+      - { from: remove, to: kubelet }
+      - { from: kubelet, to: started }
+      - { from: kubelet, to: recreated }
+      - { from: kubelet, to: stopped }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Static Pods"
+      narration: >-
+        Every Pod you have met so far went through the API server and the scheduler. A static Pod does not. The
+        kubelet runs it straight from a file on the node's own disk. In this lesson you will see how that works,
+        what the mirror Pod is, and how to create, change and repair static Pods in the exam.
+      visual:
+        kind: title
+        heading: "Static Pods"
+        subheading: "Pods that the kubelet runs from a file"
+    - id: problem
+      title: "A node on its own"
+      narration: >-
+        Imagine a node with no control plane at all. There is no API server to store Pods. There is no scheduler
+        to place them. The kubelet is still there, and it still knows how to run containers. All it needs is a Pod
+        definition, and a file can provide one. That is how a kubeadm cluster starts its own control plane.
+      visual:
+        kind: points
+        heading: "Why static Pods exist"
+        items:
+          - "A node can be alone: no cluster to ask"
+          - "No API server means no Pod objects"
+          - "No scheduler means nobody assigns Pods"
+          - "The kubelet can still run containers"
+          - "A file on disk gives it the Pod definition"
+          - "kubeadm starts the control plane this way"
+    - id: two-paths
+      title: "Two ways a Pod reaches a node"
+      narration: >-
+        Here is the normal path. The API server stores the Pod, and the scheduler binds it to a node. The kubelet
+        on that node watches the API server and starts the containers. Now the second path. A manifest file sits in
+        a folder on the node, and the kubelet reads it directly. Nothing outside the node is involved, so the
+        scheduler never sees a decision to make.
+      visual:
+        kind: diagram
+        diagram: two-paths
+        steps:
+          - [api]
+          - [sched, sched-api]
+          - [kubelet, api-kubelet, pod, kubelet-pod]
+          - [node]
+          - [file, file-kubelet]
+          - [node, file, kubelet, pod]
+    - id: where
+      title: "Which folder?"
+      narration: >-
+        The folder is a kubelet setting called static pod path. On a kubeadm cluster it is etc kubernetes
+        manifests, but never assume that. Read it from the kubelet configuration file on the node. If the setting
+        is missing there, look at the kubelet's command line for the pod manifest path flag.
+      visual:
+        kind: code
+        heading: "/var/lib/kubelet/config.yaml"
+        lang: yaml
+        code: |
+          apiVersion: kubelet.config.k8s.io/v1beta1
+          kind: KubeletConfiguration
+          cgroupDriver: systemd
+          clusterDNS:
+            - 10.96.0.10
+          staticPodPath: /etc/kubernetes/manifests
+          # older style, as a kubelet flag:
+          #   --pod-manifest-path=/etc/kubernetes/manifests
+        steps: ["6", "6", "1-2", "7-8"]
+    - id: mirror
+      title: "The mirror Pod"
+      narration: >-
+        The kubelet reads the file and runs the Pod. If it can reach an API server, it also creates a mirror Pod
+        there. The mirror is a copy for display, named after the Pod plus the node name. Thanks to it, kubectl can
+        list the Pod, read its logs and exec into it. The scheduler also sees it, so it counts the Pod's resource
+        requests on that node. But the mirror cannot control anything: delete it, and the kubelet simply creates it
+        again.
+      visual:
+        kind: diagram
+        diagram: mirror-pod
+        steps:
+          - [file, kubelet, real, file-kubelet, kubelet-real]
+          - [mirror, kubelet-mirror]
+          - [mirror]
+          - [user, user-mirror]
+          - [sched, sched-mirror]
+          - [mirror, kubelet-mirror]
+    - id: create
+      title: "Create a static Pod"
+      narration: >-
+        Here is the whole task: on the node, first find the folder. Then let kubectl write the manifest, and save
+        it into that folder. Back on the control plane, the Pod appears with the node name at the end. Its owner is
+        a Node, not a ReplicaSet, and that is how you recognise a static Pod.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "ssh node01 sudo grep staticPodPath /var/lib/kubelet/config.yaml"
+            out: "staticPodPath: /etc/kubernetes/manifests"
+          - cmd: "kubectl run web --image=nginx:1.29 --dry-run=client -o yaml > web.yaml && scp web.yaml node01:/etc/kubernetes/manifests/"
+          - cmd: "kubectl get pods -o wide"
+            out: "NAME         READY   STATUS    RESTARTS   AGE   IP           NODE\nweb-node01   1/1     Running   0          9s    10.244.1.7   node01"
+          - cmd: "kubectl get pod web-node01 -o jsonpath='{.metadata.ownerReferences[0].kind}'"
+            out: "Node"
+    - id: file-changes
+      title: "The folder is the interface"
+      narration: >-
+        You manage a static Pod only through its file. When a file appears, the kubelet starts the Pod. When the
+        file changes, the kubelet kills the old Pod and starts a new one. When the file disappears, the kubelet
+        stops the Pod and removes the mirror.
+      visual:
+        kind: diagram
+        diagram: file-changes
+        steps:
+          - [kubelet]
+          - [add, add-kubelet, started, kubelet-started]
+          - [edit, edit-kubelet, recreated, kubelet-recreated]
+          - [remove, remove-kubelet, stopped, kubelet-stopped]
+    - id: limits
+      title: "What a static Pod cannot do"
+      narration: >-
+        Independence has a price. A static Pod cannot use ConfigMaps, Secrets or a ServiceAccount, because those
+        live in the API server. It is never rescheduled: if the node dies, the Pod is gone with it. There is no
+        rolling update and no scaling. And kubectl cannot delete or edit it. For an agent on every node, use a
+        DaemonSet instead.
+      visual:
+        kind: points
+        heading: "The price of independence"
+        items:
+          - "No ConfigMap, Secret or ServiceAccount"
+          - "Tied to one node for life"
+          - "No rollout, rollback or scaling"
+          - "kubectl delete and edit do not work"
+          - "Agent on every node? Use a DaemonSet"
+    - id: troubleshoot
+      title: "A control plane Pod that will not start"
+      narration: >-
+        The classic exam fault is a broken control plane manifest: kubectl stops answering, because the API server
+        is down. So go to the runtime, and list all containers with crictl. Read the logs of the one that exited,
+        and they name the bad flag. Fix the manifest file, and the kubelet restarts the Pod by itself. Wait a
+        moment, and kubectl answers again.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get nodes"
+            out: "The connection to the server 192.168.56.10:6443 was refused"
+          - cmd: "sudo crictl ps -a | grep kube-apiserver"
+            out: "a3f1c9d2e7b10   Exited   kube-apiserver   6"
+          - cmd: "sudo crictl logs a3f1c9d2e7b10"
+            out: "Error: unknown flag: --etcd-server"
+          - cmd: "sudo vi /etc/kubernetes/manifests/kube-apiserver.yaml    # --etcd-servers"
+          - cmd: "kubectl get nodes"
+            out: "NAME           STATUS   ROLES           AGE   VERSION\ncontrolplane   Ready    control-plane   12d   v1.34.0"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        A few habits save minutes. Always read the folder from the kubelet configuration, on the right node. Let
+        kubectl run with dry run write the manifest for you. Recognise static Pods by the node name at the end.
+        Keep backup copies outside the folder, because the kubelet runs every file it finds there. And to restart
+        a static Pod, move its file out, wait, and move it back.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "First habit: check which node you are on"
+          - "grep staticPodPath /var/lib/kubelet/config.yaml"
+          - "kubectl run --dry-run=client -o yaml writes the file"
+          - "Name ends in the node name: static Pod"
+          - "Backups go outside the manifest folder"
+          - "Restart: move the file out, then back in"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A static Pod is defined by a file on a node and run by that node's kubelet. The scheduler and the
+        controllers play no part. The mirror Pod makes it visible in kubectl, but only the file controls it. The
+        kubeadm control plane is four static Pods. And when one of them breaks, you repair it on the node, with
+        crictl and an editor.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "A file on the node, run by that node's kubelet"
+          - "No scheduler, no controller, no rescheduling"
+          - "Mirror Pod: visible in kubectl, not controllable"
+          - "kubeadm control plane = four static Pods"
+          - "Broken? crictl ps -a, crictl logs, fix the file"
+---
+
+## Why static Pods exist
+
+Everything in this section is about how a Pod gets its node: the scheduler filters, scores and binds. Static Pods are
+the exception that needs no scheduler at all.
+
+Think about a machine that runs only a kubelet and a container runtime. There is no API server to hold Pod objects,
+no scheduler and no controllers. The kubelet still knows how to do its one job, which is to turn a Pod spec into
+running containers. It only needs a Pod spec from somewhere, and a file on the local disk is enough.
+
+<KeyIdea>
+A static Pod is a Pod whose definition is a file on one node. That node's kubelet runs it directly, keeps it running,
+and takes no orders about it from the API server. The file is the only way to create, change or remove it.
+</KeyIdea>
+
+This solves a real chicken-and-egg problem. The API server, etcd, the scheduler and the controller manager are
+containers too, but they cannot be created through an API server that is not running yet. kubeadm therefore writes
+them as four static Pod manifests, and the kubelet on each control plane node starts them at boot. That is the main
+use of static Pods, and the reason they matter so much in the exam: **to change or repair a control plane component,
+you edit a static Pod manifest.**
+
+## What a static Pod is
+
+<Diagram id="two-paths" />
+
+A normal Pod and a static Pod end in the same place, containers started by the kubelet through the runtime, but they
+get there in different ways:
+
+| | Normal Pod | Static Pod |
+|---|-----------|------------|
+| Defined in | The API server (etcd) | A file in the kubelet's static Pod folder |
+| Created by | You or a controller, through the API | Whoever writes the file on the node |
+| Node chosen by | The scheduler | Nobody: always the node that holds the file |
+| Kept alive by | The kubelet (containers) and a controller (replacement Pods) | The kubelet only |
+| Needs a control plane | Yes | No |
+| Name in kubectl | As created | `<name>-<nodeName>`, for example `web-node01` |
+| Change or remove | `kubectl edit`, `kubectl delete` | Edit, move or delete the file |
+
+The manifest itself is an ordinary Pod definition. Nothing in the YAML says "static": what makes it static is where
+the file sits.
+
+```yaml
+# /etc/kubernetes/manifests/web.yaml on node01
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  containers:
+    - name: web
+      image: nginx:1.29
+      ports:
+        - containerPort: 80
+```
+
+Only `kind: Pod` works there. A Deployment, ReplicaSet or DaemonSet in that folder is ignored, because those are
+handled by controllers in the control plane, and the kubelet understands nothing but Pods.
+
+### Where the folder is
+
+The folder is a kubelet setting, so it can differ from node to node:
+
+| Setting | Where | Notes |
+|---------|-------|-------|
+| `staticPodPath` | `/var/lib/kubelet/config.yaml` (the `KubeletConfiguration`) | The current way. kubeadm sets it to `/etc/kubernetes/manifests` on every node, workers included |
+| `--pod-manifest-path` | A flag on the kubelet command line | The older, deprecated way. Look for it with `systemctl cat kubelet` or `ps aux \| grep kubelet` if the config file has no `staticPodPath` |
+| `staticPodURL` (`--manifest-url`) | Config file or flag | The kubelet downloads Pod definitions from a URL at intervals. Rare, but it explains a static Pod with no file |
+
+<Callout kind="warning" title="Never assume /etc/kubernetes/manifests">
+An exam task can use a node whose kubelet reads another folder. A file dropped into the default folder is then ignored,
+and nothing tells you why. Always run `grep staticPodPath /var/lib/kubelet/config.yaml` **on the node the task names**
+before you write anything.
+</Callout>
+
+## How it works
+
+### The kubelet watches the folder
+
+<Diagram id="file-changes" />
+
+The static Pod folder is one of the kubelet's sources of Pods, next to the API server. The kubelet watches it for
+changes and also rereads it every 20 seconds (`fileCheckFrequency`), so a change is normally picked up within a few
+seconds and always within about half a minute. Then:
+
+<Flow label="From file to running Pod" steps={["File lands in the folder", "kubelet parses it as a Pod", "Sets the node name, adds the node suffix", "Runtime starts the containers", "Mirror Pod created in the API"]} />
+
+- **A new file** starts a Pod. The kubelet fills in the node itself, so the scheduler is never asked.
+- **A changed file** counts as a different Pod: the kubelet stops the old one and starts a new one. There is no
+  rolling update, so expect a short gap. For the API server that gap is when `kubectl` stops answering.
+- **A removed file** stops the Pod and deletes its mirror.
+- **A crashed container** is restarted by the kubelet according to `restartPolicy`, like in any Pod.
+- **A rebooted node** brings the Pod back, because the file is still there. This is how the control plane survives a
+  reboot.
+
+<DeepDive title="What the kubelet reads, ignores and adds">
+- **Every file counts, whatever its name.** The kubelet tries to read each file in the folder, not only `*.yaml`. A
+  backup such as `kube-apiserver.yaml.bak` is read as a second Pod with the same name and fights with the real one.
+  Only files whose names start with a dot are ignored, which is why an editor's hidden swap file does no harm.
+- **Subfolders are not read.** The kubelet does not descend into directories inside the folder.
+- **A file that does not parse** is skipped and reported in the kubelet's journal (`journalctl -u kubelet`) as a
+  manifest it could not process. If the file used to be valid, the Pod it defined is stopped, and nothing replaces it
+  until the file is fixed.
+- **Namespace.** The manifest can set `metadata.namespace` (kubeadm uses `kube-system`); without it the Pod is in
+  `default`.
+- **Taints do not keep it out.** No scheduler is involved, so `NoSchedule` taints are never checked, and the kubelet
+  gives static Pods a toleration for every `NoExecute` taint. A static Pod runs on a tainted control plane node
+  without any toleration in its manifest.
+- **`nodeName`, `nodeSelector` and affinity are pointless.** The Pod runs where the file is, whatever the manifest
+  says.
+- **`kubectl drain` leaves it alone.** Drain evicts Pods through the API, which cannot remove a static Pod, so mirror
+  Pods are skipped without any extra flag.
+</DeepDive>
+
+### The mirror Pod
+
+<Diagram id="mirror-pod" />
+
+A Pod that exists only on a node would be invisible to the rest of the cluster. So when the kubelet can reach an API
+server, it creates a **mirror Pod** for every static Pod: an object in the API that describes the Pod and carries its
+live status.
+
+The mirror Pod is what makes these work for a static Pod:
+
+- `kubectl get`, `describe`, `logs`, `exec` and `port-forward`.
+- **Scheduling arithmetic.** The scheduler counts the mirror Pod's resource requests, so it does not overfill a node
+  whose static Pods already use part of it.
+- **Services.** Labels in the manifest are copied to the mirror Pod, so a Service selector can match a static Pod.
+
+What it does not give you is control. The API server refuses most changes to a mirror Pod, and deleting it only
+removes the copy: the containers keep running, and the kubelet creates the mirror again within seconds.
+
+You can recognise a mirror Pod in three ways:
+
+```bash
+kubectl get pod web-node01 -o yaml
+```
+
+```yaml
+metadata:
+  name: web-node01                          # 1. the node name is appended
+  annotations:
+    kubernetes.io/config.source: file       # 2. it came from a file (config.mirror and config.hash are set too)
+  ownerReferences:
+    - apiVersion: v1
+      kind: Node                            # 3. owned by a Node, not by a ReplicaSet or DaemonSet
+      name: node01
+      controller: true
+```
+
+### What a static Pod cannot do
+
+Being independent of the API server has a price:
+
+- **No references to API objects.** The spec cannot use a ServiceAccount, a ConfigMap or a Secret, whether as a
+  volume, in `env` or in `envFrom`. Configuration has to come from the image, from literal `env` values, or from
+  files on the node mounted with `hostPath`. This is why the kubeadm control plane manifests mount
+  `/etc/kubernetes/pki` from the host instead of using Secrets.
+- **No ephemeral containers**, so `kubectl debug` cannot attach to one.
+- **No rescheduling.** If the node goes down, the Pod is down. Nothing recreates it elsewhere.
+- **No rollout, rollback or scaling.** One file is one Pod on one node.
+
+## Static Pod or DaemonSet?
+
+Both put a Pod on a specific node without the scheduler choosing the node freely, so they are easy to confuse. The
+previous lesson covered DaemonSets; here is the difference:
+
+| | Static Pod | DaemonSet |
+|---|-----------|-----------|
+| Created by | The kubelet, from a file on the node | The DaemonSet controller, through the API |
+| Needs a running control plane | No | Yes |
+| Managed with kubectl | No | Yes: rolling updates, rollbacks, `kubectl delete` |
+| Deploy to many nodes | Copy the file to each node yourself | One object covers every matching node |
+| ConfigMaps, Secrets, ServiceAccount | Not available | Available |
+| Typical use | Control plane components (kube-apiserver, etcd, kube-scheduler, kube-controller-manager) | Node agents (kube-proxy, CNI plugins, log and metrics collectors) |
+
+<Callout kind="tip" title="Which one is it? Read the name and the owner">
+In `kubectl get pods -n kube-system -o wide`, `kube-apiserver-controlplane` ends in a node name, so it is a static
+Pod. `kube-proxy-x7k2p` ends in a random suffix and is owned by a DaemonSet. When the name is ambiguous, ask for the
+owner: `kubectl get pod <pod> -o jsonpath='{.metadata.ownerReferences[0].kind}'` prints `Node` for a static Pod.
+</Callout>
+
+The rule of thumb from the Kubernetes documentation: if you want a Pod on every node of a working cluster, use a
+DaemonSet. Keep static Pods for what must run before, or without, the control plane.
+
+## Using it
+
+<Example title="Create a static Pod on a worker node">
+**Task:** run a static Pod named `web` with the image `nginx:1.29` on `node01`.
+
+Find the folder first, on the node the task names. Then let kubectl write the manifest; `--dry-run=client` only
+prints YAML, so it works even where kubectl has no access to the cluster.
+
+```bash
+ssh node01
+sudo grep staticPodPath /var/lib/kubelet/config.yaml       # staticPodPath: /etc/kubernetes/manifests
+
+kubectl run web --image=nginx:1.29 --dry-run=client -o yaml \
+  | sudo tee /etc/kubernetes/manifests/web.yaml
+exit
+
+kubectl get pods -o wide                                    # web-node01   1/1   Running   ...   node01
+```
+
+If `kubectl` is not installed on the worker, write the file on the control plane node and copy it over with `scp`, or
+type the dozen lines by hand.
+</Example>
+
+<Example title="Change a static Pod, then remove it">
+**Task:** the static Pod `web` on `node01` must use the image `nginx:1.29-alpine`. Later, remove it for good.
+
+`kubectl edit pod web-node01` and `kubectl set image` do not work: they act on the mirror. Change the file.
+
+```bash
+ssh node01
+sudo sed -i 's|image: nginx:1.29|image: nginx:1.29-alpine|' /etc/kubernetes/manifests/web.yaml
+exit
+
+kubectl get pod web-node01 -o jsonpath='{.spec.containers[0].image}'    # nginx:1.29-alpine, after a few seconds
+```
+
+To remove the Pod, remove the file. `kubectl delete pod web-node01` appears to work and then the Pod is back.
+
+```bash
+ssh node01 sudo rm /etc/kubernetes/manifests/web.yaml
+kubectl get pods                                             # web-node01 is gone
+```
+</Example>
+
+<Example title="Find a static Pod on a node with a custom folder">
+**Task:** a Pod named `audit-agent-node02` keeps coming back after `kubectl delete`. Remove it.
+
+The node suffix and the behaviour say "static Pod", and the name tells you the node. Do not guess the folder.
+
+```bash
+kubectl get pod audit-agent-node02 -o jsonpath='{.metadata.ownerReferences[0].kind}'    # Node
+
+ssh node02
+sudo grep staticPodPath /var/lib/kubelet/config.yaml        # staticPodPath: /etc/kubelet.d
+sudo ls /etc/kubelet.d                                      # audit-agent.yaml
+sudo rm /etc/kubelet.d/audit-agent.yaml
+exit
+
+kubectl get pods                                            # audit-agent-node02 is gone
+```
+
+If `config.yaml` has no `staticPodPath`, check the command line: `systemctl cat kubelet` and
+`ps aux | grep kubelet` show a `--pod-manifest-path` flag or a different `--config` file.
+</Example>
+
+<Example title="Repair a control plane static Pod">
+**Task:** after a change, `kubectl` answers `The connection to the server ... was refused`.
+
+The API server is a static Pod, so with it down kubectl is useless. Work on the control plane node with the runtime's
+own tool.
+
+```bash
+sudo crictl ps -a | grep kube-apiserver         # state Exited, with a growing attempt count
+sudo crictl logs <container-id>                 # Error: unknown flag: --etcd-server
+sudo vi /etc/kubernetes/manifests/kube-apiserver.yaml       # fix the flag: --etcd-servers
+watch sudo crictl ps                            # kube-apiserver comes back as Running
+kubectl get nodes
+```
+
+What the symptoms tell you:
+
+- **A container that exits again and again**: the manifest parses, but the program rejects a flag, a file path or a
+  certificate. `crictl logs` names it.
+- **No container at all**: the kubelet could not use the file. Typical causes are broken YAML indentation, a wrong
+  image name, or a `hostPath` volume that points to a missing directory. Look in
+  `sudo journalctl -u kubelet --no-pager | tail -n 30`.
+- **No containers for any control plane component**: the kubelet itself is down. `systemctl status kubelet` comes
+  first.
+</Example>
+
+## Tricks
+
+<Trick title="Make a backup, but outside the folder">
+Before editing a control plane manifest, copy it somewhere else: `sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/`.
+A copy left inside the folder is run as a second Pod, whatever its file extension.
+</Trick>
+
+<Trick title="Restart a static Pod by moving its file">
+There is no `kubectl rollout restart` for a static Pod. Move the manifest out of the folder, wait until
+`sudo crictl ps` no longer shows the container, and move it back:
+`sudo mv /etc/kubernetes/manifests/kube-scheduler.yaml /tmp/ && sleep 20 && sudo mv /tmp/kube-scheduler.yaml /etc/kubernetes/manifests/`.
+Moving the file out for a while is also the standard way to stop a component on purpose.
+</Trick>
+
+<Trick title="List every static Pod in the cluster">
+Mirror Pods are owned by a Node, so one command finds them all:
+`kubectl get pods -A -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name,OWNER:.metadata.ownerReferences[0].kind | grep Node`.
+</Trick>
+
+<Trick title="Read control plane flags without opening an editor">
+The manifests are the documentation of your own cluster. `sudo grep -- --service-cluster-ip-range /etc/kubernetes/manifests/kube-apiserver.yaml`
+answers "which Service CIDR does this cluster use?" in one line, and the same works for the etcd data directory, the
+certificate paths and the scheduler's configuration file.
+</Trick>
+
+<Trick title="After an edit, watch the runtime, not kubectl">
+While the API server restarts, `kubectl` only shows errors. `watch sudo crictl ps` shows the new container appear, and
+`sudo crictl ps -a` shows at once if it is exiting instead. Give it up to a minute before you conclude that the edit
+failed.
+</Trick>
+
+## Common mistakes
+
+- **Deleting or editing the mirror Pod.** `kubectl delete` and `kubectl edit` do not touch the real Pod. Change the
+  file on the node.
+- **Writing the file on the wrong node.** The Pod runs on the node that holds the file. A task that says "on node01"
+  means `ssh node01` first; check the prompt before you write.
+- **Assuming the default folder.** Read `staticPodPath` from that node's kubelet configuration.
+- **Leaving backups or drafts in the folder.** Every non-hidden file there is treated as a manifest.
+- **Putting a Deployment in the folder.** Only Pods are understood.
+- **Using a ConfigMap, Secret or ServiceAccount in the manifest.** A static Pod cannot reference API objects; use
+  literal values or `hostPath` files.
+- **Restarting the kubelet after editing a manifest.** It is not needed: the kubelet notices the file by itself. A
+  restart is only needed when you change `staticPodPath` or another kubelet setting.
+- **Panicking when kubectl stops answering.** After an edit to `kube-apiserver.yaml` or `etcd.yaml`, a short outage is
+  normal. Use `crictl` to see whether the new container is starting or failing.
+
+## Recap
+
+- A **static Pod** is a Pod manifest in the kubelet's `staticPodPath` folder; that node's kubelet runs it with no API
+  server, scheduler or controller involved.
+- The kubelet creates a read-only **mirror Pod** named `<name>-<nodeName>`, owned by the Node, so the Pod is visible
+  in kubectl and counted by the scheduler.
+- Create, change and remove a static Pod **only through its file**; the kubelet reacts within seconds.
+- A kubeadm control plane is **four static Pods** in `/etc/kubernetes/manifests`: etcd, kube-apiserver,
+  kube-controller-manager and kube-scheduler.
+- When one of them is broken, kubectl may be down: use `crictl ps -a`, `crictl logs` and `journalctl -u kubelet` on
+  the node, then fix the file.
