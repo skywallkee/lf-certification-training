@@ -28,7 +28,7 @@ so content changes ship without an app release.
 | `curriculum/certs/<code>.yaml` | Domains, weights and competencies for one certification |
 | `curriculum/programs.yaml` | Kubestronaut and Golden Kubestronaut membership, with dates |
 | `curriculum/schema/` | Generated JSON Schemas (`pnpm curriculum:schema`); editors use them via the `yaml-language-server` comment |
-| `lessons/` | MDX lessons with YAML front matter |
+| `lessons/` | MDX lessons with YAML front matter, and `<cert>/sections.yaml` course outlines |
 | `questions/` | Multiple-choice question banks in YAML |
 | `labs/` | Lab definitions with tasks, Chainsaw or shell checks, hints and reference solutions |
 | `mocks/` | Mock exams: practical ones in the lab format, multiple-choice ones with `format: multiple-choice` |
@@ -56,6 +56,27 @@ Markdown body. GitHub tables and fenced code blocks work.
 
 <Flow label="From claim to mounted volume" steps={["PVC created", "Provisioner makes a PV", "PV binds", "Pod mounts it"]} />
 ```
+
+### Lesson pages and course sections
+
+Every lesson has its own page, `/certs/<cert>/lessons/<id>`, numbered by its place in the course ("Lesson 4"). A
+cert's course outline lives in `lessons/<cert>/sections.yaml`; the cert page shows each section as a collapsible
+group ("Section 2: Core Concepts") and numbers lessons across sections in this order:
+
+```yaml
+cert: CKA
+sections:
+  - key: introduction          # unique within the file, lowercase; used as the #section-<key> anchor
+    title: Introduction        # the page adds "Section N: "
+    lessons:                   # lesson ids, in file order
+      - cka-course-introduction
+      - cka-about-cka-certification
+```
+
+To add a section, append it with its lessons; to add a lesson, put its id in the right section. `pnpm curriculum:validate`
+fails when a lesson file of that cert is in no section, is listed twice or under the wrong cert, or when a section lists
+lessons out of file order. Lessons created in the admin editor that no section lists yet appear under "More lessons".
+Competency pages list the lessons that cover them and link to their pages.
 
 Lessons are trusted content written in this repository and reviewed in pull requests: the app evaluates the
 MDX on the server ([ADR 0009](../docs/adr/0009-phase-1-study-app.md)). Only the lesson components below and plain

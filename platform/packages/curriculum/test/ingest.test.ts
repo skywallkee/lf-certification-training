@@ -32,7 +32,7 @@ describe.skipIf(!url)("ingest into Postgres", () => {
   it("applies a migration that drizzle skipped because a later one was already recorded", async () => {
     // A database that recorded a later migration (from another branch) before lesson media existed.
     await pool.query("ALTER TABLE lesson DROP COLUMN video, DROP COLUMN diagrams");
-    await pool.query("DELETE FROM drizzle.__drizzle_migrations WHERE created_at = (SELECT max(created_at) FROM drizzle.__drizzle_migrations)");
+    await pool.query("DELETE FROM drizzle.__drizzle_migrations WHERE created_at = 1795704803901" /* 0007_lesson_media */);
     await pool.query("INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ('from-another-branch', 9999999999999)");
     await migrateAndIngest(url!, curriculum);
     const cols = await pool.query("SELECT column_name FROM information_schema.columns WHERE table_name = 'lesson' AND column_name IN ('video', 'diagrams') ORDER BY 1");
@@ -105,6 +105,11 @@ describe.skipIf(!url)("content ingest", () => {
     const result = await migrateAndIngest(url!, curriculum, content, { testFixtures: true });
     expect(result.content).toMatchObject(sizes(content));
     expect(await counts()).toEqual({ lessons: content.lessons.length, questions: content.questions.length, runs: before + 1 });
+    const sections = await pool.query("SELECT key, position, cardinality(lesson_ids)::int AS n FROM lesson_section WHERE cert_code = 'CKA' ORDER BY position");
+    expect(sections.rows).toEqual([
+      { key: "introduction", position: 0, n: 2 },
+      { key: "core-concepts", position: 1, n: 23 },
+    ]);
   });
 
   it("removes the items marked mock in one step", async () => {

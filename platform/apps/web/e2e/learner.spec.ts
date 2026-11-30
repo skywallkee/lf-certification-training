@@ -103,8 +103,7 @@ test("the mid learner runs a review session from the queue", async ({ page }) =>
 
 test("marking a lesson done, saving it and writing a note show up on Saved", async ({ page }) => {
   await signIn(page, "new@example.com");
-  await page.goto("/certs/cka/domains/troubleshooting/competencies/troubleshoot-clusters-nodes");
-  // Scoped to the lesson's own section: other lessons share this competency page.
+  await page.goto("/certs/cka/lessons/cka-course-introduction");
   const lesson = page.locator('section[aria-labelledby="lesson-cka-course-introduction"]');
   const markDone = lesson.getByRole("button", { name: "Mark as done" });
   if (await markDone.isVisible()) {

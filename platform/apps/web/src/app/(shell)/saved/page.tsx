@@ -7,7 +7,7 @@ import { PageHeader } from "@/components/page-header";
 import { Card, CardTitle } from "@/components/ui/card";
 import { getDb } from "@/db";
 import { bookmark, note } from "@/db/schema";
-import { competencyPath, getCatalog } from "@/server/catalog";
+import { competencyPath, getCatalog, lessonPath } from "@/server/catalog";
 import { requireUser } from "@/server/session";
 
 export const metadata: Metadata = { title: "Saved" };
@@ -26,7 +26,7 @@ export default async function SavedPage() {
   const describe = (t: "lesson" | "question", id: string) => {
     if (t === "lesson") {
       const l = catalog.lessonsById.get(id);
-      return l ? { title: l.title, href: competencyPath(l.competencyRefs[0]!), kind: `${l.certCode} lesson` } : null;
+      return l ? { title: l.title, href: lessonPath(l), kind: `${l.certCode} lesson` } : null;
     }
     const q = qById.get(id);
     return q ? { title: q.stem.replace(/```[\s\S]*?```/g, "").replace(/[`*]/g, "").slice(0, 120), href: competencyPath(q.refs[0]!), kind: "Question" } : null;

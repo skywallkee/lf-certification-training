@@ -9,7 +9,7 @@ import { PageHeader } from "@/components/page-header";
 import { DraftBadge, SampleBadge } from "@/components/status-chip";
 import { Button } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
-import { competencyPath } from "@/server/catalog";
+import { lessonPath } from "@/server/catalog";
 import { certOptions, getFileVersion, getItem, getRevisions, isItemType, TYPE_LABEL } from "@/server/content";
 import { requireAdmin } from "@/server/session";
 
@@ -62,7 +62,7 @@ export default async function EditItemPage({ params, searchParams }: { params: P
   const { meta, edit } = item;
   const path = exportPath(type, edit);
   const learnerHref =
-    type === "lab" ? `/labs/${id}` : type === "mock" ? `/mocks/${id}` : type === "lesson" && meta.published && "competencies" in edit ? competencyPath(edit.competencies[0]!) : null;
+    type === "lab" ? `/labs/${id}` : type === "mock" ? `/mocks/${id}` : type === "lesson" && meta.published && "competencies" in edit ? lessonPath({ id, certCode: edit.competencies[0]!.split("/")[0]! }) : null;
   const current = revisions.findIndex((r) => r.hasSnapshot && r.action !== "file-version");
   const hidden = (
     <>

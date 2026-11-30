@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { BookOpen, ChevronRight, FlaskConical, ListChecks, Timer } from "lucide-react";
+import { BookOpen, CheckCircle2, ChevronRight, FlaskConical, ListChecks, Timer } from "lucide-react";
 import { CoverageBadge } from "@/components/coverage-badge";
 import { weakestDomain } from "@/components/domain-weight-bar";
 import { ExamStatusForm } from "@/components/forms/exam-status-form";
@@ -14,9 +14,9 @@ import { formatLong } from "@/lib/dates";
 import { pct, evidenceSummary } from "@/lib/readiness";
 import { VALIDITY_SOURCE, validityMonths } from "@/lib/validity";
 import { en } from "@/messages/en";
-import { certRefs, competencyPath, coverageOf, lessonsFor } from "@/server/catalog";
+import { certRefs, competencyPath, coverageOf, lessonOutline, lessonPath, lessonsFor } from "@/server/catalog";
 import { loadCert } from "@/server/cert-page";
-import { getReadiness, getReported, getStatusViews } from "@/server/progress";
+import { getCompletedLessons, getReadiness, getReported, getStatusViews } from "@/server/progress";
 import { listLabs } from "@/server/labs";
 import { listMocks } from "@/server/mocks";
 import { listQuizMocks } from "@/server/quiz-mocks";
@@ -43,12 +43,10 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
   const anySample = certLessons.some((l) => l.mock) || (catalog.sampleQuestionCountByCert.get(cert.code) ?? 0) > 0;
   const weakest = readiness?.sufficient ? weakestDomain(readiness.domains) : undefined;
   const lower = cert.code.toLowerCase();
-  // Lessons in the official domain order, each linking to its competency page where it is shown.
-  const domainOrder = new Map(cert.domains.map((d, i) => [d.key, i]));
-  const lessonList = certLessons
-    .map((l) => ({ lesson: l, ref: l.competencyRefs.find((r) => refs.includes(r))! }))
-    .map((x) => ({ ...x, domain: catalog.competencies.get(x.ref)?.domain }))
-    .sort((a, b) => (domainOrder.get(a.domain?.key ?? "") ?? 99) - (domainOrder.get(b.domain?.key ?? "") ?? 99));
+  // The course outline: numbered lessons grouped into collapsible sections (content/lessons/<cert>/sections.yaml).
+  const outline = lessonOutline(catalog, cert);
+  const lessonCount = outline.reduce((n, sec) => n + sec.lessons.length, 0);
+  const completed = user ? await getCompletedLessons(user.id) : new Set<string>();
   const [labCount, mockCount] = user
     ? await Promise.all([
         listLabs().then((ls) => ls.filter((l) => l.certCode === cert.code).length),
@@ -104,27 +102,55 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <CardTitle id="lessons-title">Lessons</CardTitle>
             <span className="text-[13px] text-muted-foreground">
-              {lessonList.length} lesson{lessonList.length === 1 ? "" : "s"} · {coverage.withLessons} of {coverage.competencies} topics covered
+              {lessonCount} lesson{lessonCount === 1 ? "" : "s"} · {coverage.withLessons} of {coverage.competencies} topics covered
             </span>
           </div>
-          {lessonList.length === 0 ? (
+          {lessonCount === 0 ? (
             <p className="text-[15px] text-muted-foreground">No lessons for {cert.code} yet. The domains below list every topic the exam covers.</p>
           ) : (
-            <ul className="flex flex-col divide-y">
-              {lessonList.map(({ lesson, ref, domain }) => (
-                <li key={lesson.id} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 py-2 first:pt-0 last:pb-0">
-                  <span className="flex min-w-0 items-baseline gap-2">
-                    <BookOpen aria-hidden="true" className="size-4 shrink-0 translate-y-0.5 text-primary" />
-                    <Link href={`${competencyPath(ref)}#lesson-${lesson.id}`} className="font-medium">
-                      {lesson.title}
-                    </Link>
-                  </span>
-                  <span className="text-[13px] text-muted-foreground">
-                    {domain ? `${domain.name} · ` : ""}
-                    {lesson.minutes} min
-                  </span>
-                </li>
-              ))}
+            <ul className="-mx-1 flex flex-col gap-2">
+              {outline.map((sec, i) => {
+                const label = sec.number !== null ? `Section ${sec.number}: ${sec.title}` : sec.title;
+                const done = sec.lessons.filter((x) => completed.has(x.lesson.id)).length;
+                const minutes = sec.lessons.reduce((n, x) => n + x.lesson.minutes, 0);
+                const numbers = sec.lessons.map((x) => x.number).filter((x) => x !== null);
+                const range = numbers.length === 0 ? "" : numbers.length === 1 ? `Lesson ${numbers[0]}` : `Lessons ${numbers[0]} to ${numbers.at(-1)}`;
+                return (
+                  <li key={sec.key} id={`section-${sec.key}`} className="scroll-mt-20 rounded-md border">
+                    {/* The first section starts open so the course is one click away. */}
+                    <details className="group" open={i === 0}>
+                      <summary className="flex cursor-pointer list-none items-start gap-2 rounded-md px-3 py-2.5 hover:bg-muted/60 [&::-webkit-details-marker]:hidden">
+                        <ChevronRight aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
+                        <span className="flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+                          <span className="font-semibold">{label}</span>
+                          <span className="text-[13px] text-muted-foreground">
+                            {range ? `${range} · ` : `${sec.lessons.length} lesson${sec.lessons.length === 1 ? "" : "s"} · `}
+                            {minutes} min{user ? ` · ${done} of ${sec.lessons.length} done` : ""}
+                          </span>
+                        </span>
+                      </summary>
+                      <ol className="flex flex-col divide-y border-t px-3">
+                        {sec.lessons.map(({ lesson, number }) => (
+                          <li key={lesson.id} className="flex items-baseline justify-between gap-x-3 py-2">
+                            <span className="flex min-w-0 items-baseline gap-2">
+                              {completed.has(lesson.id) ? (
+                                <CheckCircle2 aria-label="Done" className="size-4 shrink-0 translate-y-0.5 text-success" />
+                              ) : (
+                                <BookOpen aria-hidden="true" className="size-4 shrink-0 translate-y-0.5 text-primary" />
+                              )}
+                              <Link href={lessonPath(lesson)} className="font-medium">
+                                {number !== null ? <span className="text-muted-foreground">Lesson {number} · </span> : `${lesson.certCode} · `}
+                                {lesson.title}
+                              </Link>
+                            </span>
+                            <span className="shrink-0 text-[13px] text-muted-foreground">{lesson.minutes} min</span>
+                          </li>
+                        ))}
+                      </ol>
+                    </details>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </Card>

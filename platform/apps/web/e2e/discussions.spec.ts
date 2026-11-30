@@ -3,9 +3,7 @@ import { expectAccessible, query, signIn, signOut } from "./helpers";
 
 /** The CKA Course introduction lesson's page, where the seeded lesson discussion lives (scripts/seed-discussions.ts). */
 async function lessonPath(): Promise<string> {
-  const [row] = await query<{ ref: string }>("select competency_refs[1] as ref from lesson where id = 'cka-course-introduction'");
-  const [cert, d, c] = row!.ref.split("/");
-  return `/certs/${cert}/domains/${d}/competencies/${c}`;
+  return "/certs/cka/lessons/cka-course-introduction";
 }
 
 /** Post text, not the same text inside an edit form's textarea. */
@@ -13,7 +11,7 @@ function para(scope: Page | Locator, text: string) {
   return scope.locator("p", { hasText: text });
 }
 
-/** The lesson's own discussion: other lessons on the same competency page have theirs. */
+/** The lesson's own discussion. */
 function discussion(page: Page) {
   return page.locator('section[aria-labelledby="lesson-cka-course-introduction"]').getByRole("region", { name: /^Discussion/ });
 }
