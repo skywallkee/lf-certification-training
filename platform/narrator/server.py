@@ -13,7 +13,6 @@ keeps nothing. One sentence is synthesised at a time, which keeps memory flat on
 import io
 import json
 import os
-import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -25,37 +24,9 @@ VOICES = os.environ.get("NARRATOR_VOICES", "/models/voices-v1.0.bin")
 PORT = int(os.environ.get("PORT", "8880"))
 MAX_TEXT = 1500
 
-# How terms that text-to-speech gets wrong should sound. Only the audio changes: captions keep the real word.
-SAY = [
-    (r"\bkubectl\b", "kube control"),
-    (r"\bkubeadm\b", "kube admin"),
-    (r"\bkubelet\b", "kube let"),
-    (r"\bkube-proxy\b", "kube proxy"),
-    (r"\bk8s\b", "Kubernetes"),
-    (r"\betcd\b", "et-see-dee"),
-    (r"\bClusterIP\b", "Cluster I P"),
-    (r"\bNodePort\b", "Node Port"),
-    (r"\bLoadBalancer\b", "Load Balancer"),
-    (r"\bExternalName\b", "External Name"),
-    (r"\bEndpointSlices?\b", lambda m: "Endpoint Slice" + ("s" if m.group(0).endswith("s") else "")),
-    (r"\biptables\b", "I P tables"),
-    (r"\bnftables\b", "N F tables"),
-    (r"\bIPVS\b", "I P V S"),
-    (r"\bCoreDNS\b", "Core D N S"),
-    (r"\bYAML\b", "yammel"),
-    (r"\bCNI\b", "C N I"),
-    (r"\bCRDs?\b", lambda m: "C R D" + ("s" if m.group(0).endswith("s") else "")),
-    (r"\bRBAC\b", "R back"),
-    (r"\bTLS\b", "T L S"),
-    (r"\bvs\.?\b", "versus"),
-]
-
-
-def spoken(text: str) -> str:
-    for pattern, replacement in SAY:
-        text = re.sub(pattern, replacement, text)
-    return text
-
+# Pronunciation fixes ("etcd" -> "et-see-dee") are applied by the web app before it calls /speak, from the one
+# lexicon in platform/packages/curriculum/src/pronunciation.ts, so captions, this narrator and the browser's fallback
+# voice all agree. This service speaks the text it is given.
 
 kokoro = Kokoro(MODEL, VOICES)
 known_voices = set(kokoro.get_voices())
@@ -103,7 +74,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, json.dumps({"error": str(err)}).encode())
         lang = "en-gb" if voice.startswith("b") else "en-us"
         with lock:
-            samples, rate = kokoro.create(spoken(text), voice=voice, speed=speed, lang=lang)
+            samples, rate = kokoro.create(text, voice=voice, speed=speed, lang=lang)
         out = io.BytesIO()
         sf.write(out, samples, rate, format="MP3")
         print(f"[narrator] {voice} {len(samples) / rate:.1f}s: {text[:60]}", flush=True)

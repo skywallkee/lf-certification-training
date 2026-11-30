@@ -49,7 +49,7 @@ named next to it.
 | # | Default | Where |
 |---|---------|-------|
 | E1 | New items start as drafts | content editor |
-| E2 | New items are marked sample content (`mock: true`); switch off once real lessons are written | content editor |
+| E2 | New items are real content (`mock: false`); tick "Sample content" only for placeholder items. Switched off 2026-11-30 once real lessons started | content editor |
 | E3 | An app edit wins over the content file until Revert | ingest, ADR 0013 |
 | E4 | Every change keeps history; any version can be restored | `content_revision` |
 | E5 | Grading checks are edited as plain text | content editor |
@@ -68,3 +68,13 @@ Chosen when discussions were added on 2026-11-26 and not yet reviewed. Constants
 | F5 | Reports from 3 learners hide a post until an admin decides | `AUTO_HIDE_REPORTS` |
 | F6 | Discussion emails on by default (opt-out), at most one per discussion an hour per learner | `EMAIL_THROTTLE_MS`, Account |
 | F7 | 10 posts per learner per 10 minutes, 5,000 characters a post | `POST_LIMIT`, `BODY_MAX` |
+
+## G. Lesson progress (ADR 0027)
+
+Chosen when the floating lesson progress bar was added on 2026-11-30 and not yet reviewed. Constants are in `platform/apps/web/src/lib/lesson-progress.ts`.
+
+| # | Default | Where |
+|---|---------|-------|
+| G1 | The text counts as read when its end reaches the screen; the video counts as watched at 95% of its narration | `READ_DONE`, `VIDEO_DONE` |
+| G2 | Unfinished lessons reopen at the saved reading position; finished ones open at the top | `LessonProgressProvider` |
+| G3 | Mark as not done resets the reading and video percentages | `resetLessonProgress` |

@@ -15,7 +15,9 @@ import { Progress } from "@/components/ui/progress";
 import { getDb } from "@/db";
 import { answer, quiz } from "@/db/schema";
 import { en } from "@/messages/en";
-import { getCatalog } from "@/server/catalog";
+import { startLessonQuizAction } from "@/app/actions/study";
+import { Button } from "@/components/ui/button";
+import { getCatalog, lessonPath, lessonPlace } from "@/server/catalog";
 import { discussionCounts } from "@/server/discussions";
 import { requireUser } from "@/server/session";
 
@@ -39,7 +41,12 @@ export default async function QuizPage({ params }: { params: Promise<{ id: strin
   const ids = q.questionIds.filter((qid) => byId.has(qid));
   const answered = new Map(answers.map((a) => [a.questionId, a]));
   const currentIndex = ids.findIndex((qid) => !answered.has(qid));
-  const title = q.kind === "review" ? (q.certCode ? `${q.certCode} review` : "Review") : `${q.certCode} practice`;
+  const lessonMeta = q.kind === "lesson" && q.lessonId ? catalog.lessonsById.get(q.lessonId) : undefined;
+  const place = lessonMeta ? lessonPlace(catalog, lessonMeta) : undefined;
+  const lessonHref = lessonMeta ? lessonPath(lessonMeta) : undefined;
+  const title = lessonMeta
+    ? `${place?.number != null ? `Lesson ${place.number}` : "Lesson"} quiz: ${lessonMeta.title}`
+    : q.kind === "review" ? (q.certCode ? `${q.certCode} review` : "Review") : `${q.certCode} practice`;
   const domainLabel =
     q.kind === "practice" && q.certCode && q.domainKeys.length === 1
       ? catalog.certs.get(q.certCode)?.domains.find((d) => d.key === q.domainKeys[0])?.name
@@ -49,7 +56,7 @@ export default async function QuizPage({ params }: { params: Promise<{ id: strin
     <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 border-b bg-card px-4 py-3 sm:px-8 sm:py-4">
       <div className="flex items-center gap-4">
         <span className="font-bold">{en.appName}</span>
-        <Link href={q.kind === "review" ? "/review" : "/today"} className="text-sm font-medium">
+        <Link href={lessonHref ?? (q.kind === "review" ? "/review" : "/today")} className="text-sm font-medium">
           Exit quiz
         </Link>
       </div>
@@ -105,6 +112,25 @@ export default async function QuizPage({ params }: { params: Promise<{ id: strin
               </li>
             ))}
           </ul>
+          {lessonMeta && lessonHref ? (
+            <div className="flex flex-wrap gap-3">
+              {place?.next ? (
+                <Link href={lessonPath(place.next.lesson)} className={buttonVariants()}>
+                  Next: Lesson {place.next.number} · {place.next.lesson.title}
+                </Link>
+              ) : null}
+              <Link href={lessonHref} className={buttonVariants({ variant: place?.next ? "outline" : "default" })}>
+                Back to the lesson
+              </Link>
+              <form action={startLessonQuizAction}>
+                <input type="hidden" name="lesson" value={lessonMeta.id} />
+                <input type="hidden" name="restart" value="1" />
+                <Button type="submit" variant="outline">
+                  Take the quiz again
+                </Button>
+              </form>
+            </div>
+          ) : (
           <div className="flex flex-wrap gap-3">
             {missed.length > 0 ? (
               <Link href="/review" className={buttonVariants()}>
@@ -120,6 +146,7 @@ export default async function QuizPage({ params }: { params: Promise<{ id: strin
               Back to Today
             </Link>
           </div>
+          )}
           <section aria-labelledby="answers" className="flex flex-col gap-4">
             <h2 id="answers" className="text-lg font-semibold">
               Your answers
@@ -137,12 +164,14 @@ export default async function QuizPage({ params }: { params: Promise<{ id: strin
                   <ul className="flex flex-col gap-1 text-sm">
                     {item.options.map((o) => (
                       <li key={o.id} className={correctIds.includes(o.id) ? "font-semibold text-success" : a.selected.includes(o.id) ? "text-destructive" : "text-muted-foreground"}>
-                        {correctIds.includes(o.id) ? "Correct: " : a.selected.includes(o.id) ? "Your answer: " : ""}
-                        {o.text}
+                        <span className="flex flex-wrap items-baseline gap-x-1">
+                          {correctIds.includes(o.id) ? "Correct: " : a.selected.includes(o.id) ? "Your answer: " : ""}
+                          <Markdown className="md-tight">{o.text}</Markdown>
+                        </span>
                       </li>
                     ))}
                   </ul>
-                  <p className="text-sm">{item.explanation}</p>
+                  <Markdown className="text-sm">{item.explanation}</Markdown>
                   <p className="text-sm text-muted-foreground">
                     Source:{" "}
                     <a href={item.sourceUrl} target="_blank" rel="noreferrer">

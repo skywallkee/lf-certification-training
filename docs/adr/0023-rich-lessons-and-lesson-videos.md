@@ -34,7 +34,10 @@ Options for the video:
   faster than real time on four cores. The web app asks for one sentence at a time and caches the MP3 by
   `sha256(voice, speed, text)` in a volume, so a sentence is made once, an edit invalidates only the sentences it
   changes, and browsers cache each file for good. Published lessons are narrated in the background after start-up
-  and after every save. A small pronunciation list (kubectl, etcd, ClusterIP, ...) changes only the audio.
+  and after every save. A pronunciation lexicon (platform/packages/curriculum/src/pronunciation.ts: etcd as
+  "et-see-dee", kubectl as "kube control", ports read in pairs, ...) changes only what is said: the web app applies
+  it before calling the narrator and for the browser voice, captions keep the written word, and the cache hash is
+  taken over the spoken form so a lexicon change re-narrates only the sentences it affects.
 - **The player degrades instead of failing:** without the narrator (or if a file fails) it reads the narration with
   the browser's own voice (Web Speech API), and with no voice at all it goes on with captions on a timer.
 - **Diagrams are data** in the front matter (`diagrams`), placed in the body with `<Diagram id>` and reused by video

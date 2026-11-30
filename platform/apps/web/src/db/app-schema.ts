@@ -91,8 +91,36 @@ export const lessonProgress = pgTable(
   (t) => [primaryKey({ columns: [t.userId, t.lessonId] })],
 );
 
-/** "mock": a multiple-choice mock exam attempt (timed, answers kept in `draft` until the learner submits). */
-export const quizKind = pgEnum("quiz_kind", ["practice", "review", "mock"]);
+/**
+ * How far a learner got in a lesson, kept separately for the written lesson and its video (ADR 0027): either one
+ * finished completes the lesson (a lesson_progress row). `readPct` and `videoPct` only grow; the positions are where
+ * to resume. Reading never moves the video: `videoPosition` changes only while the video plays.
+ */
+export const lessonActivity = pgTable(
+  "lesson_activity",
+  {
+    userId: userRef(),
+    lessonId: text("lesson_id").notNull(),
+    /** Furthest point of the written lesson seen, 0-100 (100 = its end reached). */
+    readPct: integer("read_pct").notNull().default(0),
+    /** Where the top of the screen was, in thousandths of the written lesson's height. */
+    readPosition: integer("read_position").notNull().default(0),
+    /** Share of the video's narration watched, 0-100, counted from `videoWatched`. */
+    videoPct: integer("video_pct").notNull().default(0),
+    /** Sentence index the video resumes at. */
+    videoPosition: integer("video_position").notNull().default(0),
+    /** Indexes of the narrated sentences played to their end. */
+    videoWatched: jsonb("video_watched").$type<number[]>().notNull().default([]),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.lessonId] })],
+);
+
+/**
+ * "mock": a multiple-choice mock exam attempt (timed, answers kept in `draft` until the learner submits).
+ * "lesson": the short quiz at the end of a lesson, asking the questions tied to it (`lessonId`).
+ */
+export const quizKind = pgEnum("quiz_kind", ["practice", "review", "mock", "lesson"]);
 
 /** Answers and flags of a mock exam attempt before it is submitted. */
 export interface QuizDraftJson {
@@ -117,6 +145,8 @@ export const quiz = pgTable(
     finishedAt: timestamp("finished_at", { withTimezone: true }),
     /** Mock exams: the quiz_mock id. */
     mockId: text("mock_id"),
+    /** Lesson quizzes: the lesson whose questions it asks. */
+    lessonId: text("lesson_id"),
     /** Mock exams: when time is up; answers saved by then are graded. */
     expiresAt: timestamp("expires_at", { withTimezone: true }),
     /** Mock exams: answers and flags while the attempt runs. */
@@ -126,7 +156,7 @@ export const quiz = pgTable(
     /** Mock exams: the pass mark at the time of the attempt. */
     passPercent: integer("pass_percent"),
   },
-  (t) => [index("quiz_user_idx").on(t.userId, t.createdAt), index("quiz_mock_idx").on(t.userId, t.mockId)],
+  (t) => [index("quiz_user_idx").on(t.userId, t.createdAt), index("quiz_mock_idx").on(t.userId, t.mockId), index("quiz_lesson_idx").on(t.userId, t.lessonId)],
 );
 
 /** Every answer a learner gives: the evidence behind mastery, readiness and the review schedule. */

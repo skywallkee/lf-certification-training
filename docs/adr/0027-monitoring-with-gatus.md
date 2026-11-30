@@ -1,4 +1,4 @@
-# 0026. Monitoring with Gatus and a small server-check agent
+# 0027. Monitoring with Gatus and a small server-check agent
 
 Date: 2026-11-30
 Status: Accepted

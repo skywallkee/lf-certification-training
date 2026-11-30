@@ -4,6 +4,7 @@ import type { Diagram, VideoVisual } from "@lfct/curriculum";
 import { Captions, ChevronLeft, ChevronRight, ListVideo, Maximize, Minimize, Pause, Play, RotateCcw } from "lucide-react";
 import { type CSSProperties, type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DiagramView } from "@/components/diagram";
+import { useLessonProgress } from "@/components/lesson-progress";
 import { cn } from "@/lib/utils";
 
 /**
@@ -19,7 +20,10 @@ import { cn } from "@/lib/utils";
  */
 
 export interface PlayerSentence {
+  /** The caption: the sentence as written. */
   text: string;
+  /** What the browser's voice should say when it differs from the caption (the pronunciation lexicon applied). */
+  say?: string;
   /** Narration audio URL, or null to use the browser's voice. */
   src: string | null;
   /** Estimated seconds, for the timeline. */
@@ -195,7 +199,11 @@ export function LessonVideo({ title, scenes, rate: baseRate = 1 }: { title: stri
   }, [flat]);
   const total = flat.reduce((a, f) => a + f.est, 0);
 
-  const [pos, setPos] = useState(0);
+  // On a lesson page, open where the learner stopped watching last time and report what gets watched (ADR 0027).
+  const progress = useLessonProgress();
+  const report = useRef(progress?.reportVideo);
+  report.current = progress?.reportVideo;
+  const [pos, setPos] = useState(() => Math.max(0, Math.min(progress?.videoStart ?? 0, flat.length - 1)));
   const [playing, setPlaying] = useState(false);
   const [ended, setEnded] = useState(false);
   const [captions, setCaptions] = useState(true);
@@ -232,8 +240,11 @@ export function LessonVideo({ title, scenes, rate: baseRate = 1 }: { title: stri
         if (i + 1 >= flat.length) {
           setPlaying(false);
           setEnded(true);
+          // Watched to the end: the next visit starts from the beginning.
+          report.current?.(0, i);
           return;
         }
+        report.current?.(i + 1, i);
         const gap = flat[i + 1]!.scene !== item.scene ? SCENE_GAP_MS : GAP_MS;
         timer.current = setTimeout(() => {
           if (id !== run.current) return;
@@ -265,7 +276,7 @@ export function LessonVideo({ title, scenes, rate: baseRate = 1 }: { title: stri
         return;
       }
       if (mode !== "silent" && typeof window !== "undefined" && "speechSynthesis" in window) {
-        const u = new SpeechSynthesisUtterance(item.text);
+        const u = new SpeechSynthesisUtterance(item.say ?? item.text);
         const v = pickBrowserVoice();
         if (v) u.voice = v;
         u.lang = v?.lang ?? "en-US";
@@ -310,6 +321,7 @@ export function LessonVideo({ title, scenes, rate: baseRate = 1 }: { title: stri
       setEnded(false);
       setPos(start);
       setPlaying(true);
+      report.current?.(start);
       speak(start, voice);
     },
     [pos, ended, voice, speak, stopAll],
@@ -318,7 +330,8 @@ export function LessonVideo({ title, scenes, rate: baseRate = 1 }: { title: stri
   const pause = useCallback(() => {
     stopAll();
     setPlaying(false);
-  }, [stopAll]);
+    report.current?.(pos);
+  }, [stopAll, pos]);
 
   const seek = useCallback(
     (i: number) => {

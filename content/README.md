@@ -164,6 +164,10 @@ video:
 real nodes, edges and groups, and that no scene has more steps than sentences. In the admin editor, **Draft from the
 lesson** writes a first script from the lesson's sections; rewrite the narration so it sounds spoken.
 
+Write terms as they are spelled (etcd, kubectl, containerd), not as they sound: the narrator's pronunciation lexicon
+(`platform/packages/curriculum/src/pronunciation.ts`) turns them into speech, and the captions show the real word. If
+the narrator says a term wrong, add it to the lexicon with a test instead of misspelling it in the lesson.
+
 ## Questions
 
 A question bank is a YAML file with a list of questions. Each one has:
@@ -178,6 +182,26 @@ A question bank is a YAML file with a list of questions. Each one has:
 | `explanation` | Why the answer is right, shown after answering |
 | `source` | `{ title, url }` of the documentation page the question is based on (https) |
 | `knownIssue` | Optional. Marks an item as known to be broken: it is never served in quizzes and opens an item in the admin flag queue |
+| `lesson` | Optional. The id of the lesson whose end-of-lesson quiz asks this question (a lesson of the same cert) |
+
+### Lesson quizzes
+
+Every lesson can end with a short quiz: the questions whose `lesson` names it. Keep them in one bank per lesson, named
+after the lesson file and setting `lesson` once for the whole bank (`questions/cka/04-cluster-architecture.yaml` for
+`lessons/cka/04-cluster-architecture.mdx`):
+
+```yaml
+lesson: cka-cluster-architecture   # every question below belongs to this lesson's quiz
+questions:
+  - id: cka-cluster-architecture-q1
+    ...
+```
+
+Write about five questions per lesson, each answerable from the lesson itself, with the official page it relies on as
+`source`. A quiz asks up to ten of them in a new order each time. Answers count like any other: missed questions join
+the learner's review queue, and lesson questions are also drawn in practice quizzes and multiple-choice mocks.
+`pnpm curriculum:validate` fails when `lesson` names an unknown lesson or a lesson of another cert. In the admin
+editor, the question form has a **Lesson quiz** field.
 
 ## Labs
 

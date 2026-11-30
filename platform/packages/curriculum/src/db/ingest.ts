@@ -217,6 +217,7 @@ export async function ingestContent(db: Db, content: Content): Promise<ContentIn
         sourceTitle: q.source.title,
         sourceUrl: q.source.url,
         competencyRefs: q.competencies,
+        lessonId: q.lesson ?? null,
         mock: q.mock,
         knownIssue: q.knownIssue ?? null,
         file: q.file,

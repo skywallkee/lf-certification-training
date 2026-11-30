@@ -198,6 +198,7 @@ export async function getRecentActivity(userId: string, catalog: Catalog, limit 
         id: quiz.id,
         kind: quiz.kind,
         cert: quiz.certCode,
+        lessonId: quiz.lessonId,
         finishedAt: quiz.finishedAt,
         createdAt: quiz.createdAt,
         total: sql<number>`(select count(*)::int from answer a where a.quiz_id = "quiz"."id")`,
@@ -221,7 +222,15 @@ export async function getRecentActivity(userId: string, catalog: Catalog, limit 
         kind: "quiz" as const,
         at: q.finishedAt ?? q.createdAt,
         label:
-          q.kind === "review" ? (q.cert ? `${q.cert} review session` : "Review session") : q.kind === "mock" ? `${q.cert ?? ""} mock exam`.trim() : `${q.cert ?? ""} practice quiz`.trim(),
+          q.kind === "review"
+            ? q.cert
+              ? `${q.cert} review session`
+              : "Review session"
+            : q.kind === "mock"
+              ? `${q.cert ?? ""} mock exam`.trim()
+              : q.kind === "lesson"
+                ? `Lesson quiz: ${catalog.lessonsById.get(q.lessonId ?? "")?.title ?? "a lesson"}`
+                : `${q.cert ?? ""} practice quiz`.trim(),
         href: q.kind === "mock" ? `/mocks/quiz-results/${q.id}` : `/quiz/${q.id}`,
         detail: `${q.right} of ${q.total} right`,
       })),

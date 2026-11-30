@@ -6,3 +6,4 @@ export * from "./content.ts";
 export * from "./authoring.ts";
 export * from "./quiz-mock.ts";
 export * from "./lesson-media.ts";
+export * from "./pronunciation.ts";

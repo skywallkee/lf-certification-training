@@ -10,6 +10,8 @@ import { answer, bookmark, certStatus, flag, lessonProgress, note, profile, quiz
 import { isIsoDate } from "@/lib/dates";
 import { nextReviewState } from "@/lib/review";
 import { getCatalog } from "@/server/catalog";
+import { resetLessonProgress } from "@/server/lesson-progress";
+import { LESSON_QUIZ_MAX, lessonQuestionIds } from "@/server/lesson-quiz";
 import { getReviewDue } from "@/server/progress";
 import { getProfile, requireUser } from "@/server/session";
 import { learnerToday } from "@/server/today";
@@ -93,6 +95,7 @@ export async function completeLessonAction(form: FormData): Promise<void> {
   const db = getDb();
   if (undo) {
     await db.delete(lessonProgress).where(and(eq(lessonProgress.userId, user.id), eq(lessonProgress.lessonId, lessonId)));
+    await resetLessonProgress(user.id, lessonId);
   } else {
     await db.insert(lessonProgress).values({ userId: user.id, lessonId }).onConflictDoNothing();
   }
@@ -197,6 +200,47 @@ export async function startQuizAction(form: FormData): Promise<void> {
   const [row] = await db
     .insert(quiz)
     .values({ userId: user.id, kind: "practice", feedback, certCode: code, domainKeys: validDomains, questionIds: ids })
+    .returning({ id: quiz.id });
+  redirect(`/quiz/${row!.id}`);
+}
+
+/**
+ * Starts the short quiz at the end of a lesson: its own questions, in a new order each time (at most
+ * LESSON_QUIZ_MAX, unseen and missed ones first). Answers count like any quiz: readiness and the review queue.
+ * An attempt left unfinished is resumed instead of starting another.
+ */
+export async function startLessonQuizAction(form: FormData): Promise<void> {
+  const lessonId = z.string().min(1).max(200).parse(form.get("lesson"));
+  const catalog = await getCatalog();
+  const meta = catalog.lessonsById.get(lessonId);
+  if (!meta) throw new Error("Unknown lesson");
+  const lessonHref = `/certs/${meta.certCode}/lessons/${meta.id}`;
+  const user = await requireUser(lessonHref);
+  const db = getDb();
+  const [open] = await db
+    .select({ id: quiz.id })
+    .from(quiz)
+    .where(and(eq(quiz.userId, user.id), eq(quiz.kind, "lesson"), eq(quiz.lessonId, lessonId), isNull(quiz.finishedAt)))
+    .orderBy(sql`${quiz.createdAt} desc`)
+    .limit(1);
+  if (open && form.get("restart") !== "1") redirect(`/quiz/${open.id}`);
+  const pool = await lessonQuestionIds(lessonId);
+  if (pool.length === 0) redirect(lessonHref);
+  const history =
+    pool.length > LESSON_QUIZ_MAX
+      ? await db
+          .select({ id: answer.questionId, wrong: sql<number>`sum(case when ${answer.correct} then 0 else 1 end)::int` })
+          .from(answer)
+          .where(and(eq(answer.userId, user.id), inArray(answer.questionId, pool)))
+          .groupBy(answer.questionId)
+      : [];
+  const seen = new Map(history.map((h) => [h.id, h.wrong]));
+  const shuffled = [...pool].sort(() => Math.random() - 0.5);
+  const rank = (id: string) => (!seen.has(id) ? 0 : (seen.get(id) ?? 0) > 0 ? 1 : 2);
+  const ids = shuffled.sort((a, b) => rank(a) - rank(b)).slice(0, LESSON_QUIZ_MAX);
+  const [row] = await db
+    .insert(quiz)
+    .values({ userId: user.id, kind: "lesson", feedback: "instant", certCode: meta.certCode, lessonId, questionIds: ids })
     .returning({ id: quiz.id });
   redirect(`/quiz/${row!.id}`);
 }

@@ -183,6 +183,8 @@ export const question = pgTable(
     sourceTitle: text("source_title").notNull(),
     sourceUrl: text("source_url").notNull(),
     competencyRefs: text("competency_refs").array().notNull(),
+    /** The lesson whose end-of-lesson quiz asks this question, or null. A lesson id by value, like competency refs. */
+    lessonId: text("lesson_id"),
     mock: boolean("mock").notNull().default(false),
     knownIssue: text("known_issue"),
     /** "file": loaded from content/ by the ingest. "app": created or edited in the admin editor; the ingest leaves it alone. */
@@ -193,7 +195,7 @@ export const question = pgTable(
     contentHash: text("content_hash").notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index("question_cert_idx").on(t.certCode), index("question_refs_idx").using("gin", t.competencyRefs)],
+  (t) => [index("question_cert_idx").on(t.certCode), index("question_refs_idx").using("gin", t.competencyRefs), index("question_lesson_idx").on(t.lessonId)],
 );
 
 export interface LabCheckJson {

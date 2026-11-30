@@ -27,7 +27,7 @@ test("visitors can browse certs and read a lesson without an account", async ({ 
   await expect(page.getByRole("heading", { name: "Lesson 1: Course introduction: how to study for the CKA", level: 1 })).toBeVisible();
   await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1);
   await expect(page.getByRole("img", { name: "The five exam domains, placed on a cluster" })).toBeVisible();
-  await expect(page.getByRole("navigation", { name: "Lessons in order" }).getByRole("link", { name: /Next · Lesson 2/ })).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "Lesson progress and navigation" }).getByRole("link", { name: /Next · Lesson 2/ })).toBeVisible();
 
   // The competency page lists its lessons and links to each one's page.
   await page.getByRole("link", { name: "Troubleshoot clusters and nodes" }).click();
