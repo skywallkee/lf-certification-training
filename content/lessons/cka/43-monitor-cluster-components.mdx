@@ -1,0 +1,657 @@
+---
+id: cka-monitor-cluster-components
+title: "Monitor cluster components: Metrics Server and kubectl top"
+summary: "Where CPU and memory numbers come from in Kubernetes, how Metrics Server collects them from every kubelet, how to read them with kubectl top, and how to check that the cluster's own components are healthy."
+minutes: 20
+competencies:
+  - cka/troubleshooting/monitor-cluster-application-resource-usage
+  - cka/troubleshooting/troubleshoot-cluster-components
+docs:
+  - title: "Kubernetes docs: Resource metrics pipeline"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/resource-metrics-pipeline/
+  - title: "Kubernetes docs: Tools for Monitoring Resources"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/resource-usage-monitoring/
+  - title: "Metrics Server: README"
+    url: https://github.com/kubernetes-sigs/metrics-server
+  - title: "kubectl reference: kubectl top"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_top/
+  - title: "Kubernetes docs: Kubernetes API health endpoints"
+    url: https://kubernetes.io/docs/reference/using-api/health-checks/
+  - title: "Kubernetes docs: Metrics for Kubernetes system components"
+    url: https://kubernetes.io/docs/concepts/cluster-administration/system-metrics/
+mock: false
+diagrams:
+  metrics-pipeline:
+    title: "Where the numbers in kubectl top come from"
+    caption: "Every node measures its own containers. Metrics Server collects those numbers from each kubelet and serves the latest ones through the API server, so kubectl and the autoscalers never talk to a node."
+    nodes:
+      - { id: top, label: "kubectl top", sub: "you", icon: user, col: 0, row: 0 }
+      - { id: api, label: "API server", sub: "metrics.k8s.io", icon: control-plane, col: 1, row: 0 }
+      - { id: ms, label: "metrics-server", sub: "latest values, in RAM", icon: process, col: 2, row: 0, tone: primary }
+      - { id: hpa, label: "HPA and VPA", sub: "autoscalers", icon: process, col: 0, row: 1, tone: muted }
+      - { id: kubelet, label: "kubelet", sub: "/metrics/resource", icon: process, col: 2, row: 1 }
+      - { id: ctr, label: "Containers", sub: "cgroup counters", icon: container, col: 1, row: 2, tone: success }
+      - { id: cadvisor, label: "cAdvisor", sub: "inside the kubelet", icon: process, col: 2, row: 2, tone: warning }
+    edges:
+      - { from: top, to: api, label: "asks" }
+      - { from: hpa, to: api, label: "asks", dashed: true }
+      - { from: api, to: ms, label: "forwards" }
+      - { from: ms, to: kubelet, label: "scrapes every 15s" }
+      - { from: kubelet, to: cadvisor, label: "asks" }
+      - { from: cadvisor, to: ctr, label: "reads" }
+  two-jobs:
+    title: "Metrics Server is not a monitoring system"
+    caption: "Metrics Server answers one question: how much is in use right now? History, dashboards and alerts need a monitoring system such as Prometheus, which scrapes the same kubelets itself."
+    nodes:
+      - { id: kubelet, label: "kubelets", sub: "CPU and memory", icon: process, col: 0, row: 0 }
+      - { id: ms, label: "metrics-server", sub: "no history", icon: process, col: 1, row: 0, tone: primary }
+      - { id: now, label: "kubectl top, HPA", sub: "what is used now?", icon: user, col: 2, row: 0 }
+      - { id: comp, label: "Components", sub: "/metrics endpoints", icon: control-plane, col: 0, row: 1 }
+      - { id: prom, label: "Prometheus", sub: "stores history", icon: database, col: 1, row: 1, tone: warning }
+      - { id: dash, label: "Dashboards, alerts", sub: "what happened when?", icon: generic, col: 2, row: 1 }
+    edges:
+      - { from: kubelet, to: ms, label: "scraped" }
+      - { from: ms, to: now, label: "latest" }
+      - { from: comp, to: prom, label: "scraped" }
+      - { from: kubelet, to: prom, dashed: true }
+      - { from: prom, to: dash, label: "queries" }
+  broken-chain:
+    title: "The chain behind one kubectl top"
+    caption: "When kubectl top fails, walk this chain link by link, starting at kubectl top. Each link has one command that tells you whether it works."
+    nodes:
+      - { id: top, label: "kubectl top", sub: "error", icon: user, col: 0, row: 0 }
+      - { id: api, label: "API server", sub: "aggregation layer", icon: control-plane, col: 1, row: 0 }
+      - { id: apisvc, label: "APIService", sub: "v1beta1.metrics", icon: config, col: 2, row: 0, tone: primary }
+      - { id: svc, label: "Service", sub: "metrics-server:443", icon: service, col: 2, row: 1 }
+      - { id: pod, label: "Pod", sub: "metrics-server, 1/1?", icon: pod, col: 1, row: 1, tone: warning }
+      - { id: kubelet, label: "kubelets", sub: "port 10250, TLS", icon: process, col: 0, row: 1 }
+    edges:
+      - { from: top, to: api, label: "asks" }
+      - { from: api, to: apisvc, label: "looks up" }
+      - { from: apisvc, to: svc, label: "points to" }
+      - { from: svc, to: pod, label: "ready?" }
+      - { from: pod, to: kubelet, label: "scrapes" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Monitor cluster components"
+      narration: >-
+        A cluster that runs is not the same as a cluster that is healthy. To know the difference you need numbers:
+        how much CPU and memory each node and each Pod is using right now. In this lesson you will see where those
+        numbers come from, how to read them with kubectl top, and what to do when they are missing.
+      visual:
+        kind: title
+        heading: "Monitor cluster components"
+        subheading: "Metrics Server and kubectl top"
+    - id: questions
+      title: "What you want to know"
+      narration: >-
+        Start with the questions. Are the nodes healthy, and how much of their CPU and memory is in use? Which Pods
+        are using the most? Are the control plane components themselves running? And when something goes wrong at
+        night, can you look back and see what happened? Kubernetes answers the first three by itself, or almost.
+        The last one needs extra software.
+      visual:
+        kind: points
+        heading: "Four questions"
+        items:
+          - "How full are the nodes?"
+          - "Which Pods use the most CPU and memory?"
+          - "Are the control plane components up?"
+          - "What happened an hour ago?"
+    - id: pipeline
+      title: "Where the numbers come from"
+      narration: >-
+        Every container runs inside a cgroup, and the Linux kernel counts the CPU time and memory of each one. On
+        every node, the kubelet reads those counters through a built-in collector called cAdvisor, and offers them
+        on its own API. Metrics Server is a small add-on that asks every kubelet for these numbers, about every
+        fifteen seconds, and keeps only the latest values in memory. It registers itself with the API server as the
+        Metrics API. So when you run kubectl top, kubectl asks the API server, and the API server forwards the
+        question to Metrics Server. The autoscalers read the very same API.
+      visual:
+        kind: diagram
+        diagram: metrics-pipeline
+        steps:
+          - [ctr]
+          - [kubelet, cadvisor, ctr, kubelet-cadvisor, cadvisor-ctr]
+          - [ms, kubelet, ms-kubelet]
+          - [api, ms, api-ms]
+          - [top, api, ms, top-api, api-ms]
+          - [hpa, api, hpa-api]
+    - id: two-jobs
+      title: "Metrics Server is not a monitoring system"
+      narration: >-
+        Metrics Server is built for one question: how much is in use right now? It stores nothing on disk and keeps
+        no history, so it cannot tell you what happened an hour ago. For history, dashboards and alerts you install
+        a monitoring system such as Prometheus. It scrapes the kubelets and the metrics endpoints of the cluster
+        components itself, and stores every sample. The exam only expects you to use Metrics Server.
+      visual:
+        kind: diagram
+        diagram: two-jobs
+        steps:
+          - [kubelet, ms, now, kubelet-ms, ms-now]
+          - [ms]
+          - [prom, dash, prom-dash]
+          - [comp, kubelet, prom, comp-prom, kubelet-prom]
+          - [kubelet, ms, now, kubelet-ms, ms-now]
+    - id: install
+      title: "Installing Metrics Server"
+      narration: >-
+        Metrics Server is not part of a kubeadm cluster, so kubectl top fails until you install it. One manifest
+        from the project's releases creates everything in the kube-system namespace. Wait until the Deployment shows
+        one of one ready. Then check that the Metrics API is registered and available.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl top nodes"
+            out: "error: Metrics API not available"
+          - cmd: "kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml"
+            out: "deployment.apps/metrics-server created\napiservice.apiregistration.k8s.io/v1beta1.metrics.k8s.io created"
+          - cmd: "kubectl -n kube-system get deployment metrics-server"
+            out: "NAME             READY   UP-TO-DATE   AVAILABLE\nmetrics-server   1/1     1            1"
+          - cmd: "kubectl get apiservice v1beta1.metrics.k8s.io"
+            out: "NAME                     SERVICE                      AVAILABLE\nv1beta1.metrics.k8s.io   kube-system/metrics-server   True"
+    - id: top
+      title: "Reading kubectl top"
+      narration: >-
+        Now kubectl top nodes shows every node with its CPU in cores and its memory in bytes, each with a percentage
+        of what the node can give to Pods. The same command with pods does this for Pods, in one namespace or in all of
+        them. Add the containers flag to split a Pod into its containers, which is how you find the one that leaks
+        memory.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl top nodes"
+            out: "NAME           CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)\ncontrolplane   212m         10%      1480Mi          39%\nnode-1         1630m        81%      2210Mi          58%"
+          - cmd: "kubectl top pods -n shop"
+            out: "NAME                   CPU(cores)   MEMORY(bytes)\ncart-6c9f7d5b8-x2kqp    1480m        310Mi\nweb-5d8b6f7c9-4tzjw    12m          48Mi"
+          - cmd: "kubectl top pod cart-6c9f7d5b8-x2kqp -n shop --containers"
+            out: "POD                    NAME      CPU(cores)   MEMORY(bytes)\ncart-6c9f7d5b8-x2kqp   cart      1475m        290Mi\ncart-6c9f7d5b8-x2kqp   metrics   5m           20Mi"
+    - id: sort
+      title: "Finding the biggest consumer"
+      narration: >-
+        A typical exam task asks for the Pod that uses the most CPU among those with a certain label. Sort by CPU,
+        filter by the label, and drop the header line. The first line is the answer, so cut out the name and write
+        it to the file the task names.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl top pods -A -l tier=backend --sort-by=cpu --no-headers"
+            out: "shop      cart-6c9f7d5b8-x2kqp      1480m   310Mi\nbilling   invoice-7f6d9c4b5-m8rvw   220m    512Mi"
+          - cmd: "kubectl top pods -A -l tier=backend --sort-by=cpu --no-headers | head -n 1 | awk '{print $2}' > /opt/answers/top-cpu.txt"
+            out: "# column 1 is the namespace when you use -A"
+    - id: chain
+      title: "When kubectl top fails"
+      narration: >-
+        When kubectl top fails, follow the chain. The API server looks up the Metrics API in an APIService object.
+        That object points to the metrics-server Service, which needs a ready Pod behind it. And the Pod is only
+        ready when it can scrape the kubelets, on port ten two fifty, over TLS. That last link is the one that
+        breaks most often in a kubeadm cluster.
+      visual:
+        kind: diagram
+        diagram: broken-chain
+        steps:
+          - [top, api, top-api]
+          - [apisvc, api-apisvc]
+          - [svc, pod, apisvc-svc, svc-pod]
+          - [kubelet, pod-kubelet]
+          - [kubelet, pod, pod-kubelet]
+    - id: fix
+      title: "Fixing the usual kubeadm problem"
+      narration: >-
+        Here the Pod runs but never becomes ready. Its logs say why: the kubelet's certificate is self-signed, so
+        Metrics Server refuses to trust it. In a lab cluster, tell Metrics Server to skip that check with the
+        kubelet insecure TLS flag. The Deployment rolls out a new Pod, and after two scrapes the numbers appear.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n kube-system get pods -l k8s-app=metrics-server"
+            out: "NAME                              READY   STATUS    RESTARTS\nmetrics-server-6f7dd4c4c4-9xw2l   0/1     Running   0"
+          - cmd: "kubectl -n kube-system logs deploy/metrics-server | tail -n 1"
+            out: "\"Failed to scrape node\" err=\"... x509: cannot validate certificate for\n192.168.56.11 because it doesn't contain any IP SANs\" node=\"node-1\""
+          - cmd: "kubectl -n kube-system edit deployment metrics-server"
+            out: "# under args, add:  - --kubelet-insecure-tls"
+          - cmd: "kubectl top nodes"
+            out: "NAME           CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)\ncontrolplane   215m         10%      1502Mi          40%"
+    - id: components
+      title: "Are the components themselves healthy?"
+      narration: >-
+        Usage is only half of monitoring, because the components that run the cluster can fail too. Ask the API
+        server for its own health with the readyz endpoint. List the Pods in kube-system to see the control plane
+        and the add-ons, and look at the restart counts. And kubectl get nodes tells you whether every kubelet is
+        still reporting in.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get --raw='/readyz?verbose' | tail -n 3"
+            out: "[+]poststarthook/apiservice-registration-controller ok\n[+]shutdown ok\nreadyz check passed"
+          - cmd: "kubectl -n kube-system get pods"
+            out: "NAME                                   READY   STATUS             RESTARTS\netcd-controlplane                      1/1     Running            0\nkube-apiserver-controlplane            1/1     Running            0\nkube-controller-manager-controlplane   0/1     CrashLoopBackOff   7\nkube-scheduler-controlplane            1/1     Running            0"
+          - cmd: "kubectl get nodes"
+            out: "NAME           STATUS     ROLES           AGE   VERSION\ncontrolplane   Ready      control-plane   41d   v1.37.0\nnode-1         NotReady   <none>          41d   v1.37.0"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Sort instead of reading: sort by CPU or by memory, and the answer is the first line. With all namespaces,
+        the namespace becomes the first column, so the Pod name is the second. The top command shows real usage,
+        while describe node shows requests, and the two rarely match. And if top says metrics are not available yet,
+        just wait a few seconds for the next scrape.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "--sort-by=cpu or --sort-by=memory"
+          - "With -A, the Pod name is column 2"
+          - "top is usage, describe node is requests"
+          - "\"not available yet\": wait for a scrape"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        The kubelet on every node measures its containers. Metrics Server collects those numbers and serves the
+        latest ones through the Metrics API. Both kubectl top and the autoscalers read that API, and it keeps no history.
+        If top fails, check the APIService, then the metrics-server Pod and its logs. Now try the practice questions
+        below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "The kubelet measures, Metrics Server collects"
+          - "Latest values only, served as metrics.k8s.io"
+          - "kubectl top and the HPA read the same API"
+          - "Failing? APIService, then Pod, then logs"
+          - "History and alerts need Prometheus or similar"
+---
+
+## Why you need to monitor a cluster
+
+A cluster can accept your YAML and still be in trouble. A node may be at 98% memory, one Pod may be eating a whole
+CPU, or the controller manager may have been restarting all night. None of that shows in `kubectl get pods` until
+something finally breaks. Monitoring means collecting numbers about the cluster so you can answer four questions:
+
+| Question | Where the answer comes from |
+|----------|-----------------------------|
+| How full are the nodes? | `kubectl top nodes` (needs Metrics Server) |
+| Which Pods and containers use the most CPU and memory? | `kubectl top pods` (needs Metrics Server) |
+| Are the cluster's own components up? | The API server's health endpoints, the Pods in `kube-system`, node conditions |
+| What happened an hour ago, and who gets woken up? | A monitoring system such as Prometheus. Kubernetes does not ship one |
+
+Kubernetes deliberately does not include a full monitoring system. It gives you the **raw numbers** on every node
+and one small, optional add-on, **Metrics Server**, that makes the current CPU and memory use available through
+the Kubernetes API. That add-on is what the CKA exam expects you to use.
+
+<KeyIdea>
+The kubelet on each node measures its own containers. Metrics Server collects those measurements from every
+kubelet, keeps only the latest values in memory, and serves them through the API server as the **Metrics API**
+(`metrics.k8s.io`). `kubectl top` and the autoscalers are just clients of that API.
+</KeyIdea>
+
+## How the numbers travel
+
+<Diagram id="metrics-pipeline" />
+
+Follow one number from a container to your terminal:
+
+1. Every container runs in a Linux **cgroup**. The kernel counts the CPU time and the memory of each cgroup,
+   whether anyone is looking or not.
+2. The **kubelet** reads those counters. For this it has a collector compiled into it, **cAdvisor** (container
+   advisor); with some runtimes it asks the container runtime over the CRI instead. Either way, the kubelet offers
+   the result on its own HTTPS API (port `10250`) at `/metrics/resource`.
+3. **Metrics Server** runs as a Deployment in `kube-system`. It lists the nodes, then **scrapes** each kubelet's
+   `/metrics/resource` endpoint on a fixed interval (15 seconds in the standard manifest).
+4. Metrics Server registers itself with the API server as an extension API, `metrics.k8s.io/v1beta1`. The API
+   server does not know anything about metrics; it simply **forwards** requests for that API group to the
+   `metrics-server` Service. This forwarding is called the *aggregation layer*.
+5. `kubectl top`, the Horizontal Pod Autoscaler and the Vertical Pod Autoscaler ask the API server for
+   `metrics.k8s.io` objects, with your normal credentials and normal RBAC.
+
+This design is why nothing in the cluster has to reach into a node to learn its load: components only ever talk to
+the API server, and one add-on does the collecting.
+
+### What exactly is measured
+
+| Metric | Unit you see | What it means |
+|--------|--------------|---------------|
+| CPU | Cores, usually millicores: `250m` is a quarter of one core | The **average rate** of CPU use over the last scrape window, computed from two readings of a counter |
+| Memory | Bytes, usually `Mi` | The **working set** at the moment of the scrape: memory in use that the kernel cannot easily take back. It includes some file cache |
+
+Two consequences are worth remembering:
+
+- CPU needs **two readings**. A Pod that started a few seconds ago has only one, so `kubectl top` answers
+  `metrics not available yet` for it. Wait for the next scrape.
+- The numbers are up to one scrape interval old. `kubectl top` is a recent snapshot, not a live view like `top` on
+  Linux.
+
+<Callout kind="warning" title="Usage is not requests">
+`kubectl top` shows what containers **really use**. The scheduler and `kubectl describe node` (under
+`Allocated resources`) work with what Pods **request**. A node can be at 10% in `kubectl top nodes` and still be
+"full" for the scheduler, and the other way round.
+</Callout>
+
+## Metrics Server is not a monitoring system
+
+<Diagram id="two-jobs" />
+
+Metrics Server was built for autoscaling, and `kubectl top` is a convenient extra. It keeps the latest values in
+memory and nothing else:
+
+| | Metrics Server | A monitoring system (Prometheus and others) |
+|---|----------------|---------------------------------------------|
+| Answers | How much is in use **now**? | What happened, when, and is it getting worse? |
+| Stores | Latest values, in memory. A restart loses them | Every sample, on disk, for days or months |
+| Metrics | CPU and memory of nodes, Pods and containers | Thousands: requests, errors, latencies, queue lengths, disk, network |
+| Used by | `kubectl top`, HPA, VPA | Dashboards (Grafana), alerts (Alertmanager), people |
+| In the CKA exam | Yes | No, but know that it exists and why |
+
+A monitoring system does not read from Metrics Server. It scrapes the kubelets itself (`/metrics/resource` and
+`/metrics/cadvisor`) and the `/metrics` endpoint that every cluster component offers. The Metrics Server project
+says so directly: do not use it as a source for monitoring.
+
+<DeepDive title="The /metrics endpoints of the cluster components">
+Every Kubernetes component publishes its own internal numbers in the Prometheus text format: request counts and
+latencies of the API server, queue depths of the controllers, scheduling attempts, etcd disk sync times.
+
+| Component | Endpoint (kubeadm defaults) |
+|-----------|-----------------------------|
+| kube-apiserver | `https://<node>:6443/metrics` |
+| kube-scheduler | `https://127.0.0.1:10259/metrics` |
+| kube-controller-manager | `https://127.0.0.1:10257/metrics` |
+| etcd | `http://127.0.0.1:2381/metrics` |
+| kubelet | `https://<node>:10250/metrics`, `/metrics/cadvisor`, `/metrics/resource` |
+| kube-proxy | `http://127.0.0.1:10249/metrics` |
+
+You can read the API server's own metrics, and any kubelet's through the API server's node proxy, without leaving
+your terminal:
+
+```bash
+kubectl get --raw /metrics | grep ^apiserver_request_total | head -n 3
+kubectl get --raw /api/v1/nodes/node-1/proxy/metrics/resource | grep ^node_
+```
+
+The second command returns exactly what Metrics Server scrapes. It is a quick way to prove that a kubelet is
+producing numbers when `kubectl top` shows none.
+</DeepDive>
+
+## Installing Metrics Server
+
+kubeadm does not install Metrics Server. Many managed clusters and local tools do (in minikube it is
+`minikube addons enable metrics-server`). Without it:
+
+```text
+$ kubectl top nodes
+error: Metrics API not available
+```
+
+One manifest from the project's releases installs everything:
+
+```bash
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+```
+
+| Object it creates | Why it is needed |
+|-------------------|------------------|
+| Deployment `metrics-server` in `kube-system` (label `k8s-app=metrics-server`) | The collector itself |
+| Service `metrics-server` (port 443) | The address the API server forwards to |
+| APIService `v1beta1.metrics.k8s.io` | Tells the API server that this API group lives behind that Service |
+| ServiceAccount, ClusterRoles and bindings | Lets Metrics Server list nodes and Pods and read `nodes/metrics` from the kubelets |
+
+Check the three things that have to be true before `kubectl top` works:
+
+```bash
+kubectl -n kube-system get deployment metrics-server        # READY 1/1
+kubectl get apiservice v1beta1.metrics.k8s.io               # AVAILABLE True
+kubectl top nodes                                           # numbers, after about 30 seconds
+```
+
+<Callout kind="warning" title="kubeadm clusters: the kubelet certificate">
+On a fresh kubeadm cluster the Metrics Server Pod often stays `0/1`. The kubelet's serving certificate is
+self-signed, so Metrics Server cannot verify it (`x509: cannot validate certificate ... doesn't contain any IP
+SANs`). In a lab or exam cluster, add the flag `--kubelet-insecure-tls` to the container's `args`. In production,
+give the kubelets certificates signed by the cluster CA instead (`serverTLSBootstrap: true` in the kubelet
+configuration, then approve the certificate requests with `kubectl certificate approve`).
+</Callout>
+
+The flags you may have to touch, all in the Deployment's `args`:
+
+| Flag | What it does |
+|------|--------------|
+| `--kubelet-insecure-tls` | Do not verify the kubelets' serving certificates. For test clusters only |
+| `--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname` | Which node address to scrape. Put `InternalIP` first when node names do not resolve in DNS |
+| `--metric-resolution=15s` | How often to scrape. Values below 15s are pointless, because the kubelet does not refresh faster |
+| `--secure-port=10250` | The port Metrics Server itself listens on, which the API server must be able to reach |
+
+## Using kubectl top
+
+```bash
+kubectl top nodes                         # every node
+kubectl top node node-1                   # one node
+kubectl top pods                          # Pods in the current namespace
+kubectl top pods -A                       # all namespaces
+kubectl top pod web-5d8b6f7c9-4tzjw --containers   # split a Pod into its containers
+```
+
+```text
+NAME           CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)
+controlplane   212m         10%      1480Mi          39%
+node-1         1630m        81%      2210Mi          58%
+```
+
+For nodes, the percentages are relative to the node's **allocatable** resources, the part of the machine that Pods
+may use. Add `--show-capacity` to compare with the full capacity of the machine instead. Pods have no percentage
+columns, because a Pod has no size of its own; compare its usage with its requests and limits yourself.
+
+| Flag | Works on | Effect |
+|------|----------|--------|
+| `--sort-by=cpu` or `--sort-by=memory` | nodes, pods | Highest first |
+| `-l app=web` | nodes, pods | Only objects with that label |
+| `-A`, `-n <namespace>` | pods | All namespaces, or one |
+| `--containers` | pods | One line per container |
+| `--sum` | pods | Adds a total line |
+| `--no-headers` | nodes, pods | Drops the header, for scripts |
+| `--show-capacity` | nodes | Percentages of capacity, not allocatable |
+
+<Example title="Find the Pod that uses the most CPU">
+A classic exam task: *among the Pods with the label `tier=backend`, find the one that uses the most CPU and write
+its name to `/opt/answers/top-cpu.txt`.*
+
+```bash
+kubectl top pods -A -l tier=backend --sort-by=cpu
+```
+
+```text
+NAMESPACE   NAME                      CPU(cores)   MEMORY(bytes)
+shop        cart-6c9f7d5b8-x2kqp      1480m        310Mi
+billing     invoice-7f6d9c4b5-m8rvw   220m         512Mi
+shop        web-5d8b6f7c9-4tzjw       12m          48Mi
+```
+
+The first line is the answer. Write it by hand, or let the shell do it:
+
+```bash
+kubectl top pods -A -l tier=backend --sort-by=cpu --no-headers | head -n 1 | awk '{print $2}' > /opt/answers/top-cpu.txt
+cat /opt/answers/top-cpu.txt
+```
+
+Note the `$2`: with `-A` the first column is the namespace. Without `-A` the name is `$1`. Read the task twice to
+see whether it wants CPU or memory, and one namespace or all of them.
+</Example>
+
+<Example title="Find out why a node is running hot">
+`node-1` is slow. First the node, then the Pods on it, then the containers in the worst Pod:
+
+```bash
+kubectl top node node-1
+kubectl get pods -A --field-selector spec.nodeName=node-1 -o wide      # who lives there
+kubectl top pods -A --sort-by=memory | head -n 10                      # the biggest consumers overall
+kubectl top pod cart-6c9f7d5b8-x2kqp -n shop --containers
+```
+
+Then compare usage with what the container is allowed:
+
+```bash
+kubectl get pod cart-6c9f7d5b8-x2kqp -n shop \
+  -o jsonpath='{range .spec.containers[*]}{.name}{"\t"}{.resources}{"\n"}{end}'
+kubectl describe node node-1 | grep -A 8 "Allocated resources"
+kubectl describe node node-1 | grep -A 7 "Conditions"                  # MemoryPressure, DiskPressure, PIDPressure
+```
+
+Memory that climbs steadily towards the limit ends in `OOMKilled`. CPU that sits exactly at the limit means the
+container is being throttled. A Pod with no limits at all can starve its neighbours.
+</Example>
+
+## When kubectl top does not work
+
+<Diagram id="broken-chain" />
+
+Walk the chain from left to right. Each error message already tells you which link to look at:
+
+| What you see | What it means | Check |
+|--------------|---------------|-------|
+| `error: Metrics API not available` | No APIService for `metrics.k8s.io`: Metrics Server is not installed | `kubectl get apiservice \| grep metrics` |
+| `the server is currently unable to handle the request (get nodes.metrics.k8s.io)` | The APIService exists, but nothing healthy answers behind it | `kubectl get apiservice v1beta1.metrics.k8s.io` shows `False (MissingEndpoints)` or `False (FailedDiscoveryCheck)` |
+| Pod `metrics-server-...` is `0/1 Running` | It cannot scrape the kubelets, so its readiness probe fails | `kubectl -n kube-system logs deploy/metrics-server` |
+| `error: metrics not available yet` | Metrics Server is fine, but has fewer than two readings for this Pod or node | Wait 15 to 30 seconds |
+| `Forbidden` | Your user may not read `metrics.k8s.io` | `kubectl auth can-i get pods.metrics.k8s.io` |
+
+<Example title="Repair Metrics Server on a kubeadm cluster">
+`kubectl top nodes` answers `the server is currently unable to handle the request`. Follow the chain:
+
+```bash
+kubectl get apiservice v1beta1.metrics.k8s.io
+kubectl -n kube-system get pods -l k8s-app=metrics-server
+kubectl -n kube-system logs deploy/metrics-server | tail -n 5
+```
+
+```text
+NAME                     SERVICE                      AVAILABLE                  AGE
+v1beta1.metrics.k8s.io   kube-system/metrics-server   False (MissingEndpoints)   3m
+
+NAME                              READY   STATUS    RESTARTS   AGE
+metrics-server-6f7dd4c4c4-9xw2l   0/1     Running   0          3m
+
+"Failed to scrape node" err="Get \"https://192.168.56.11:10250/metrics/resource\": tls: failed to verify
+certificate: x509: cannot validate certificate for 192.168.56.11 because it doesn't contain any IP SANs" node="node-1"
+```
+
+The kubelet certificates cannot be verified. In a lab cluster, add the flag:
+
+```bash
+kubectl -n kube-system edit deployment metrics-server
+```
+
+```yaml
+    spec:
+      containers:
+        - name: metrics-server
+          args:
+            - --cert-dir=/tmp
+            - --secure-port=10250
+            - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname
+            - --kubelet-use-node-status-port
+            - --metric-resolution=15s
+            - --kubelet-insecure-tls          # added
+```
+
+Or without an editor:
+
+```bash
+kubectl -n kube-system patch deployment metrics-server --type=json \
+  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+kubectl -n kube-system rollout status deployment metrics-server
+kubectl top nodes
+```
+
+If the log instead says `no such host` or `dial tcp ... i/o timeout`, the problem is the address or the network:
+put `InternalIP` first in `--kubelet-preferred-address-types`, or look for a firewall or NetworkPolicy that blocks
+port `10250` between Metrics Server and the nodes.
+</Example>
+
+## Checking the components themselves
+
+Resource usage is half of monitoring. The other half is knowing whether the parts that run the cluster are alive.
+Everything you need is built in:
+
+```bash
+kubectl get --raw='/readyz?verbose'        # the API server's own checks, one line each
+kubectl get --raw='/livez?verbose'
+kubectl -n kube-system get pods -o wide    # control plane, CoreDNS, kube-proxy, CNI, metrics-server
+kubectl get nodes                          # is every kubelet reporting in?
+kubectl describe node node-1               # Conditions, capacity, events
+kubectl -n kube-system get lease           # who is the active scheduler and controller manager
+kubectl get events -A --field-selector type=Warning --sort-by=.lastTimestamp
+```
+
+| Signal | Healthy | What a bad value tells you |
+|--------|---------|----------------------------|
+| `/readyz?verbose` | Every line `[+] ... ok`, last line `readyz check passed` | A line with `[-]` names the failing check, for example `etcd` |
+| Pods in `kube-system` | `Running`, `READY 1/1`, restart count stable | A growing `RESTARTS` number means a component is crash looping, even if it is `Running` right now |
+| Node status | `Ready` | `NotReady`: the kubelet stopped sending heartbeats. Go to the node: `systemctl status kubelet` |
+| Node conditions | `MemoryPressure`, `DiskPressure`, `PIDPressure` all `False` | `True` means the kubelet is about to evict Pods, or already is |
+| Leases in `kube-system` | `kube-scheduler` and `kube-controller-manager` have a holder and a fresh renew time | No holder, or a stale time: that component is not running |
+
+<Callout kind="note" title="componentstatuses is deprecated">
+Older material uses `kubectl get componentstatuses` (or `kubectl get cs`). It has been deprecated since Kubernetes
+1.19, prints a warning, and often reports wrong results on kubeadm clusters. Use the health endpoints and the
+`kube-system` Pods instead.
+</Callout>
+
+When a control plane Pod is unhealthy, the next step is its logs: `kubectl -n kube-system logs <pod>`, or
+`crictl logs` on the node when the API server itself is down. Logs are the subject of the next lesson.
+
+## Tricks
+
+<Trick title="Let kubectl sort for you">
+Never search a long list by eye. `--sort-by=cpu` and `--sort-by=memory` put the highest value first for both
+`kubectl top nodes` and `kubectl top pods`. Add `--no-headers | head -n 1` and the answer is the only line left.
+</Trick>
+
+<Trick title="Read the Metrics API directly">
+`kubectl top` is only a formatter. The same data is available as ordinary API objects, which helps when you need
+exact values or want to prove that the API works:
+
+```bash
+kubectl get nodes.metrics.k8s.io
+kubectl get pods.metrics.k8s.io -n kube-system
+kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes/node-1
+```
+</Trick>
+
+<Trick title="One line tells you whether metrics are healthy">
+`kubectl get apiservice v1beta1.metrics.k8s.io` answers three questions at once: is Metrics Server installed (the
+object exists), where does it live (the `SERVICE` column), and does it answer (`AVAILABLE` is `True`). The reason
+in brackets after `False` points at the broken link.
+</Trick>
+
+<Trick title="An HPA showing unknown is a metrics problem">
+If `kubectl get hpa` shows `<unknown>/50%` under `TARGETS`, the autoscaler cannot read the Metrics API, or the Pods
+have no CPU request to compare with. Run `kubectl top pods` first: if that fails too, fix Metrics Server, not the
+HPA.
+</Trick>
+
+## Common mistakes
+
+- **Expecting history.** Metrics Server knows the present only. "What used the memory last night" needs a
+  monitoring system that was already running last night.
+- **Reading `kubectl top` as requests.** It shows real usage. For "Insufficient cpu" scheduling problems, look at
+  `Allocated resources` in `kubectl describe node`.
+- **Forgetting the namespace column.** With `-A`, the Pod name is the second column. An `awk '{print $1}'` then
+  writes the namespace into your answer file.
+- **Sorting by the wrong resource.** Tasks ask for CPU or for memory. `--sort-by` takes exactly `cpu` or `memory`.
+- **Leaving `--kubelet-insecure-tls` on in production.** It turns off the check that Metrics Server is really
+  talking to your kubelets. It is acceptable in a lab, not on a real cluster.
+- **Restarting things when the answer is "wait".** After an install, a rollout or a new Pod, metrics need two
+  scrapes. `metrics not available yet` usually fixes itself in under a minute.
+- **Trusting `Running`.** A control plane Pod can be `Running` with 40 restarts. Read the `RESTARTS` column and the
+  node conditions, not only the status.
+
+## Recap
+
+- The kubelet (with cAdvisor inside it) measures CPU and memory of every container on its node.
+- Metrics Server scrapes every kubelet, keeps the latest values in memory and serves them as `metrics.k8s.io`
+  through the API server's aggregation layer.
+- `kubectl top nodes` and `kubectl top pods` read that API; `--sort-by`, `-l`, `-A`, `--containers` and
+  `--no-headers` answer most exam tasks in one line.
+- When it fails: APIService, then the `metrics-server` Pod, then its logs. On kubeadm the usual cause is the
+  kubelet certificate.
+- Component health comes from `/readyz?verbose`, the Pods in `kube-system`, node conditions and leases.
+- History, dashboards and alerts are the job of a monitoring system such as Prometheus, not of Metrics Server.
