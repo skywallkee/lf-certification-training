@@ -1,0 +1,686 @@
+---
+id: cka-validating-and-mutating-admission-controllers
+title: "Validating and mutating admission controllers: webhooks and policies"
+summary: "How the API server lets your own code change or reject requests: mutating and validating webhooks, the order they run in, how a webhook is registered, admission policies written in CEL, and how to find and fix a webhook that blocks the cluster."
+minutes: 22
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+  - cka/troubleshooting/troubleshoot-cluster-components
+docs:
+  - title: "Kubernetes docs: Dynamic Admission Control"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/
+  - title: "Kubernetes docs: Admission Control in Kubernetes"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/
+  - title: "Kubernetes docs: Validating Admission Policy"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/
+  - title: "Kubernetes docs: Mutating Admission Policy"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/mutating-admission-policy/
+  - title: "Kubernetes docs: Admission Webhook Good Practices"
+    url: https://kubernetes.io/docs/concepts/cluster-administration/admission-webhooks-good-practices/
+mock: false
+diagrams:
+  admission-order:
+    title: "Mutate first, validate last"
+    caption: "Everything that may change the object runs before anything that only judges it, so validators always see the final version."
+    nodes:
+      - { id: user, label: "kubectl", sub: "create Pod web", icon: user, col: 0, row: 0 }
+      - { id: auth, label: "Who and may they?", sub: "authn, then RBAC", icon: control-plane, col: 1, row: 0 }
+      - { id: mutate, label: "Mutating admission", sub: "may change the object", icon: config, col: 2, row: 0, tone: primary }
+      - { id: schema, label: "Schema validation", sub: "fields and types", icon: file, col: 2, row: 1 }
+      - { id: validate, label: "Validating admission", sub: "yes or no, no edits", icon: policy, col: 1, row: 1, tone: warning }
+      - { id: etcd, label: "etcd", sub: "object is stored", icon: database, col: 0, row: 1, tone: success }
+    edges:
+      - { from: user, to: auth, label: "request" }
+      - { from: auth, to: mutate, label: "allowed" }
+      - { from: mutate, to: schema, label: "final object" }
+      - { from: schema, to: validate, label: "valid" }
+      - { from: validate, to: etcd, label: "admit" }
+  webhook-call:
+    title: "One admission webhook call"
+    caption: "The webhook configuration tells the API server which requests to send and where. The server only answers; it never talks to etcd for you."
+    nodes:
+      - { id: user, label: "kubectl", sub: "create Pod web", icon: user, col: 0, row: 0 }
+      - { id: api, label: "API server", sub: "admission phase", icon: control-plane, col: 1, row: 0, tone: primary }
+      - { id: cfg, label: "Webhook config", sub: "rules, service, CA", icon: config, col: 1, row: 1, tone: warning }
+      - { id: svc, label: "Service", sub: "pod-policy:443", icon: service, col: 2, row: 0 }
+      - { id: pod, label: "Webhook server", sub: "HTTPS, your code", icon: pod, col: 2, row: 1, tone: success }
+    edges:
+      - { from: user, to: api, label: "request" }
+      - { from: cfg, to: api, label: "which requests", dashed: true }
+      - { from: api, to: svc, label: "review" }
+      - { from: svc, to: pod, label: "forwards" }
+      - { from: pod, to: api, label: "allowed: true/false", id: answer }
+    groups:
+      - { id: ns, label: "namespace webhooks", nodes: [svc, pod] }
+  three-ways:
+    title: "Three places admission logic can live"
+    caption: "Built-in plugins and admission policies run inside the API server. Only a webhook depends on something else being up."
+    nodes:
+      - { id: req, label: "API request", sub: "create, update, delete", icon: file, col: 0, row: 1 }
+      - { id: builtin, label: "Built-in plugins", sub: "compiled in, by flag", icon: process, col: 1, row: 0 }
+      - { id: policy, label: "Admission policies", sub: "CEL rules as objects", icon: policy, col: 1, row: 1, tone: success }
+      - { id: hooks, label: "Webhook plugins", sub: "call out over HTTPS", icon: process, col: 1, row: 2, tone: primary }
+      - { id: server, label: "Webhook server", sub: "a Pod you run", icon: pod, col: 2, row: 2, tone: warning }
+    edges:
+      - { from: req, to: builtin }
+      - { from: req, to: policy }
+      - { from: req, to: hooks }
+      - { from: hooks, to: server, label: "review" }
+    groups:
+      - { id: apiserver, label: "kube-apiserver", nodes: [builtin, policy, hooks] }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Validating and mutating admission"
+      narration: >-
+        Admission controllers are the last checkpoint before an object is stored. Some of them change the object, and
+        some only say yes or no. In this lesson you will see both kinds, how to plug in your own, and how to rescue a
+        cluster when one of them blocks everything.
+      visual:
+        kind: title
+        heading: "Validating and mutating admission"
+        subheading: "Webhooks, policies, and how to fix them"
+    - id: two-kinds
+      title: "Two kinds of admission controller"
+      narration: >-
+        A mutating admission controller may change the request, for example by adding a default storage class or a
+        sidecar container. A validating admission controller cannot change anything, it can only accept or reject.
+        Some built-in plugins do both. And two special plugins do nothing themselves, they call code that you provide.
+      visual:
+        kind: points
+        heading: "Mutating or validating"
+        items:
+          - "Mutating: may change the object"
+          - "Validating: accept or reject, no changes"
+          - "Some built-in plugins do both"
+          - "Two webhook plugins call your own code"
+    - id: order
+      title: "Mutate first, validate last"
+      narration: >-
+        A request first passes authentication and authorization. Then every mutating controller runs, one after the
+        other, and each may change the object. The result is checked against the schema of its kind. Only then do
+        the validating controllers run, so they judge the final object and not a draft. If nobody objects, the object
+        is stored in etcd.
+      visual:
+        kind: diagram
+        diagram: admission-order
+        steps:
+          - [user, auth, user-auth]
+          - [mutate, auth-mutate]
+          - [schema, mutate-schema]
+          - [validate, schema-validate]
+          - [etcd, validate-etcd]
+    - id: webhook
+      title: "How a webhook is called"
+      narration: >-
+        A webhook is an HTTPS server, usually a Pod behind a Service. A webhook configuration object tells the API
+        server which requests to send to it. When a request matches, the API server posts an admission review to the
+        Service and waits. The server answers allowed true or allowed false, and a mutating webhook may add a patch.
+      visual:
+        kind: diagram
+        diagram: webhook-call
+        steps:
+          - [svc, pod, svc-pod, ns]
+          - [cfg, cfg-api]
+          - [user, api, user-api, api-svc]
+          - [answer]
+    - id: config
+      title: "The webhook configuration"
+      narration: >-
+        This is a validating webhook configuration. The rules say which requests are sent: here, creating or
+        updating Pods. The client config says where to send them, a Service and a path, plus the CA certificate
+        used to verify the server. Failure policy decides what happens when the server cannot be reached. Fail
+        rejects the request, and Ignore lets it through.
+      visual:
+        kind: code
+        heading: "ValidatingWebhookConfiguration"
+        lang: yaml
+        code: |
+          apiVersion: admissionregistration.k8s.io/v1
+          kind: ValidatingWebhookConfiguration
+          metadata:
+            name: pod-policy
+          webhooks:
+            - name: pods.policy.example.com
+              rules:
+                - apiGroups: [""]
+                  apiVersions: ["v1"]
+                  operations: ["CREATE", "UPDATE"]
+                  resources: ["pods"]
+              clientConfig:
+                service:
+                  namespace: webhooks
+                  name: pod-policy
+                  path: /validate
+                caBundle: LS0tLS1CRUdJTi...
+              failurePolicy: Fail
+              sideEffects: None
+              admissionReviewVersions: ["v1"]
+        steps: ["1-4", "7-11", "12-17", "18", "18"]
+    - id: three-ways
+      title: "Policies without a server"
+      narration: >-
+        Admission logic can live in three places. Built-in plugins are compiled into the API server and switched
+        on with a flag. Admission policies are rules written in a small expression language called CEL, stored as
+        objects and run inside the API server. Webhooks are the only kind that depends on another server being up.
+      visual:
+        kind: diagram
+        diagram: three-ways
+        steps:
+          - [req]
+          - [builtin, req-builtin]
+          - [policy, req-policy]
+          - [hooks, server, req-hooks, hooks-server]
+    - id: denied
+      title: "Reading a rejection"
+      narration: >-
+        A Deployment shows zero Pods and no error. Describe its ReplicaSet and read the events. The message names
+        the webhook that denied the request and gives its reason. Then list the webhook configurations to find out
+        who owns that webhook.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get deploy web"
+            out: "NAME   READY   UP-TO-DATE   AVAILABLE\nweb    0/3     0            0"
+          - cmd: "kubectl describe rs -l app=web | tail -n 3"
+            out: "Warning  FailedCreate  replicaset-controller\nError creating: admission webhook\n\"pods.policy.example.com\" denied the request:\nimage must come from registry.example.com"
+          - cmd: "kubectl get validatingwebhookconfigurations"
+            out: "NAME         WEBHOOKS   AGE\npod-policy   1          2d"
+    - id: unreachable
+      title: "When the webhook server is down"
+      narration: >-
+        A different message says failed calling webhook. That means the server never answered, so nothing was judged
+        at all. Find the Service in the configuration and check that it has endpoints. Here the webhook Deployment
+        has no ready Pods, so fix that first.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl run test --image=nginx:1.29-alpine"
+            out: "Error from server (InternalError): failed calling webhook\n\"pods.policy.example.com\": no endpoints available\nfor service \"pod-policy\""
+          - cmd: "kubectl get validatingwebhookconfiguration pod-policy -o yaml | grep -A 4 service:"
+            out: "service:\n  name: pod-policy\n  namespace: webhooks\n  path: /validate\n  port: 443"
+          - cmd: "kubectl -n webhooks get deploy pod-policy"
+            out: "NAME         READY   UP-TO-DATE   AVAILABLE\npod-policy   0/1     1            0"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Denied the request means the webhook answered no, so change your object. Failed calling webhook means the
+        server did not answer, so fix the server, its Service or its certificate. Rejected Pods of a Deployment only
+        show up in the events of the ReplicaSet. And if a broken webhook blocks its own repair, set its failure policy
+        to Ignore or delete the configuration, then put it back.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "\"denied the request\": the webhook said no"
+          - "\"failed calling webhook\": nobody answered"
+          - "Missing Pods? Read the ReplicaSet events"
+          - "Deadlock? failurePolicy Ignore, or delete the config"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Mutating admission changes objects, and validating admission only accepts or rejects. Mutation always runs
+        first, so validation sees the final object. A webhook is your own HTTPS server, registered with a webhook
+        configuration. An admission policy does the same job with an expression and no server. Now try the practice
+        questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Mutating changes, validating judges"
+          - "Mutate first, validate last"
+          - "Webhook = HTTPS server + a configuration object"
+          - "Admission policy = CEL rule, no server"
+          - "Read the error: denied, or failed calling?"
+---
+
+## Why they exist
+
+RBAC answers one question: *may this user create Pods in this namespace?* It cannot look inside the Pod. It cannot
+say "only images from our registry", "every Deployment needs an `owner` label" or "add the logging sidecar to
+everything in `prod`". Rules about the **content** of an object belong to admission control, the step that runs after
+authorization and before the object is stored.
+
+The built-in admission plugins from the previous lesson cover the rules Kubernetes itself needs. For your own rules,
+recompiling the API server is not an option, so two of the built-in plugins exist only to hand the decision to
+someone else: `MutatingAdmissionWebhook` and `ValidatingAdmissionWebhook`. They are enabled by default.
+
+<KeyIdea>
+A **mutating** admission controller may change a request; a **validating** one may only accept or reject it. All
+mutation runs first, validation runs last, and webhooks let your own HTTPS server take part in both phases.
+</KeyIdea>
+
+## Mutating and validating
+
+| | Mutating admission | Validating admission |
+|--|--------------------|----------------------|
+| Can it change the object? | Yes | No |
+| Can it reject the request? | Yes | Yes |
+| When it runs | First, before schema validation | Last, just before etcd |
+| How several run | One after the other, each sees the previous changes | In parallel, all must agree |
+| Built-in examples | `DefaultStorageClass`, `ServiceAccount`, `LimitRanger` (defaults) | `NamespaceLifecycle`, `ResourceQuota`, `PodSecurity` |
+| Your own | `MutatingWebhookConfiguration`, `MutatingAdmissionPolicy` | `ValidatingWebhookConfiguration`, `ValidatingAdmissionPolicy` |
+
+Some built-in plugins are both. `LimitRanger` first fills in missing requests and limits (mutating), then rejects
+containers that break the range (validating). `ServiceAccount` adds the default service account and its token
+volume, and rejects a Pod that names a service account that does not exist.
+
+Admission only sees requests that **write**: create, update, delete, and connect operations such as `exec`. Reads
+(`get`, `list`, `watch`) never pass through admission, so a webhook cannot hide objects from anyone.
+
+## The order of things
+
+<Diagram id="admission-order" />
+
+1. **Authentication and authorization.** A request that RBAC forbids never reaches admission.
+2. **Mutating admission.** Built-in mutating plugins, mutating admission policies and mutating webhooks change the
+   object. Mutating webhooks are called **one at a time**, and each receives the object as the previous one left it.
+3. **Schema validation.** The (possibly changed) object is checked against the schema of its kind. A webhook that
+   patches in an invalid field makes the request fail here.
+4. **Validating admission.** Built-in validating plugins, validating admission policies and validating webhooks
+   look at the final object. Validating webhooks are called **in parallel**; a single "no" rejects the request.
+5. **etcd.** Only now is the object written.
+
+Why this order? If validation ran first, a later mutation could slip in something that was never checked. With
+mutation first, validators are guaranteed to judge exactly what will be stored. That is also the rule of thumb for
+your own design: use a mutating webhook to *fix or complete* objects, and a validating webhook to *enforce*, never
+the other way around.
+
+<Callout kind="note" title="You see the result, not the request">
+After a mutation, the stored object differs from the manifest you sent: an injected sidecar, an extra label, a
+default you never wrote. `kubectl get -o yaml` shows what admission made of it. This is why a Pod can have two
+containers when your manifest has one.
+</Callout>
+
+## How a webhook works
+
+<Diagram id="webhook-call" />
+
+An admission webhook has two halves:
+
+- A **webhook server**: any HTTPS server, usually a Deployment with a Service in the cluster (it can also be a URL
+  outside the cluster). cert-manager, ingress-nginx, Istio, Kyverno and OPA Gatekeeper each bring one.
+- A **webhook configuration**: a cluster-scoped API object, `ValidatingWebhookConfiguration` or
+  `MutatingWebhookConfiguration`, that tells the API server which requests to send and where.
+
+For every request that matches the rules, the API server posts an `AdmissionReview` to the server and waits for the
+answer. The server replies `allowed: true` or `allowed: false` with a message; a mutating webhook may attach a JSON
+patch. The webhook server never writes the object itself: it only answers.
+
+Read this configuration once field by field. It is all you need to understand any webhook you meet:
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration        # or MutatingWebhookConfiguration: same fields
+metadata:
+  name: pod-policy                          # cluster-scoped: no namespace
+webhooks:
+  - name: pods.policy.example.com           # shown in error messages
+    rules:                                  # WHICH requests are sent
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+        scope: Namespaced
+    namespaceSelector:                      # ...and only from these namespaces
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: ["kube-system", "webhooks"]
+    clientConfig:                           # WHERE they are sent
+      service:
+        namespace: webhooks
+        name: pod-policy
+        path: /validate
+        port: 443
+      caBundle: LS0tLS1CRUdJTi...           # base64 CA that signed the server's certificate
+    failurePolicy: Fail                     # server unreachable: Fail (reject) or Ignore (let through)
+    timeoutSeconds: 5                       # 1 to 30, default 10
+    sideEffects: None                       # required: None or NoneOnDryRun
+    admissionReviewVersions: ["v1"]         # required
+```
+
+| Field | What it decides | Default |
+|-------|-----------------|---------|
+| `rules` | Operations, API groups, versions and resources that trigger a call | None: required |
+| `namespaceSelector`, `objectSelector` | Limit calls by labels on the namespace or on the object | Everything matches |
+| `matchConditions` | Extra CEL filters, for example skip requests from a given user | None |
+| `clientConfig.service` or `clientConfig.url` | The Service (with `path` and `port`) or external URL to call | Port `443` |
+| `clientConfig.caBundle` | CA certificate the API server uses to verify the webhook server | The API server's system roots |
+| `failurePolicy` | What to do on a timeout or connection error | `Fail` |
+| `timeoutSeconds` | How long the API server waits | `10` |
+| `reinvocationPolicy` (mutating only) | `IfNeeded` lets the webhook run again if a later plugin changed the object | `Never` |
+
+Three things in that list cause most real outages:
+
+- **TLS is mandatory.** The server's certificate must be valid for the name `<service>.<namespace>.svc`, and
+  `caBundle` must hold the CA that signed it. Tools such as cert-manager fill in `caBundle` for you.
+- **`failurePolicy: Fail` is the default.** If the webhook server is down, every matching request is rejected. That
+  is the safe choice for security rules and a dangerous one for availability.
+- **A webhook can block its own repair.** A webhook that matches all Pods in all namespaces, and whose server is
+  down, also rejects the new Pod that would bring the server back. Always exclude the webhook's own namespace and
+  `kube-system` with a `namespaceSelector`.
+
+<DeepDive title="What travels over the wire: AdmissionReview">
+The API server sends a JSON `AdmissionReview` with a `request`. The interesting parts are who is asking, what they
+do, and the object itself (`oldObject` is filled in for updates and deletes):
+
+```json
+{
+  "apiVersion": "admission.k8s.io/v1",
+  "kind": "AdmissionReview",
+  "request": {
+    "uid": "705ab4f5-6393-11e8-b7cc-42010a800002",
+    "kind": { "group": "", "version": "v1", "kind": "Pod" },
+    "operation": "CREATE",
+    "namespace": "team-a",
+    "userInfo": { "username": "jane", "groups": ["developers"] },
+    "object": { "apiVersion": "v1", "kind": "Pod", "...": "the whole Pod" },
+    "dryRun": false
+  }
+}
+```
+
+The server answers with the same `uid`. A validating webhook that rejects:
+
+```json
+{
+  "apiVersion": "admission.k8s.io/v1",
+  "kind": "AdmissionReview",
+  "response": {
+    "uid": "705ab4f5-6393-11e8-b7cc-42010a800002",
+    "allowed": false,
+    "status": { "code": 403, "message": "image must come from registry.example.com" }
+  }
+}
+```
+
+A mutating webhook that accepts and changes the object returns a **JSON patch**, base64 encoded. This one decodes
+to `[{"op": "add", "path": "/spec/replicas", "value": 3}]`:
+
+```json
+{
+  "apiVersion": "admission.k8s.io/v1",
+  "kind": "AdmissionReview",
+  "response": {
+    "uid": "705ab4f5-6393-11e8-b7cc-42010a800002",
+    "allowed": true,
+    "patchType": "JSONPatch",
+    "patch": "W3sib3AiOiAiYWRkIiwgInBhdGgiOiAiL3NwZWMvcmVwbGljYXMiLCAidmFsdWUiOiAzfV0="
+  }
+}
+```
+
+Two consequences of this design. A mutating webhook must be **idempotent**: it may be called again on an object it
+already changed (after another plugin modified it, with `reinvocationPolicy: IfNeeded`), and the result must be the
+same. And a webhook should have **no side effects**: a request it allowed can still be rejected by the next
+controller, so anything it did outside the answer would be left behind. That is what `sideEffects: None` promises,
+and it is why `kubectl apply --dry-run=server` can safely call your webhooks.
+</DeepDive>
+
+<Callout kind="warning" title="Webhooks are not called for webhook configurations">
+The API server never sends requests about `ValidatingWebhookConfiguration` and `MutatingWebhookConfiguration`
+objects to webhooks. That is deliberate: however badly a webhook is misconfigured, you can always edit or delete its
+configuration to get the cluster back.
+</Callout>
+
+## Webhook, policy or built-in plugin
+
+<Diagram id="three-ways" />
+
+A webhook is powerful, but it is one more server that has to be deployed, secured with certificates and kept
+running. For rules that only need to look at the object, Kubernetes has **admission policies**: the rule is a
+[CEL](https://kubernetes.io/docs/reference/using-api/cel/) expression stored in an API object, and the API server
+evaluates it itself.
+
+| | Built-in plugin | Admission webhook | Admission policy |
+|--|-----------------|-------------------|------------------|
+| Where the logic runs | Inside kube-apiserver | Your HTTPS server | Inside kube-apiserver |
+| How you add a rule | `--enable-admission-plugins` on the API server | A webhook configuration and a running server | A policy object and a binding |
+| Language | Go, compiled in | Anything | CEL expressions |
+| Can call other systems | No | Yes (image scanners, external databases) | No |
+| If it is unavailable | Cannot be | `failurePolicy` decides | Cannot be |
+| Kinds | The fixed list | `ValidatingWebhookConfiguration`, `MutatingWebhookConfiguration` | `ValidatingAdmissionPolicy`, `MutatingAdmissionPolicy` |
+
+A policy does nothing until a **binding** switches it on. The policy says *what* to check; the binding says *where*
+(which namespaces or objects) and *how strictly*:
+
+| `validationActions` | Effect of a failed check |
+|---------------------|--------------------------|
+| `Deny` | The request is rejected |
+| `Warn` | The request is accepted and `kubectl` prints a warning |
+| `Audit` | The request is accepted and the failure is recorded in the audit log |
+
+`Deny` and `Warn` cannot be combined. A common rollout is `[Warn, Audit]` first, then `[Deny]` once nothing
+legitimate trips the rule.
+
+`ValidatingAdmissionPolicy` is stable and enabled by default. `MutatingAdmissionPolicy` is newer and works the same
+way with a `mutations` list instead of `validations`; check `kubectl api-resources --api-group=admissionregistration.k8s.io`
+to see what your cluster serves.
+
+## Using it
+
+<Example title="Find out what rejected your Pods">
+A Deployment was created without any error, but it stays at `0/3` and there are no Pods to describe. The Deployment
+itself was admitted; its **Pods** are created later by the ReplicaSet controller, and that is where admission said
+no:
+
+```bash
+kubectl get deploy web                       # READY 0/3
+kubectl describe rs -l app=web               # read the Events
+```
+
+```text
+Warning  FailedCreate  replicaset-controller  Error creating: admission webhook "pods.policy.example.com"
+denied the request: image must come from registry.example.com
+```
+
+The message contains the webhook's name and its reason. To see who owns it and what it matches:
+
+```bash
+kubectl get validatingwebhookconfigurations,mutatingwebhookconfigurations
+kubectl get validatingwebhookconfiguration pod-policy -o yaml
+```
+
+Here the fix is in your own object: use an allowed image (`kubectl set image deploy/web web=registry.example.com/web:1.4`).
+Before you apply a change, you can ask admission without creating anything:
+
+```bash
+kubectl apply -f web.yaml --dry-run=server   # runs admission, including webhooks, and stores nothing
+```
+</Example>
+
+<Example title="Repair a webhook that cannot be reached">
+Creating any Pod fails, even a trivial one:
+
+```bash
+kubectl run test --image=nginx:1.29-alpine
+```
+
+```text
+Error from server (InternalError): Internal error occurred: failed calling webhook "pods.policy.example.com":
+failed to call webhook: Post "https://pod-policy.webhooks.svc:443/validate?timeout=5s": no endpoints available
+for service "pod-policy"
+```
+
+`failed calling webhook` means the server did not answer, and `failurePolicy: Fail` turned that into a rejection.
+The URL in the message gives you the Service (`pod-policy`) and namespace (`webhooks`). The last part tells you
+which link is broken:
+
+| The message ends with | Cause | Where to look |
+|-----------------------|-------|---------------|
+| `service "pod-policy" not found` | The Service is missing, or the configuration names the wrong one | `clientConfig.service` in the configuration |
+| `no endpoints available for service` | No ready Pod behind the Service | The webhook Deployment and the Service selector |
+| `connection refused` | Wrong `port` or `targetPort` | The Service and the container port |
+| `context deadline exceeded` | The server is too slow, or a NetworkPolicy blocks the API server | Webhook logs, NetworkPolicies |
+| `x509: certificate signed by unknown authority` | `caBundle` does not match the server's certificate | `caBundle`, the TLS Secret |
+
+Walk the chain from the configuration to the Pod:
+
+```bash
+kubectl get validatingwebhookconfiguration pod-policy -o jsonpath='{.webhooks[*].clientConfig.service}'
+kubectl -n webhooks get svc,endpointslices,deploy,pods
+kubectl -n webhooks describe deploy pod-policy
+kubectl -n webhooks logs deploy/pod-policy
+```
+
+If the webhook's own Pod cannot be created because the webhook rejects it, break the loop first. Let requests
+through while the server is down, then repair it and switch back:
+
+```bash
+kubectl patch validatingwebhookconfiguration pod-policy --type=json \
+  -p='[{"op": "replace", "path": "/webhooks/0/failurePolicy", "value": "Ignore"}]'
+# ...fix the Deployment, wait until it is Ready...
+kubectl patch validatingwebhookconfiguration pod-policy --type=json \
+  -p='[{"op": "replace", "path": "/webhooks/0/failurePolicy", "value": "Fail"}]'
+```
+
+The blunt alternative is to save and delete the configuration, and re-apply it afterwards:
+
+```bash
+kubectl get validatingwebhookconfiguration pod-policy -o yaml > /tmp/pod-policy.yaml
+kubectl delete validatingwebhookconfiguration pod-policy
+```
+
+Either way the rule is not enforced in the meantime, so keep that window short.
+</Example>
+
+<Example title="Register a webhook server you were given">
+You get an image for a webhook server, a server certificate (`tls.crt`, `tls.key`) issued for
+`pod-policy.webhooks.svc`, and the CA that signed it (`ca.crt`). Deploy the server first, the configuration last:
+
+```bash
+kubectl create namespace webhooks
+kubectl -n webhooks create secret tls pod-policy-tls --cert=tls.crt --key=tls.key
+kubectl -n webhooks create deployment pod-policy --image=registry.example.com/pod-policy:1.0 --port=8443 \
+  --dry-run=client -o yaml > deploy.yaml      # add a volume and mount for the secret pod-policy-tls
+kubectl apply -f deploy.yaml
+kubectl -n webhooks expose deployment pod-policy --port=443 --target-port=8443
+kubectl -n webhooks rollout status deployment pod-policy
+```
+
+Then put the CA into the configuration from earlier in this lesson and apply it:
+
+```bash
+base64 -w0 ca.crt                            # paste the output as clientConfig.caBundle
+kubectl apply -f pod-policy-webhook.yaml
+```
+
+Test both outcomes:
+
+```bash
+kubectl run ok --image=registry.example.com/web:1.4 --dry-run=server
+kubectl run bad --image=nginx:1.29-alpine --dry-run=server     # admission webhook ... denied the request
+```
+
+Create the configuration only when the server is Ready. With `failurePolicy: Fail`, a configuration that points at
+a server that is not there yet rejects every matching request from the first second.
+</Example>
+
+<Example title="Enforce a rule without any server">
+No Deployment in a test namespace may have more than 5 replicas. Write the rule as a policy, and bind it to
+namespaces labelled `environment=test`:
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: max-replicas
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments"]
+  validations:
+    - expression: "object.spec.replicas <= 5"
+      message: "Deployments in test namespaces may have at most 5 replicas"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: max-replicas-test
+spec:
+  policyName: max-replicas
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        environment: test
+```
+
+```bash
+kubectl apply -f max-replicas.yaml
+kubectl label namespace team-a environment=test
+kubectl -n team-a create deployment big --image=nginx:1.29-alpine --replicas=6 --dry-run=client -o yaml > big.yaml
+kubectl apply -f big.yaml
+```
+
+```text
+The deployments "big" is invalid: : ValidatingAdmissionPolicy 'max-replicas' with binding 'max-replicas-test'
+denied request: Deployments in test namespaces may have at most 5 replicas
+```
+
+The same Deployment in a namespace without the label is accepted, and so is `kubectl scale` up to 5. In the
+expression, `object` is the incoming object and `oldObject` the stored one; `request` and `namespaceObject` are also
+available.
+</Example>
+
+## Tricks
+
+<Trick title="Two error messages, two different jobs">
+`admission webhook "X" denied the request: ...` means the webhook **answered no**: the cluster is healthy, change
+your object. `failed calling webhook "X": ...` means the webhook **did not answer**: fix the server, its Service or
+its certificate. The name in quotes is `webhooks[].name`; grep for it to find the configuration:
+`kubectl get validatingwebhookconfigurations,mutatingwebhookconfigurations -o yaml | grep -B 30 'name: X'`.
+</Trick>
+
+<Trick title="Missing Pods? Ask the controller that creates them">
+`kubectl create deployment` succeeds even when every Pod will be rejected, because only the Deployment went through
+admission at that moment. The rejection lands in the events of the object that creates the Pods:
+`kubectl describe rs`, `kubectl describe job`, `kubectl describe statefulset`, or simply
+`kubectl get events --field-selector reason=FailedCreate`.
+</Trick>
+
+<Trick title="See which requests a webhook catches, in one line">
+```bash
+kubectl get validatingwebhookconfigurations -o custom-columns='NAME:.metadata.name,FAIL:.webhooks[*].failurePolicy,RES:.webhooks[*].rules[*].resources,SVC:.webhooks[*].clientConfig.service.name'
+```
+A row with `Fail` and resources `[pods]` or `[*]` is the first suspect when nothing can be created.
+</Trick>
+
+<Trick title="Server-side dry run tests admission for free">
+`--dry-run=client` never leaves your terminal, so it tells you nothing about admission. `--dry-run=server` sends
+the request through authentication, authorization, mutation and validation, and stops before etcd. Add `-o yaml` to
+see what the mutating controllers added to your object.
+</Trick>
+
+## Common mistakes
+
+- **Expecting a validating webhook to fix the object.** It can only accept or reject. Anything that sets defaults or
+  injects containers must be a mutating webhook or a mutating admission policy.
+- **Validating in a mutating webhook.** Other mutating controllers run after it and may change the object again.
+  Enforce rules in the validating phase, which sees the final object.
+- **Matching everything with `failurePolicy: Fail`.** A webhook for all Pods in all namespaces blocks its own
+  restart and the system Pods when its server is down. Exclude `kube-system` and the webhook's namespace.
+- **Applying the configuration before the server is ready.** Requests are rejected from that moment on. Deploy and
+  check the server, then register it.
+- **A certificate for the wrong name.** The certificate must cover `<service>.<namespace>.svc`, and `caBundle` must
+  be the base64 of the CA, not of the server certificate's key or a file path.
+- **Writing a policy and forgetting the binding.** A `ValidatingAdmissionPolicy` without a
+  `ValidatingAdmissionPolicyBinding` checks nothing.
+- **Looking for the webhook in a namespace.** Webhook configurations and admission policies are cluster-scoped;
+  only the server and its Service live in a namespace.
+
+## Recap
+
+- **Mutating** admission may change an object; **validating** admission only accepts or rejects it.
+- The order is fixed: mutate, check the schema, validate, store. Validators see the final object.
+- A webhook is an HTTPS server plus a `MutatingWebhookConfiguration` or `ValidatingWebhookConfiguration` that says
+  which requests go to which Service; `failurePolicy` decides what happens when it is down.
+- A `ValidatingAdmissionPolicy` with a binding enforces a CEL rule inside the API server, with no server to run.
+- `denied the request`: fix your object. `failed calling webhook`: fix the webhook, or relax its `failurePolicy`.
