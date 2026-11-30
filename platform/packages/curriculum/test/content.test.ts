@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { stringify } from "yaml";
-import { ContentError, loadContent, loadCurriculum, mockProblems, type Curriculum, type LabInput } from "../src/index.ts";
+import { ContentError, loadContent, loadCurriculum, mockProblems, TEST_FIXTURES_DIR, type Curriculum, type LabInput } from "../src/index.ts";
 
 describe("content in the repository", () => {
   let curriculum: Curriculum;
@@ -11,31 +11,36 @@ describe("content in the repository", () => {
     curriculum = await loadCurriculum();
   });
 
-  // The sample set is questions, labs and mock exams only: the sample lessons were removed when the real CKA lessons
-  // arrived. These tests count the sample items alone, so real content can be added without touching them.
-  it("has no sample lessons, and loads the 74 sample questions across KCNA, KCSA, CKA and CKNE, all under sample/", async () => {
+  // The sample set is gone from content/: the sample lessons were removed when the real CKA lessons arrived, and the
+  // sample questions, labs and mock exams became test fixtures (TEST_FIXTURES_DIR). The tests below count the
+  // fixtures alone, so real content can be added without touching them.
+  it("ships no sample items: nothing under sample/, nothing marked mock, no sample- ids", async () => {
     const content = await loadContent(curriculum);
-    expect(content.lessons.filter((l) => l.mock)).toEqual([]);
-    expect(content.lessons.every((l) => !l.file.includes("/sample/") && !l.id.startsWith("sample-"))).toBe(true);
+    const items = [...content.lessons, ...content.questions, ...content.labs, ...content.quizMocks];
+    expect(items.filter((i) => i.mock || i.file.includes("/sample/") || i.file.startsWith("test-fixtures/") || i.id.startsWith("sample-"))).toEqual([]);
+  });
+
+  it("loads the test fixtures only when asked, next to the real content", async () => {
+    const real = await loadContent(curriculum);
+    const all = await loadContent(curriculum, { testFixtures: true });
+    const ids = (items: { id: string }[]) => items.map((i) => i.id);
+    expect(ids(all.lessons)).toEqual(ids(real.lessons));
+    for (const key of ["questions", "labs", "quizMocks"] as const) {
+      expect(ids(all[key].filter((i) => !i.mock))).toEqual(ids(real[key]));
+      expect(all[key].filter((i) => i.mock).every((i) => i.file.startsWith("test-fixtures/") && i.file.includes("/sample/"))).toBe(true);
+    }
+    expect(TEST_FIXTURES_DIR.endsWith(path.join("test", "fixtures", "sample-content"))).toBe(true);
+  });
+
+  it("has 74 fixture questions across KCNA, KCSA, CKA and CKNE, all marked mock", async () => {
+    const content = await loadContent(curriculum, { testFixtures: true });
     const sample = content.questions.filter((q) => q.mock);
     expect(sample).toHaveLength(74);
     expect(new Set(sample.map((i) => i.cert))).toEqual(new Set(["KCNA", "KCSA", "CKA", "CKNE"]));
-    expect(sample.every((i) => i.file.includes("/sample/"))).toBe(true);
-    expect([...content.lessons, ...content.questions].filter((i) => !i.mock).every((i) => !i.file.includes("/sample/"))).toBe(true);
   });
 
-  it("leaves the sample set out when includeSample is false", async () => {
-    const all = await loadContent(curriculum);
-    const content = await loadContent(curriculum, { includeSample: false });
-    const ids = (items: { id: string }[]) => items.map((i) => i.id);
-    expect(ids(content.lessons)).toEqual(ids(all.lessons.filter((i) => !i.mock)));
-    expect(ids(content.questions)).toEqual(ids(all.questions.filter((i) => !i.mock)));
-    expect(ids(content.labs)).toEqual(ids(all.labs.filter((i) => !i.mock)));
-    expect(ids(content.quizMocks)).toEqual(ids(all.quizMocks.filter((i) => !i.mock)));
-  });
-
-  it("loads the sample practical mock exams for CKA, CKAD and CKS: a pass mark, a competency per task and no hints", async () => {
-    const mocks = (await loadContent(curriculum)).labs.filter((l) => l.kind === "mock");
+  it("loads the fixture practical mock exams for CKA, CKAD and CKS: a pass mark, a competency per task and no hints", async () => {
+    const mocks = (await loadContent(curriculum, { testFixtures: true })).labs.filter((l) => l.kind === "mock" && l.mock);
     expect(mocks.map((m) => [m.id, m.minutes, m.tasks.length, m.passPercent, m.clusters.length])).toEqual([
       ["sample-cka-mock-full", 120, 16, 66, 3],
       ["sample-cka-mock-half", 60, 8, 66, 3],
@@ -49,7 +54,7 @@ describe("content in the repository", () => {
   });
 
   it("weights the CKAD and CKS mocks like their exam domains", async () => {
-    const mocks = (await loadContent(curriculum)).labs.filter((l) => l.id === "sample-ckad-mock-full" || l.id === "sample-cks-mock-full");
+    const mocks = (await loadContent(curriculum, { testFixtures: true })).labs.filter((l) => l.id === "sample-ckad-mock-full" || l.id === "sample-cks-mock-full");
     for (const m of mocks) {
       const cert = curriculum.certs.get(m.cert)!;
       const byDomain = new Map<string, number>();
@@ -61,8 +66,8 @@ describe("content in the repository", () => {
     }
   });
 
-  it("loads the sample multiple-choice mocks for KCNA and KCSA, one with a fixed question list", async () => {
-    const { quizMocks } = await loadContent(curriculum);
+  it("loads the fixture multiple-choice mocks for KCNA and KCSA, one with a fixed question list", async () => {
+    const quizMocks = (await loadContent(curriculum, { testFixtures: true })).quizMocks.filter((m) => m.mock);
     expect(quizMocks.map((m) => [m.id, m.cert, m.minutes, m.questionCount, m.passPercent, m.questions?.length ?? null])).toEqual([
       ["sample-kcna-mock-full", "KCNA", 90, 60, 75, null],
       ["sample-kcna-mock-quick", "KCNA", 15, 10, 75, 10],
@@ -103,8 +108,8 @@ describe("content in the repository", () => {
     ]);
   });
 
-  it("loads the four sample labs, one of them with three clusters, with weights adding up to 100 and a reference solution", async () => {
-    const labs = (await loadContent(curriculum)).labs.filter((l) => l.kind === "lab");
+  it("loads the four fixture labs, one of them with three clusters, with weights adding up to 100 and a reference solution", async () => {
+    const labs = (await loadContent(curriculum, { testFixtures: true })).labs.filter((l) => l.kind === "lab" && l.mock);
     expect(labs.map((l) => l.cert).sort()).toEqual(["CKA", "CKA", "CKAD", "CKNE"]);
     const multi = labs.find((l) => l.id === "sample-cka-three-clusters")!;
     expect(multi.clusters).toEqual(["c1", "c2", "c3"]);
@@ -118,8 +123,8 @@ describe("content in the repository", () => {
   });
 
   it("keeps exactly one deliberately broken question, with a known issue and no correct option", async () => {
-    const { questions } = await loadContent(curriculum);
-    const broken = questions.filter((q) => q.knownIssue);
+    const { questions } = await loadContent(curriculum, { testFixtures: true });
+    const broken = questions.filter((q) => q.mock && q.knownIssue);
     expect(broken.map((q) => q.id)).toEqual(["sample-cka-022"]);
     expect(broken[0]!.options.some((o) => o.correct)).toBe(false);
   });

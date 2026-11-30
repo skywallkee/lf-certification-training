@@ -53,7 +53,7 @@ export default async function LabsPage() {
         ) : null}
         {labs.length === 0 ? (
           <Card>
-            <p className="text-[15px] text-muted-foreground">No labs yet. Run pnpm curriculum:ingest to load the sample labs.</p>
+            <p className="text-[15px] text-muted-foreground">No labs yet. Labs appear here as they are written.</p>
           </Card>
         ) : (
           [...byCert].map(([cert, list]) => (

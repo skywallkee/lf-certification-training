@@ -40,7 +40,7 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
   const refs = certRefs(cert);
   const coverage = coverageOf(catalog, refs);
   const certLessons = catalog.lessons.filter((l) => l.competencyRefs.some((r) => refs.includes(r)));
-  const anySample = certLessons.some((l) => l.mock) || (catalog.questionCountByCert.get(cert.code) ?? 0) > 0;
+  const anySample = certLessons.some((l) => l.mock) || (catalog.sampleQuestionCountByCert.get(cert.code) ?? 0) > 0;
   const weakest = readiness?.sufficient ? weakestDomain(readiness.domains) : undefined;
   const lower = cert.code.toLowerCase();
   // Lessons in the official domain order, each linking to its competency page where it is shown.

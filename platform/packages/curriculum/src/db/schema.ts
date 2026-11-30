@@ -283,6 +283,7 @@ export const ingestRun = pgTable("ingest_run", {
   lessons: integer("lessons").notNull().default(0),
   questions: integer("questions").notNull().default(0),
   labs: integer("labs").notNull().default(0),
+  /** Whether the run also loaded the test fixtures (CONTENT_TEST_FIXTURES); the column predates them. */
   includeSample: boolean("include_sample").notNull(),
   ok: boolean("ok").notNull().default(false),
   message: text("message"),

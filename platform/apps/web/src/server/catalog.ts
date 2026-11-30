@@ -64,6 +64,8 @@ export interface Catalog {
   /** Number of questions tagged with each competency ref. */
   questionsByCompetency: Map<string, number>;
   questionCountByCert: Map<string, number>;
+  /** Questions marked mock (sample content) per cert: only the test fixtures have them so far. */
+  sampleQuestionCountByCert: Map<string, number>;
   loadedAt: number;
 }
 
@@ -134,7 +136,7 @@ async function loadCatalog(): Promise<Catalog> {
       .from(lesson)
       .where(eq(lesson.published, true))
       .orderBy(asc(lesson.file)),
-    db.select({ certCode: question.certCode, refs: question.competencyRefs }).from(question).where(eq(question.published, true)),
+    db.select({ certCode: question.certCode, refs: question.competencyRefs, mock: question.mock }).from(question).where(eq(question.published, true)),
   ]);
 
   const certs = new Map<string, CatalogCert>();
@@ -179,8 +181,10 @@ async function loadCatalog(): Promise<Catalog> {
   }
   const questionsByCompetency = new Map<string, number>();
   const questionCountByCert = new Map<string, number>();
+  const sampleQuestionCountByCert = new Map<string, number>();
   for (const q of questionRows) {
     questionCountByCert.set(q.certCode, (questionCountByCert.get(q.certCode) ?? 0) + 1);
+    if (q.mock) sampleQuestionCountByCert.set(q.certCode, (sampleQuestionCountByCert.get(q.certCode) ?? 0) + 1);
     for (const ref of q.refs) questionsByCompetency.set(ref, (questionsByCompetency.get(ref) ?? 0) + 1);
   }
   return {
@@ -190,6 +194,7 @@ async function loadCatalog(): Promise<Catalog> {
     lessonsById: new Map(lessonRows.map((l) => [l.id, l])),
     questionsByCompetency,
     questionCountByCert,
+    sampleQuestionCountByCert,
     loadedAt: Date.now(),
   };
 }

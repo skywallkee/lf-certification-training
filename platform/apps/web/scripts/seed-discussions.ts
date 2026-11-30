@@ -1,4 +1,4 @@
-import { lab } from "@lfct/curriculum/db";
+import { lab, question as questionTable } from "@lfct/curriculum/db";
 import { eq } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "../src/db/schema.ts";
@@ -8,7 +8,9 @@ type Ids = Record<"new" | "mid" | "golden" | "admin", string>;
 /**
  * Sample discussions (ADR 0022), so the feature can be tried without writing posts first: a lesson thread with an
  * accepted answer and a spoiler, a question thread, a lab thread, a mock task thread and one reported post in the
- * moderation queue. Marked as sample text in the posts themselves. Development and test databases only.
+ * moderation queue. Marked as sample text in the posts themselves. The question, lab and mock task threads are only
+ * added when that item exists (the test fixtures have them; the real content may not yet). Development and test
+ * databases only.
  */
 export async function seedDiscussions(db: NodePgDatabase<typeof schema>, ids: Ids, now = new Date()): Promise<number> {
   const at = (hoursAgo: number) => new Date(now.getTime() - hoursAgo * 3_600_000);
@@ -58,16 +60,19 @@ export async function seedDiscussions(db: NodePgDatabase<typeof schema>, ids: Id
   ]);
 
   const question = { targetType: "question" as const, targetId: "sample-cka-001" };
-  const q2 = await post({ ...question, userId: ids.new, body: "(Sample post) Does this depend on whether the cluster has a default StorageClass at all?", createdAt: at(10) });
-  await post({
-    ...question,
-    parentId: q2,
-    userId: ids.mid,
-    body: "(Sample post) Yes. With a default class the claim gets it and is provisioned; without one it stays Pending.",
-    spoiler: true,
-    createdAt: at(9),
-  });
-  n += 2;
+  const [hasQuestion] = await db.select({ id: questionTable.id }).from(questionTable).where(eq(questionTable.id, question.targetId));
+  if (hasQuestion) {
+    const q2 = await post({ ...question, userId: ids.new, body: "(Sample post) Does this depend on whether the cluster has a default StorageClass at all?", createdAt: at(10) });
+    await post({
+      ...question,
+      parentId: q2,
+      userId: ids.mid,
+      body: "(Sample post) Yes. With a default class the claim gets it and is provisioned; without one it stays Pending.",
+      spoiler: true,
+      createdAt: at(9),
+    });
+    n += 2;
+  }
 
   const [rbacLab] = await db.select({ id: lab.id }).from(lab).where(eq(lab.id, "sample-cka-rbac-pod-reader"));
   if (rbacLab) {
@@ -100,8 +105,7 @@ export async function seedDiscussions(db: NodePgDatabase<typeof schema>, ids: Id
     { userId: ids.mid, ...lesson },
     { userId: ids.golden, ...lesson },
     { userId: ids.admin, ...lesson },
-    { userId: ids.new, ...question },
-    { userId: ids.mid, ...question },
+    ...(hasQuestion ? [{ userId: ids.new, ...question }, { userId: ids.mid, ...question }] : []),
   ]);
   return n;
 }

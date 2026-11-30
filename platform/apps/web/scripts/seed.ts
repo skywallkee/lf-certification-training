@@ -101,12 +101,12 @@ export async function seed(databaseUrl: string, opts: { today?: string; cohort?:
       .select({ id: question.id, refs: question.competencyRefs, options: question.options, knownIssue: question.knownIssue })
       .from(question)
       .where(eq(question.certCode, "CKA"));
+    // There may be no questions yet: then the learner simply has no practice history.
     const usable = ckaQuestions.filter((q) => !q.knownIssue);
-    if (usable.length === 0) throw new Error("No CKA questions found. Run pnpm curriculum:ingest first.");
     const rand = rng(42);
     const review = new Map<string, ReviewState>();
     // Ten days of practice ending yesterday, so the learner has a streak and a due review queue.
-    for (let day = 10; day >= 1; day--) {
+    for (let day = 10; day >= 1 && usable.length > 0; day--) {
       const date = addDays(today, -day);
       const quizId = randomUUID();
       const at = new Date(`${date}T18:00:00Z`);

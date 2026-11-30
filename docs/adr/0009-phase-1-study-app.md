@@ -33,7 +33,8 @@ them so later phases can revisit them on purpose.
    Foundation's policy pages (they were not reachable from the build sandbox). "Expiring" means within 90
    days of the end.
 8. **Sample content is flagged, not branched.** Mock items set `mock: true`, sit under `sample/` folders, are
-   labelled in the UI, and leave in one ingest run with `CONTENT_INCLUDE_SAMPLE=false`.
+   labelled in the UI, and leave in one ingest run with `CONTENT_INCLUDE_SAMPLE=false`. (Superseded: the sample
+   lessons were removed, and the rest of the sample set became test fixtures in [ADR 0025](0025-sample-set-becomes-test-fixtures.md).)
 
 ## Consequences
 
