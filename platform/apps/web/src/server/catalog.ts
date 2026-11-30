@@ -55,9 +55,14 @@ export interface CatalogLesson {
   minutes: number;
   competencyRefs: string[];
   mock: boolean;
+  /** The course section the lesson's front matter names, if any. */
+  section?: string | null;
 }
 
-/** One section of a cert's course outline (content/lessons/<cert>/sections.yaml). */
+/**
+ * One section of a cert's course outline: declared in content/lessons/<cert>/sections.yaml, with the lessons whose
+ * front matter names it in file order.
+ */
 export interface CatalogSection {
   certCode: string;
   key: string;
@@ -144,6 +149,7 @@ async function loadCatalog(): Promise<Catalog> {
         minutes: lesson.minutes,
         competencyRefs: lesson.competencyRefs,
         mock: lesson.mock,
+        section: lesson.section,
       })
       .from(lesson)
       .where(eq(lesson.published, true))
@@ -234,15 +240,16 @@ export interface OutlineLesson {
 
 export interface OutlineSection {
   key: string;
-  /** "Introduction"; the page adds "Section N: ". Null number for the trailing groups that are not in sections.yaml. */
+  /** "Introduction"; the page adds "Section N: ". Null number for the trailing groups that are not course sections. */
   title: string;
   number: number | null;
   lessons: OutlineLesson[];
 }
 
 /**
- * A cert's lessons as a numbered course: the sections of sections.yaml in order, then the cert's lessons that no
- * section lists yet (e.g. created in the admin editor) in file order, then lessons of other certs tagged with this
+ * A cert's lessons as a numbered course: the sections of sections.yaml in order, each with the lessons that name it
+ * (file lessons in file order, then lessons created in the admin editor that name it), then the cert's lessons with
+ * no known section in file order, then lessons of other certs tagged with this
  * cert's competencies, unnumbered. Lessons are numbered 1, 2, 3... across the first two groups.
  */
 export function lessonOutline(catalog: Catalog, cert: CatalogCert): OutlineSection[] {
@@ -252,9 +259,10 @@ export function lessonOutline(catalog: Catalog, cert: CatalogCert): OutlineSecti
   let n = 0;
   const out: OutlineSection[] = [];
   for (const s of catalog.sectionsByCert.get(cert.code) ?? []) {
-    const lessons = s.lessonIds
-      .map((id) => catalog.lessonsById.get(id))
-      .filter((l): l is CatalogLesson => l !== undefined && l.certCode === cert.code && !placed.has(l.id));
+    const listed = new Set(s.lessonIds);
+    const lessons = [...s.lessonIds.map((id) => catalog.lessonsById.get(id)), ...own.filter((l) => l.section === s.key && !listed.has(l.id))].filter(
+      (l): l is CatalogLesson => l !== undefined && l.certCode === cert.code && !placed.has(l.id),
+    );
     lessons.forEach((l) => placed.add(l.id));
     if (lessons.length > 0) out.push({ key: s.key, title: s.title, number: out.length + 1, lessons: lessons.map((lesson) => ({ lesson, number: ++n })) });
   }

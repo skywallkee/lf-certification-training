@@ -45,7 +45,7 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
   const anySample = certLessons.some((l) => l.mock) || (catalog.sampleQuestionCountByCert.get(cert.code) ?? 0) > 0;
   const weakest = readiness?.sufficient ? weakestDomain(readiness.domains) : undefined;
   const lower = cert.code.toLowerCase();
-  // The course outline: numbered lessons grouped into collapsible sections (content/lessons/<cert>/sections.yaml).
+  // The course outline: numbered lessons grouped into collapsible sections (sections.yaml plus each lesson's `section`).
   const outline = lessonOutline(catalog, cert);
   const lessonCount = outline.reduce((n, sec) => n + sec.lessons.length, 0);
   const completion = user ? await getLessonCompletion(user.id) : new Map<string, never>();

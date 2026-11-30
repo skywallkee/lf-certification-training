@@ -99,6 +99,9 @@ describe("authoring: editor JSON, validation and file export", () => {
     const dir = await mkdtemp(path.join(tmpdir(), "lfct-authoring-"));
     try {
       await cp(path.join(curriculum.contentDir, "curriculum"), path.join(dir, "curriculum"), { recursive: true });
+      // The lesson keeps its `section`, which the cert's sections file must declare.
+      await mkdir(path.join(dir, "lessons", "cka"), { recursive: true });
+      await cp(path.join(curriculum.contentDir, "lessons", "cka", "sections.yaml"), path.join(dir, "lessons", "cka", "sections.yaml"));
       const lesson = { ...editOf("lesson", content.lessons[0] as unknown as Record<string, unknown>), id: "exported-lesson" };
       // A fixture question: real ones name their lesson, which this temporary content folder does not have.
       const question = { ...editOf("question", content.questions.find((q) => q.mock) as unknown as Record<string, unknown>), id: "exported-question" };
@@ -111,7 +114,7 @@ describe("authoring: editor JSON, validation and file export", () => {
         await writeFile(file, itemToSource(type, item));
       }
       const loaded = await loadContent(await loadCurriculum(dir));
-      expect(loaded.lessons.map((l) => l.id)).toEqual(["exported-lesson"]);
+      expect(loaded.lessons.map((l) => [l.id, l.section])).toEqual([["exported-lesson", "introduction"]]);
       expect(loaded.questions.map((q) => q.id)).toEqual(["exported-question"]);
       expect(loaded.labs.map((l) => [l.id, l.kind])).toEqual([["exported-mock", "mock"]]);
       expect(loaded.quizMocks.map((m) => [m.id, m.cert])).toEqual([["exported-quiz-mock", "KCNA"]]);

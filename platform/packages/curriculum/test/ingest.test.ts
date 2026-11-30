@@ -112,8 +112,11 @@ describe.skipIf(!url)("content ingest", () => {
       { key: "core-concepts", position: 1, n: 23 },
     ]);
     expect(sections.rows.map((r) => r.position)).toEqual(sections.rows.map((_, i) => i));
-    expect(sections.rows.every((r) => r.n > 0)).toBe(true);
+    // A section may be declared before its first lesson exists, so sizes can be 0.
     expect(sections.rows.reduce((sum, r) => sum + r.n, 0)).toBe(content.lessons.filter((l) => l.cert === "CKA").length);
+    // Each lesson row keeps the section its front matter names, so editor exports keep it too.
+    const placed = await pool.query("SELECT l.id FROM lesson l JOIN lesson_section s ON s.cert_code = l.cert_code AND s.key = l.section AND l.id = ANY(s.lesson_ids) WHERE l.cert_code = 'CKA'");
+    expect(placed.rows).toHaveLength(content.lessons.filter((l) => l.cert === "CKA").length);
   });
 
   it("removes the items marked mock in one step", async () => {

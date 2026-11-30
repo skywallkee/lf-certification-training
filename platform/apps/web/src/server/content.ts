@@ -46,6 +46,7 @@ export async function authoringContext(): Promise<AuthoringContext> {
 export function lessonEditOf(row: LessonRow): LessonEdit {
   return {
     id: row.id,
+    ...(row.section ? { section: row.section } : {}),
     title: row.title,
     summary: row.summary,
     minutes: row.minutes,
@@ -123,6 +124,7 @@ export function lessonValues(l: LessonEdit) {
     video: l.video ?? null,
     competencyRefs: l.competencies,
     mock: l.mock,
+    section: l.section ?? null,
     contentHash: hashOfItem({ meta, body }),
   };
 }

@@ -36,7 +36,7 @@ export async function generateMetadata({ params }: { params: Promise<Params> }):
   };
 }
 
-/** One lesson on its own page, numbered by its place in the cert's course (content/lessons/<cert>/sections.yaml). */
+/** One lesson on its own page, numbered by its place in the cert's course (sections.yaml plus each lesson's `section`). */
 export default async function LessonPage({ params }: { params: Promise<Params> }) {
   const { code, lesson: id } = await params;
   const { catalog, cert } = await loadCert(code);

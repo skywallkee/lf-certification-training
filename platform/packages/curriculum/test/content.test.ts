@@ -45,15 +45,14 @@ describe("content in the repository", () => {
     expect(cka[1]!.lessonIds).toHaveLength(23);
     expect(cka.map((s) => s.position)).toEqual(cka.map((_, i) => i));
     expect(new Set(cka.map((s) => s.key)).size).toBe(cka.length);
-    for (const s of cka) {
-      expect(s.lessonIds.length, s.key).toBeGreaterThan(0);
-      // The page writes "Section N:" itself.
-      expect(s.title, s.key).not.toMatch(/^section\b/i);
-    }
-    const files = new Map(content.lessons.map((l) => [l.id, l.file]));
+    // The page writes "Section N:" itself.
+    for (const s of cka) expect(s.title, s.key).not.toMatch(/^section\b/i);
+    const lessons = content.lessons.filter((l) => l.cert === "CKA");
+    // Every CKA lesson names a section in its front matter, and the outline lists it there exactly once.
+    for (const l of lessons) expect(cka.find((s) => s.key === l.section)?.lessonIds, l.file).toContain(l.id);
+    const files = new Map(lessons.map((l) => [l.id, l.file]));
     const ordered = cka.flatMap((s) => s.lessonIds).map((id) => files.get(id)!);
-    // Every CKA lesson is in the outline exactly once.
-    expect([...ordered].sort()).toEqual(content.lessons.filter((l) => l.cert === "CKA").map((l) => l.file).sort());
+    expect(ordered).toEqual(lessons.map((l) => l.file).sort());
     // Lesson N is the file numbered NN for sections 1 and 2. Later files keep increasing numbers across sections,
     // with gaps allowed while a section is still being written.
     const numbers = ordered.map((file) => Number(/^lessons\/cka\/(\d+)-/.exec(file)?.[1]));
@@ -286,38 +285,59 @@ describe("lesson sections validation", () => {
   });
   afterAll(async () => rm(dir, { recursive: true, force: true }));
 
-  const lesson = (id: string) =>
-    ["---", `id: ${id}`, "title: T", "summary: S", "minutes: 5", "competencies:", "  - cka/storage/implement-storage-classes-dynamic-volume", "---", "Body"].join("\n");
+  const lesson = (id: string, section?: string, competency = "cka/storage/implement-storage-classes-dynamic-volume") =>
+    ["---", `id: ${id}`, ...(section ? [`section: ${section}`] : []), "title: T", "summary: S", "minutes: 5", "competencies:", `  - ${competency}`, "---", "Body"].join("\n");
   async function put(rel: string, text: string) {
     await mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
     await writeFile(path.join(dir, rel), text);
   }
-
-  it("loads a valid outline", async () => {
-    await put("lessons/cka/01-a.mdx", lesson("a"));
-    await put("lessons/cka/02-b.mdx", lesson("b"));
-    await put("lessons/cka/sections.yaml", stringify({ cert: "CKA", sections: [{ key: "one", title: "One", lessons: ["a"] }, { key: "two", title: "Two", lessons: ["b"] }] }));
-    const content = await loadContent(curriculum);
-    expect(content.lessonSections.map((s) => [s.key, s.position, s.lessonIds])).toEqual([
-      ["one", 0, ["a"]],
-      ["two", 1, ["b"]],
-    ]);
-  });
-
-  it("reports unknown, repeated, misplaced, out-of-order and missing lessons", async () => {
-    await put("lessons/cka/03-c.mdx", lesson("c"));
-    await put(
-      "lessons/cka/sections.yaml",
-      stringify({ cert: "CKA", sections: [{ key: "one", title: "One", lessons: ["b", "a", "ghost"] }, { key: "one", title: "Again", lessons: ["a"] }] }),
-    );
+  async function problemsOf(): Promise<string> {
     const err = await loadContent(curriculum).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ContentError);
-    const problems = (err as ContentError).problems.join("\n");
-    expect(problems).toContain('unknown lesson "ghost"');
-    expect(problems).toContain("duplicate section key one");
-    expect(problems).toContain('"a" is listed twice');
-    expect(problems).toContain('"a" (lessons/cka/01-a.mdx) is out of file order');
-    expect(problems).toContain("lesson c (lessons/cka/03-c.mdx) is in no section");
+    return (err as ContentError).problems.join("\n");
+  }
+  const outline = (...sections: { key: string; title: string }[]) => stringify({ cert: "CKA", sections });
+
+  it("builds the outline from each lesson's front matter, in file order, keeping sections not written yet", async () => {
+    await put("lessons/cka/01-a.mdx", lesson("a", "one"));
+    await put("lessons/cka/02-b.mdx", lesson("b", "one"));
+    await put("lessons/cka/03-c.mdx", lesson("c", "two"));
+    await put("lessons/cka/sections.yaml", outline({ key: "one", title: "One" }, { key: "two", title: "Two" }, { key: "three", title: "Three" }));
+    const content = await loadContent(curriculum);
+    expect(content.lessonSections.map((s) => [s.key, s.position, s.lessonIds])).toEqual([
+      ["one", 0, ["a", "b"]],
+      ["two", 1, ["c"]],
+      ["three", 2, []],
+    ]);
+    expect(content.lessons.find((l) => l.id === "c")?.section).toBe("two");
+  });
+
+  it("reports missing and unknown sections, and sections out of file order", async () => {
+    await put("lessons/cka/01-a.mdx", lesson("a", "two"));
+    await put("lessons/cka/02-b.mdx", lesson("b", "one"));
+    await put("lessons/cka/03-c.mdx", lesson("c"));
+    await put("lessons/cka/04-d.mdx", lesson("d", "ghost"));
+    await put("lessons/cka/sections.yaml", outline({ key: "one", title: "One" }, { key: "two", title: "Two" }));
+    const problems = await problemsOf();
+    expect(problems).toContain('lessons/cka/02-b.mdx: section: "one" comes before "two" (lessons/cka/01-a.mdx)');
+    expect(problems).toContain("lessons/cka/03-c.mdx: section: required; name one of the CKA sections in lessons/cka/sections.yaml (one, two)");
+    expect(problems).toContain('lessons/cka/04-d.mdx: section: unknown section "ghost"');
+  });
+
+  it("reports duplicate keys, \"Section N\" titles and a section on a cert with no sections file", async () => {
+    await put("lessons/cka/01-a.mdx", lesson("a", "one"));
+    await put("lessons/cka/02-b.mdx", lesson("b", "one"));
+    await put("lessons/cka/03-c.mdx", lesson("c", "one"));
+    await rm(path.join(dir, "lessons/cka/04-d.mdx"));
+    await put("lessons/kcna/01-k.mdx", lesson("k", "one", "kcna/kubernetes-fundamentals/scheduling"));
+    await put("lessons/cka/sections.yaml", outline({ key: "one", title: "One" }, { key: "one", title: "Again" }));
+    let problems = await problemsOf();
+    expect(problems).toContain("sections.1: duplicate section key one");
+    expect(problems).toContain("lessons/kcna/01-k.mdx: section: KCNA has no lessons/kcna/sections.yaml");
+    await put("lessons/cka/sections.yaml", outline({ key: "one", title: "One" }, { key: "two", title: "Section 2: Two" }));
+    problems = await problemsOf();
+    expect(problems).toContain('sections.1.title: the page adds "Section N: " itself');
+    expect(problems).not.toContain("CKA has no");
   });
 });
 
