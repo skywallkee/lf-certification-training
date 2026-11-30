@@ -149,6 +149,23 @@ export const lesson = pgTable(
   (t) => [index("lesson_cert_idx").on(t.certCode), index("lesson_refs_idx").using("gin", t.competencyRefs)],
 );
 
+/** A cert's course outline, one row per section of content/lessons/<cert>/sections.yaml. Replaced on every ingest. */
+export const lessonSection = pgTable(
+  "lesson_section",
+  {
+    certCode: text("cert_code")
+      .notNull()
+      .references(() => certification.code),
+    key: text("key").notNull(),
+    title: text("title").notNull(),
+    position: integer("position").notNull(),
+    /** Lesson ids in course order. Ids of lessons that no longer exist are skipped by the app. */
+    lessonIds: text("lesson_ids").array().notNull(),
+    file: text("file").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.certCode, t.key] })],
+);
+
 export const questionKind = pgEnum("question_kind", ["single", "multiple"]);
 
 /** Multiple-choice questions, one row per item in content/questions. Keyed by the question's stable id. */

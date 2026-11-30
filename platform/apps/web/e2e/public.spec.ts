@@ -10,17 +10,36 @@ test("visitors can browse certs and read a lesson without an account", async ({ 
   await expect(page.getByRole("heading", { name: "Certified Kubernetes Administrator" })).toBeVisible();
   await expect(page.getByText("Sample content").first()).toBeVisible();
 
-  await page.getByText("Troubleshooting", { exact: true }).click();
-  await page.getByRole("link", { name: "Troubleshoot clusters and nodes" }).click();
-  await expect(page.getByRole("heading", { name: "Course introduction: how to study for the CKA", level: 1 })).toBeVisible();
+  // Lessons come as a numbered course in collapsible sections; the first section starts open.
+  const lessons = page.getByRole("region", { name: "Lessons" });
+  await expect(lessons.getByText("Section 1: Introduction")).toBeVisible();
+  const coreConcepts = lessons.locator("details").filter({ hasText: "Section 2: Core Concepts" });
+  await expect(coreConcepts.getByRole("link", { name: /^Lesson 25 · / })).toBeHidden();
+  await coreConcepts.getByText("Section 2: Core Concepts").click();
+  const coreLinks = coreConcepts.getByRole("link", { name: /^Lesson \d+ · / });
+  await expect(coreLinks).toHaveCount(23);
+  await expect(coreLinks.first()).toHaveText(/^Lesson 3 · Core concepts/i);
+  await expect(coreLinks.last()).toHaveText(/^Lesson 25 · /);
+
+  // One lesson per page, numbered, with the next lesson linked.
+  await lessons.getByRole("link", { name: /^Lesson 1 · Course introduction/ }).click();
+  await expect(page).toHaveURL("/certs/cka/lessons/cka-course-introduction");
+  await expect(page.getByRole("heading", { name: "Lesson 1: Course introduction: how to study for the CKA", level: 1 })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1);
   await expect(page.getByRole("img", { name: "The five exam domains, placed on a cluster" })).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "Lessons in order" }).getByRole("link", { name: /Next · Lesson 2/ })).toBeVisible();
+
+  // The competency page lists its lessons and links to each one's page.
+  await page.getByRole("link", { name: "Troubleshoot clusters and nodes" }).click();
+  await expect(page.getByRole("link", { name: /^Lesson 1 · Course introduction/ })).toBeVisible();
+  await expect(page.locator('section[aria-labelledby="lesson-cka-course-introduction"]')).toHaveCount(0);
   await page.getByRole("link", { name: "Sign in to practise" }).click();
   await expect(page).toHaveURL(/\/sign-in\?next=/);
 });
 
 test("lesson code blocks are highlighted and can be copied", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  const url = "/certs/cka/domains/troubleshooting/competencies/troubleshoot-clusters-nodes";
+  const url = "/certs/cka/lessons/cka-course-introduction";
   await page.goto(url);
   const block = page.locator('section[aria-labelledby="lesson-cka-course-introduction"]').locator(".code-block").filter({ hasText: "kind.x-k8s.io" }).first();
   await expect(block.locator("code.language-yaml .hljs-attr").first()).toHaveText("kind:");

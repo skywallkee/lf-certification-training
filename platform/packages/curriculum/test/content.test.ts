@@ -32,6 +32,21 @@ describe("content in the repository", () => {
     expect(TEST_FIXTURES_DIR.endsWith(path.join("test", "fixtures", "sample-content"))).toBe(true);
   });
 
+  it("outlines the CKA course in two sections, numbering lessons 1 to 25 in file order", async () => {
+    const content = await loadContent(curriculum);
+    const cka = content.lessonSections.filter((s) => s.cert === "CKA");
+    expect(cka.map((s) => [s.position, s.title])).toEqual([
+      [0, "Introduction"],
+      [1, "Core Concepts"],
+    ]);
+    const files = new Map(content.lessons.map((l) => [l.id, l.file]));
+    const ordered = cka.flatMap((s) => s.lessonIds).map((id) => files.get(id)!);
+    expect(ordered).toHaveLength(25);
+    // Lesson N is the file numbered NN.
+    ordered.forEach((file, i) => expect(file).toMatch(new RegExp(`^lessons/cka/${String(i + 1).padStart(2, "0")}-`)));
+    expect(cka[0]!.lessonIds).toEqual(["cka-course-introduction", "cka-about-cka-certification"]);
+  });
+
   it("has 74 fixture questions across KCNA, KCSA, CKA and CKNE, all marked mock", async () => {
     const content = await loadContent(curriculum, { testFixtures: true });
     const sample = content.questions.filter((q) => q.mock);
@@ -183,6 +198,50 @@ describe("content validation", () => {
     expect(problems).toContain("missing YAML front matter");
     expect(problems).toContain("single-answer question needs exactly 1 correct option, has 2");
     expect(problems).toContain("must be an https URL");
+  });
+});
+
+describe("lesson sections validation", () => {
+  let dir: string;
+  let curriculum: Curriculum;
+  beforeAll(async () => {
+    dir = await mkdtemp(path.join(tmpdir(), "lfct-sections-"));
+    curriculum = { ...(await loadCurriculum()), contentDir: dir };
+  });
+  afterAll(async () => rm(dir, { recursive: true, force: true }));
+
+  const lesson = (id: string) =>
+    ["---", `id: ${id}`, "title: T", "summary: S", "minutes: 5", "competencies:", "  - cka/storage/implement-storage-classes-dynamic-volume", "---", "Body"].join("\n");
+  async function put(rel: string, text: string) {
+    await mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
+    await writeFile(path.join(dir, rel), text);
+  }
+
+  it("loads a valid outline", async () => {
+    await put("lessons/cka/01-a.mdx", lesson("a"));
+    await put("lessons/cka/02-b.mdx", lesson("b"));
+    await put("lessons/cka/sections.yaml", stringify({ cert: "CKA", sections: [{ key: "one", title: "One", lessons: ["a"] }, { key: "two", title: "Two", lessons: ["b"] }] }));
+    const content = await loadContent(curriculum);
+    expect(content.lessonSections.map((s) => [s.key, s.position, s.lessonIds])).toEqual([
+      ["one", 0, ["a"]],
+      ["two", 1, ["b"]],
+    ]);
+  });
+
+  it("reports unknown, repeated, misplaced, out-of-order and missing lessons", async () => {
+    await put("lessons/cka/03-c.mdx", lesson("c"));
+    await put(
+      "lessons/cka/sections.yaml",
+      stringify({ cert: "CKA", sections: [{ key: "one", title: "One", lessons: ["b", "a", "ghost"] }, { key: "one", title: "Again", lessons: ["a"] }] }),
+    );
+    const err = await loadContent(curriculum).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ContentError);
+    const problems = (err as ContentError).problems.join("\n");
+    expect(problems).toContain('unknown lesson "ghost"');
+    expect(problems).toContain("duplicate section key one");
+    expect(problems).toContain('"a" is listed twice');
+    expect(problems).toContain('"a" (lessons/cka/01-a.mdx) is out of file order');
+    expect(problems).toContain("lesson c (lessons/cka/03-c.mdx) is in no section");
   });
 });
 

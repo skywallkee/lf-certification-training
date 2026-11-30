@@ -2,11 +2,10 @@ import { expect, test } from "@playwright/test";
 import { expectAccessible, signIn } from "./helpers";
 
 /** The CKA Course introduction lesson, a real lesson in the rich format of ADR 0023. */
-const INTRO = "/certs/cka/domains/troubleshooting/competencies/troubleshoot-clusters-nodes";
+const INTRO = "/certs/cka/lessons/cka-course-introduction";
 
 test("a rich lesson shows its diagrams, blocks and video, and the video plays with captions", async ({ page }) => {
   await page.goto(INTRO);
-  // Scoped to the lesson's own section: other lessons can share this competency page.
   const lesson = page.locator('section[aria-labelledby="lesson-cka-course-introduction"]');
   await expect(lesson.getByRole("heading", { level: 1, name: /Course introduction: how to study for the CKA/ })).toBeVisible();
   await expect(lesson.getByRole("img", { name: "The five exam domains, placed on a cluster" })).toBeVisible();

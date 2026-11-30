@@ -8,7 +8,7 @@ import { Progress } from "@/components/ui/progress";
 import { formatShort, formatWeekday, daysBetween } from "@/lib/dates";
 import { HARD_AFTER_LAPSES, INTERVAL_DAYS, isHard, reviewMinutes, stepLabel } from "@/lib/review";
 import { en } from "@/messages/en";
-import { competencyPath, getCatalog, lessonsFor } from "@/server/catalog";
+import { competencyPath, getCatalog, lessonPath, lessonsFor } from "@/server/catalog";
 import { getReviewCleared, getReviewQueue, getReviewUpcoming } from "@/server/progress";
 import { requireOnboarded } from "@/server/session";
 import { learnerToday } from "@/server/today";
@@ -156,7 +156,7 @@ export default async function ReviewPage() {
                           <>
                             <span className="rounded-full bg-warning-soft px-2 py-0.5 text-xs font-semibold text-warning">Hard</span>
                             {ref ? (
-                              <Link href={competencyPath(ref)}>{lesson ? `Read “${lesson.title}”` : "Open the topic"}</Link>
+                              <Link href={lesson ? lessonPath(lesson) : competencyPath(ref)}>{lesson ? `Read “${lesson.title}”` : "Open the topic"}</Link>
                             ) : null}
                           </>
                         ) : null}

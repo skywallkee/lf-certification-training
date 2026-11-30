@@ -7,6 +7,7 @@ import {
   curriculumVersion,
   domain,
   lesson,
+  lessonSection,
   programMember,
   question,
 } from "@lfct/curriculum/db";
@@ -56,11 +57,22 @@ export interface CatalogLesson {
   mock: boolean;
 }
 
+/** One section of a cert's course outline (content/lessons/<cert>/sections.yaml). */
+export interface CatalogSection {
+  certCode: string;
+  key: string;
+  title: string;
+  position: number;
+  lessonIds: string[];
+}
+
 export interface Catalog {
   certs: Map<string, CatalogCert>;
   competencies: Map<string, { cert: CatalogCert; domain: CatalogDomain; competency: CatalogCompetency }>;
   lessons: CatalogLesson[];
   lessonsById: Map<string, CatalogLesson>;
+  /** Course outline sections per cert code, in order. */
+  sectionsByCert: Map<string, CatalogSection[]>;
   /** Number of questions tagged with each competency ref. */
   questionsByCompetency: Map<string, number>;
   questionCountByCert: Map<string, number>;
@@ -91,7 +103,7 @@ export function invalidateCatalog(): void {
 
 async function loadCatalog(): Promise<Catalog> {
   const db = getDb();
-  const [certRows, rows, members, lessonRows, questionRows] = await Promise.all([
+  const [certRows, rows, members, lessonRows, questionRows, sectionRows] = await Promise.all([
     db
       .select({
         code: certification.code,
@@ -137,6 +149,10 @@ async function loadCatalog(): Promise<Catalog> {
       .where(eq(lesson.published, true))
       .orderBy(asc(lesson.file)),
     db.select({ certCode: question.certCode, refs: question.competencyRefs, mock: question.mock }).from(question).where(eq(question.published, true)),
+    db
+      .select({ certCode: lessonSection.certCode, key: lessonSection.key, title: lessonSection.title, position: lessonSection.position, lessonIds: lessonSection.lessonIds })
+      .from(lessonSection)
+      .orderBy(asc(lessonSection.certCode), asc(lessonSection.position)),
   ]);
 
   const certs = new Map<string, CatalogCert>();
@@ -192,6 +208,7 @@ async function loadCatalog(): Promise<Catalog> {
     competencies,
     lessons: lessonRows,
     lessonsById: new Map(lessonRows.map((l) => [l.id, l])),
+    sectionsByCert: sectionRows.reduce((m, r) => m.set(r.certCode, [...(m.get(r.certCode) ?? []), r]), new Map<string, CatalogSection[]>()),
     questionsByCompetency,
     questionCountByCert,
     sampleQuestionCountByCert,
@@ -202,6 +219,69 @@ async function loadCatalog(): Promise<Catalog> {
 export function competencyPath(ref: string): string {
   const [cert, d, c] = ref.split("/");
   return `/certs/${cert}/domains/${d}/competencies/${c}`;
+}
+
+/** The page of one lesson. Lessons live under the cert they belong to (the cert of their first competency). */
+export function lessonPath(lesson: { id: string; certCode: string }): string {
+  return `/certs/${lesson.certCode.toLowerCase()}/lessons/${lesson.id}`;
+}
+
+export interface OutlineLesson {
+  lesson: CatalogLesson;
+  /** 1-based course order across sections; null for lessons of another cert that cover this cert's topics. */
+  number: number | null;
+}
+
+export interface OutlineSection {
+  key: string;
+  /** "Introduction"; the page adds "Section N: ". Null number for the trailing groups that are not in sections.yaml. */
+  title: string;
+  number: number | null;
+  lessons: OutlineLesson[];
+}
+
+/**
+ * A cert's lessons as a numbered course: the sections of sections.yaml in order, then the cert's lessons that no
+ * section lists yet (e.g. created in the admin editor) in file order, then lessons of other certs tagged with this
+ * cert's competencies, unnumbered. Lessons are numbered 1, 2, 3... across the first two groups.
+ */
+export function lessonOutline(catalog: Catalog, cert: CatalogCert): OutlineSection[] {
+  const refs = new Set(certRefs(cert));
+  const own = catalog.lessons.filter((l) => l.certCode === cert.code);
+  const placed = new Set<string>();
+  let n = 0;
+  const out: OutlineSection[] = [];
+  for (const s of catalog.sectionsByCert.get(cert.code) ?? []) {
+    const lessons = s.lessonIds
+      .map((id) => catalog.lessonsById.get(id))
+      .filter((l): l is CatalogLesson => l !== undefined && l.certCode === cert.code && !placed.has(l.id));
+    lessons.forEach((l) => placed.add(l.id));
+    if (lessons.length > 0) out.push({ key: s.key, title: s.title, number: out.length + 1, lessons: lessons.map((lesson) => ({ lesson, number: ++n })) });
+  }
+  const rest = own.filter((l) => !placed.has(l.id));
+  if (rest.length > 0) {
+    out.push({ key: "more", title: out.length > 0 ? "More lessons" : "Lessons", number: null, lessons: rest.map((lesson) => ({ lesson, number: ++n })) });
+  }
+  const related = catalog.lessons.filter((l) => l.certCode !== cert.code && l.competencyRefs.some((r) => refs.has(r)));
+  if (related.length > 0) {
+    out.push({ key: "related", title: "From other certifications", number: null, lessons: related.map((lesson) => ({ lesson, number: null })) });
+  }
+  return out;
+}
+
+/** Where a lesson sits in its own cert's course: its number, its section, and the lessons before and after it. */
+export function lessonPlace(catalog: Catalog, lesson: CatalogLesson) {
+  const cert = catalog.certs.get(lesson.certCode);
+  const numbered = cert ? lessonOutline(catalog, cert).filter((s) => s.key !== "related") : [];
+  const flat = numbered.flatMap((s) => s.lessons.map((l) => ({ ...l, section: s })));
+  const i = flat.findIndex((x) => x.lesson.id === lesson.id);
+  if (i < 0) return { number: null, section: null, previous: null, next: null };
+  return { number: flat[i]!.number, section: flat[i]!.section, previous: flat[i - 1] ?? null, next: flat[i + 1] ?? null };
+}
+
+/** "Lesson 4 · Cluster architecture..." when the lesson has a number, else the plain title. */
+export function numberedTitle(title: string, number: number | null): string {
+  return number === null ? title : `Lesson ${number} · ${title}`;
 }
 
 export function lessonsFor(catalog: Catalog, ref: string): CatalogLesson[] {

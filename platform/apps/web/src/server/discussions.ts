@@ -17,7 +17,7 @@ import {
   type ViewPost,
   type Viewer,
 } from "@/lib/discussions";
-import { competencyPath } from "./catalog";
+import { lessonPath } from "./catalog";
 import { sendEmail } from "./email";
 import { discussionsUnsubscribeUrl, discussionsOneClickUrl } from "./unsubscribe";
 
@@ -48,8 +48,7 @@ export async function describeTarget(type: TargetType, id: string, viewer: Viewe
   if (type === "lesson") {
     const [l] = await db.select().from(lessonTable).where(eq(lessonTable.id, id));
     if (!l || (!l.published && !admin)) return null;
-    const ref = l.competencyRefs[0];
-    const href = ref ? `${competencyPath(ref)}#discussion-lesson-${l.id}` : "/certs";
+    const href = `${lessonPath(l)}#discussion-lesson-${l.id}`;
     return { type, id, label: `Lesson: ${l.title}`, title: l.title, href };
   }
   if (type === "question") {

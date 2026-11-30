@@ -3,7 +3,7 @@ import { and, eq, ilike, isNull, or, type SQL } from "drizzle-orm";
 import { lab, lesson, question, quizMock } from "@lfct/curriculum/db";
 import { getDb } from "@/db";
 import { plainText, scoreItem, snippetAround, tokenize, truncate, type SearchKind, type SearchResult } from "@/lib/search";
-import { competencyPath, getCatalog } from "./catalog";
+import { competencyPath, getCatalog, lessonPath } from "./catalog";
 
 export type { SearchResult } from "@/lib/search";
 
@@ -92,7 +92,7 @@ export async function search(query: string, options: SearchOptions = {}): Promis
     results.push({
       kind: "lesson",
       title: l.title,
-      href: `${competencyPath(l.refs[0]!)}#lesson-${l.id}`,
+      href: lessonPath({ id: l.id, certCode: l.cert }),
       cert: l.cert,
       context: `${l.cert} · ${l.summary}`,
       snippet: inTitle ? undefined : snippetAround(body, tokens),

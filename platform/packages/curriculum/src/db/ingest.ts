@@ -200,6 +200,13 @@ export async function ingestContent(db: Db, content: Content): Promise<ContentIn
         .values({ id: l.id, ...values })
         .onConflictDoUpdate({ target: schema.lesson.id, set: { ...values, updatedAt: new Date() }, setWhere: eq(schema.lesson.origin, "file") });
     }
+    // The outline is small and fully described by the files, so it is replaced rather than diffed.
+    await tx.delete(schema.lessonSection);
+    if (content.lessonSections.length > 0) {
+      await tx.insert(schema.lessonSection).values(
+        content.lessonSections.map((s) => ({ certCode: s.cert, key: s.key, title: s.title, position: s.position, lessonIds: s.lessonIds, file: s.file })),
+      );
+    }
     for (const q of content.questions) {
       const values = {
         certCode: q.cert,

@@ -1,7 +1,7 @@
 import Link from "next/link";
 import type { NextStep } from "@/lib/next-step";
 import { pct } from "@/lib/readiness";
-import { competencyPath } from "@/server/catalog";
+import { lessonPath } from "@/server/catalog";
 import { buttonVariants } from "./ui/button";
 
 function reason(domain: { name: string; weight: number; answers: number; mastery: number }, cert: string) {
@@ -62,7 +62,7 @@ export function NextStepCard({ step }: { step: NextStep }) {
       <div className="mt-1 flex flex-wrap gap-3">
         {step.kind === "lesson" ? (
           <>
-            <Link href={competencyPath(step.competency.ref)} className={buttonVariants()}>
+            <Link href={lessonPath({ id: step.lesson.id, certCode: step.cert })} className={buttonVariants()}>
               Start lesson · {step.lesson.minutes} min
             </Link>
             <Link href={`/practice?cert=${cert}&domains=${step.domain.key}`} className={buttonVariants({ variant: "outline" })}>
