@@ -1,0 +1,750 @@
+---
+id: cka-multiple-schedulers
+title: "Multiple schedulers: running a second scheduler next to the default one"
+summary: "Why a cluster can have more than one scheduler, how one field in the Pod spec picks between them, how to deploy a second kube-scheduler as a Deployment or a static Pod, and how to prove which scheduler placed a Pod."
+minutes: 20
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+  - cka/troubleshooting/troubleshoot-cluster-components
+docs:
+  - title: "Kubernetes docs: Configure Multiple Schedulers"
+    url: https://kubernetes.io/docs/tasks/extend-kubernetes/configure-multiple-schedulers/
+  - title: "Kubernetes docs: Running Multiple Schedulers"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/running-multiple-schedulers/
+  - title: "Kubernetes docs: Scheduler Configuration"
+    url: https://kubernetes.io/docs/reference/scheduling/config/
+  - title: "Kubernetes docs: kube-scheduler Configuration (v1)"
+    url: https://kubernetes.io/docs/reference/config-api/kube-scheduler-config.v1/
+  - title: "Kubernetes docs: Kubernetes Scheduler"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/kube-scheduler/
+mock: false
+diagrams:
+  routing:
+    title: "One field decides which scheduler handles a Pod"
+    caption: "Each scheduler only picks up Pods that carry a name it serves. A Pod with no schedulerName gets default-scheduler. A Pod that names a scheduler nobody serves waits for ever, with no events."
+    nodes:
+      - { id: web, label: "Pod web", sub: "no schedulerName", icon: pod, col: 0, row: 0 }
+      - { id: batch, label: "Pod batch", sub: "my-scheduler", icon: pod, col: 0, row: 1 }
+      - { id: lost, label: "Pod lost", sub: "my-schedular (typo)", icon: pod, col: 0, row: 2 }
+      - { id: default, label: "kube-scheduler", sub: "default-scheduler", icon: process, col: 1, row: 0, tone: primary }
+      - { id: second, label: "Second scheduler", sub: "my-scheduler", icon: process, col: 1, row: 1, tone: warning }
+      - { id: nobody, label: "No scheduler", sub: "name not served", icon: generic, col: 1, row: 2, tone: muted }
+      - { id: node-1, label: "node-1", sub: "runs web", icon: node, col: 2, row: 0, tone: success }
+      - { id: node-2, label: "node-2", sub: "runs batch", icon: node, col: 2, row: 1, tone: success }
+      - { id: pending, label: "Pending", sub: "no events, no node", icon: generic, col: 2, row: 2, tone: muted }
+    edges:
+      - { from: web, to: default, label: "default" }
+      - { from: default, to: node-1, label: "binds" }
+      - { from: batch, to: second, label: "by name" }
+      - { from: second, to: node-2, label: "binds" }
+      - { from: lost, to: nobody, label: "no match", dashed: true }
+      - { from: nobody, to: pending, label: "waits", dashed: true }
+  second-scheduler:
+    title: "What a second scheduler is made of"
+    caption: "A second scheduler is the same kube-scheduler binary, started with its own configuration file. As a Deployment it needs a ServiceAccount with the scheduler's permissions and a ConfigMap that holds the configuration."
+    nodes:
+      - { id: cm, label: "ConfigMap", sub: "name, leader election", icon: config, col: 0, row: 0 }
+      - { id: sa, label: "ServiceAccount", sub: "my-scheduler", icon: secret, col: 0, row: 1 }
+      - { id: rbac, label: "ClusterRoleBinding", sub: "system:kube-scheduler", icon: policy, col: 0, row: 2 }
+      - { id: deploy, label: "Deployment", sub: "kube-system", icon: deployment, col: 1, row: 0 }
+      - { id: spod, label: "Scheduler Pod", sub: "kube-scheduler image", icon: process, col: 1, row: 1, tone: primary }
+      - { id: api, label: "API server", sub: "Pods, nodes, bindings", icon: control-plane, col: 2, row: 1 }
+    edges:
+      - { from: deploy, to: spod, label: "creates" }
+      - { from: cm, to: spod, label: "mounted as --config" }
+      - { from: sa, to: spod, label: "runs as" }
+      - { from: rbac, to: sa, label: "grants" }
+      - { from: spod, to: api, label: "watches", both: true }
+  conflict:
+    title: "Separate schedulers do not see each other's plans"
+    caption: "Each scheduler process keeps its own picture of free capacity. Two of them can promise the same free CPU to two Pods; the kubelet then rejects the Pod that arrives second. Give each scheduler its own set of nodes."
+    nodes:
+      - { id: web, label: "Pod web", sub: "requests 1 CPU", icon: pod, col: 0, row: 0 }
+      - { id: batch, label: "Pod batch", sub: "requests 1 CPU", icon: pod, col: 0, row: 2 }
+      - { id: default, label: "default-scheduler", sub: "sees 1 CPU free", icon: process, col: 1, row: 0, tone: primary }
+      - { id: second, label: "my-scheduler", sub: "sees 1 CPU free", icon: process, col: 1, row: 2, tone: warning }
+      - { id: node, label: "node-1", sub: "1 CPU unreserved", icon: node, col: 2, row: 1 }
+    edges:
+      - { from: web, to: default, label: "pending" }
+      - { from: batch, to: second, label: "pending" }
+      - { from: default, to: node, label: "binds web" }
+      - { from: second, to: node, label: "binds batch" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Multiple schedulers"
+      narration: >-
+        A cluster normally has one scheduler, and it places every Pod. But Kubernetes lets you run more than one. In
+        this lesson you will see how a Pod chooses its scheduler, how to deploy a second one, and how to prove which
+        scheduler placed a Pod.
+      visual:
+        kind: title
+        heading: "Multiple schedulers"
+        subheading: "A second scheduler next to the default one"
+    - id: why
+      title: "Why run a second scheduler"
+      narration: >-
+        The default scheduler is a good general purpose choice, but some workloads want different rules. Batch jobs
+        may want to be packed tightly on few nodes, while web servers want to be spread out. Some teams write their
+        own scheduler for special hardware. And all of this should happen without changing how every other Pod is
+        placed.
+      visual:
+        kind: points
+        heading: "Why a second scheduler?"
+        items:
+          - "Some workloads want different placement rules"
+          - "Pack batch jobs, spread web servers"
+          - "Custom logic for special hardware"
+          - "Everything else keeps the default behaviour"
+    - id: routing
+      title: "How a Pod chooses its scheduler"
+      narration: >-
+        Every Pod has a scheduler name field. If you leave it out, the API server fills in default scheduler, so the
+        default scheduler picks the Pod up and binds it. A Pod that names my scheduler is ignored by the default one,
+        and placed by the second scheduler. Now watch the trap. A Pod with a typo in the name matches no scheduler,
+        so it stays Pending with no events at all.
+      visual:
+        kind: diagram
+        diagram: routing
+        steps:
+          - [web, batch, lost]
+          - [web, default, web-default, node-1, default-node-1]
+          - [batch, second, batch-second, node-2, second-node-2]
+          - [lost]
+          - [lost, nobody, lost-nobody, pending, nobody-pending]
+    - id: pod-spec
+      title: "One line in the Pod"
+      narration: >-
+        Here is the whole change on the workload side. Scheduler name sits directly under spec, next to containers.
+        Its value must match a name that a running scheduler serves, letter for letter. And it can only be set when
+        the Pod is created, so for an existing Pod you delete it and create it again.
+      visual:
+        kind: code
+        heading: "A Pod for the second scheduler"
+        lang: yaml
+        code: |
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: batch
+          spec:
+            schedulerName: my-scheduler
+            containers:
+              - name: batch
+                image: busybox:1.37
+                command: ["sleep", "3600"]
+        steps: ["1-10", "5-7", "6", "6"]
+    - id: parts
+      title: "What a second scheduler is made of"
+      narration: >-
+        A second scheduler is simply the kube-scheduler binary started one more time. A Deployment in the kube-system
+        namespace creates its Pod. A ConfigMap holds its configuration file, mounted into the Pod and passed with the
+        config flag. The Pod runs as its own ServiceAccount. A ClusterRoleBinding gives that account the same
+        permissions as the built in scheduler. With those, it can watch Pods and nodes, and write bindings to the API
+        server.
+      visual:
+        kind: diagram
+        diagram: second-scheduler
+        steps:
+          - [spod]
+          - [deploy, deploy-spod]
+          - [cm, cm-spod]
+          - [sa, sa-spod]
+          - [rbac, rbac-sa]
+          - [api, spod-api]
+    - id: config
+      title: "The configuration file"
+      narration: >-
+        The configuration file is short. It is a Kube Scheduler Configuration object. Under profiles, scheduler name
+        is the name this scheduler answers to, and it must be unique in the cluster. Leader election is switched off
+        here, because there is only one copy of this scheduler. If you left it on with the default settings, it would
+        wait for the lock that the default scheduler already holds, and never schedule anything.
+      visual:
+        kind: code
+        heading: "my-scheduler-config.yaml"
+        lang: yaml
+        code: |
+          apiVersion: kubescheduler.config.k8s.io/v1
+          kind: KubeSchedulerConfiguration
+          profiles:
+            - schedulerName: my-scheduler
+          leaderElection:
+            leaderElect: false
+        steps: ["1-6", "1-2", "3-4", "5-6", "5-6"]
+    - id: verify
+      title: "Prove who scheduled the Pod"
+      narration: >-
+        Check that the second scheduler is running. Create the Pod that names it, and see that it gets a node. Then
+        read the events of the Pod. The Scheduled event names its source, and here it says my scheduler, not default
+        scheduler.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n kube-system get pods -l component=scheduler"
+            out: "NAME                            READY   STATUS    RESTARTS   AGE\nmy-scheduler-7c9d8b6f5d-x2kqp   1/1     Running   0          40s"
+          - cmd: "kubectl apply -f batch.yaml && kubectl get pod batch -o wide"
+            out: "NAME    READY   STATUS    RESTARTS   AGE   IP           NODE\nbatch   1/1     Running   0          6s    10.244.2.7   node-2"
+          - cmd: "kubectl describe pod batch | grep -A 3 Events"
+            out: "Events:\n  Type    Reason     Age   From          Message\n  Normal  Scheduled  8s    my-scheduler  Successfully assigned default/batch to node-2"
+          - cmd: "kubectl get events --field-selector reason=Scheduled -o wide | grep batch"
+            out: "8s   Normal   Scheduled   pod/batch   my-scheduler   Successfully assigned default/batch to node-2"
+    - id: stuck
+      title: "When the Pod stays Pending"
+      narration: >-
+        A Pod that asks for a second scheduler and stays Pending with no events means nobody answered to that name.
+        Print the name the Pod asks for. Then look at the scheduler itself, here it is crash looping. Its logs tell
+        you why, in this case the configuration file has a mistake.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl describe pod batch | tail -n 1"
+            out: "Events:  <none>"
+          - cmd: "kubectl get pod batch -o jsonpath='{.spec.schedulerName}{\"\\n\"}'"
+            out: "my-scheduler"
+          - cmd: "kubectl -n kube-system get pods -l component=scheduler"
+            out: "NAME                            READY   STATUS             RESTARTS\nmy-scheduler-7c9d8b6f5d-x2kqp   0/1     CrashLoopBackOff   4"
+          - cmd: "kubectl -n kube-system logs deploy/my-scheduler | tail -n 1"
+            out: "Error: strict decoding error: unknown field \"profiles[0].schedulerNam\""
+    - id: conflict
+      title: "Two schedulers, one node"
+      narration: >-
+        Separate scheduler processes do not talk to each other. Here two Pods are pending, one for each scheduler,
+        and each wants one CPU. Both schedulers see the same single free CPU on node one, and both bind their Pod
+        there. The kubelet accepts the first Pod and rejects the second. So give each scheduler its own nodes, or use
+        profiles inside one scheduler, which is the next lesson.
+      visual:
+        kind: diagram
+        diagram: conflict
+        steps:
+          - [default, second]
+          - [web, batch, web-default, batch-second]
+          - [node, default-node, second-node]
+          - [node]
+          - [default, second, node]
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Copy the Pod field from the documentation page called Configure Multiple Schedulers, it has the full
+        manifests too. Start a second scheduler from the default one, by copying the static Pod manifest and changing
+        the name, the port and the config. Pending with no events means check the scheduler name first. And the From
+        column of the Scheduled event is your proof of who placed the Pod.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "Docs page: Configure Multiple Schedulers"
+          - "Copy the default manifest: new name, port, config"
+          - "Pending with no events: check schedulerName"
+          - "Scheduled event, From column: the proof"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A cluster can run several schedulers, each with a unique name. A Pod picks one with scheduler name in its
+        spec, and gets default scheduler when it says nothing. A second scheduler is the same binary with its own
+        configuration, permissions and leader election settings. A name that no scheduler serves leaves the Pod
+        Pending without events. Now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Several schedulers, each with a unique name"
+          - "spec.schedulerName picks one; the default is default-scheduler"
+          - "Same binary, own config, RBAC and leader election"
+          - "Unknown name: Pending for ever, no events"
+          - "Check the Scheduled event to see who placed a Pod"
+---
+
+## Why you would run more than one scheduler
+
+The default scheduler, covered in the kube-scheduler lesson, places every Pod with one set of rules: filter out the
+nodes that cannot run the Pod, score the rest, prefer nodes with more room. That suits most workloads, but not all of
+them:
+
+- **Different placement goals.** Web servers should be spread out so a node failure hurts little. Batch jobs are
+  cheaper when they are packed onto few nodes, so the idle ones can be removed.
+- **Special logic.** Machine learning and batch platforms (Volcano, YuniKorn and others) ship their own scheduler
+  that understands queues, job groups or GPUs.
+- **Trying a change safely.** A new scheduler configuration can be tested on a handful of Pods while everything
+  else stays on the scheduler you trust.
+
+Kubernetes does not make you choose. Any number of schedulers can run side by side, and every Pod says which one it
+wants.
+
+<KeyIdea>
+Each scheduler has a name and only places Pods whose `spec.schedulerName` matches it. A Pod that says nothing gets
+`default-scheduler`. A Pod that names a scheduler nobody serves is placed by nobody.
+</KeyIdea>
+
+## What "a scheduler" is to Kubernetes
+
+<Diagram id="routing" />
+
+Nothing registers a scheduler with the cluster. There is no Scheduler object, no list to add it to. A scheduler is
+just a program that:
+
+1. watches the API server for Pods with an empty `spec.nodeName` **and** a `spec.schedulerName` it serves,
+2. picks a node for each, and
+3. posts a Binding, which sets `spec.nodeName`.
+
+The whole routing mechanism is therefore one string compare on one field:
+
+| Pod's `spec.schedulerName` | Who places it |
+|----------------------------|---------------|
+| Not set | The API server fills in `default-scheduler`, so the default kube-scheduler |
+| `default-scheduler` | The default kube-scheduler |
+| `my-scheduler`, and a scheduler serving that name runs | That scheduler |
+| A name no running scheduler serves | **Nobody.** The Pod stays `Pending`, with no events |
+
+A few consequences follow from that design:
+
+- **Names must be unique.** If two schedulers answered to the same name, both would try to place the same Pods.
+- **The field is fixed at creation.** You cannot move a live Pod to another scheduler; recreate it. For a
+  Deployment, DaemonSet or Job, set `schedulerName` in the **Pod template** (`spec.template.spec.schedulerName`),
+  and the controller creates new Pods with it.
+- **Everything not marked stays on the default.** Adding a second scheduler changes nothing for existing workloads,
+  system Pods or DaemonSets.
+- **Static Pods and Pods with `nodeName` set never reach any scheduler**, whatever `schedulerName` says.
+
+## How a second scheduler works
+
+<Diagram id="second-scheduler" />
+
+In the exam, and in most clusters, a "second scheduler" is not new software. It is the **same kube-scheduler
+binary**, started a second time with a different configuration. Four things make it a separate scheduler:
+
+| What | Why it matters | Where it is set |
+|------|----------------|-----------------|
+| Its **name** | Decides which Pods it places | `profiles[].schedulerName` in the configuration file |
+| Its **configuration file** | Carries the name, the leader election settings and any plugin changes | A `KubeSchedulerConfiguration`, passed with `--config=<path>` |
+| Its **identity and permissions** | It must read Pods and nodes and create Bindings and Events | A ServiceAccount bound to the `system:kube-scheduler` ClusterRole, or the kubeconfig `/etc/kubernetes/scheduler.conf` |
+| Its **leader election lock** | Two different schedulers must not compete for one lock | `leaderElection` in the configuration file |
+
+The smallest useful configuration file is six lines:
+
+```yaml
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+profiles:
+  - schedulerName: my-scheduler
+leaderElection:
+  leaderElect: false
+```
+
+<Callout kind="warning" title="There is no --scheduler-name flag any more">
+Older courses and blog posts start the second scheduler with `--scheduler-name=my-scheduler`. That flag was removed
+from kube-scheduler years ago; with it the scheduler exits at once with `unknown flag`. The name now lives only in
+the configuration file, under `profiles`.
+</Callout>
+
+### Why leader election needs attention
+
+Leader election exists for **copies of the same scheduler**: with three control plane nodes, three default
+schedulers run, and a Lease named `kube-scheduler` in `kube-system` makes sure only one is active.
+
+A second scheduler is not a copy of the default one, so it must stay out of that election. If you start it with
+leader election on and the default lock name, it politely waits for a lock the default scheduler never gives up.
+It runs, it looks healthy, and it schedules nothing.
+
+| Your second scheduler runs as | Set |
+|-------------------------------|-----|
+| One replica | `leaderElect: false` |
+| Several replicas | `leaderElect: true`, plus its **own** `resourceName` (for example `my-scheduler`) and `resourceNamespace`, and permission to use a Lease of that name |
+
+<DeepDive title="Leader election with several replicas of the second scheduler">
+With more than one replica, give the group its own lock:
+
+```yaml
+leaderElection:
+  leaderElect: true
+  resourceNamespace: kube-system
+  resourceName: my-scheduler
+```
+
+The built-in `system:kube-scheduler` ClusterRole only allows `get` and `update` on the Lease named
+`kube-scheduler`. For another lock name, add it to the rule's `resourceNames` (`kubectl edit clusterrole
+system:kube-scheduler`), or bind a small Role of your own that allows `get`, `update` and `create` on that Lease.
+Without it the scheduler logs `leases.coordination.k8s.io "my-scheduler" is forbidden` and never becomes leader.
+
+Check who holds each lock with `kubectl -n kube-system get lease`.
+</DeepDive>
+
+### Permissions
+
+A scheduler that cannot list Pods or create Bindings does nothing useful. Run as a Deployment, it uses a
+ServiceAccount, and the documentation binds three things to it:
+
+| Binding | Gives |
+|---------|-------|
+| ClusterRoleBinding to `system:kube-scheduler` | Everything the built-in scheduler may do: watch Pods and nodes, create Bindings and Events |
+| ClusterRoleBinding to `system:volume-scheduler` | Reading and updating PersistentVolumes, claims and StorageClasses, for Pods with volumes |
+| RoleBinding in `kube-system` to `extension-apiserver-authentication-reader` | Reading the API server's authentication settings, for its own HTTPS endpoint |
+
+Run as a static Pod on a kubeadm control plane node, it can reuse `/etc/kubernetes/scheduler.conf`, which already
+signs in as `system:kube-scheduler`, so no extra RBAC is needed.
+
+## Two ways to run it
+
+| | As a Deployment | As a static Pod |
+|---|-----------------|-----------------|
+| Where it is defined | Objects in `kube-system`: ServiceAccount, bindings, ConfigMap, Deployment | A manifest in `/etc/kubernetes/manifests` plus a config file on the control plane node |
+| Who starts it | The **default scheduler** places its Pod, the kubelet runs it | The kubelet alone |
+| Credentials | ServiceAccount token | `/etc/kubernetes/scheduler.conf` |
+| Port `10259` | Free: the Pod has its own network namespace | **Taken** by the default scheduler on the host network; pick another `--secure-port` |
+| Good for | The documented way, works on any cluster | kubeadm clusters, and the usual exam shortcut: copy the default manifest |
+
+## Separate schedulers do not coordinate
+
+<Diagram id="conflict" />
+
+Each scheduler process keeps its own cache of what is free on every node. Inside one process that cache is updated
+the moment a Pod is assigned, so two Pods are never promised the same space. Between **separate processes** there
+is no such protection: two schedulers can look at the same node at the same moment, both see room for one more Pod,
+and both bind there.
+
+The node is the last line of defence. The kubelet checks every Pod it is handed against what it really has, and
+rejects the one that does not fit: the Pod fails with a status such as `OutOfcpu` or `OutOfmemory`. A controller
+then creates a replacement; a bare Pod stays failed.
+
+Two ways to avoid this:
+
+- **Give each scheduler its own nodes.** Label a node pool and make the Pods of each scheduler target it with
+  `nodeSelector` or node affinity (plus a taint to keep others out).
+- **Use profiles in one scheduler instead.** A single kube-scheduler can serve several names from one process,
+  with one shared cache and queue, so it cannot contradict itself. That is the subject of the next lesson,
+  *Configuring Scheduler Profiles*, and it is the better choice when all you need is different plugin settings.
+
+<Callout kind="warning" title="A second scheduler is a second thing to keep alive">
+If the second scheduler is down, the Pods that name it are not handed to the default scheduler. They wait. Nothing
+in the cluster falls back for you.
+</Callout>
+
+## Using it
+
+<Example title="Deploy a second scheduler as a Deployment">
+This is the manifest from the documentation page *Configure Multiple Schedulers*, shortened to the parts that
+matter. It uses the same image as the default scheduler; read the tag from the running one:
+
+```bash
+kubectl -n kube-system get pod -l component=kube-scheduler \
+  -o jsonpath='{.items[0].spec.containers[0].image}{"\n"}'
+```
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: my-scheduler
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: my-scheduler-as-kube-scheduler
+subjects:
+  - kind: ServiceAccount
+    name: my-scheduler
+    namespace: kube-system
+roleRef:
+  kind: ClusterRole
+  name: system:kube-scheduler
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: my-scheduler-as-volume-scheduler
+subjects:
+  - kind: ServiceAccount
+    name: my-scheduler
+    namespace: kube-system
+roleRef:
+  kind: ClusterRole
+  name: system:volume-scheduler
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: my-scheduler-extension-apiserver-authentication-reader
+  namespace: kube-system
+subjects:
+  - kind: ServiceAccount
+    name: my-scheduler
+    namespace: kube-system
+roleRef:
+  kind: Role
+  name: extension-apiserver-authentication-reader
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: my-scheduler-config
+  namespace: kube-system
+data:
+  my-scheduler-config.yaml: |
+    apiVersion: kubescheduler.config.k8s.io/v1
+    kind: KubeSchedulerConfiguration
+    profiles:
+      - schedulerName: my-scheduler
+    leaderElection:
+      leaderElect: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: my-scheduler
+  namespace: kube-system
+  labels:
+    component: scheduler
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      component: scheduler
+  template:
+    metadata:
+      labels:
+        component: scheduler
+    spec:
+      serviceAccountName: my-scheduler
+      containers:
+        - name: kube-second-scheduler
+          image: registry.k8s.io/kube-scheduler:v1.37.0
+          command:
+            - kube-scheduler
+            - --config=/etc/kubernetes/my-scheduler/my-scheduler-config.yaml
+          livenessProbe:
+            httpGet: { path: /healthz, port: 10259, scheme: HTTPS }
+            initialDelaySeconds: 15
+          readinessProbe:
+            httpGet: { path: /healthz, port: 10259, scheme: HTTPS }
+          volumeMounts:
+            - name: config-volume
+              mountPath: /etc/kubernetes/my-scheduler
+      volumes:
+        - name: config-volume
+          configMap:
+            name: my-scheduler-config
+```
+
+```bash
+kubectl apply -f my-scheduler.yaml
+kubectl -n kube-system rollout status deploy/my-scheduler
+kubectl -n kube-system logs deploy/my-scheduler | tail -n 5
+```
+
+The mount path, the file name (the ConfigMap key) and the `--config` value must agree. That is the most common
+mistake when typing this by hand.
+</Example>
+
+<Example title="Run it as a static Pod on a kubeadm control plane">
+Faster in the exam when you are already on the control plane node: start from the default scheduler's manifest.
+Write the configuration file first, then the manifest, so the Pod does not start without its file:
+
+```bash
+ssh controlplane
+sudo tee /etc/kubernetes/my-scheduler-config.yaml <<'EOF'
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+clientConnection:
+  kubeconfig: /etc/kubernetes/scheduler.conf
+profiles:
+  - schedulerName: my-scheduler
+leaderElection:
+  leaderElect: false
+EOF
+sudo cp /etc/kubernetes/manifests/kube-scheduler.yaml /root/my-scheduler.yaml   # edit the copy outside the folder
+sudo vi /root/my-scheduler.yaml
+```
+
+Change these things in the copy, and nothing else:
+
+```yaml
+metadata:
+  name: my-scheduler                       # 1. a new Pod name
+spec:
+  containers:
+    - name: my-scheduler
+      command:
+        - kube-scheduler
+        - --config=/etc/kubernetes/my-scheduler-config.yaml   # 2. add the config file
+        - --secure-port=10282                                  # 3. a free port; 10259 is taken
+        # 4. remove the line --leader-elect=true, the config file decides now
+        # keep the --kubeconfig, --authentication-kubeconfig and --authorization-kubeconfig lines
+      volumeMounts:
+        - name: my-config                  # 5. mount the config file
+          mountPath: /etc/kubernetes/my-scheduler-config.yaml
+          readOnly: true
+  volumes:
+    - name: my-config
+      hostPath:
+        path: /etc/kubernetes/my-scheduler-config.yaml
+        type: File
+```
+
+Also change every `10259` in the probes (and in `ports`, if the manifest has that block) to `10282`, otherwise the
+kubelet probes the default scheduler's port and the result tells you nothing about yours. Then put the file in
+place:
+
+```bash
+sudo cp /root/my-scheduler.yaml /etc/kubernetes/manifests/my-scheduler.yaml
+kubectl -n kube-system get pods | grep scheduler
+```
+
+```text
+kube-scheduler-controlplane   1/1   Running   0   41d
+my-scheduler-controlplane     1/1   Running   0   20s
+```
+
+If the new Pod does not appear, the kubelet could not read the manifest: `sudo journalctl -u kubelet --since "2 min
+ago" | grep -i my-scheduler`. If it appears but crashes, `sudo crictl ps -a --name my-scheduler` and `sudo crictl
+logs <container-id>`.
+</Example>
+
+<Example title="Send a Pod to it, and prove it">
+```bash
+kubectl run batch --image=busybox:1.37 --dry-run=client -o yaml --command -- sleep 3600 > batch.yaml
+```
+
+Add one line under `spec`:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: batch
+spec:
+  schedulerName: my-scheduler
+  containers:
+    - name: batch
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+```
+
+```bash
+kubectl apply -f batch.yaml
+kubectl get pod batch -o wide                       # it has a node
+kubectl describe pod batch | grep -A 3 Events
+```
+
+```text
+Events:
+  Type    Reason     Age   From          Message
+  Normal  Scheduled  8s    my-scheduler  Successfully assigned default/batch to node-2
+```
+
+The `From` column is the proof. For a Pod placed by the default scheduler it reads `default-scheduler`. The same
+across the cluster, as a table:
+
+```bash
+kubectl get events -A --field-selector reason=Scheduled \
+  -o custom-columns=POD:.involvedObject.name,BY:.reportingComponent,MESSAGE:.message
+```
+
+For a Deployment the field goes into the Pod template, and changing it starts a normal rolling update:
+
+```bash
+kubectl patch deployment report --type merge \
+  -p '{"spec":{"template":{"spec":{"schedulerName":"my-scheduler"}}}}'
+```
+</Example>
+
+<Example title="A Pod for the second scheduler stays Pending">
+```bash
+kubectl describe pod batch | tail -n 3              # Events: <none>
+```
+
+No events means no scheduler touched the Pod. Work through the chain, from the Pod to the scheduler:
+
+```bash
+# 1. Which name does the Pod ask for? Look for typos.
+kubectl get pod batch -o jsonpath='{.spec.schedulerName}{"\n"}'
+
+# 2. Is a scheduler running for that name?
+kubectl -n kube-system get pods | grep scheduler
+
+# 3. Which name does that scheduler serve?
+kubectl -n kube-system get configmap my-scheduler-config -o yaml | grep schedulerName
+#    static Pod: sudo grep schedulerName /etc/kubernetes/my-scheduler-config.yaml
+
+# 4. Is it really scheduling, or waiting or forbidden?
+kubectl -n kube-system logs deploy/my-scheduler | tail -n 20
+```
+
+What the logs tell you:
+
+| In the logs | Cause | Fix |
+|-------------|-------|-----|
+| `unknown flag: --scheduler-name` | A removed flag | Put the name in the config file |
+| `strict decoding error: unknown field` | A typo in the config file | Fix the field name; restart the Pod |
+| `attempting to acquire leader lease kube-system/kube-scheduler...` and nothing after | Waiting for the default scheduler's lock | `leaderElect: false`, or its own `resourceName` |
+| `is forbidden: User "system:serviceaccount:kube-system:my-scheduler" cannot list` | Missing RBAC | Bind the ServiceAccount to `system:kube-scheduler` |
+| `bind: address already in use` | Port 10259 on the host network | Another `--secure-port` |
+
+A changed ConfigMap is not picked up by a running scheduler: `kubectl -n kube-system rollout restart
+deploy/my-scheduler`. A wrong name in the Pod cannot be edited: fix the file and `kubectl replace --force -f
+batch.yaml`. Once a scheduler serves the name, the waiting Pod is placed within seconds without any other action.
+</Example>
+
+## Tricks
+
+<Trick title="The docs page has every manifest">
+Search the documentation for **Configure Multiple Schedulers**. The page holds the complete Deployment with its
+RBAC and ConfigMap, and the Pod with `schedulerName`. Copy from there instead of typing sixty lines, then change
+the image to the cluster's own kube-scheduler image.
+</Trick>
+
+<Trick title="See every Pod's scheduler at a glance">
+`kubectl get pods -A -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name,SCHEDULER:.spec.schedulerName,NODE:.spec.nodeName`
+shows who each Pod asked for and whether it got a node. To list only the Pods of one scheduler:
+`kubectl get pods -A --field-selector spec.schedulerName=my-scheduler`.
+</Trick>
+
+<Trick title="Find the field without leaving the terminal">
+`kubectl explain pod.spec.schedulerName` confirms the spelling and the place: directly under `spec`, capital N. A
+misspelled key such as `schedulername` is rejected by `kubectl apply` with `unknown field`; a misspelled **value**
+is accepted without complaint, and that is the one that costs you time.
+</Trick>
+
+<Trick title="Test it the way the docs do">
+Create the Pod **before** the scheduler. It stays Pending with no events. Start the scheduler and watch
+`kubectl get pod batch -w`: the Pod is placed within seconds. That is a clean proof that this scheduler, and no
+other, places it.
+</Trick>
+
+<Trick title="Keep manifest copies out of the manifests folder">
+Edit your copy in `/root` or `/tmp` and move it in when it is finished. A half-edited copy inside
+`/etc/kubernetes/manifests` is started by the kubelet as it is, and a copy that still has the name
+`kube-scheduler` fights with the real one.
+</Trick>
+
+## Common mistakes
+
+- **Leaving leader election on with the default lock.** The second scheduler runs and is `Ready`, but waits for the
+  `kube-scheduler` Lease for ever. Pods that name it stay Pending with no events.
+- **A name that differs by one character.** `my-scheduler` in the config and `myscheduler` in the Pod do not match,
+  and nothing reports the mismatch.
+- **Putting `schedulerName` in the wrong place.** It belongs under the Pod's `spec`. In a Deployment that is
+  `spec.template.spec`, not the Deployment's own `spec`.
+- **Editing `schedulerName` on a running Pod.** The API server refuses the change. Recreate the Pod, or change the
+  template of the controller that owns it.
+- **Reusing port 10259 for a static Pod scheduler.** Both schedulers use the host network there, so the second one
+  fails to start, or its probes silently check the first one.
+- **Expecting a fallback.** If the second scheduler is deleted or broken, its Pods are not taken over by
+  `default-scheduler`. New Pods wait; Pods already running are not affected, because a scheduler is only needed
+  once.
+- **Letting two schedulers share nodes without thinking.** They can overcommit a node between them. Separate their
+  nodes, or use profiles in one scheduler.
+
+## Recap
+
+- Any number of schedulers can run; each has a unique name and places only the Pods that ask for it.
+- `spec.schedulerName` chooses the scheduler. Unset means `default-scheduler`. It is fixed when the Pod is created.
+- A second scheduler is the kube-scheduler binary with its own `KubeSchedulerConfiguration` (`--config`): its name
+  under `profiles`, and leader election off or on its own lock.
+- It needs the permissions of `system:kube-scheduler`, through a ServiceAccount or `scheduler.conf`.
+- Pending with no events: check the name in the Pod, then whether a scheduler serving it runs and is really active.
+- The `From` column of the `Scheduled` event tells you which scheduler placed a Pod.
