@@ -1,0 +1,503 @@
+---
+id: cka-custom-controllers
+section: security
+title: "Custom controllers: the loop that makes a custom resource real"
+summary: "What a controller is, the observe, compare and act loop behind every Kubernetes feature, how watches, caches and work queues make it efficient, what a custom controller for a custom resource looks like, and how to install, permit and troubleshoot one in a cluster."
+minutes: 17
+competencies:
+  - cka/cluster-architecture-installation-configuration/crds-install-configure-operators
+docs:
+  - title: "Kubernetes docs: Controllers"
+    url: https://kubernetes.io/docs/concepts/architecture/controller/
+  - title: "Kubernetes docs: Custom Resources (custom controllers)"
+    url: https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/custom-resources/#custom-controllers
+  - title: "Kubernetes docs: Operator pattern"
+    url: https://kubernetes.io/docs/concepts/extend-kubernetes/operator/
+  - title: "Kubernetes docs: Owners and Dependents"
+    url: https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/
+  - title: "Kubernetes docs: Using Finalizers to Control Deletion"
+    url: https://kubernetes.io/blog/2021/05/14/using-finalizers-to-control-deletion/
+  - title: "Kubebuilder book: Implementing a controller"
+    url: https://book.kubebuilder.io/cronjob-tutorial/controller-implementation
+mock: false
+diagrams:
+  loop:
+    title: "Every controller runs the same loop"
+    caption: "Read what is wanted, look at what is there, do one step to close the gap, report the result, and start again. The loop never finishes; it only finds less to do."
+    nodes:
+      - { id: spec, label: "Desired state", sub: "the object's spec", icon: file, col: 0, row: 0, tone: primary }
+      - { id: observe, label: "Observe", sub: "read spec and world", icon: process, col: 1, row: 0 }
+      - { id: compare, label: "Compare", sub: "what is missing?", icon: policy, col: 2, row: 0, tone: warning }
+      - { id: act, label: "Act", sub: "create, update, delete", icon: process, col: 2, row: 1, tone: success }
+      - { id: status, label: "Report", sub: "write status", icon: config, col: 1, row: 1 }
+      - { id: world, label: "Actual state", sub: "objects, cloud, apps", icon: cluster, col: 0, row: 1, tone: muted }
+    edges:
+      - { from: spec, to: observe, label: "read" }
+      - { from: observe, to: compare }
+      - { from: compare, to: act, label: "gap" }
+      - { from: act, to: status }
+      - { from: act, to: world, label: "change", dashed: true }
+      - { from: status, to: observe, label: "again" }
+  machinery:
+    title: "Inside a controller: watch, cache, queue, reconcile"
+    caption: "A controller does not poll. It lists once and then watches, keeps a local cache, queues the keys of objects that changed, and a worker reconciles one key at a time."
+    nodes:
+      - { id: api, label: "API server", sub: "list once, then watch", icon: control-plane, col: 0, row: 0, tone: primary }
+      - { id: informer, label: "Informer", sub: "events: add, update", icon: process, col: 1, row: 0 }
+      - { id: cache, label: "Local cache", sub: "reads cost nothing", icon: database, col: 2, row: 0 }
+      - { id: queue, label: "Work queue", sub: "prod/nightly", icon: file, col: 1, row: 1, tone: warning }
+      - { id: rec, label: "Reconcile", sub: "one key at a time", icon: process, col: 2, row: 1, tone: success }
+      - { id: write, label: "Writes", sub: "objects and status", icon: config, col: 0, row: 1 }
+    edges:
+      - { from: api, to: informer, label: "watch" }
+      - { from: informer, to: cache, label: "store" }
+      - { from: informer, to: queue, label: "key" }
+      - { from: queue, to: rec, label: "pop" }
+      - { from: rec, to: cache, label: "read", dashed: true }
+      - { from: rec, to: write }
+      - { from: write, to: api, label: "send" }
+  install:
+    title: "What installing a custom controller puts in the cluster"
+    caption: "The controller is an ordinary Deployment. Its ServiceAccount needs RBAC rules for every kind it reads or writes. Missing rules are the most common reason a controller does nothing."
+    nodes:
+      - { id: crd, label: "CRD", sub: "kind: Backup", icon: file, col: 0, row: 0 }
+      - { id: dep, label: "Deployment", sub: "backup-controller", icon: deployment, col: 1, row: 0, tone: primary }
+      - { id: sa, label: "ServiceAccount", sub: "its identity", icon: user, col: 2, row: 0 }
+      - { id: rbac, label: "ClusterRole", sub: "backups, cronjobs", icon: policy, col: 2, row: 1, tone: warning }
+      - { id: cr, label: "Backup nightly", sub: "you create it", icon: config, col: 0, row: 1, tone: success }
+      - { id: cj, label: "CronJob", sub: "owned by nightly", icon: process, col: 1, row: 1, tone: success }
+    edges:
+      - { from: dep, to: sa, label: "runs as" }
+      - { from: sa, to: rbac, label: "bound to" }
+      - { from: dep, to: cr, label: "watches", dashed: true }
+      - { from: cr, to: cj, label: "becomes" }
+      - { from: crd, to: cr, label: "defines" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Custom controllers"
+      narration: >-
+        In the last lesson you created a custom resource, and nothing happened. It was stored, and that was all. The
+        missing piece is a controller. In this lesson you will see what a controller does, how it works inside, and
+        how to install and troubleshoot one.
+      visual:
+        kind: title
+        heading: "Custom controllers"
+        subheading: "The loop that makes a custom resource real"
+    - id: everywhere
+      title: "Controllers are everywhere"
+      narration: >-
+        You have used controllers all along. The Deployment controller creates ReplicaSets. The ReplicaSet controller
+        creates Pods. Even the scheduler and the kubelet follow the same idea. A custom controller is just one more,
+        written for a kind that Kubernetes does not know.
+      visual:
+        kind: points
+        heading: "Built-in controllers you already know"
+        items:
+          - "Deployment controller: Deployment to ReplicaSets"
+          - "ReplicaSet controller: ReplicaSet to Pods"
+          - "Scheduler and kubelet: the same loop"
+          - "Custom controller: the loop for your own kind"
+    - id: loop
+      title: "Observe, compare, act"
+      narration: >-
+        Every controller runs one loop. It reads the desired state from the object's spec. It observes what really
+        exists. It compares the two and finds the gap. It takes one step to close it, by creating, changing or
+        deleting something. It writes what it found into the status. And then it starts again.
+      visual:
+        kind: diagram
+        diagram: loop
+        steps:
+          - [spec]
+          - [observe, spec-observe, world]
+          - [compare, observe-compare]
+          - [act, compare-act, act-world]
+          - [status, act-status]
+          - [status-observe]
+    - id: machinery
+      title: "Watch, cache and queue"
+      narration: >-
+        A controller does not ask the API server every second. It lists the objects once, then keeps a watch open.
+        Each change arrives as an event and lands in a local cache. The name of the changed object goes into a work
+        queue. A worker takes one name at a time and reconciles it, reading from the cache. Its writes go back to
+        the API server, which starts the next round of events.
+      visual:
+        kind: diagram
+        diagram: machinery
+        steps:
+          - [api]
+          - [informer, api-informer]
+          - [cache, informer-cache]
+          - [queue, informer-queue]
+          - [rec, queue-rec, rec-cache]
+          - [write, rec-write, write-api]
+    - id: reconcile
+      title: "A reconcile function"
+      narration: >-
+        Here is the heart of a controller for the Backup kind, in Go. It fetches the Backup by name. If it is gone,
+        there is nothing to do. It builds the CronJob that should exist, and marks the Backup as its owner. It
+        creates or updates that CronJob. Finally it writes the status, and returns.
+      visual:
+        kind: code
+        heading: "Reconcile: make reality match one Backup"
+        lang: go
+        code: |
+          func (r *BackupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+              var b v1.Backup
+              if err := r.Get(ctx, req.NamespacedName, &b); err != nil {
+                  return ctrl.Result{}, client.IgnoreNotFound(err)
+              }
+              cj := cronJobFor(&b)
+              ctrl.SetControllerReference(&b, cj, r.Scheme)
+              if err := r.createOrUpdate(ctx, cj); err != nil {
+                  return ctrl.Result{}, err
+              }
+              b.Status.CronJob = cj.Name
+              return ctrl.Result{}, r.Status().Update(ctx, &b)
+          }
+        steps: ["1-13", "2-3", "4", "6-7", "8-10", "11-12"]
+    - id: install
+      title: "Installing one"
+      narration: >-
+        In the cluster a controller is ordinary. The CRD defines the kind. The controller runs as a Deployment. It
+        uses a ServiceAccount, bound to a ClusterRole that allows exactly the kinds it reads and writes. Now when
+        you create a Backup, the controller sees it and creates a CronJob that the Backup owns.
+      visual:
+        kind: diagram
+        diagram: install
+        steps:
+          - [crd]
+          - [dep]
+          - [sa, dep-sa, rbac, sa-rbac]
+          - [cr, crd-cr, dep-cr, cj, cr-cj]
+    - id: debug
+      title: "When nothing happens"
+      narration: >-
+        You created a custom resource and nothing appears. First check that a controller Pod runs at all. Then read
+        its logs, where a forbidden error points to a missing RBAC rule. Fix the rule, and the next retry succeeds.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n backup-system get pods"
+            out: "NAME                                 READY   STATUS    RESTARTS   AGE\nbackup-controller-6d5f9c7b8d-q8m2x   1/1     Running   0          2m"
+          - cmd: "kubectl -n backup-system logs deploy/backup-controller | tail -1"
+            out: "ERROR cronjobs.batch is forbidden: User \"system:serviceaccount:backup-system:backup-controller\" cannot create resource \"cronjobs\" in API group \"batch\" in the namespace \"prod\""
+          - cmd: "kubectl auth can-i create cronjobs -n prod --as=system:serviceaccount:backup-system:backup-controller"
+            out: "no"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        You will not write a controller in the exam, but you may install one or find out why one is idle. Look for
+        its Deployment with get across all namespaces. Read its logs before anything else. Check its permissions
+        with auth can-i and the service account. And look at owner references to see which controller made an
+        object.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "kubectl get deploy -A | grep -i controller"
+          - "kubectl logs deploy/NAME first"
+          - "kubectl auth can-i ... --as=system:serviceaccount:NS:SA"
+          - "metadata.ownerReferences shows who made it"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A controller is a loop that makes the actual state match the desired state. It watches, caches and queues,
+        then reconciles one object at a time. A custom controller does this for a custom resource, and runs as a
+        Deployment with its own permissions. A CRD plus its controller is an operator, and now try the practice
+        questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Controller: desired state to actual state"
+          - "Watch, cache, queue, reconcile"
+          - "Runs as a Deployment with RBAC"
+          - "CRD + controller = operator"
+---
+
+## Why custom controllers exist
+
+The previous lesson ended with a custom resource that did nothing. You defined a `Backup` kind with a CRD, created
+an object called `nightly` with a schedule and a target, and Kubernetes stored it, validated it, and stopped there.
+No Job ran and no backup was taken. A custom resource is **data**: a record of what someone wants.
+
+Something has to read that record and make it true. In Kubernetes that something is always a **controller**: a
+program that watches objects of a kind and changes the world until it matches what the objects ask for. Built-in
+kinds have built-in controllers inside `kube-controller-manager`. A custom kind needs a **custom controller**,
+written by whoever invented the kind and installed into the cluster like any other application.
+
+<KeyIdea>
+A controller is a loop that compares the **desired state** (an object's `spec`) with the **actual state** (what
+really exists) and acts to close the gap. Every Kubernetes feature works this way. A custom controller is the same
+loop for a kind you added yourself.
+</KeyIdea>
+
+## How it works
+
+### The control loop
+
+<Diagram id="loop" />
+
+The name comes from control engineering: a thermostat reads the wanted temperature, measures the room, and switches
+the heating on or off. A Kubernetes controller does the same with objects:
+
+1. **Observe.** Read the object's `spec`, and look at what exists: other objects, a cloud resource, a database.
+2. **Compare.** Work out the difference. "This Backup wants a CronJob at 02:00, and there is none."
+3. **Act.** Take a step towards the desired state: create the CronJob, change its schedule, delete a leftover.
+4. **Report.** Write what it found into the object's `status`, so users can see progress with `kubectl get`.
+
+Then the loop runs again, for ever. You already know many controllers that work this way:
+
+| Controller | Watches | Makes sure that |
+|------------|---------|-----------------|
+| Deployment controller | Deployments | A ReplicaSet with the current template exists, and old ones scale down |
+| ReplicaSet controller | ReplicaSets, Pods | The number of matching Pods equals `replicas` |
+| Node controller | Nodes | Nodes that stop reporting are marked `NotReady`, and their Pods evicted |
+| Endpoints / EndpointSlice controller | Services, Pods | Every Service lists the addresses of its ready Pods |
+| Scheduler | Pods without a node | Every Pod gets a node |
+| kubelet | Pods bound to its node | The containers of those Pods are running |
+
+### Level-triggered: why controllers heal themselves
+
+A controller does not act on "what changed". It acts on "what is the state now". If the controller was down while
+three edits were made, it does not replay three events; it reads the latest spec and does whatever that needs. If
+someone deletes the CronJob by hand, the next round finds it missing and creates it again. This is why Kubernetes
+repairs itself after failures, and why a controller must be written so that running it twice in a row is harmless
+(it is **idempotent**).
+
+It is also why you cannot "fight" a controller. Change a Pod's label so its ReplicaSet no longer matches it, and
+the ReplicaSet makes a new Pod. Scale down a Deployment's ReplicaSet directly, and the Deployment controller scales
+it back up. To change the result, change the object the controller watches.
+
+### Inside a controller
+
+<Diagram id="machinery" />
+
+Asking the API server for every object every second would overload it, so controllers are built from a few standard
+parts, which come from the Go library `client-go`:
+
+- **Informer.** Lists all objects of a kind once, then keeps a **watch** open. The API server streams every add,
+  update and delete as an event.
+- **Cache.** The informer keeps a local copy of every object it watches. The controller reads from it, so reads
+  cost the API server nothing.
+- **Work queue.** On every event the informer puts the object's key, `namespace/name`, into a queue. Ten updates to
+  the same object in one second become one entry. Failed keys are put back with a growing delay.
+- **Reconcile.** A worker takes one key from the queue and runs the loop for that object only. It is called
+  "reconcile" because it reconciles the actual state with the desired state.
+
+A controller usually also watches the objects it **creates**. When the CronJob made for `nightly` changes or is
+deleted, the informer for CronJobs finds the owner and queues `prod/nightly` again.
+
+### Ownership and clean-up
+
+When the controller creates the CronJob, it adds an **owner reference** pointing at the Backup:
+
+```yaml
+metadata:
+  name: nightly-backup
+  ownerReferences:
+    - apiVersion: training.example.com/v1
+      kind: Backup
+      name: nightly
+      uid: 4f6c2a1e-9b0d-4c55-8a1f-2f0e7d3c9a11
+      controller: true
+      blockOwnerDeletion: true
+```
+
+Two things follow. Users can see which object a CronJob belongs to. And when the Backup is deleted, the **garbage
+collector** in `kube-controller-manager` deletes the CronJob too, so the controller needs no clean-up code for
+objects inside the cluster. This is exactly how deleting a Deployment removes its ReplicaSets and Pods.
+
+For things **outside** the cluster, such as a bucket in a cloud account, the controller adds a **finalizer** to the
+custom resource, for example `training.example.com/cleanup`. A `kubectl delete` then only sets a deletion
+timestamp. The controller sees it, removes the external thing, and removes its finalizer; only then does the object
+disappear.
+
+<DeepDive title="Writing one: tools, leader election and status">
+- **Languages and tools.** Most controllers are written in Go with `controller-runtime`, usually scaffolded with
+  **Kubebuilder** or the **Operator SDK** (next lesson). Both generate the CRD from Go types, the RBAC rules from
+  comments, and a `main.go` that wires informers, queues and workers for you, so you only write `Reconcile`.
+  Python (kopf), Java and other languages have similar frameworks; anything that can watch the API can be a
+  controller, even a shell loop around `kubectl get --watch`.
+- **Leader election.** A controller Deployment often runs two or more replicas for availability, but only one may
+  act, or both would create the same CronJob. The replicas compete for a **Lease** object in their namespace; the
+  holder is the leader and the others wait. `kubectl -n backup-system get lease` shows who holds it. The built-in
+  `kube-controller-manager` and `kube-scheduler` use the same mechanism in `kube-system`.
+- **The status subresource.** With `subresources.status` in the CRD, `spec` and `status` are written through
+  different endpoints. Users write `spec`; the controller writes `status` with `r.Status().Update(...)`. RBAC can
+  then give the controller `backups/status` without letting it change what users asked for.
+- **`observedGeneration`.** Every change to `spec` increases `metadata.generation`. A controller copies the
+  generation it last acted on into `status.observedGeneration`, so a mismatch means "not reconciled yet".
+- **Conditions.** Status usually holds a list of conditions such as `Ready=True` with a reason and a message, the
+  same shape as Pod and Node conditions. `kubectl wait --for=condition=Ready backup/nightly` works on them.
+</DeepDive>
+
+## Using it
+
+The CKA does not ask you to write a controller. It does expect you to install extensions built on CRDs and
+controllers, and to tell why a custom resource has no effect. These examples use the `Backup` kind from the previous
+lesson and a controller that turns each Backup into a CronJob.
+
+<Example title="Install a controller and use it">
+Controllers usually ship as one manifest, or a Helm chart, that holds the CRDs, a namespace, the RBAC objects and
+the Deployment:
+
+```bash
+kubectl apply -f backup-controller.yaml
+```
+
+```text
+namespace/backup-system created
+customresourcedefinition.apiextensions.k8s.io/backups.training.example.com created
+serviceaccount/backup-controller created
+clusterrole.rbac.authorization.k8s.io/backup-controller created
+clusterrolebinding.rbac.authorization.k8s.io/backup-controller created
+deployment.apps/backup-controller created
+```
+
+<Diagram id="install" />
+
+Wait for the controller to run, then create a Backup and look for what the controller made:
+
+```bash
+kubectl -n backup-system rollout status deploy/backup-controller
+kubectl -n prod apply -f nightly.yaml
+kubectl -n prod get backup,cronjob
+```
+
+```text
+deployment "backup-controller" successfully rolled out
+backup.training.example.com/nightly created
+NAME                                       AGE
+backup.training.example.com/nightly        5s
+
+NAME                           SCHEDULE    TIMEZONE   SUSPEND   ACTIVE   LAST SCHEDULE   AGE
+cronjob.batch/nightly-backup   0 2 * * *   <none>     False     0        <none>          4s
+```
+
+Change the schedule in the Backup and the controller updates the CronJob. Delete the CronJob by hand and it comes
+back within a second. Delete the Backup and the CronJob goes with it, through the owner reference.
+</Example>
+
+<Example title="Read the RBAC a controller needs">
+The ClusterRole in that manifest shows everything the controller is allowed to do:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: backup-controller
+rules:
+  - apiGroups: ["training.example.com"]
+    resources: ["backups"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["training.example.com"]
+    resources: ["backups/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+```
+
+`list` and `watch` are what informers need; without them the controller cannot even start its cache. The status
+rule is a separate resource, `backups/status`. And the last rule is for leader election. A ClusterRoleBinding gives
+all of this to the ServiceAccount `backup-controller` in `backup-system`.
+</Example>
+
+<Example title="Find out why a custom resource has no effect">
+A Backup exists, but no CronJob appears. Work from the object towards the controller:
+
+```bash
+kubectl -n prod describe backup nightly          # any status, conditions or events?
+kubectl get deploy -A | grep -i backup           # is a controller installed and running?
+kubectl -n backup-system logs deploy/backup-controller --tail=20
+```
+
+```text
+ERROR  Reconciler error  {"controller": "backup", "namespace": "prod", "name": "nightly",
+  "error": "cronjobs.batch is forbidden: User \"system:serviceaccount:backup-system:backup-controller\"
+  cannot create resource \"cronjobs\" in API group \"batch\" in the namespace \"prod\""}
+```
+
+The log names the user, the verb, the resource and the group. Confirm it and fix the ClusterRole:
+
+```bash
+kubectl auth can-i create cronjobs.batch -n prod \
+  --as=system:serviceaccount:backup-system:backup-controller
+kubectl edit clusterrole backup-controller        # add "create" to the cronjobs rule
+```
+
+The work queue retries the failed key with a growing delay, so the CronJob appears shortly after the fix, with no
+restart. The other usual causes: no controller installed at all (the Backup has an empty status for ever), the
+controller Pod crashing (`CrashLoopBackOff`, read `logs --previous`), or a controller that only watches certain
+namespaces (check its arguments in the Deployment).
+</Example>
+
+<Example title="See which controller owns an object">
+```bash
+kubectl -n prod get cronjob nightly-backup \
+  -o jsonpath='{.metadata.ownerReferences[*].kind}/{.metadata.ownerReferences[*].name}{"\n"}'
+```
+
+```text
+Backup/nightly
+```
+
+The same check on a Pod shows `ReplicaSet/web-7c9f5d8b6`, and on that ReplicaSet `Deployment/web`. Following owner
+references tells you which object to edit: changing the owned object directly is undone by the next reconcile.
+</Example>
+
+## Tricks
+
+<Trick title="Logs first">
+A controller explains itself in its logs: forbidden errors, missing CRDs ("no matches for kind"), bad specs. Run
+`kubectl -n NS logs deploy/NAME` before reading any YAML. Add `--previous` when the Pod is restarting.
+</Trick>
+
+<Trick title="Impersonate the controller">
+`kubectl auth can-i VERB RESOURCE -n NS --as=system:serviceaccount:CTRL_NS:SA` answers "may the controller do
+this?" in one line. `kubectl auth can-i --list --as=...` prints everything it may do.
+</Trick>
+
+<Trick title="Change the owner, not the child">
+If an object keeps "changing back", look at `metadata.ownerReferences` and `metadata.managedFields`. A controller
+owns it. Edit the custom resource or the Deployment at the top of the chain instead.
+</Trick>
+
+<Trick title="A stuck delete is usually a finalizer">
+A custom resource that stays in `Terminating` has a finalizer its controller has not removed, often because the
+controller is already uninstalled. `kubectl get backup nightly -o jsonpath='{.metadata.finalizers}'` shows it.
+Reinstall the controller, or as a last resort remove the finalizer with `kubectl patch ... --type=merge -p
+'{"metadata":{"finalizers":null}}'`, knowing that its external clean-up will not run.
+</Trick>
+
+## Common mistakes
+
+- **Expecting a CRD to do something.** Without a running controller, a custom resource is only stored data.
+- **Editing objects a controller owns.** The next reconcile undoes the change. Edit the owner.
+- **Giving the controller `get` but not `list` and `watch`.** Informers need both, and the controller stalls at
+  start-up.
+- **Forgetting `backups/status`.** The controller does its work but cannot report it, and logs a forbidden error.
+- **Uninstalling the controller before its custom resources.** Objects with finalizers can then never finish
+  deleting. Delete the custom resources first, then the controller, then the CRDs.
+- **Looking for the controller in `kube-system`.** Custom controllers live in their own namespace; search with
+  `-A`.
+
+## Recap
+
+- A controller is a loop: observe the desired and actual state, compare, act, report in `status`, repeat.
+- Controllers are level-triggered and idempotent, which is why Kubernetes heals itself and why you cannot fight
+  one.
+- Inside: an informer lists and watches, a cache serves reads, a work queue holds keys, and `Reconcile` handles one
+  object at a time.
+- A custom controller does this for a custom resource, runs as a Deployment, and needs RBAC for every kind it
+  touches, including `list`, `watch` and the status subresource.
+- Owner references let the garbage collector delete what a controller created; finalizers let it clean up outside
+  the cluster.
+- A CRD plus a controller that knows one application is an operator, the topic of the next lesson.
