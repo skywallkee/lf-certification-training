@@ -1,0 +1,561 @@
+---
+id: cka-admission-controllers
+title: "Admission controllers: the last gate before etcd"
+summary: "What admission controllers are and why RBAC is not enough, the two phases every write passes through, the built-in plugins that shape your Pods, and how to list, enable and disable plugins on a kubeadm cluster."
+minutes: 20
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+  - cka/troubleshooting/troubleshoot-cluster-components
+docs:
+  - title: "Kubernetes docs: Admission control in Kubernetes"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/
+  - title: "Kubernetes docs: Controlling access to the Kubernetes API"
+    url: https://kubernetes.io/docs/concepts/security/controlling-access/
+  - title: "Kubernetes docs: kube-apiserver reference"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
+  - title: "Kubernetes docs: Managing Service Accounts"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/
+  - title: "Kubernetes docs: Pod Security Admission"
+    url: https://kubernetes.io/docs/concepts/security/pod-security-admission/
+mock: false
+diagrams:
+  admission-gate:
+    title: "Where admission sits on the way to etcd"
+    caption: "Authentication and authorization look at who is asking and what they want to do. Admission is the first step that looks inside the object itself, and it runs in two phases around the schema check."
+    nodes:
+      - { id: user, label: "kubectl", sub: "create Pod web", icon: user, col: 0, row: 0 }
+      - { id: authn, label: "Authentication", sub: "Who are you?", icon: secret, col: 1, row: 0 }
+      - { id: authz, label: "Authorization", sub: "May you? (RBAC)", icon: policy, col: 2, row: 0 }
+      - { id: mutate, label: "Mutating", sub: "plugins may change", icon: config, col: 2, row: 1, tone: primary }
+      - { id: schema, label: "Schema check", sub: "valid object?", icon: file, col: 1, row: 1 }
+      - { id: validate, label: "Validating", sub: "plugins: yes or no", icon: policy, col: 0, row: 1, tone: primary }
+      - { id: etcd, label: "etcd", sub: "object stored", icon: database, col: 0, row: 2, tone: success }
+    edges:
+      - { from: user, to: authn }
+      - { from: authn, to: authz }
+      - { from: authz, to: mutate, label: "admission" }
+      - { from: mutate, to: schema }
+      - { from: schema, to: validate }
+      - { from: validate, to: etcd, label: "admitted" }
+  plugins-at-work:
+    title: "What the built-in plugins do to a plain Pod"
+    caption: "You send a Pod with a name and an image. Mutating plugins fill in what is missing, and validating plugins can still refuse the result."
+    nodes:
+      - { id: pod, label: "Your Pod", sub: "name and image only", icon: pod, col: 0, row: 1 }
+      - { id: sa, label: "ServiceAccount", sub: "default + token", icon: secret, col: 1, row: 0 }
+      - { id: lr, label: "LimitRanger", sub: "default requests", icon: config, col: 1, row: 1 }
+      - { id: tol, label: "Tolerations", sub: "not-ready for 300s", icon: config, col: 1, row: 2 }
+      - { id: quota, label: "ResourceQuota", sub: "room in the quota?", icon: policy, col: 2, row: 0, tone: warning }
+      - { id: psa, label: "PodSecurity", sub: "allowed here?", icon: policy, col: 2, row: 2, tone: warning }
+      - { id: stored, label: "Stored Pod", sub: "fields filled in", icon: pod, col: 2, row: 1, tone: success }
+    edges:
+      - { from: pod, to: sa }
+      - { from: pod, to: lr }
+      - { from: pod, to: tol }
+      - { from: lr, to: stored, label: "changed" }
+      - { from: quota, to: stored, label: "yes", dashed: true }
+      - { from: psa, to: stored, label: "yes", dashed: true }
+    groups:
+      - { id: mutating, label: "Mutating", nodes: [sa, lr, tol] }
+  plugin-set:
+    title: "Which plugins run on a kubeadm cluster"
+    caption: "The set is built in three steps: the defaults compiled into kube-apiserver, plus what the enable flag adds, minus what the disable flag removes. Both flags live in the static Pod manifest."
+    nodes:
+      - { id: file, label: "Manifest", sub: "kube-apiserver.yaml", icon: file, col: 0, row: 0 }
+      - { id: kubelet, label: "kubelet", sub: "sees the file change", icon: process, col: 1, row: 0 }
+      - { id: api, label: "kube-apiserver", sub: "restarts", icon: control-plane, col: 2, row: 0, tone: primary }
+      - { id: defaults, label: "Default set", sub: "about 20 plugins", icon: config, col: 0, row: 1, tone: muted }
+      - { id: enable, label: "Enable flag", sub: "adds to the set", icon: config, col: 1, row: 1, tone: success }
+      - { id: disable, label: "Disable flag", sub: "removes defaults", icon: config, col: 2, row: 1, tone: warning }
+    edges:
+      - { from: file, to: kubelet, label: "edit" }
+      - { from: kubelet, to: api, label: "recreate" }
+      - { from: defaults, to: enable, label: "plus" }
+      - { from: enable, to: disable, label: "minus" }
+      - { from: disable, to: api, label: "active set" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Admission controllers"
+      narration: >-
+        You are allowed to create Pods. But should this particular Pod be allowed in? That second question is the
+        job of admission controllers. In this lesson you will see what they are, which ones are already running in
+        your cluster, and how to turn them on and off.
+      visual:
+        kind: title
+        heading: "Admission controllers"
+        subheading: "The last gate before etcd"
+    - id: problem
+      title: "Why RBAC is not enough"
+      narration: >-
+        RBAC answers one question: may this user do this verb on this kind of object. It never looks inside the
+        object. So it cannot say that images must come from your own registry. It cannot refuse a Pod that would
+        break the namespace quota. And it cannot fill in a default that you left out. For all of that, the API
+        server needs a step that reads the object itself.
+      visual:
+        kind: points
+        heading: "What RBAC cannot do"
+        items:
+          - "RBAC: user, verb and resource, nothing more"
+          - "It never reads the object's content"
+          - "No rule such as: images only from our registry"
+          - "No check against a namespace quota"
+          - "No filling in of defaults"
+          - "Admission control reads the object itself"
+    - id: gate
+      title: "Where admission sits"
+      narration: >-
+        Follow one request. First the API server works out who you are, and then RBAC decides whether you may make
+        this request. Now admission begins, with the mutating phase, where plugins may change the object. The
+        changed object is checked against its schema. Then comes the validating phase, where plugins can only say
+        yes or no. If every plugin agrees, the object is stored in etcd.
+      visual:
+        kind: diagram
+        diagram: admission-gate
+        steps:
+          - [user]
+          - [authn, authz, user-authn, authn-authz]
+          - [mutate, authz-mutate]
+          - [schema, mutate-schema]
+          - [validate, schema-validate]
+          - [etcd, validate-etcd]
+    - id: at-work
+      title: "Plugins you already use"
+      narration: >-
+        You have been using admission controllers since your first Pod. You send a Pod with only a name and an
+        image. The Service Account plugin gives it the default service account and a token volume. Limit Ranger adds
+        default requests when the namespace has a Limit Range, and another plugin adds two tolerations. Then
+        the validating plugins judge the result: Resource Quota checks the namespace quota, and Pod Security checks
+        the namespace's security level. What ends up stored is your Pod with every gap filled in.
+      visual:
+        kind: diagram
+        diagram: plugins-at-work
+        steps:
+          - [pod]
+          - [pod]
+          - [sa, pod-sa, mutating]
+          - [lr, tol, pod-lr, pod-tol]
+          - [quota, psa, quota-stored, psa-stored]
+          - [stored, lr-stored]
+    - id: listing
+      title: "Which plugins are on"
+      narration: >-
+        The API server manifest shows only the plugins that were added by hand, and on kubeadm that is Node
+        Restriction. The defaults are compiled into the binary, so ask the binary itself. Its help text lists every
+        plugin that is on by default.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "sudo grep admission /etc/kubernetes/manifests/kube-apiserver.yaml"
+            out: "    - --enable-admission-plugins=NodeRestriction"
+          - cmd: "kubectl -n kube-system exec kube-apiserver-controlplane -- kube-apiserver -h | grep enable-admission"
+            out: "--enable-admission-plugins strings   admission plugins that should be enabled\nin addition to default enabled ones (NamespaceLifecycle, LimitRanger,\nServiceAccount, TaintNodesByCondition, PodSecurity, Priority, ..."
+    - id: change
+      title: "Turning plugins on and off"
+      narration: >-
+        On kubeadm the API server is a static Pod, so you change its plugins by editing one file on the control
+        plane node. The enable flag adds plugins to the defaults, as a list separated by commas. The disable flag
+        switches off a default that you do not want. Save the file, and the kubelet restarts the API server with the
+        new set.
+      visual:
+        kind: code
+        heading: "/etc/kubernetes/manifests/kube-apiserver.yaml"
+        lang: yaml
+        code: |
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: kube-apiserver
+            namespace: kube-system
+          spec:
+            containers:
+              - name: kube-apiserver
+                image: registry.k8s.io/kube-apiserver:v1.37.0
+                command:
+                  - kube-apiserver
+                  - --authorization-mode=Node,RBAC
+                  - --enable-admission-plugins=NodeRestriction,NamespaceAutoProvision
+                  - --disable-admission-plugins=DefaultStorageClass
+        steps: ["1-5", "13", "14", "1-14"]
+    - id: example
+      title: "See a plugin change the cluster"
+      narration: >-
+        Try to run a Pod in a namespace that does not exist, and the Namespace Lifecycle plugin refuses it. Now add
+        the Namespace Auto Provision plugin to the enable flag and wait for the API server to come back. Run the
+        same command again, and this time it works. The plugin created the namespace for you.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl run web --image=nginx:1.29-alpine -n blue"
+            out: "Error from server (NotFound): namespaces \"blue\" not found"
+          - cmd: "sudo vi /etc/kubernetes/manifests/kube-apiserver.yaml"
+            out: "# --enable-admission-plugins=NodeRestriction,NamespaceAutoProvision"
+          - cmd: "kubectl run web --image=nginx:1.29-alpine -n blue"
+            out: "pod/web created"
+          - cmd: "kubectl get namespace blue"
+            out: "NAME   STATUS   AGE\nblue   Active   9s"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Copy the manifest to a folder outside the manifests folder before you edit it. Spell plugin names exactly,
+        because one unknown name stops the API server from starting. Remember that the manifest shows only the
+        additions, not the defaults. And when kubectl stops answering after your edit, read the API server's logs
+        with crictl.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "Back up the manifest outside the manifests folder"
+          - "Exact plugin names: one typo stops the API server"
+          - "The manifest lists additions, not the defaults"
+          - "API server down? crictl logs name the reason"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Admission controllers run after authorization and before storage. They see only requests that change
+        something, never reads. Mutating plugins run first and may change the object, and validating plugins run
+        last and may only refuse it. About twenty are on by default, and two flags on the API server add or remove
+        plugins. The next lesson shows how to write your own admission rules.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "After authorization, before etcd"
+          - "Writes only: create, update, delete, connect"
+          - "Mutating first, validating last"
+          - "Defaults built in; two flags change the set"
+          - "Next: validating and mutating webhooks"
+---
+
+## Why admission controllers exist
+
+Lesson 10 followed a request through the API server: authentication, authorization, admission, storage. The first
+two look at **who** is asking and **what action** they want. RBAC can say "jane may create Pods in the namespace
+`shop`", and that is all it can say. It never opens the Pod.
+
+A real cluster needs rules about the content of objects:
+
+- Every Pod must have a ServiceAccount, and the ServiceAccount must exist.
+- A namespace may use at most 8 CPUs in total, however many Pods that is.
+- Containers without requests should get sensible defaults.
+- Pods in the namespace `prod` may not run privileged.
+- Nothing may be created in a namespace that is being deleted.
+
+None of these is a yes or no about a user and a verb. They need a piece of code that reads the object, compares it
+with the state of the cluster, and then accepts it, changes it or refuses it. That code is an **admission
+controller**.
+
+<KeyIdea>
+An admission controller is a plugin inside kube-apiserver that sees every write request after it has been
+authorized and before the object is stored. It can change the object, reject the request, or let it pass. RBAC
+decides whether you may ask; admission decides whether this particular object gets in.
+</KeyIdea>
+
+The name is misleading in one way. These are not controllers like the Deployment controller: they do not run in
+kube-controller-manager and they do not watch and reconcile. They are compiled into the `kube-apiserver` binary and
+run **synchronously**, inside the request. That is why they are also called **admission plugins**, and why the flags
+that manage them say `plugins`.
+
+## Where admission sits in a request
+
+<Diagram id="admission-gate" />
+
+1. **Authentication** works out who you are.
+2. **Authorization** (RBAC) decides whether you may make this request at all.
+3. **Mutating admission** runs. Plugins of this kind may **change** the object: add defaults, inject volumes, set
+   fields you left out.
+4. The API server checks the object, as it now stands, against its **schema**.
+5. **Validating admission** runs. Plugins of this kind cannot change anything. Each one only answers yes or no.
+6. The object is written to **etcd**.
+
+Three rules follow from this picture:
+
+- **One no is enough.** If any plugin in either phase rejects the request, the whole request fails at once and
+  nothing is stored.
+- **Mutating runs before validating**, so the validators judge the final object, including everything the mutators
+  added. A Pod that had no requests can still be refused by a quota, because LimitRanger gave it requests first.
+- **Only writes are admitted.** Admission sees requests that create, update, delete or connect (`exec`, `attach`,
+  `port-forward`). Reads such as `get`, `list` and `watch` never reach it. Admission can stop you from creating a
+  Pod; it cannot hide one from you.
+
+A plugin is not limited to one phase. Several built-in plugins, such as `LimitRanger` and `ServiceAccount`, are
+**both**: they change the object in the first phase and check it again in the second.
+
+<Callout kind="note" title="Admission is not scheduling">
+Admission happens in the API server, before the Pod is stored and long before the scheduler sees it. A Pod that
+admission rejects **never exists**: `kubectl` prints an error and `kubectl get pods` shows nothing. A Pod that the
+scheduler cannot place exists and is `Pending`. That difference tells you where to look.
+</Callout>
+
+## The plugins you already use
+
+<Diagram id="plugins-at-work" />
+
+Send the smallest possible Pod, then read back what was stored:
+
+```bash
+kubectl run web --image=nginx:1.29-alpine
+kubectl get pod web -o yaml
+```
+
+The stored Pod has `serviceAccountName: default`, a `kube-api-access-…` volume mounted in the container, two
+tolerations with `tolerationSeconds: 300`, and a `priority: 0`. You wrote none of it. Mutating admission plugins
+did, and this is why the admission step belongs in a section about scheduling: several fields the scheduler and the
+kubelet later act on are put there by admission.
+
+The built-in plugins worth knowing for the exam:
+
+| Plugin | Phase | What it does | Default |
+|--------|-------|--------------|---------|
+| `NamespaceLifecycle` | Validating | Rejects objects in a namespace that does not exist or is being deleted; protects `default`, `kube-system` and `kube-public` from deletion | On |
+| `ServiceAccount` | Both | Sets `serviceAccountName: default` when empty, rejects the Pod if the ServiceAccount does not exist, adds the token volume and image pull secrets | On |
+| `LimitRanger` | Both | Applies the namespace's `LimitRange`: fills in default requests and limits, rejects Pods outside the minimum and maximum | On |
+| `ResourceQuota` | Validating | Rejects an object that would push the namespace over its `ResourceQuota` | On |
+| `PodSecurity` | Validating | Enforces the Pod Security Standards chosen by namespace labels (`pod-security.kubernetes.io/enforce`) | On |
+| `Priority` | Both | Turns `priorityClassName` into the numeric `priority`, and rejects a class that does not exist | On |
+| `DefaultTolerationSeconds` | Mutating | Adds tolerations for `node.kubernetes.io/not-ready` and `unreachable` with 300 seconds, so Pods survive a short node outage | On |
+| `TaintNodesByCondition` | Mutating | Taints new Nodes as `not-ready` and `NoSchedule` until they report ready | On |
+| `DefaultStorageClass` | Mutating | Gives a PersistentVolumeClaim without a class the default StorageClass | On |
+| `DefaultIngressClass` | Mutating | Gives an Ingress without a class the default IngressClass | On |
+| `MutatingAdmissionWebhook`, `ValidatingAdmissionWebhook` | One each | Call out to webhooks that you register (next lesson) | On |
+| `ValidatingAdmissionPolicy`, `MutatingAdmissionPolicy` | One each | Evaluate policies written as objects in the cluster, without a webhook | On |
+| `NodeRestriction` | Validating | Limits each kubelet to its own Node object and the Pods bound to it | Off, **kubeadm turns it on** |
+| `NamespaceAutoProvision` | Mutating | Creates the namespace when a request names one that does not exist | Off |
+| `NamespaceExists` | Validating | Rejects requests in a namespace that does not exist (already covered by `NamespaceLifecycle`) | Off |
+| `AlwaysPullImages` | Both | Forces `imagePullPolicy: Always` on every Pod, so a cached private image cannot be used without credentials | Off |
+| `PodNodeSelector` | Validating | Forces or limits the node selector of Pods per namespace, through a namespace annotation | Off |
+| `AlwaysAdmit`, `AlwaysDeny` | Validating | Admit or reject everything; deprecated, only of historical interest | Off |
+
+In Kubernetes 1.37 about twenty plugins are on by default. The exact list changes a little from release to release,
+so ask your own cluster rather than memorising it (the next section shows how).
+
+<DeepDive title="Why a rejected request can still leave a trace">
+An admission plugin does not know whether the plugins after it will accept the request. `ResourceQuota` has to count
+the new Pod against the quota when it sees it, and a later plugin may still say no. The quota usage is then briefly
+too high and is corrected by a controller that recalculates it. This is why the docs warn that plugins with side
+effects need a reconciliation process, and why quota usage can lag for a moment after a failed create.
+
+The same reasoning explains `--dry-run=server`: the request goes through authentication, authorization and the full
+admission chain, and stops just before etcd. Plugins and webhooks are told it is a dry run so they skip their side
+effects.
+</DeepDive>
+
+## Finding out which plugins are active
+
+There is no API object that lists the active admission plugins, and `kubectl` has no command for it. The set is
+decided by two flags on `kube-apiserver`, on top of defaults that are compiled into the binary.
+
+<Diagram id="plugin-set" />
+
+| Flag | Meaning |
+|------|---------|
+| `--enable-admission-plugins=A,B` | Turn on these plugins **in addition to** the defaults |
+| `--disable-admission-plugins=C` | Turn off these plugins **although** they are defaults |
+| `--admission-control-config-file=/path` | A file with settings for individual plugins (for example exemptions for `PodSecurity`) |
+
+On a kubeadm cluster the flags are in the static Pod manifest:
+
+```bash
+sudo grep admission /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+```text
+    - --enable-admission-plugins=NodeRestriction
+```
+
+That line shows only what was **added**. The defaults are not written anywhere in the manifest. To see them, ask the
+binary for its help text. The API server image contains the binary, so you can run it with `kubectl exec`:
+
+```bash
+kubectl -n kube-system exec kube-apiserver-controlplane -- kube-apiserver -h | grep enable-admission-plugins
+```
+
+The description of the flag names the default plugins in brackets and then lists every plugin that exists. The
+active set is: **defaults, plus the enable flag, minus the disable flag**.
+
+On a cluster where the API server is a systemd service, read the unit file or the running process instead:
+
+```bash
+ps -ef | grep kube-apiserver | tr ' ' '\n' | grep admission
+```
+
+<Callout kind="tip" title="The order in the flag does not matter">
+Old versions used one flag, `--admission-control`, where the order of the names was the order of execution. That
+flag is gone. Today you list names in any order and the API server runs the plugins in its own fixed order, mutating
+phase first.
+</Callout>
+
+## Using it
+
+<Example title="Enable a plugin: create namespaces on demand">
+A task says: "Make the cluster create a namespace automatically when a Pod is created in a namespace that does not
+exist." First see the current behaviour:
+
+```bash
+kubectl run web --image=nginx:1.29-alpine -n blue
+```
+
+```text
+Error from server (NotFound): namespaces "blue" not found
+```
+
+That refusal comes from `NamespaceLifecycle`. The plugin that creates namespaces is `NamespaceAutoProvision`, and it
+is off by default. On the control plane node, back up the manifest outside the manifests folder and add the name to
+the existing flag:
+
+```bash
+ssh controlplane
+sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml /tmp/kube-apiserver.yaml.bak
+sudo vi /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+```yaml
+    - --enable-admission-plugins=NodeRestriction,NamespaceAutoProvision
+```
+
+Save. The kubelet notices the change and recreates the API server, which takes up to a minute. During that time
+`kubectl` answers `connection refused`; that is expected. Watch it come back, then try again:
+
+```bash
+sudo crictl ps --name kube-apiserver          # wait for a new container that stays Running
+kubectl run web --image=nginx:1.29-alpine -n blue
+kubectl get namespace blue
+```
+
+```text
+pod/web created
+NAME   STATUS   AGE
+blue   Active   9s
+```
+
+`NamespaceAutoProvision` is a mutating plugin, so it runs first and creates the namespace; by the time
+`NamespaceLifecycle` validates the request, the namespace exists.
+</Example>
+
+<Example title="Disable a default plugin">
+A task says: "Disable the DefaultStorageClass admission plugin." It is a default, so it does not appear in the
+manifest and there is nothing to delete. Add the disable flag as a new line in the command list:
+
+```yaml
+    - --enable-admission-plugins=NodeRestriction
+    - --disable-admission-plugins=DefaultStorageClass
+```
+
+After the API server has restarted, confirm that the running process carries the flag:
+
+```bash
+kubectl -n kube-system get pod kube-apiserver-controlplane -o yaml | grep admission-plugins
+ps -ef | grep kube-apiserver | tr ' ' '\n' | grep admission        # on the control plane node
+```
+
+A PersistentVolumeClaim created without `storageClassName` now stays without a class, and stays `Pending` unless a
+matching PersistentVolume exists.
+</Example>
+
+<Example title="Tell which gate refused a request">
+Three errors that look alike come from three different places. Read the wording:
+
+```text
+Error from server (Forbidden): pods is forbidden: User "jane" cannot create resource "pods"
+in API group "" in the namespace "shop"
+```
+
+A user, a verb and a resource: this is **RBAC**. Fix a Role or a RoleBinding.
+
+```text
+Error from server (Forbidden): pods "web" is forbidden: exceeded quota: compute, requested: cpu=2,
+used: cpu=7, limited: cpu=8
+```
+
+Also `Forbidden`, but the reason is about the object: this is **admission** (`ResourceQuota`). Lower the request or
+raise the quota.
+
+```text
+Error from server (Forbidden): pods "web" is forbidden: error looking up service account
+shop/builder: serviceaccount "builder" not found
+```
+
+Admission again (`ServiceAccount`). Create the ServiceAccount or fix the name in the Pod.
+
+Other typical admission messages are `violates PodSecurity "restricted:latest"`, `maximum cpu usage per Container
+is 1, but limit is 2` (`LimitRanger`) and `no PriorityClass with name high found` (`Priority`). To test a manifest
+against all of them without creating anything:
+
+```bash
+kubectl apply -f pod.yaml --dry-run=server
+```
+</Example>
+
+<Example title="Repair an API server that will not start after your edit">
+You saved the manifest and `kubectl` keeps answering `connection refused` after two minutes. The API server is
+crashing, so ask the container runtime on the control plane node:
+
+```bash
+sudo crictl ps -a --name kube-apiserver
+sudo crictl logs <container-id>
+```
+
+```text
+Error: enable-admission-plugins plugin "NamespaceAutoProvison" is unknown
+```
+
+The name is misspelled. Plugin names are case sensitive and must match exactly. Fix the line, save, and wait for the
+container to come back. If no container appears at all, the manifest itself cannot be parsed (usually broken
+indentation); `sudo journalctl -u kubelet --since "2 min ago" | grep -i apiserver` shows the reason, and the backup
+in `/tmp` gets you back to a working state.
+</Example>
+
+## Tricks
+
+<Trick title="The manifest shows additions, the help text shows defaults">
+`grep admission /etc/kubernetes/manifests/kube-apiserver.yaml` answers "what did someone add or remove?".
+`kube-apiserver -h | grep enable-admission-plugins` answers "what is on without any flag?". A question such as
+"which plugin is enabled that is not a default" needs both: on kubeadm the answer is `NodeRestriction`.
+</Trick>
+
+<Trick title="One flag, one line, commas and no spaces">
+Add new names to the **existing** `--enable-admission-plugins` line, separated by commas with no spaces. If the flag
+appears twice, only one of the two lines counts, and `NodeRestriction` can silently disappear.
+</Trick>
+
+<Trick title="Back up outside the manifests folder">
+`sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml /tmp/` before every edit. Never leave the copy inside
+`/etc/kubernetes/manifests`: the kubelet treats every file there as a static Pod and would try to run a second API
+server.
+</Trick>
+
+<Trick title="No Pod and an error on create: think admission">
+If a Deployment shows `0` Pods and no Pod is Pending, the Pods were refused before they existed. The reason is on
+the ReplicaSet, not on a Pod: `kubectl describe rs <name>` shows `FailedCreate` events with the admission message
+(quota, LimitRange, missing ServiceAccount, Pod Security).
+</Trick>
+
+## Common mistakes
+
+- **Looking for admission plugins with `kubectl get`.** The built-in plugins are not API objects. They are flags on
+  kube-apiserver. Only webhooks and admission policies are objects (next lesson).
+- **Reading the manifest and concluding only `NodeRestriction` is active.** About twenty defaults run without being
+  named anywhere.
+- **Removing a name from the enable flag to turn off a default.** Defaults are on whether you list them or not. Use
+  `--disable-admission-plugins`.
+- **Blaming RBAC for every `Forbidden`.** RBAC names a user, a verb and a resource. Anything else after `is
+  forbidden:` comes from admission.
+- **Expecting admission to act on existing objects.** Plugins only see requests. Enabling `AlwaysPullImages` or a
+  stricter Pod Security level does not change or remove Pods that are already running.
+- **Waiting for a rejected Pod to show up as Pending.** A rejected request stores nothing. Pending is a scheduling
+  state, and scheduling only starts after admission.
+
+## Recap
+
+- Admission controllers are plugins inside kube-apiserver that run **after authorization and before etcd**, on
+  writes only.
+- **Mutating** plugins run first and may change the object; **validating** plugins run last and may only reject it.
+  One rejection fails the request.
+- You already rely on them: `ServiceAccount`, `LimitRanger`, `ResourceQuota`, `DefaultTolerationSeconds`,
+  `Priority`, `NamespaceLifecycle`, `PodSecurity`.
+- The active set is the built-in defaults, plus `--enable-admission-plugins`, minus `--disable-admission-plugins`,
+  set in `/etc/kubernetes/manifests/kube-apiserver.yaml` on kubeadm.
+- List the defaults with `kube-apiserver -h | grep enable-admission-plugins`, and debug a failed restart with
+  `crictl logs`.
