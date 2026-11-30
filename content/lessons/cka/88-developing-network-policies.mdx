@@ -1,0 +1,697 @@
+---
+id: cka-developing-network-policies
+title: "Developing network policies: from requirements to a tested policy"
+summary: "A repeatable way to write a NetworkPolicy: turn the requirement into a traffic table, isolate the Pods, add one allow rule per row, tell AND from OR in the selectors, add egress without breaking DNS, and prove the result with tests in both directions."
+minutes: 20
+competencies:
+  - cka/servicing-networking/define-enforce-network-policies
+  - cka/servicing-networking/connectivity-between-pods
+docs:
+  - title: "Kubernetes docs: Network Policies"
+    url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+  - title: "Kubernetes docs: Declare Network Policy"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/declare-network-policy/
+  - title: "Kubernetes API reference: NetworkPolicy"
+    url: https://kubernetes.io/docs/reference/kubernetes-api/networking/network-policy-v1/
+  - title: "Kubernetes docs: Labels and Selectors"
+    url: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/
+  - title: "Kubernetes docs: DNS for Services and Pods"
+    url: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/
+mock: false
+diagrams:
+  traffic-map:
+    title: "The traffic the database needs, and nothing more"
+    caption: "Draw this before you write YAML. Every solid arrow becomes one allow rule on the db Pod; everything dashed is what isolation removes for you."
+    nodes:
+      - { id: api, label: "Pod api", sub: "prod, role=api", icon: pod, col: 0, row: 0, tone: success }
+      - { id: db, label: "Pod db", sub: "prod, role=db", icon: database, col: 1, row: 0, tone: primary }
+      - { id: backup, label: "Backup server", sub: "192.168.5.10", icon: internet, col: 2, row: 0, tone: success }
+      - { id: reports, label: "Pod reports", sub: "ns analytics", icon: pod, col: 0, row: 1, tone: success }
+      - { id: web, label: "Pod web", sub: "prod, role=web", icon: pod, col: 1, row: 1, tone: muted }
+      - { id: rest, label: "Everything else", sub: "other Pods, internet", icon: internet, col: 2, row: 1, tone: muted }
+    edges:
+      - { from: api, to: db, label: "3306" }
+      - { from: db, to: backup, label: "80" }
+      - { from: reports, to: db, label: "3306" }
+      - { from: web, to: db, label: "blocked", dashed: true }
+      - { from: db, to: rest, label: "blocked", dashed: true, both: true }
+  and-or:
+    title: "One list item or two: AND or OR"
+    caption: "Selectors inside one item of from must all match. Separate items are alternatives. A single dash is the whole difference."
+    nodes:
+      - { id: one, label: "One list item", sub: "namespace AND Pod", icon: policy, col: 0, row: 0, tone: primary }
+      - { id: exact, label: "reports in analytics", sub: "the only match", icon: pod, col: 1, row: 0, tone: success }
+      - { id: two, label: "Two list items", sub: "namespace OR Pod", icon: policy, col: 0, row: 1, tone: warning }
+      - { id: anyns, label: "All of analytics", sub: "every Pod there", icon: cluster, col: 1, row: 1, tone: warning }
+      - { id: anypod, label: "reports in prod", sub: "the policy's namespace", icon: pod, col: 1, row: 2, tone: warning }
+    edges:
+      - { from: one, to: exact, label: "allows" }
+      - { from: two, to: anyns, label: "allows" }
+      - { from: two, to: anypod, label: "and also" }
+  workflow:
+    title: "The six steps of developing a policy"
+    caption: "The YAML is step four of six. Most broken policies come from skipping the steps around it."
+    nodes:
+      - { id: table, label: "1. Traffic table", sub: "who, direction, port", icon: file, col: 0, row: 0 }
+      - { id: labels, label: "2. Check labels", sub: "Pods and namespaces", icon: config, col: 1, row: 0 }
+      - { id: deny, label: "3. Isolate", sub: "select Pods, no rules", icon: policy, col: 2, row: 0, tone: warning }
+      - { id: allow, label: "4. Allow rules", sub: "one per table row", icon: policy, col: 2, row: 1, tone: primary }
+      - { id: read, label: "5. Read it back", sub: "kubectl describe", icon: process, col: 1, row: 1 }
+      - { id: test, label: "6. Test both ways", sub: "allowed and blocked", icon: process, col: 0, row: 1, tone: success }
+    edges:
+      - { from: table, to: labels }
+      - { from: labels, to: deny }
+      - { from: deny, to: allow }
+      - { from: allow, to: read }
+      - { from: read, to: test }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Developing network policies"
+      narration: >-
+        You already know what a network policy is. This lesson is about writing one that works the first time. We
+        will take a requirement in plain words, turn it into a policy step by step, and test it.
+      visual:
+        kind: title
+        heading: "Developing network policies"
+        subheading: "From a requirement to a tested policy"
+    - id: map
+      title: "Start with a traffic map"
+      narration: >-
+        Our job is to protect a database Pod. The API Pod in the same namespace must reach it on port 3306. A
+        reports Pod in the analytics namespace needs the same port. The database itself must push backups to a
+        server outside the cluster, on port 80. The web Pod must not reach the database at all. And nothing else
+        may go in or out.
+      visual:
+        kind: diagram
+        diagram: traffic-map
+        steps:
+          - [db]
+          - [api, api-db]
+          - [reports, reports-db]
+          - [backup, db-backup]
+          - [web, web-db]
+          - [rest, db-rest]
+    - id: workflow
+      title: "Six steps"
+      narration: >-
+        Every policy follows the same six steps. Write the traffic down as a table. Check the labels on the Pods
+        and the namespaces. Isolate the Pods with a policy that has no rules. Add one allow rule for each row of
+        the table. Read the policy back with describe. Then test what must work and what must fail.
+      visual:
+        kind: diagram
+        diagram: workflow
+        steps:
+          - [table]
+          - [table]
+          - [labels, table-labels]
+          - [deny, labels-deny]
+          - [allow, deny-allow]
+          - [read, allow-read]
+          - [test, read-test]
+    - id: isolate
+      title: "Isolate first"
+      narration: >-
+        This is the starting point. The Pod selector picks the database Pods. Both policy types are listed, and
+        there are no rules. From this moment the database accepts nothing and sends nothing. Each rule you add
+        from here opens exactly one path.
+      visual:
+        kind: code
+        heading: "Step 3: select the Pods, allow nothing"
+        lang: yaml
+        code: |
+          apiVersion: networking.k8s.io/v1
+          kind: NetworkPolicy
+          metadata:
+            name: db-policy
+            namespace: prod
+          spec:
+            podSelector:
+              matchLabels:
+                role: db
+            policyTypes:
+              - Ingress
+              - Egress
+        steps: ["1-12", "7-9", "10-12", "1-12", "1-12"]
+    - id: ingress
+      title: "The ingress rule"
+      narration: >-
+        Now the ingress rule. The from list has two items, and either one may match. The first is a Pod selector
+        on its own, which only looks inside the policy's namespace. The second combines a namespace selector with
+        a Pod selector, so both must match: the reports Pod, and only in analytics. The ports list then limits
+        both sources to port 3306.
+      visual:
+        kind: code
+        heading: "Step 4: who may come in"
+        lang: yaml
+        code: |
+          ingress:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      role: api
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: analytics
+                  podSelector:
+                    matchLabels:
+                      app: reports
+              ports:
+                - protocol: TCP
+                  port: 3306
+        steps: ["1-14", "2-11", "3-5", "6-11", "12-14"]
+    - id: and-or
+      title: "AND or OR"
+      narration: >-
+        This is the mistake that costs the most points. With both selectors in one list item, only the reports Pod
+        in analytics gets in. Add one dash in front of the Pod selector and you have two items. Now every Pod in
+        analytics is allowed, and so is any reports Pod in your own namespace.
+      visual:
+        kind: diagram
+        diagram: and-or
+        steps:
+          - [one, two]
+          - [one, exact, one-exact]
+          - [two]
+          - [anyns, two-anyns, anypod, two-anypod]
+    - id: egress
+      title: "The egress rule"
+      narration: >-
+        The backup server is not a Pod, so there are no labels to select. Use an IP block with its address. The
+        slash 32 means exactly this one address. Replies to the API Pod need no egress rule, because answers on an
+        allowed connection are always allowed. But if the database used a host name, you would also have to allow
+        DNS on port 53.
+      visual:
+        kind: code
+        heading: "Step 4: where the database may go"
+        lang: yaml
+        code: |
+          egress:
+            - to:
+                - ipBlock:
+                    cidr: 192.168.5.10/32
+              ports:
+                - protocol: TCP
+                  port: 80
+        steps: ["1-7", "3-4", "4", "1-7", "1-7"]
+    - id: test
+      title: "Test both ways"
+      narration: >-
+        A policy is not finished until you have tested it. Start a throwaway Pod with the labels of the API and
+        try the port. It opens. Do the same with the labels of the web Pod, and the connection times out. One test
+        that passes and one that fails prove the policy.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n prod run t1 --rm -it --restart=Never --image=busybox:1.37 --labels=role=api -- nc -zv -w 2 db 3306"
+            out: "db (10.103.41.7:3306) open"
+          - cmd: "kubectl -n prod run t2 --rm -it --restart=Never --image=busybox:1.37 --labels=role=web -- nc -zv -w 2 db 3306"
+            out: "nc: db (10.103.41.7:3306): Connection timed out"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        First, there is no kubectl command that generates a network policy, so copy the example from the
+        documentation and edit it. Second, copy labels from the show labels output instead of typing them. Third,
+        read the policy back with describe, which shows each from item separately. And last, always use a timeout
+        when you test, or a blocked connection will hang.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "No generator: copy the YAML from the docs"
+          - "kubectl get pods,ns --show-labels"
+          - "kubectl describe networkpolicy shows AND and OR"
+          - "nc -zv -w 2: always test with a timeout"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Start from a traffic table, not from YAML. Isolate the Pods, then add one allow rule per row. Selectors in
+        one list item mean and, separate items mean or. Replies are automatic, but DNS is not. Test one path that
+        must work and one that must fail, and now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Traffic table first, YAML second"
+          - "Isolate, then one allow rule per row"
+          - "Same list item: AND. Separate items: OR"
+          - "Replies are automatic, DNS is not"
+          - "Test what must work and what must fail"
+---
+
+## What "developing" a policy means
+
+The previous lesson explained what a NetworkPolicy is: a list of allowed connections for a group of Pods, enforced
+by the network plugin. Knowing the fields is not the hard part. The hard part is going from a sentence such as
+"only the API may talk to the database" to a policy that allows exactly that, breaks nothing else, and that you can
+prove is working.
+
+**Developing a network policy** is that process. It always has the same shape: write down the traffic, isolate the
+Pods, open one path at a time, and test in both directions. The exam gives you the sentence and checks the result,
+so a fixed routine is worth more than a memorised YAML file.
+
+<KeyIdea>
+A NetworkPolicy can only **allow**. So you never write "block the web Pod". You isolate the database, then list the
+few connections it needs. Everything you did not list is blocked without a single line saying so.
+</KeyIdea>
+
+This lesson uses one scenario from start to finish. In namespace `prod` there are three Pods, `web`, `api` and
+`db`, and the task reads:
+
+- `api` Pods in `prod` may connect to `db` on TCP 3306.
+- The `reports` Pod in namespace `analytics` may also connect to `db` on TCP 3306.
+- `db` may send backups to the server `192.168.5.10` (outside the cluster) on TCP 80.
+- No other traffic may enter or leave `db`.
+
+<Diagram id="traffic-map" />
+
+## How it works
+
+### The six steps
+
+<Diagram id="workflow" />
+
+| Step | What you do | Why |
+|------|-------------|-----|
+| 1. Traffic table | One row per connection: source, destination, direction, port | Each row becomes one rule. Missing rows become outages |
+| 2. Check labels | `kubectl get pods,ns --show-labels` | Policies match labels only. A label that is not there matches nothing, silently |
+| 3. Isolate | A policy that selects the Pods and lists `policyTypes`, with no rules | Gives you a known starting point: everything closed |
+| 4. Allow rules | One `ingress` or `egress` rule per table row | Small rules are easy to read and to test |
+| 5. Read it back | `kubectl describe networkpolicy` | Shows how the API server understood your indentation |
+| 6. Test both ways | One connection that must work, one that must fail | A policy that blocks nothing also passes the "it works" test |
+
+### Step 1: the traffic table
+
+Always describe a connection from the point of view of the Pod the policy **selects**, and by who **opens** it.
+For `db`:
+
+| Row | Direction for `db` | Other side | Port | Rule |
+|-----|--------------------|------------|------|------|
+| 1 | Ingress | Pods `role=api` in `prod` | TCP 3306 | `ingress.from` with `podSelector` |
+| 2 | Ingress | Pod `app=reports` in `analytics` | TCP 3306 | `ingress.from` with `namespaceSelector` and `podSelector` |
+| 3 | Egress | `192.168.5.10` | TCP 80 | `egress.to` with `ipBlock` |
+
+Notice what is **not** in the table: the answers that `db` sends back to `api`. Policies are about connections,
+not packets. When a connection is allowed, its reply traffic is allowed automatically, in the other direction, with
+no rule of its own. You only need an egress rule for connections that `db` itself starts.
+
+### Step 2: labels are the only thing a policy can see
+
+A policy cannot name a Pod, a Deployment or a Service. It can only match labels, on Pods and on namespaces. So look
+before you write:
+
+```bash
+kubectl -n prod get pods --show-labels
+kubectl get namespaces --show-labels
+```
+
+```text
+NAME   READY   STATUS    RESTARTS   AGE   LABELS
+api    1/1     Running   0          9m    role=api
+db     1/1     Running   0          9m    role=db
+web    1/1     Running   0          9m    role=web
+
+NAME        STATUS   AGE   LABELS
+analytics   Active   9m    kubernetes.io/metadata.name=analytics
+prod        Active   9m    kubernetes.io/metadata.name=prod
+```
+
+Every namespace carries the label `kubernetes.io/metadata.name`, set by the control plane to the namespace's own
+name, and it cannot be changed. That label is how you select "the namespace called analytics" when nobody has
+labelled the namespaces for you.
+
+### Step 3: isolate the Pods
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: db-policy
+  namespace: prod              # a policy only selects Pods in its own namespace
+spec:
+  podSelector:
+    matchLabels:
+      role: db                 # the Pods this policy protects
+  policyTypes:
+    - Ingress
+    - Egress
+```
+
+A Pod is open in a direction until some policy that selects it lists that direction in `policyTypes`. From then on
+the Pod is **isolated** for that direction, and only connections allowed by a rule get through. This policy selects
+`db`, lists both directions and has no rules, so `db` is now closed both ways.
+
+Write `policyTypes` out every time. If you leave it out, Kubernetes assumes `Ingress`, and adds `Egress` only when
+the policy has an `egress` section. That default is a trap in both directions: a policy meant to deny all egress
+does nothing if it has no `policyTypes`, and an `egress` rule added later silently isolates outgoing traffic.
+
+### Step 4: one rule per row
+
+Rows 1 and 2 share the port, so they fit in one ingress rule with two sources. Row 3 is an egress rule.
+
+```yaml
+  ingress:
+    - from:
+        - podSelector:                 # row 1: api Pods, in this namespace
+            matchLabels:
+              role: api
+        - namespaceSelector:           # row 2: reports Pod, in analytics only
+            matchLabels:
+              kubernetes.io/metadata.name: analytics
+          podSelector:
+            matchLabels:
+              app: reports
+      ports:
+        - protocol: TCP
+          port: 3306
+  egress:
+    - to:
+        - ipBlock:                     # row 3: the backup server
+            cidr: 192.168.5.10/32
+      ports:
+        - protocol: TCP
+          port: 80
+```
+
+How to read a rule: inside one rule, `from` (or `to`) says **who** and `ports` says **which port**, and both must
+match. Several rules in the `ingress` list are alternatives. So "A on port 1, and B on port 2" needs two rules; put
+them in one rule and both A and B get both ports.
+
+### AND and OR in the selectors
+
+<Diagram id="and-or" />
+
+The three kinds of source or destination behave like this:
+
+| In a `from` or `to` item | Matches |
+|--------------------------|---------|
+| `podSelector` alone | Pods with these labels **in the policy's own namespace** |
+| `namespaceSelector` alone | **Every** Pod in the namespaces with these labels |
+| `namespaceSelector` and `podSelector` in the same item | Pods with these labels, only in those namespaces (AND) |
+| `ipBlock` | An address range. Cannot be combined with the selectors |
+
+Items of the list are alternatives (OR). Compare two policies that differ by one character:
+
+```yaml
+# One item: reports Pods AND in analytics
+- from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: analytics
+      podSelector:
+        matchLabels:
+          app: reports
+```
+
+```yaml
+# Two items: every Pod in analytics, OR reports Pods in prod
+- from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: analytics
+    - podSelector:
+        matchLabels:
+          app: reports
+```
+
+Both are valid YAML and both are accepted. The second one opens the database to a whole namespace.
+
+<Callout kind="warning" title="Empty and missing are opposites">
+`podSelector: {}` selects **every** Pod, and `namespaceSelector: {}` selects every namespace. An empty **list** of
+rules, or no `ingress` key at all, allows **nothing**. And a rule with no `from` allows **every** source on the
+listed ports. Read `{}` as "all" and `[]` as "none".
+</Callout>
+
+### Egress and the DNS trap
+
+Row 3 points at an IP address, so the policy above is complete. Now suppose the backup job used a name, such as
+`backup.example.com`, or `db` had to call another Service by name. Isolating egress also blocks the DNS lookup, and
+the application fails with "bad address" or a timeout before it ever tries the real connection. The fix is one more
+egress rule, to the cluster DNS Pods:
+
+```yaml
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+```
+
+Two details about egress to Services. First, a policy cannot name a Service. You allow the **Pods** behind it.
+Second, `port` is the port the connection arrives on at the destination Pod, which is the Service's `targetPort`,
+not the Service's own `port`. A Service that listens on 80 and forwards to 8080 needs `port: 8080` in the policy.
+
+### What always gets through
+
+- **Reply traffic** of an allowed connection, as described above.
+- **Traffic from the Pod's own node.** The kubelet must reach the Pod for liveness and readiness probes, so
+  connections from the node the Pod runs on cannot be blocked by a NetworkPolicy.
+- **Traffic inside the Pod.** Containers of one Pod talk over `localhost`, which policies do not cover.
+
+And one thing that never gets blocked or allowed, because nothing is enforcing: a cluster whose network plugin does
+not implement NetworkPolicy. The API server stores the object, `kubectl get` shows it, and all traffic still flows.
+Calico, Cilium, Antrea and kube-router enforce policies; Flannel on its own does not. This is exactly why step 6
+includes a test that must **fail**.
+
+<DeepDive title="Several policies on one Pod, and other things worth knowing">
+- **Policies add up.** If three policies select `db`, a connection is allowed when **any** of them allows it. There
+  is no order, no priority and no deny rule, so a second policy can only open more, never close something.
+- **A namespace-wide default deny plus small allow policies** is the usual production layout: one policy with
+  `podSelector: {}` and both `policyTypes`, then one small policy per application. Because policies add up, each
+  team can add its own without touching the others.
+- **Both ends must agree.** If `api` is itself isolated for egress, it needs an egress rule to `db` on 3306 as well
+  as `db` needing the ingress rule. A connection passes only when the source's egress side and the destination's
+  ingress side both allow it.
+- **ipBlock is for addresses outside the cluster.** Pod IPs change with every restart, so never put them in a
+  policy. Also, traffic that enters or leaves through a Service or a cloud load balancer may have its source
+  address rewritten before the policy sees it, so test an `ipBlock` rule instead of trusting it. `except` carves
+  ranges out of a block: `cidr: 10.0.0.0/8` with `except: [10.244.0.0/16]`.
+- **Port ranges and names.** `port: 32000` with `endPort: 32768` allows a range. `port` may also be the **name** of
+  a container port, such as `mysql`, which survives a change of the number.
+- **Existing connections.** What happens to a connection that was open before the policy arrived depends on the
+  network plugin. Do not assume it is cut; restart the client if you need certainty.
+</DeepDive>
+
+## Using it
+
+<Example title="Build the database policy step by step">
+Create the isolating policy first and confirm that the database is closed:
+
+```bash
+kubectl apply -f db-policy.yaml             # step 3: podSelector and policyTypes only
+kubectl -n prod exec api -- nc -zv -w 2 db 3306
+```
+
+```text
+nc: db (10.103.41.7:3306): Connection timed out
+command terminated with exit code 1
+```
+
+Good: the plugin enforces policies. Now add the `ingress` and `egress` sections from step 4 to the same file and
+apply it again:
+
+```bash
+kubectl apply -f db-policy.yaml
+kubectl -n prod describe networkpolicy db-policy
+```
+
+```text
+Spec:
+  PodSelector:     role=db
+  Allowing ingress traffic:
+    To Port: 3306/TCP
+    From:
+      PodSelector: role=api
+    From:
+      NamespaceSelector: kubernetes.io/metadata.name=analytics
+      PodSelector: app=reports
+  Allowing egress traffic:
+    To Port: 80/TCP
+    To:
+      IPBlock:
+        CIDR: 192.168.5.10/32
+        Except:
+  Policy Types: Ingress, Egress
+```
+
+Each `From:` block is one list item. A namespace selector and a Pod selector under the **same** `From:` are
+combined with AND, which is what the task asked for.
+</Example>
+
+<Example title="Test the allowed and the blocked paths">
+Test from the real Pods when their image has a tool such as `nc`, `wget` or `curl`:
+
+```bash
+kubectl -n prod exec api -- nc -zv -w 2 db 3306            # must open
+kubectl -n prod exec web -- nc -zv -w 2 db 3306            # must time out
+kubectl -n analytics exec reports -- nc -zv -w 2 db.prod 3306   # must open
+```
+
+When the image has no such tool, start a throwaway Pod that carries the same **labels**. To the policy it is
+indistinguishable from the real client:
+
+```bash
+kubectl -n prod run t1 --rm -it --restart=Never --image=busybox:1.37 \
+  --labels=role=api -- nc -zv -w 2 db 3306
+kubectl -n prod run t2 --rm -it --restart=Never --image=busybox:1.37 \
+  --labels=role=web -- nc -zv -w 2 db 3306
+```
+
+```text
+db (10.103.41.7:3306) open
+pod "t1" deleted
+nc: db (10.103.41.7:3306): Connection timed out
+pod "t2" deleted
+pod prod/t2 terminated (Error)
+```
+
+Egress is tested from the selected Pod itself, or from a test Pod with **its** labels:
+
+```bash
+kubectl -n prod run t3 --rm -it --restart=Never --image=busybox:1.37 \
+  --labels=role=db -- nc -zv -w 2 192.168.5.10 80          # must open
+kubectl -n prod run t4 --rm -it --restart=Never --image=busybox:1.37 \
+  --labels=role=db -- nc -zv -w 2 1.1.1.1 443              # must time out
+```
+</Example>
+
+<Example title="Default deny for a namespace, then open DNS for everyone">
+A common task: "isolate all Pods in namespace `prod`, but keep name resolution working".
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: prod
+spec:
+  podSelector: {}              # every Pod in prod
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: prod
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+```
+
+The two policies add up: every Pod in `prod` may resolve names and do nothing else, until further policies open
+application paths. Check the DNS labels on your cluster with `kubectl -n kube-system get pods --show-labels`.
+</Example>
+
+<Example title="Allow a whole namespace, on one port">
+"Any Pod in namespace `monitoring` may scrape Pods labelled `app=web` in `prod` on port 9100."
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-monitoring
+  namespace: prod              # where the protected Pods live
+spec:
+  podSelector:
+    matchLabels:
+      app: web
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9100
+```
+
+The policy is created in `prod`, not in `monitoring`. A policy always lives next to the Pods it selects, and
+describes the other side with selectors.
+</Example>
+
+## Tricks
+
+<Trick title="There is no generator, so know where the YAML lives">
+`kubectl create` has no `networkpolicy` subcommand. In the exam, open the Network Policies page of the Kubernetes
+documentation, copy the first full example, and delete what you do not need. Deleting is faster and safer than
+typing nested lists. `kubectl explain networkpolicy.spec.ingress.from` confirms a field name when you are unsure.
+</Trick>
+
+<Trick title="Let describe check your indentation">
+`kubectl describe networkpolicy` prints one `From:` block per list item. Two selectors under one `From:` mean AND;
+two `From:` blocks mean OR. It also prints `Allowing ingress traffic: <none>` for an isolated direction with no
+rules, and `Not affecting egress traffic` when the policy leaves a direction alone. Thirty seconds here finds most
+mistakes.
+</Trick>
+
+<Trick title="Read the task for its direction words">
+"Allow traffic **to** the db Pods **from** api" is an ingress rule on a policy that selects `db`. "Allow the api
+Pods to **connect to** db" may be an egress rule on a policy that selects `api`. Find which Pods the task wants
+protected: that is `spec.podSelector`, and it decides the namespace and the direction.
+</Trick>
+
+<Trick title="Always test with a timeout">
+A blocked connection is dropped, not refused, so a client without a timeout hangs. Use `nc -zv -w 2 host port`,
+`wget -qO- -T 2 http://host` or `curl -m 2 host`. "Connection refused" is different: the packet arrived and nothing
+listens on the port, so the policy let it through.
+</Trick>
+
+<Trick title="Find the policies that touch a Pod">
+`kubectl -n prod get networkpolicy` lists each policy with its Pod selector. Compare that column with
+`kubectl -n prod get pod db --show-labels`. If an existing policy already selects the Pod, your new rules add to
+it; if the task says "edit the existing policy", change that one instead of creating a second.
+</Trick>
+
+## Common mistakes
+
+- **One dash too many in `from`.** `- namespaceSelector` followed by `- podSelector` is OR, and opens a whole
+  namespace. For "these Pods in that namespace", `podSelector` sits in the same item, without a dash.
+- **Creating the policy in the wrong namespace.** The policy goes in the namespace of the Pods it protects. Without
+  `metadata.namespace` or `-n`, it lands in `default` and selects nothing useful.
+- **Expecting `podSelector` to reach across namespaces.** Alone, it only matches Pods in the policy's namespace.
+  Pods elsewhere need a `namespaceSelector` in the same item.
+- **Forgetting DNS when isolating egress.** Connections by name fail first. Allow UDP and TCP 53 to the DNS Pods.
+- **Writing an egress rule for replies.** Not needed. Rules describe who opens the connection.
+- **Leaving out `policyTypes`.** An "egress deny" policy without it only isolates ingress.
+- **Using the Service port.** `ports` is the port on the destination Pod, the Service's `targetPort`.
+- **Typing a label that does not exist.** No error, no warning, no match. Copy labels from `--show-labels`.
+- **Testing only the path that should work.** On a plugin without policy support everything "works". Test a path
+  that must fail too.
+
+## Recap
+
+- Developing a policy is a routine: traffic table, labels, isolate, allow rules, read back, test both ways.
+- Policies only allow. Isolate the Pods with `podSelector` and `policyTypes`, then add one rule per connection.
+- Describe traffic from the selected Pod's side and by who opens the connection. Replies are automatic.
+- Selectors in one `from` or `to` item are AND; separate items are OR. `podSelector` alone means "this namespace".
+- Select a namespace by name with the label `kubernetes.io/metadata.name`.
+- Use `ipBlock` for addresses outside the cluster, and remember DNS (port 53, UDP and TCP) when you isolate egress.
+- Several policies on one Pod add up, and the policy lives in the namespace of the Pods it selects.
+- Prove it: `kubectl describe networkpolicy`, then one connection that must open and one that must time out.

@@ -1,0 +1,623 @@
+---
+id: cka-authentication
+title: "Authentication: how the API server learns who you are"
+summary: "How every request to the API server gets an identity: users and service accounts, client certificates and bearer tokens, the static token file, anonymous requests, and how to tell a 401 from a 403 when access fails."
+minutes: 18
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+  - cka/troubleshooting/troubleshoot-cluster-components
+docs:
+  - title: "Kubernetes docs: Authenticating"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/authentication/
+  - title: "Kubernetes docs: Controlling Access to the Kubernetes API"
+    url: https://kubernetes.io/docs/concepts/security/controlling-access/
+  - title: "Kubernetes docs: User Impersonation"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/user-impersonation/
+  - title: "Kubernetes reference: kube-apiserver"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
+  - title: "Kubernetes reference: kubectl auth whoami"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_auth/kubectl_auth_whoami/
+mock: false
+diagrams:
+  two-questions:
+    title: "Two questions for every request"
+    caption: "Authentication only answers who is calling. A request without a valid identity stops with 401. A request with an identity but no permission stops one step later with 403."
+    nodes:
+      - { id: req, label: "Request", sub: "cert or token", icon: user, col: 0, row: 0 }
+      - { id: authn, label: "Authentication", sub: "who are you?", icon: control-plane, col: 1, row: 0, tone: primary }
+      - { id: authz, label: "Authorization", sub: "may you do this?", icon: policy, col: 2, row: 0 }
+      - { id: e401, label: "401 Unauthorized", sub: "no valid identity", icon: generic, col: 1, row: 1, tone: warning }
+      - { id: e403, label: "403 Forbidden", sub: "known, not allowed", icon: generic, col: 2, row: 1, tone: warning }
+    edges:
+      - { from: req, to: authn, label: "HTTPS" }
+      - { from: authn, to: authz, label: "identity" }
+      - { from: authn, to: e401, label: "proof rejected", dashed: true }
+      - { from: authz, to: e403, label: "no rule allows it", dashed: true }
+  authenticators:
+    title: "From a credential to an identity"
+    caption: "Each kind of credential is checked by its own authenticator. Whichever one accepts the request, the result has the same shape: a username, a UID and a list of groups."
+    nodes:
+      - { id: cert, label: "Client certificate", sub: "CN and O fields", icon: file, col: 0, row: 0 }
+      - { id: token, label: "Bearer token", sub: "Authorization header", icon: secret, col: 0, row: 1 }
+      - { id: none, label: "No credentials", sub: "nothing sent", icon: generic, col: 0, row: 2, tone: muted }
+      - { id: x509, label: "X.509 check", sub: "signed by cluster CA", icon: process, col: 1, row: 0 }
+      - { id: tok, label: "Token checks", sub: "SA, static, OIDC", icon: process, col: 1, row: 1 }
+      - { id: anon, label: "Anonymous", sub: "system:anonymous", icon: process, col: 1, row: 2, tone: muted }
+      - { id: info, label: "User info", sub: "name, UID, groups", icon: user, col: 2, row: 1, tone: success }
+    edges:
+      - { from: cert, to: x509 }
+      - { from: token, to: tok }
+      - { from: none, to: anon, dashed: true }
+      - { from: x509, to: info }
+      - { from: tok, to: info }
+      - { from: anon, to: info, dashed: true }
+  two-kinds:
+    title: "Two kinds of accounts"
+    caption: "A service account is an object in the cluster, and the cluster signs its tokens. A human user is not stored anywhere in Kubernetes: the API server only trusts a proof that something else issued."
+    nodes:
+      - { id: human, label: "Human user", sub: "alice", icon: user, col: 0, row: 0 }
+      - { id: ext, label: "Outside source", sub: "CA, OIDC, token file", icon: file, col: 1, row: 0 }
+      - { id: api, label: "API server", sub: "checks the proof", icon: control-plane, col: 2, row: 0, tone: primary }
+      - { id: pod, label: "Pod", sub: "app in the cluster", icon: pod, col: 0, row: 1 }
+      - { id: sa, label: "ServiceAccount", sub: "object in the API", icon: config, col: 1, row: 1, tone: success }
+    edges:
+      - { from: human, to: ext, label: "gets" }
+      - { from: ext, to: api, label: "proof" }
+      - { from: pod, to: sa, label: "runs as" }
+      - { from: sa, to: api, label: "signed token" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Authentication"
+      narration: >-
+        Every request to a Kubernetes cluster goes through the API server. Before the API server does anything, it
+        wants to know who is calling. In this lesson you will see how it finds out, which kinds of proof it accepts,
+        and how to debug a request that is turned away.
+      visual:
+        kind: title
+        heading: "Authentication"
+        subheading: "How the API server learns who you are"
+    - id: two-questions
+      title: "Two questions"
+      narration: >-
+        A request arrives over HTTPS, carrying a certificate or a token. Authentication asks one question: who are
+        you? If the answer is clear, the request moves on to authorization, which asks whether you may do this. A
+        proof that is rejected ends with status 401, Unauthorized. An identity without permission ends with status
+        403, Forbidden.
+      visual:
+        kind: diagram
+        diagram: two-questions
+        steps:
+          - [req]
+          - [authn, req-authn]
+          - [authz, authn-authz]
+          - [e401, authn-e401]
+          - [e403, authz-e403]
+    - id: two-kinds
+      title: "Users and service accounts"
+      narration: >-
+        Kubernetes knows two kinds of accounts. A human user is not stored in the cluster at all. The user gets a
+        proof from an outside source, such as a certificate authority or a company login. The API server only checks
+        that proof. A Pod is different. It runs as a service account, which is a real object in the cluster. The
+        cluster itself signs the token for it.
+      visual:
+        kind: diagram
+        diagram: two-kinds
+        steps:
+          - [human]
+          - [human]
+          - [ext, human-ext]
+          - [api, ext-api]
+          - [pod]
+          - [sa, pod-sa]
+          - [sa-api]
+    - id: authenticators
+      title: "From credential to identity"
+      narration: >-
+        The API server runs several authenticators at once. A client certificate is checked against the cluster's
+        certificate authority. A bearer token is tried by the token checkers. A request with no credentials at all
+        becomes the anonymous user. The first authenticator that accepts the request wins, and the result always has
+        the same shape: a username, a UID and a list of groups.
+      visual:
+        kind: diagram
+        diagram: authenticators
+        steps:
+          - [x509, tok, anon]
+          - [cert, cert-x509]
+          - [token, token-tok]
+          - [none, none-anon]
+          - [info, x509-info, tok-info, anon-info]
+    - id: flags
+      title: "Where it is configured"
+      narration: >-
+        Authentication is switched on with flags on the API server. On a kubeadm cluster they sit in the static Pod
+        manifest. The client CA file turns on certificates. The bootstrap token flag lets new nodes join. The service
+        account key file verifies the tokens of Pods.
+      visual:
+        kind: code
+        heading: "kube-apiserver.yaml"
+        lang: yaml
+        code: |
+          spec:
+            containers:
+              - command:
+                  - kube-apiserver
+                  - --client-ca-file=/etc/kubernetes/pki/ca.crt
+                  - --enable-bootstrap-token-auth=true
+                  - --service-account-key-file=/etc/kubernetes/pki/sa.pub
+                  - --service-account-issuer=https://kubernetes.default.svc
+        steps: ["1-8", "1-4", "5", "6", "7-8"]
+    - id: token-file
+      title: "The static token file"
+      narration: >-
+        The simplest authenticator to try yourself is the static token file. Each line holds a token, a username, a
+        UID and optional groups. You point the API server at the file with one flag. The file is read only at start,
+        so every change needs a restart. That makes it fine for learning, and a poor choice for a real cluster.
+      visual:
+        kind: code
+        heading: "tokens.csv and its flag"
+        lang: text
+        code: |
+          # /etc/kubernetes/auth/tokens.csv
+          # token,user,uid,"group1,group2"
+          a1b2c3d4e5f6,alice,1001,"dev,qa"
+          f6e5d4c3b2a1,bob,1002
+
+          # kube-apiserver flag
+          --token-auth-file=/etc/kubernetes/auth/tokens.csv
+        steps: ["1-4", "2-4", "6-7", "6-7", "1-7"]
+    - id: curl
+      title: "Reading the answer"
+      narration: >-
+        Now watch the status codes. With a token the API server does not know, the answer is 401. With a valid token
+        for alice, the answer is 403, and the message names her. That one word tells you authentication worked, and
+        the missing piece is a role.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "curl -sk https://controlplane:6443/api/v1/namespaces/default/pods -H 'Authorization: Bearer wrong' | grep code"
+            out: "  \"code\": 401"
+          - cmd: "curl -sk https://controlplane:6443/api/v1/namespaces/default/pods -H 'Authorization: Bearer a1b2c3d4e5f6' | grep -E 'message|code'"
+            out: "  \"message\": \"pods is forbidden: User \\\"alice\\\" cannot list resource \\\"pods\\\" ...\",\n  \"code\": 403"
+    - id: whoami
+      title: "Who am I?"
+      narration: >-
+        You never have to guess which identity you are using. The command kubectl auth whoami asks the API server
+        and prints the username and the groups. To test what another user would see, add the as flag and the API
+        server treats the request as theirs.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl auth whoami"
+            out: "ATTRIBUTE   VALUE\nUsername    kubernetes-admin\nGroups      [kubeadm:cluster-admins system:authenticated]"
+          - cmd: "kubectl auth can-i list pods --as alice --as-group dev"
+            out: "no"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        First, read the status before anything else, because 401 and 403 need different fixes. Second, run whoami
+        when a result surprises you. Third, test another user with the as flag instead of building a kubeconfig.
+        And last, if the API server does not come back after you change a flag, read its container log with crictl.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "401: fix the credential. 403: fix the role"
+          - "kubectl auth whoami shows your identity"
+          - "--as and --as-group test another user"
+          - "API server down after an edit: crictl logs"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Authentication answers one question: who is calling. Human users live outside the cluster, and service
+        accounts live inside it. A certificate or a token becomes a username and groups. Requests with no credentials
+        become the anonymous user. What that identity may do is decided next, by authorization, and now try the
+        practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Authentication answers: who is calling?"
+          - "Users are external, service accounts are objects"
+          - "Cert or token becomes username, UID, groups"
+          - "No credentials: system:anonymous"
+          - "Permissions come next, from authorization"
+---
+
+## What authentication is
+
+Everything in a cluster happens through the API server: `kubectl`, the kubelets, the controllers, the scheduler and
+every Pod that talks to Kubernetes all send it HTTPS requests. For each request the API server first has to answer
+one question: **who is this?** That step is authentication.
+
+Authentication does not decide what you may do. It only turns a credential, such as a certificate or a token, into
+an identity. The next step, authorization, takes that identity and decides whether the request is allowed. You will
+meet authorization and RBAC later in this section.
+
+<KeyIdea>
+Authentication answers "who are you?" and nothing else. Its whole output is a username, a UID and a list of groups.
+Whether that user may do anything is a separate question, answered by authorization.
+</KeyIdea>
+
+<Diagram id="two-questions" />
+
+The two steps fail in different ways, and telling them apart is the most useful skill in this lesson:
+
+| Status | Meaning | What `kubectl` prints | What to fix |
+|--------|---------|-----------------------|-------------|
+| `401 Unauthorized` | The API server could not establish who you are | `error: You must be logged in to the server (Unauthorized)` | The credential: token, certificate or kubeconfig |
+| `403 Forbidden` | It knows who you are, and you are not allowed | `Error from server (Forbidden): ... User "alice" cannot list resource "pods" ...` | The permissions: a Role and a RoleBinding |
+
+A 403 message always names the user. If your name is in the error, authentication worked.
+
+## Who can authenticate
+
+Kubernetes has two kinds of accounts, and they are managed in completely different ways.
+
+<Diagram id="two-kinds" />
+
+| | Human users | Service accounts |
+|---|-------------|------------------|
+| Meant for | People, and tools outside the cluster | Pods and other workloads |
+| Stored in Kubernetes | **No.** There is no User object | Yes, a namespaced `ServiceAccount` object |
+| Created with | Something outside the cluster: a certificate, a company login, a token file | `kubectl create serviceaccount` |
+| Proof | Client certificate or bearer token | A token signed by the cluster |
+| Username | Whatever the proof says, for example `alice` | `system:serviceaccount:<namespace>:<name>` |
+
+The first row surprises most people. You cannot run `kubectl create user`, and `kubectl get users` returns an error.
+Kubernetes never stores human users. It trusts whatever a configured authenticator says about the request. If a
+certificate signed by the cluster's certificate authority says the caller is `alice`, then the caller is `alice`,
+even if nobody has ever mentioned that name to the cluster before.
+
+Service accounts get their own lesson later in this section. Here you only need to know that they authenticate with
+a bearer token, like any other token user.
+
+## How it works
+
+### Authenticators turn a credential into an identity
+
+The API server can run several **authenticators** at the same time. Each one understands one kind of credential.
+
+<Diagram id="authenticators" />
+
+A request is shown to the authenticators until one of them accepts it. The first to accept wins and the others are
+not asked. The documentation does not promise an order, so never design something that depends on which one runs
+first. If every authenticator that looked at a presented credential rejects it, the request ends with `401`.
+
+Whichever authenticator accepts, the result has the same four parts:
+
+- **Username**: a string such as `alice`, `kubernetes-admin` or `system:kube-scheduler`.
+- **UID**: an identifier that is meant to be more stable than the name. Often empty for certificate users.
+- **Groups**: a list of strings, such as `dev` or `system:masters`. RBAC can grant permissions to a whole group.
+- **Extra fields**: extra key and value pairs that some authenticators add.
+
+Every authenticated request also gets the group `system:authenticated` added automatically.
+
+### The authenticators you will meet
+
+| Authenticator | Credential | Turned on by | Typical use |
+|---------------|------------|--------------|-------------|
+| X.509 client certificates | A certificate signed by the cluster CA | `--client-ca-file` | Administrators and control plane components |
+| Service account tokens | A signed JSON Web Token | `--service-account-key-file`, `--service-account-issuer` | Pods |
+| Bootstrap tokens | A short token stored as a Secret in `kube-system` | `--enable-bootstrap-token-auth` | Nodes joining with `kubeadm join` |
+| Static token file | A token listed in a CSV file | `--token-auth-file` | Learning and tests only |
+| OpenID Connect (JWT) | An ID token from an identity provider | `--authentication-config`, or the older `--oidc-*` flags | Company logins on real clusters |
+| Webhook | Any bearer token | `--authentication-token-webhook-config-file` | Asking an outside service to check tokens |
+| Authenticating proxy | Headers set by a trusted proxy | `--requestheader-*` flags | The aggregation layer, login proxies |
+
+For the CKA, the first four matter most. The next lessons cover certificates in depth, so here is only the rule that
+connects a certificate to an identity:
+
+```text
+Subject: O = dev, O = qa, CN = alice
+```
+
+The **common name** (`CN`) becomes the username, and each **organization** (`O`) becomes a group. A certificate with
+that subject authenticates as user `alice` in groups `dev` and `qa`. Nothing else in the certificate matters for
+identity.
+
+<Callout kind="note" title="There is no password login">
+Older courses show a static password file with the flag `--basic-auth-file`. That authenticator was removed in
+Kubernetes 1.19, and an API server given that flag today refuses to start. The static token file below is the
+closest thing that still exists.
+</Callout>
+
+### Bearer tokens
+
+Service account tokens, bootstrap tokens, static tokens and OpenID Connect tokens are all sent the same way, in an
+HTTP header:
+
+```text
+Authorization: Bearer a1b2c3d4e5f6
+```
+
+"Bearer" means that whoever holds the token is accepted as its owner. There is no second factor. Anyone who can
+read a token can use it, which is why tokens belong in Secrets and kubeconfig files with tight permissions, never in
+a Git repository or a ConfigMap.
+
+### The static token file
+
+The static token file is the easiest authenticator to set up by hand, which makes it a good way to watch
+authentication work. It is a CSV file with at least three columns:
+
+```text
+# token,user,uid,"group1,group2"
+a1b2c3d4e5f6,alice,1001,"dev,qa"
+f6e5d4c3b2a1,bob,1002
+```
+
+The fourth column is optional. With more than one group, the whole column must be in double quotes. You hand the
+file to the API server with `--token-auth-file=<path>`.
+
+Its limits are the reason it is not used on real clusters:
+
+- The tokens sit on disk in clear text and **never expire**.
+- The file is read **only when the API server starts**. Adding, changing or removing a user means a restart.
+- There is no way to revoke one token other than editing the file and restarting.
+
+### Requests without credentials
+
+A request that sends no certificate and no token is not rejected by authentication. It is given the username
+`system:anonymous` and the group `system:unauthenticated`, and then authorization decides. By default that identity
+may read only a few harmless paths such as `/healthz`, `/livez`, `/readyz` and `/version`, which is how load
+balancers can health-check an API server without credentials.
+
+```bash
+curl -k https://controlplane:6443/version          # works without credentials
+curl -k https://controlplane:6443/api/v1/pods      # 403, User "system:anonymous"
+```
+
+Notice the second answer is `403`, not `401`: the anonymous user was authenticated, then refused. A request that
+does present a credential, and the credential is bad, gets `401` instead. Anonymous access can be switched off with
+`--anonymous-auth=false`, or limited to named paths in an `AuthenticationConfiguration` file.
+
+### Where it is configured on a kubeadm cluster
+
+All of this is set with flags on kube-apiserver. On a kubeadm cluster the API server is a static Pod, so the flags
+are in `/etc/kubernetes/manifests/kube-apiserver.yaml` on the control plane node:
+
+```bash
+grep -E 'client-ca|token|service-account|anonymous|oidc|authentication' \
+  /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+```text
+    - --client-ca-file=/etc/kubernetes/pki/ca.crt
+    - --enable-bootstrap-token-auth=true
+    - --service-account-issuer=https://kubernetes.default.svc.cluster.local
+    - --service-account-key-file=/etc/kubernetes/pki/sa.pub
+    - --service-account-signing-key-file=/etc/kubernetes/pki/sa.key
+```
+
+That output tells you exactly which authenticators the cluster accepts: client certificates signed by
+`/etc/kubernetes/pki/ca.crt`, bootstrap tokens and service account tokens. No static token file and no OpenID
+Connect.
+
+<DeepDive title="Groups that are built in">
+A few group and user names starting with `system:` have a fixed meaning:
+
+- `system:authenticated`: added to every request that passed authentication.
+- `system:unauthenticated`: the group of the anonymous user.
+- `system:masters`: members may do **anything**. The check happens before RBAC and cannot be taken away with a
+  RoleBinding. On kubeadm clusters only the emergency file `super-admin.conf` uses it; the normal `admin.conf`
+  is in the group `kubeadm:cluster-admins`, which gets its power from an ordinary ClusterRoleBinding.
+- `system:serviceaccounts` and `system:serviceaccounts:<namespace>`: every service account, and every service
+  account of one namespace.
+- `system:nodes`: the kubelets, whose usernames are `system:node:<node name>`.
+- `system:bootstrappers`: nodes that are joining with a bootstrap token.
+
+Because groups come from the credential, a certificate with `O = system:masters` is a master key that works until it
+expires. Kubernetes cannot revoke a single client certificate. Be careful what you sign.
+</DeepDive>
+
+<DeepDive title="Why real clusters use OpenID Connect">
+Certificates and static tokens share a weakness: you cannot take one back. A certificate is valid until its end
+date, and a static token is valid until someone edits a file and restarts the API server. Neither knows that an
+employee left the company last week.
+
+With OpenID Connect, users log in at an identity provider and receive a token that lasts minutes or hours. The API
+server only needs the provider's address to verify the signature. Removing a person at the provider locks them out
+of every cluster as soon as their current token expires. Current Kubernetes versions configure this with a file
+passed through `--authentication-config`, which can list several providers and is reloaded when it changes; the
+older `--oidc-*` flags cannot be combined with it.
+</DeepDive>
+
+## Using it
+
+<Example title="Find out who you are">
+`kubectl auth whoami` asks the API server which identity it sees for your request:
+
+```bash
+kubectl auth whoami
+```
+
+```text
+ATTRIBUTE   VALUE
+Username    kubernetes-admin
+Groups      [kubeadm:cluster-admins system:authenticated]
+```
+
+The name and group come from the client certificate inside your kubeconfig. You can read the same values from the
+certificate itself:
+
+```bash
+kubectl config view --raw -o jsonpath='{.users[0].user.client-certificate-data}' \
+  | base64 -d | openssl x509 -noout -subject
+```
+
+```text
+subject=O = kubeadm:cluster-admins, CN = kubernetes-admin
+```
+
+`O` is the group and `CN` is the username, exactly as the API server reported.
+</Example>
+
+<Example title="Add a user with a static token file">
+This is for a practice cluster. Do it once and you will understand every other authenticator.
+
+On the control plane node, create the file:
+
+```bash
+sudo mkdir -p /etc/kubernetes/auth
+echo 'a1b2c3d4e5f6,alice,1001,"dev,qa"' | sudo tee /etc/kubernetes/auth/tokens.csv
+sudo chmod 600 /etc/kubernetes/auth/tokens.csv
+```
+
+Then edit `/etc/kubernetes/manifests/kube-apiserver.yaml`. The API server runs in a container, so it needs the flag
+**and** a volume that makes the file visible inside the container:
+
+```yaml
+spec:
+  containers:
+    - command:
+        - kube-apiserver
+        - --token-auth-file=/etc/kubernetes/auth/tokens.csv   # add
+      volumeMounts:
+        - name: auth                                          # add
+          mountPath: /etc/kubernetes/auth
+          readOnly: true
+  volumes:
+    - name: auth                                              # add
+      hostPath:
+        path: /etc/kubernetes/auth
+        type: Directory
+```
+
+The kubelet notices the changed manifest and restarts the API server. Wait for it, then send a request as alice:
+
+```bash
+kubectl get nodes                                   # wait until this answers again
+curl -sk https://localhost:6443/api/v1/namespaces/default/pods \
+  -H "Authorization: Bearer a1b2c3d4e5f6"
+```
+
+```json
+{
+  "kind": "Status",
+  "status": "Failure",
+  "message": "pods is forbidden: User \"alice\" cannot list resource \"pods\" in API group \"\" in the namespace \"default\"",
+  "reason": "Forbidden",
+  "code": 403
+}
+```
+
+A `403` that names `alice` is success for this lesson: the API server knows who she is. She simply has no
+permissions yet. Change one character of the token and the answer becomes `401 Unauthorized`.
+</Example>
+
+<Example title="Use the token from kubectl">
+Add the token as a user in your kubeconfig, with a context that uses it:
+
+```bash
+kubectl config set-credentials alice --token=a1b2c3d4e5f6
+kubectl config set-context alice --cluster=kubernetes --user=alice
+kubectl --context=alice auth whoami
+```
+
+```text
+ATTRIBUTE   VALUE
+Username    alice
+UID         1001
+Groups      [dev qa system:authenticated]
+```
+
+The username, UID and groups are the columns of the token file, plus `system:authenticated`. Listing Pods with this
+context still fails with `Forbidden` until a RoleBinding names `alice` or one of her groups.
+</Example>
+
+<Example title="Authenticate as a service account">
+Service accounts are the one kind of account you can create with `kubectl`. Ask the cluster for a short-lived token
+and use it as a bearer token:
+
+```bash
+kubectl create serviceaccount ci
+TOKEN=$(kubectl create token ci)                    # valid for one hour by default
+kubectl --token="$TOKEN" --kubeconfig=/dev/null \
+  --server=https://controlplane:6443 --insecure-skip-tls-verify auth whoami
+```
+
+```text
+ATTRIBUTE   VALUE
+Username    system:serviceaccount:default:ci
+Groups      [system:serviceaccounts system:serviceaccounts:default system:authenticated]
+```
+
+The username follows a fixed pattern that includes the namespace, and the groups let you grant permissions to all
+service accounts at once or to all of one namespace. `--insecure-skip-tls-verify` is acceptable for this quick test
+only; the KubeConfig lesson shows how to trust the cluster CA properly.
+</Example>
+
+<Example title="Test another identity without its credentials">
+As an administrator you can ask the API server to treat your request as if someone else had sent it. This is called
+impersonation:
+
+```bash
+kubectl auth can-i list pods --as alice
+kubectl auth can-i list pods --as alice --as-group dev
+kubectl get pods --as system:serviceaccount:default:ci
+kubectl auth whoami --as alice --as-group dev
+```
+
+Your own request is still authenticated first, and you need the `impersonate` permission, which cluster
+administrators have. Impersonation does not check that the user exists: there is nothing to check, because users are
+not stored. That makes it the fastest way to test RBAC rules for a user who has no certificate or token yet.
+</Example>
+
+## Tricks
+
+<Trick title="Read the status code first">
+`Unauthorized` (401) means the credential was not accepted: look at the kubeconfig, the token or the certificate.
+`Forbidden` (403) means the credential worked and RBAC said no: look at Roles and RoleBindings. Fixing the wrong
+layer wastes minutes, and the first word of the error tells you which layer it is.
+</Trick>
+
+<Trick title="A Forbidden message tells you your identity">
+The 403 text contains the exact username the API server saw, for example `User "system:serviceaccount:dev:ci"`.
+Copy that string into your RoleBinding instead of guessing how the name is spelled.
+</Trick>
+
+<Trick title="Use --as instead of building a kubeconfig">
+When a task says "verify that user `jane` can list Pods in namespace `dev`", you do not need jane's credentials.
+`kubectl auth can-i list pods -n dev --as jane` answers in one second. Add `--as-group` when the permission was
+granted to a group.
+</Trick>
+
+<Trick title="List the cluster's authenticators with one grep">
+`grep -E 'client-ca|token|oidc|authentication|anonymous' /etc/kubernetes/manifests/kube-apiserver.yaml` shows every
+authentication flag in use. No flag, no authenticator.
+</Trick>
+
+<Trick title="API server gone after an edit? Read its container log">
+A wrong path or a missing volume makes kube-apiserver exit at start, and then `kubectl` cannot help you. On the
+control plane node run `crictl ps -a | grep kube-apiserver`, then `crictl logs <container id>`. The last lines name
+the flag or file that failed. Keep a copy of the manifest outside the `manifests` folder before you edit it.
+</Trick>
+
+## Common mistakes
+
+- **Looking for a User object.** `kubectl get users` fails because the resource does not exist. Human users live in
+  certificates, token files or an identity provider, never in the API.
+- **Treating 401 and 403 as the same problem.** A new RoleBinding cannot fix a bad token, and a new token cannot fix
+  a missing RoleBinding.
+- **Editing the token file and expecting it to work.** The file is read once, at start. Restart the API server, for
+  example by moving its manifest out of `/etc/kubernetes/manifests` and back.
+- **Adding `--token-auth-file` without mounting the file.** The API server runs in a container. Without a `hostPath`
+  volume the path does not exist inside it, and the API server crash-loops.
+- **Passing `--token` next to a kubeconfig that holds a client certificate.** `kubectl` sends both, and the
+  certificate usually wins, so you test the wrong identity. Use a separate context, or `--kubeconfig=/dev/null` as
+  in the example above.
+- **Putting a user in `system:masters`.** That group skips authorization completely and the certificate cannot be
+  revoked. Use a normal group and bind it to a ClusterRole.
+- **Assuming authentication gives access.** A brand new user who authenticates correctly can do almost nothing until
+  authorization grants it.
+
+## Recap
+
+- Authentication turns a credential into an identity: username, UID and groups. It never decides permissions.
+- Human users are not objects in Kubernetes; service accounts are. Both end up as a username and groups.
+- The API server runs several authenticators at once: client certificates (`CN` is the user, `O` the groups),
+  service account tokens, bootstrap tokens, the static token file, OpenID Connect. The first to accept wins.
+- No credentials means `system:anonymous`; bad credentials mean `401`; a valid identity without rights means `403`.
+- `kubectl auth whoami` shows who you are, and `--as` lets an administrator test any other identity.
