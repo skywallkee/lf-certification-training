@@ -9,6 +9,7 @@ import { StatusChip } from "@/components/status-chip";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { formatLong } from "@/lib/dates";
+import { cn } from "@/lib/utils";
 import { pct } from "@/lib/readiness";
 import { getCatalog } from "@/server/catalog";
 import { getDashboard, type CertProgress } from "@/server/dashboard";
@@ -142,7 +143,7 @@ function CertCard({ p }: { p: CertProgress }) {
           </p>
           <div className="flex flex-wrap gap-2">
             {weakest ? (
-              <Link href={`/practice?cert=${code}&domains=${weakest.key}`} className={buttonVariants({ size: "sm" })}>
+              <Link href={`/practice?cert=${code}&domains=${weakest.key}`} className={cn(buttonVariants({ size: "sm" }), "h-auto max-w-full whitespace-normal py-1.5 text-left")}>
                 Practise {weakest.name}
               </Link>
             ) : (
