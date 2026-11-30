@@ -40,7 +40,7 @@ export function isItemType(value: string): value is ItemType {
 
 export async function authoringContext(): Promise<AuthoringContext> {
   const catalog = await getCatalog();
-  return { competencies: new Set(catalog.competencies.keys()), certs: catalog.certs };
+  return { competencies: new Set(catalog.competencies.keys()), certs: catalog.certs, lessons: new Map(catalog.lessons.map((l) => [l.id, l.certCode])) };
 }
 
 export function lessonEditOf(row: LessonRow): LessonEdit {
@@ -67,6 +67,7 @@ export function questionEditOf(row: QuestionRow): QuestionEdit {
     options: row.options,
     explanation: row.explanation,
     source: { title: row.sourceTitle, url: row.sourceUrl },
+    ...(row.lessonId ? { lesson: row.lessonId } : {}),
     ...(row.knownIssue ? { knownIssue: row.knownIssue } : {}),
     mock: row.mock,
   };
@@ -137,6 +138,7 @@ export function questionValues(q: QuestionEdit) {
     sourceTitle: q.source.title,
     sourceUrl: q.source.url,
     competencyRefs: q.competencies,
+    lessonId: q.lesson ?? null,
     mock,
     knownIssue: q.knownIssue ?? null,
     contentHash: hashOfItem(rest),
@@ -303,6 +305,7 @@ export async function certOptions() {
       name: c.name,
       examStyle: c.examStyle,
       domains: c.domains.map((d) => ({ key: d.key, name: d.name, competencies: d.competencies.map((x) => ({ ref: x.ref, statement: x.statement })) })),
+      lessons: catalog.lessons.filter((l) => l.certCode === c.code).map((l) => ({ id: l.id, title: l.title })),
     }));
 }
 

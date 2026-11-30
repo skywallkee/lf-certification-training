@@ -47,6 +47,18 @@ describe("content in the repository", () => {
     expect(cka[0]!.lessonIds).toEqual(["cka-course-introduction", "cka-about-cka-certification"]);
   });
 
+  it("gives every CKA lesson a quiz of at least three questions, banked one file per lesson", async () => {
+    const content = await loadContent(curriculum);
+    const files = new Map(content.lessons.map((l) => [l.id, l.file]));
+    for (const l of content.lessons.filter((x) => x.cert === "CKA")) {
+      const quiz = content.questions.filter((q) => q.lesson === l.id);
+      expect(quiz.length, l.id).toBeGreaterThanOrEqual(3);
+      // questions/cka/04-cluster-architecture.yaml holds the quiz of lessons/cka/04-cluster-architecture.mdx.
+      const bank = files.get(l.id)!.replace(/^lessons\//, "questions/").replace(/\.mdx$/, ".yaml");
+      expect(new Set(quiz.map((q) => q.file)), l.id).toEqual(new Set([bank]));
+    }
+  });
+
   it("has 74 fixture questions across KCNA, KCSA, CKA and CKNE, all marked mock", async () => {
     const content = await loadContent(curriculum, { testFixtures: true });
     const sample = content.questions.filter((q) => q.mock);
@@ -198,6 +210,56 @@ describe("content validation", () => {
     expect(problems).toContain("missing YAML front matter");
     expect(problems).toContain("single-answer question needs exactly 1 correct option, has 2");
     expect(problems).toContain("must be an https URL");
+  });
+});
+
+describe("lesson quiz links", () => {
+  let dir: string;
+  let curriculum: Curriculum;
+  beforeAll(async () => {
+    dir = await mkdtemp(path.join(tmpdir(), "lfct-lesson-quiz-"));
+    curriculum = { ...(await loadCurriculum()), contentDir: dir };
+  });
+  afterAll(async () => rm(dir, { recursive: true, force: true }));
+
+  async function put(rel: string, text: string) {
+    await mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
+    await writeFile(path.join(dir, rel), text);
+  }
+  const question = (id: string, ref: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    kind: "single",
+    competencies: [ref],
+    stem: "Pick one",
+    options: [
+      { id: "a", text: "A", correct: true },
+      { id: "b", text: "B" },
+    ],
+    explanation: "Because",
+    source: { title: "Docs", url: "https://kubernetes.io/docs/" },
+    ...extra,
+  });
+
+  it("applies the bank's lesson to its questions, lets a question override it, and checks the lesson", async () => {
+    const ref = "cka/storage/implement-storage-classes-dynamic-volume";
+    await put("lessons/cka/01-a.mdx", ["---", "id: lesson-a", "title: A", "summary: S", "minutes: 5", "competencies:", `  - ${ref}`, "---", "Body"].join("\n"));
+    await put("lessons/cka/02-b.mdx", ["---", "id: lesson-b", "title: B", "summary: S", "minutes: 5", "competencies:", `  - ${ref}`, "---", "Body"].join("\n"));
+    await put("questions/cka/01-a.yaml", stringify({ lesson: "lesson-a", questions: [question("q1", ref), question("q2", ref, { lesson: "lesson-b" })] }));
+    await put("questions/none.yaml", stringify({ questions: [question("q3", ref)] }));
+    const content = await loadContent(curriculum);
+    expect(content.questions.map((q) => [q.id, q.lesson])).toEqual([
+      ["q1", "lesson-a"],
+      ["q2", "lesson-b"],
+      ["q3", undefined],
+    ]);
+
+    await put("questions/bad.yaml", stringify({ questions: [question("q4", ref, { lesson: "nope" }), question("q5", "kcna/kubernetes-fundamentals/scheduling", { lesson: "lesson-a" })] }));
+    const err = await loadContent(curriculum).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ContentError);
+    expect((err as ContentError).problems).toEqual([
+      'questions/bad.yaml: questions.0.lesson: unknown lesson "nope"',
+      'questions/bad.yaml: questions.1: "q5" is a KCNA question but lesson "lesson-a" is CKA',
+    ]);
   });
 });
 

@@ -116,6 +116,7 @@ export function QuestionForm({ value, onChange, certs, isNew }: FormProps) {
         </Field>
       </div>
       <CompetencyPicker label="Competencies" hint="What the question tests. The first one decides the cert." certs={certs} value={strs(value.competencies)} onChange={(competencies) => set({ competencies })} />
+      <LessonPicker certs={certs} competencies={strs(value.competencies)} value={str(value.lesson)} onChange={(lesson) => set({ lesson: lesson || undefined })} />
       <TextAreaField label="Question (Markdown)" hint="Inline code and fenced code blocks are allowed." rows={5} mono value={str(value.stem)} onChange={(stem) => set({ stem })} />
       <fieldset className="flex flex-col gap-2">
         <legend className="mb-1.5 text-sm font-medium">Options (2 to 6)</legend>
@@ -154,6 +155,28 @@ export function QuestionForm({ value, onChange, certs, isNew }: FormProps) {
       ) : null}
       <CheckboxField label="Sample content" hint={SAMPLE_HINT} checked={value.mock === true} onChange={(mock) => set({ mock })} />
     </div>
+  );
+}
+
+/** The lesson whose end-of-lesson quiz asks the question: one of the lessons of the question's cert. */
+function LessonPicker({ certs, competencies, value, onChange }: { certs: CertOption[]; competencies: string[]; value: string; onChange: (v: string) => void }) {
+  const cert = competencies[0]?.split("/")[0]?.toUpperCase();
+  const lessons = certs.find((c) => c.code === cert)?.lessons ?? [];
+  const known = value === "" || lessons.some((l) => l.id === value);
+  return (
+    <Field label="Lesson quiz" hint="Ask this question in the short quiz at the end of a lesson. It still counts in practice and review.">
+      {(id) => (
+        <Select id={id} value={value} onChange={(e) => onChange(e.target.value)} disabled={!cert}>
+          <option value="">{cert ? "No lesson" : "Pick a competency first"}</option>
+          {!known ? <option value={value}>{value} (not a lesson of {cert})</option> : null}
+          {lessons.map((l) => (
+            <option key={l.id} value={l.id}>
+              {l.title}
+            </option>
+          ))}
+        </Select>
+      )}
+    </Field>
   );
 }
 
