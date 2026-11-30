@@ -1,0 +1,583 @@
+---
+id: cka-resource-requirements
+title: "Resource requirements: telling Kubernetes what a Pod needs"
+summary: "What a resource request is, how CPU and memory are written, how the scheduler adds requests up against a node's allocatable capacity, what a request still does once the Pod runs, and how to set, read and fix requests in the exam."
+minutes: 20
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+docs:
+  - title: "Kubernetes docs: Resource Management for Pods and Containers"
+    url: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+  - title: "Kubernetes docs: Assign CPU Resources to Containers and Pods"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/assign-cpu-resource/
+  - title: "Kubernetes docs: Assign Memory Resources to Containers and Pods"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/
+  - title: "Kubernetes docs: Reserve Compute Resources for System Daemons"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/reserve-compute-resources/
+  - title: "Kubernetes docs: Effective Pod Resource Requests and Limits"
+    url: https://kubernetes.io/docs/concepts/resource-management/effective-pod-requests-limits/
+  - title: "Kubernetes docs: Resize CPU and Memory Resources assigned to Containers"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/
+mock: false
+diagrams:
+  node-budget:
+    title: "What a node has left to give"
+    caption: "The scheduler works with allocatable, not capacity, and subtracts the requests of the Pods already on the node. Real usage appears nowhere in this sum."
+    nodes:
+      - { id: capacity, label: "Capacity", sub: "4 CPU, 8Gi", icon: node, col: 0, row: 0 }
+      - { id: reserved, label: "Reserved", sub: "system and eviction", icon: process, col: 1, row: 0, tone: muted }
+      - { id: alloc, label: "Allocatable", sub: "3.8 CPU, 7.5Gi", icon: node, col: 2, row: 0, tone: primary }
+      - { id: requested, label: "Requested", sub: "Pods here: 3 CPU", icon: pod, col: 2, row: 1 }
+      - { id: free, label: "Unreserved", sub: "0.8 CPU left", icon: generic, col: 1, row: 1, tone: success }
+      - { id: newpod, label: "New Pod", sub: "requests 1 CPU", icon: pod, col: 0, row: 1, tone: warning }
+    edges:
+      - { from: capacity, to: reserved, label: "minus" }
+      - { from: reserved, to: alloc, label: "leaves" }
+      - { from: alloc, to: requested, label: "minus requests" }
+      - { from: requested, to: free, label: "leaves" }
+      - { from: newpod, to: free, label: "too big", dashed: true }
+  request-fit:
+    title: "Every request must fit, on one node"
+    caption: "A node passes only if each requested resource fits in what is still unreserved there. Free CPU on one node and free memory on another do not add up."
+    nodes:
+      - { id: pod, label: "Pod api", sub: "1 CPU, 1Gi", icon: pod, col: 0, row: 1 }
+      - { id: sched, label: "kube-scheduler", sub: "NodeResourcesFit", icon: process, col: 1, row: 1, tone: primary }
+      - { id: node-1, label: "node-1", sub: "500m, 4Gi free", icon: node, col: 2, row: 0, tone: muted }
+      - { id: node-2, label: "node-2", sub: "2 CPU, 512Mi free", icon: node, col: 2, row: 1, tone: muted }
+      - { id: node-3, label: "node-3", sub: "2 CPU, 4Gi free", icon: node, col: 2, row: 2, tone: success }
+    edges:
+      - { from: pod, to: sched, label: "requests" }
+      - { from: sched, to: node-1, label: "no: cpu", dashed: true }
+      - { from: sched, to: node-2, label: "no: mem", dashed: true }
+      - { from: sched, to: node-3, label: "fits: bind" }
+  cpu-share:
+    title: "CPU requests when the node is busy"
+    caption: "A CPU request becomes a weight in the Linux kernel. Weights only matter when containers compete: on a quiet node each one may use all the idle CPU."
+    nodes:
+      - { id: a, label: "Container a", sub: "requests 250m", icon: container, col: 0, row: 0 }
+      - { id: b, label: "Container b", sub: "requests 750m", icon: container, col: 0, row: 2 }
+      - { id: kernel, label: "Linux kernel", sub: "one busy CPU", icon: process, col: 1, row: 1, tone: primary }
+      - { id: a-gets, label: "a runs 25%", sub: "of the CPU time", icon: generic, col: 2, row: 0 }
+      - { id: b-gets, label: "b runs 75%", sub: "of the CPU time", icon: generic, col: 2, row: 2, tone: success }
+    edges:
+      - { from: a, to: kernel, label: "weight 1" }
+      - { from: b, to: kernel, label: "weight 3" }
+      - { from: kernel, to: a-gets, label: "1 part" }
+      - { from: kernel, to: b-gets, label: "3 parts" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Resource requirements"
+      narration: >-
+        Every container needs some CPU and some memory to do its work. Kubernetes cannot guess how much, so you tell
+        it. In this lesson you will learn how to write a resource request, how the scheduler uses it, and what to do
+        when a Pod does not fit.
+      visual:
+        kind: title
+        heading: "Resource requirements"
+        subheading: "Telling Kubernetes what a Pod needs"
+    - id: problem
+      title: "The problem it solves"
+      narration: >-
+        A node has a fixed amount of CPU and memory. The scheduler has to place a Pod before the Pod has used
+        anything, so it cannot measure. Without a number to go on, it would keep stacking Pods on a node until
+        they starve each other. A request is that number: a promise of what the Pod needs at least.
+      visual:
+        kind: points
+        heading: "Why requests?"
+        items:
+          - "Nodes are finite"
+          - "A Pod is placed before it has used anything"
+          - "No number means blind stacking"
+          - "A request is the minimum the Pod needs"
+    - id: the-field
+      title: "Where a request is written"
+      narration: >-
+        Requests are set per container, under resources. This container asks for a quarter of a CPU. And it asks for
+        128 mebibytes of memory. The request of the whole Pod is simply the sum over its containers.
+      visual:
+        kind: code
+        heading: "A Pod that states its needs"
+        lang: yaml
+        code: |
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: api
+          spec:
+            containers:
+              - name: api
+                image: nginx:1.29-alpine
+                resources:
+                  requests:
+                    cpu: 250m
+                    memory: 128Mi
+        steps: ["6-10", "11", "12", "6-12"]
+    - id: units
+      title: "Units"
+      narration: >-
+        CPU is counted in cores, and one core is one thousand millicores. So 250 m is a quarter of a core. Memory is
+        counted in bytes, usually with a suffix such as M i for mebibytes or G i for gibibytes. Watch out for the
+        small letter m on memory, because that means thousandths of a byte.
+      visual:
+        kind: points
+        heading: "How to write the numbers"
+        items:
+          - "cpu: 1 is one core, or 1000m"
+          - "cpu: 250m is a quarter of a core"
+          - "memory: 128Mi, 1Gi (powers of two)"
+          - "memory: 128m is a typo, not megabytes"
+    - id: budget
+      title: "What a node has left"
+      narration: >-
+        Start with the capacity of the node. A part is held back for the system and for eviction. What remains is
+        called allocatable, and that is the budget for Pods. Now subtract the requests of the Pods already on the
+        node. The rest is what the scheduler can still hand out. A new Pod that asks for more than that does not fit
+        here, however idle the node looks.
+      visual:
+        kind: diagram
+        diagram: node-budget
+        steps:
+          - [capacity]
+          - [reserved, capacity-reserved]
+          - [alloc, reserved-alloc]
+          - [requested, alloc-requested]
+          - [free, requested-free]
+          - [newpod, newpod-free]
+    - id: fit
+      title: "Every request must fit"
+      narration: >-
+        This Pod requests one CPU and one gibibyte of memory. The scheduler checks every node. The first node has the
+        memory but not the CPU, so it is out. The second has the CPU but not the memory, so it is out too. Only the
+        third node has room for both, and the Pod is bound there.
+      visual:
+        kind: diagram
+        diagram: request-fit
+        steps:
+          - [pod]
+          - [sched, pod-sched]
+          - [node-1, sched-node-1]
+          - [node-2, sched-node-2]
+          - [node-3, sched-node-3]
+    - id: runtime
+      title: "What a request does at run time"
+      narration: >-
+        A request still matters after the Pod has started. Two containers compete for one busy CPU. Their CPU
+        requests become weights in the Linux kernel. So the first container runs a quarter of the time, and the
+        second runs three quarters of the time. When the CPU is not contested, either one may use more than it
+        requested.
+      visual:
+        kind: diagram
+        diagram: cpu-share
+        steps:
+          - [kernel]
+          - [a, b]
+          - [a-kernel, b-kernel]
+          - [a-gets, kernel-a-gets, b-gets, kernel-b-gets]
+          - [kernel]
+    - id: pending
+      title: "A Pod that does not fit"
+      narration: >-
+        A Pod whose request fits nowhere stays Pending. Describe it, and the event tells you which resource was
+        short on how many nodes. Then describe a node, and compare the requests already allocated with what the node
+        offers.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get pod api"
+            out: "NAME   READY   STATUS    RESTARTS   AGE\napi    0/1     Pending   0          35s"
+          - cmd: "kubectl describe pod api | tail -n 2"
+            out: "Warning  FailedScheduling  default-scheduler\n0/3 nodes are available: 1 node(s) had untolerated taint, 2 Insufficient cpu."
+          - cmd: "kubectl describe node node-1 | grep -A 5 'Allocated resources'"
+            out: "Allocated resources:\n  Resource   Requests      Limits\n  cpu        1800m (90%)   2 (100%)\n  memory     900Mi (24%)   2Gi (54%)"
+    - id: set
+      title: "Setting requests quickly"
+      narration: >-
+        For a Deployment, one command sets the requests and starts a rollout. Check the result in the Pod template.
+        For a single running Pod, the resize subresource changes the request in place, without a restart.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl set resources deployment web --requests=cpu=250m,memory=128Mi"
+            out: "deployment.apps/web resource requirements updated"
+          - cmd: "kubectl get deploy web -o jsonpath='{.spec.template.spec.containers[0].resources}'"
+            out: "{\"requests\":{\"cpu\":\"250m\",\"memory\":\"128Mi\"}}"
+          - cmd: "kubectl patch pod api --subresource resize -p '{\"spec\":{\"containers\":[{\"name\":\"api\",\"resources\":{\"requests\":{\"cpu\":\"100m\"}}}]}}'"
+            out: "pod/api patched"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Insufficient CPU or memory in an event always points at requests, never at real usage. Read allocated
+        resources in describe node, not kubectl top. Use kubectl set resources instead of editing YAML by hand. And
+        check the unit twice, because a wrong suffix is accepted without a warning.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "Insufficient cpu: a request problem"
+          - "describe node, not kubectl top"
+          - "kubectl set resources writes the block"
+          - "Mi for memory, m for CPU"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A request is the amount of a resource that a container needs at least. The scheduler adds requests up and
+        compares them with what the node can allocate. Real usage plays no part in that. On a busy node, the CPU
+        request also decides each container's share. Now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Request: the minimum a container needs"
+          - "Sum of requests must fit in allocatable"
+          - "Usage is never counted by the scheduler"
+          - "CPU request is a share under contention"
+          - "Pending and Insufficient: check requests"
+---
+
+## Why resource requirements exist
+
+A node has a fixed amount of CPU and memory, and the scheduler has to choose a node for a Pod **before** the Pod has
+run for a single second. It cannot measure what the Pod will use. If it had nothing to go on, it would keep placing
+Pods on a node until they starved each other, and the first sign of trouble would be slow applications and killed
+containers.
+
+So you tell Kubernetes what the Pod needs. That statement is the Pod's **resource requirements**, and its most
+important part is the **request**: the amount of each resource a container needs at least.
+
+<KeyIdea>
+A request is a reservation, not a measurement. The scheduler only places a Pod on a node where the Pod's requests
+still fit next to the requests of everything already there, and from then on that share of the node is counted as
+taken, whether the Pod uses it or not.
+</KeyIdea>
+
+This lesson is about requests. The other half of the `resources` block, **limits**, is the ceiling a container may
+not pass; the next lesson covers it.
+
+## What a request is
+
+Requests are written **per container**, in `resources.requests`:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+spec:
+  containers:
+    - name: api
+      image: nginx:1.29-alpine
+      resources:
+        requests:
+          cpu: 250m          # a quarter of a CPU core
+          memory: 128Mi      # 128 mebibytes
+```
+
+The resources you can request:
+
+| Resource | Counted in | Notes |
+|----------|-----------|-------|
+| `cpu` | Cores. `1` is one core (one vCPU or hyperthread); `250m` is 250 millicores, a quarter of a core | `0.25` and `250m` are the same. The smallest step is `1m` |
+| `memory` | Bytes, with a suffix: `Ki`, `Mi`, `Gi` (powers of 1024) or `k`, `M`, `G` (powers of 1000) | `128Mi` is 134 217 728 bytes; `128M` is 128 000 000 bytes |
+| `ephemeral-storage` | Bytes, like memory | Local disk for the writable layer, logs and `emptyDir` volumes |
+| `hugepages-2Mi`, `hugepages-1Gi` | Bytes | Pre-allocated huge pages; request must equal limit |
+| Extended resources such as `nvidia.com/gpu` | Whole numbers | Advertised by a device plugin; cannot be shared or overcommitted |
+
+<Callout kind="warning" title="400m of memory is less than one byte">
+The suffix `m` means *milli* for every resource. `cpu: 400m` is 0.4 of a core, which is what you want. `memory: 400m`
+is 0.4 of a **byte**, which is accepted by the API and then rounds up to almost nothing. For memory you nearly always
+mean `Mi`. The suffixes are case-sensitive: `M` is mega, `m` is milli.
+</Callout>
+
+A few rules that follow from the API:
+
+- **No request means zero.** A container without a request for a resource is treated as needing none of it. It fits
+  on any node, and it has no reserved share when the node gets busy.
+- **A limit without a request copies the limit.** If you set only `limits.cpu: 500m`, Kubernetes sets the request to
+  `500m` as well (unless a LimitRange supplies a different default).
+- **A request can never be larger than its limit.** The API server rejects the Pod.
+- **The Pod's request is the sum of its containers.** Two containers that each request `250m` make a Pod that needs
+  `500m` free on one node.
+
+## How the scheduler uses requests
+
+<Diagram id="node-budget" />
+
+Each node reports two numbers per resource, and you can see both in `kubectl describe node`:
+
+- **Capacity** is what the machine has.
+- **Allocatable** is what Pods may reserve: capacity minus what the kubelet holds back for the operating system
+  (`systemReserved`), for Kubernetes daemons such as the kubelet and the container runtime (`kubeReserved`), and
+  the hard eviction threshold (by default 100Mi of memory). On a plain kubeadm node nothing else is reserved, so
+  allocatable memory is capacity minus 100Mi and allocatable CPU equals capacity.
+
+The scheduler's `NodeResourcesFit` filter then does simple arithmetic for every node:
+
+```text
+unreserved = allocatable - sum of the requests of all Pods assigned to the node
+the Pod fits if, for every resource, its request <= unreserved
+```
+
+<Diagram id="request-fit" />
+
+Three things about this sum are worth remembering:
+
+1. **Real usage is not in it.** A node at 5% CPU load can be "full" because its Pods have reserved everything. A node
+   on its knees can still accept Pods that request nothing.
+2. **Every resource must fit on the same node.** Spare CPU on node-1 and spare memory on node-2 do not help a Pod
+   that needs both.
+3. **Requests also steer scoring.** Among the nodes that pass, the default scheduler prefers the one that keeps the
+   largest unreserved fraction after placing the Pod, and a balanced use of CPU and memory.
+
+If no node passes, the Pod stays `Pending` with a `FailedScheduling` event such as
+`0/3 nodes are available: 3 Insufficient cpu`. It is scheduled on its own as soon as room appears.
+
+<DeepDive title="The effective request of a Pod with init containers and sidecars">
+Init containers run one after another before the app containers start, so they do not all need room at the same
+time. The scheduler therefore reserves the **larger** of two numbers, per resource:
+
+- the **sum** of the requests of all app containers and sidecars (init containers with `restartPolicy: Always`),
+  which all run together, and
+- the **largest** request of any single init container, plus the sidecars that are already running when it starts.
+
+| Containers | CPU requests | Effective Pod request |
+|------------|--------------|-----------------------|
+| app `400m`, app `100m` | sum 500m | **500m** |
+| init `1`, app `200m` | init 1, apps 200m | **1** (the init container is the peak) |
+| sidecar `100m`, init `200m`, app `50m` | init phase 300m, running 150m | **300m** |
+
+A big init container can therefore make a small Pod unschedulable. If the Pod uses a RuntimeClass with an
+`overhead`, that amount is added on top.
+
+Since v1.34 (beta, on by default) a Pod can also state one budget for all its containers in `spec.resources`, for
+`cpu`, `memory` and huge pages. When it is set, the scheduler uses the Pod-level request instead of the sum of the
+containers.
+</DeepDive>
+
+## What a request does once the Pod runs
+
+A request is not only a scheduling number. The kubelet passes it on to the Linux kernel through the container's
+cgroup.
+
+<Diagram id="cpu-share" />
+
+| Resource | At run time, the request means |
+|----------|-------------------------------|
+| `cpu` | A **weight**. When containers compete for CPU, each gets time in proportion to its request. When CPU is idle, a container may use far more than it requested (up to its limit, if it has one). A container with no CPU request gets the smallest weight there is |
+| `memory` | **Nothing is fenced off.** A container may use more memory than it requested. But when the node runs short, the kubelet evicts Pods that use more than they requested first, and the kernel's out-of-memory killer prefers them too |
+| `ephemeral-storage` | Like memory: Pods that use more than they requested are evicted first when the disk fills up |
+
+That is the reason for the usual advice: **request what the application normally needs.** Too low, and the Pod is
+packed onto a crowded node and is the first to suffer there. Too high, and the cluster looks full while it is idle,
+and other Pods stay Pending.
+
+Requests and limits together also decide the Pod's **QoS class**, which you can read in `status.qosClass`:
+
+| QoS class | When | Under node pressure |
+|-----------|------|---------------------|
+| `Guaranteed` | Every container has CPU and memory requests equal to its limits | Evicted last |
+| `Burstable` | At least one request or limit is set, but not the Guaranteed pattern | In between |
+| `BestEffort` | No requests and no limits at all | Evicted first |
+
+## Where requests come from
+
+You do not always write the request yourself. Three mechanisms can set, require or cap it:
+
+| Source | What it does | When |
+|--------|--------------|------|
+| The Pod spec | `resources.requests` on each container (or `spec.resources` for the whole Pod) | You write it |
+| `LimitRange` in the namespace | `defaultRequest` fills in a request for containers that have none; `min` and `max` reject values outside the range | At admission, when the Pod is created |
+| `ResourceQuota` in the namespace | Caps the **sum** of requests in the namespace (`requests.cpu`, `requests.memory`). Once it covers a resource, every new Pod must request that resource or is rejected | At admission |
+
+A LimitRange only touches Pods created **after** it exists. It never changes running Pods.
+
+```yaml
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: defaults
+  namespace: shop
+spec:
+  limits:
+    - type: Container
+      defaultRequest:        # used when a container sets no request
+        cpu: 100m
+        memory: 64Mi
+```
+
+<Callout kind="tip" title="Changing the request of something that is running">
+For a Deployment, StatefulSet or DaemonSet, change the Pod template; the controller replaces the Pods. For a single
+Pod, `resources` used to be fixed for life. Since v1.35 **in-place resize** is stable: CPU and memory requests and
+limits of a running Pod can be changed through the Pod's `resize` subresource, usually without a restart. A plain
+`kubectl edit pod` still refuses the change.
+</Callout>
+
+## Using it
+
+<Example title="Create a Pod with requests">
+Task: run a Pod `api` with image `nginx:1.29-alpine` that requests 250m CPU and 128Mi memory. `kubectl run` has no
+flag for resources, so let it write the YAML and add the block:
+
+```bash
+kubectl run api --image=nginx:1.29-alpine --dry-run=client -o yaml > api.yaml
+```
+
+The generated file already contains `resources: {}`. Replace it:
+
+```yaml
+spec:
+  containers:
+    - name: api
+      image: nginx:1.29-alpine
+      resources:
+        requests:
+          cpu: 250m
+          memory: 128Mi
+```
+
+```bash
+kubectl apply -f api.yaml
+kubectl get pod api -o jsonpath='{.spec.containers[0].resources}{"\n"}{.status.qosClass}{"\n"}'
+```
+
+```text
+{"requests":{"cpu":"250m","memory":"128Mi"}}
+Burstable
+```
+</Example>
+
+<Example title="Set requests on a Deployment in one command">
+Task: every Pod of the Deployment `web` must request 200m CPU and 256Mi memory.
+
+```bash
+kubectl set resources deployment web --requests=cpu=200m,memory=256Mi
+kubectl rollout status deployment web
+```
+
+With several containers in the template, name the one you mean with `-c`:
+
+```bash
+kubectl set resources deployment web -c nginx --requests=cpu=200m,memory=256Mi
+```
+
+This edits the Pod template, so it starts a rolling update. If the new Pods do not fit, the rollout stalls with new
+Pods Pending while the old ones keep serving; `kubectl rollout undo deployment web` takes you back.
+</Example>
+
+<Example title="Find out why a Pod does not fit, and fix it">
+The Pod `report` is Pending:
+
+```bash
+kubectl describe pod report | tail -n 3
+```
+
+```text
+Warning  FailedScheduling  default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint
+{node-role.kubernetes.io/control-plane: }, 2 Insufficient memory.
+```
+
+Two workers were rejected for memory. Compare what the Pod asks for with what a worker can still give:
+
+```bash
+kubectl get pod report -o jsonpath='{.spec.containers[*].resources.requests}{"\n"}'
+kubectl describe node node-1 | grep -A 3 "^Allocatable"
+kubectl describe node node-1 | grep -A 8 "Allocated resources"
+```
+
+```text
+{"cpu":"100m","memory":"8Gi"}
+
+Allocatable:
+  cpu:                2
+  memory:             3928Mi
+
+Allocated resources:
+  Resource           Requests      Limits
+  cpu                850m (42%)    1 (50%)
+  memory             1200Mi (30%)  2Gi (52%)
+```
+
+The Pod requests 8Gi and the node offers 3928Mi in total, so it can never fit, even on an empty node. Here the
+request is simply wrong (perhaps `8Gi` should have been `800Mi`). A Pending Pod has no node yet, but its `resources`
+still cannot be changed with a plain edit, so recreate it:
+
+```bash
+kubectl get pod report -o yaml > report.yaml     # correct the request in the file
+kubectl replace --force -f report.yaml
+kubectl get pod report -o wide
+```
+
+If the request is right and the nodes are only crowded, the fix is on the other side: scale down or delete something
+that holds reservations, or add a node. The Pod is then scheduled without any further action.
+</Example>
+
+<Example title="Change the CPU request of a running Pod">
+Task: lower the CPU request of the running Pod `api` to 100m without recreating it.
+
+```bash
+kubectl patch pod api --subresource resize --patch \
+  '{"spec":{"containers":[{"name":"api","resources":{"requests":{"cpu":"100m"}}}]}}'
+kubectl get pod api -o jsonpath='{.status.containerStatuses[0].resources}{"\n"}'
+```
+
+`spec` holds what you asked for and `status.containerStatuses[].resources` holds what the container really has. If
+you raise a request beyond what the node can give, the Pod keeps running with its old values and gets the condition
+`PodResizePending`, with reason `Deferred` (may fit later) or `Infeasible` (can never fit on this node).
+</Example>
+
+## Tricks
+
+<Trick title="Let kubectl write the resources block">
+`kubectl set resources` also works on a file without touching the cluster:
+`kubectl set resources -f api.yaml --local --requests=cpu=250m,memory=128Mi -o yaml > api-new.yaml`. For the field
+names, `kubectl explain pod.spec.containers.resources` is quicker than searching the docs.
+</Trick>
+
+<Trick title="See every Pod's requests in one table">
+```bash
+kubectl get pods -A -o custom-columns='NS:.metadata.namespace,POD:.metadata.name,CPU:.spec.containers[*].resources.requests.cpu,MEM:.spec.containers[*].resources.requests.memory'
+```
+`<none>` in a column means the container reserves nothing. For one node, `kubectl describe node <name>` lists the
+requests of every Pod on it under `Non-terminated Pods`.
+</Trick>
+
+<Trick title="Do the sum the scheduler does">
+In `kubectl describe node`, **Allocatable** minus the **Requests** column of `Allocated resources` is what a new Pod
+can still reserve. The percentages there are of allocatable, so 90% CPU requested on a 2-core node leaves 200m. A Pod
+that requests more than a node's whole allocatable can never run there, no matter what you delete.
+</Trick>
+
+<Trick title="Usage and requests are two different commands">
+`kubectl top node` and `kubectl top pod` show what is **used** (and need metrics-server). `kubectl describe node`
+shows what is **reserved**. Scheduling questions are answered by the second one; sizing a request sensibly starts
+with the first.
+</Trick>
+
+## Common mistakes
+
+- **Explaining "Insufficient cpu" with `kubectl top`.** The scheduler never looks at usage. Read
+  `Allocated resources` in `kubectl describe node`.
+- **Writing `memory: 256m` or `memory: 256mi`.** The first is a quarter of a byte, the second is not a valid
+  quantity. Memory is `256Mi`; CPU is `250m`.
+- **Putting `resources` at the wrong level.** It belongs under each entry of `containers`, next to `image`, not
+  directly under `spec` (that is the separate Pod-level field) and not under `metadata`.
+- **Editing the request of a running Pod with `kubectl edit`.** It is refused. Use the Pod template of the owning
+  Deployment, `kubectl replace --force`, or the `resize` subresource.
+- **Expecting a new LimitRange to fix existing Pods.** Defaults are applied only when a Pod is created.
+- **Setting only a limit and being surprised by the request.** The request silently becomes equal to the limit, so
+  a generous limit can make the Pod unschedulable.
+- **Forgetting init containers.** One init container with a large request sets the request of the whole Pod.
+
+## Recap
+
+- A **request** is the minimum of a resource a container needs: `cpu` in cores or millicores, `memory` in bytes
+  with `Mi` or `Gi`.
+- The scheduler places a Pod only where **allocatable minus the requests already there** covers every request of
+  the Pod.
+- **Real usage is never counted**; a container may use more than it requested, and may use less.
+- At run time a CPU request is a **share under contention**, and Pods using more memory than they requested are
+  **evicted first**.
+- Pending with `Insufficient cpu` or `Insufficient memory`: compare the Pod's requests with `kubectl describe node`.
