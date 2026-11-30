@@ -6,11 +6,11 @@ import { ReadinessRing } from "@/components/readiness-ring";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { evidenceSummary, HALF_LIFE_DAYS, MIN_ANSWERS, MIN_DOMAINS } from "@/lib/readiness";
-import { cn } from "@/lib/utils";
 import { loadCert } from "@/server/cert-page";
 import { getReadiness, getReadinessHistory } from "@/server/progress";
 import { requireUser, getProfile } from "@/server/session";
 import { learnerToday } from "@/server/today";
+import { cn } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Readiness" };
 
@@ -28,7 +28,7 @@ export default async function ReadinessPage({ params }: { params: Promise<{ code
       </nav>
       <header className="mb-6 flex flex-wrap items-end justify-between gap-4">
         <h1 className="text-[30px] font-bold">{cert.code} readiness</h1>
-        <Link href={`/practice?cert=${cert.code}${weakest ? `&domains=${weakest.key}` : ""}`} className={cn(buttonVariants(), "py-1.5 text-center whitespace-normal")}>
+        <Link href={`/practice?cert=${cert.code}${weakest ? `&domains=${weakest.key}` : ""}`} className={cn(buttonVariants(), "h-auto max-w-full whitespace-normal py-2 text-left")}>
           {weakest ? `Practise ${weakest.name}` : `Practise ${cert.code}`}
         </Link>
       </header>
