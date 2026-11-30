@@ -62,8 +62,8 @@ export default async function HomePage() {
             ))}
           </div>
           <p className="text-sm text-muted-foreground">
-            Curricula are transcribed from the public CNCF and Linux Foundation pages. Lessons and quizzes are a small {en.sampleLabel.toLowerCase()} set
-            while the app is built.
+            Curricula are transcribed from the public CNCF and Linux Foundation pages. Lessons are being written, starting with
+            the CKA course; questions, labs and mock exams follow.
           </p>
         </section>
       </main>

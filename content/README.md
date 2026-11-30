@@ -30,7 +30,6 @@ so content changes ship without an app release.
 | `curriculum/schema/` | Generated JSON Schemas (`pnpm curriculum:schema`); editors use them via the `yaml-language-server` comment |
 | `lessons/` | MDX lessons with YAML front matter |
 | `questions/` | Multiple-choice question banks in YAML |
-| `lessons/sample/`, `questions/sample/` | The mock sample set (see below) |
 | `labs/` | Lab definitions with tasks, Chainsaw or shell checks, hints and reference solutions |
 | `mocks/` | Mock exams: practical ones in the lab format, multiple-choice ones with `format: multiple-choice` |
 
@@ -65,8 +64,10 @@ Markdown are available. Keep imports and expressions out.
 ### Rich lessons
 
 A lesson should teach more than the documentation does: what the thing is, how and why it works, how to use it,
-and the tricks that save time in the exam. [`lessons/sample/cka/services.mdx`](lessons/sample/cka/services.mdx) is
-the template ([ADR 0023](../docs/adr/0023-rich-lessons-and-lesson-videos.md)). Its sections, in order:
+and the tricks that save time in the exam ([ADR 0023](../docs/adr/0023-rich-lessons-and-lesson-videos.md)). The real
+CKA lessons in `lessons/cka/` follow this format; [`lessons/cka/01-course-introduction.mdx`](lessons/cka/01-course-introduction.mdx)
+is a good one to copy from. Name a lesson file after its place in the course (`NN-slug.mdx`): lessons are listed in
+file order. The sections, in order:
 
 | Section | What goes in it | Components |
 |---------|-----------------|------------|
@@ -203,8 +204,8 @@ tasks:
 
 With more than one cluster, the learner switches context per task (`kubectl config use-context c2`), as in
 the exams; the player shows the command above each task, and the reference solution must switch too (see
-the three-cluster CKA sample lab). Setup runs on a cluster that has only just started: a new namespace has no `default` service account for a
-moment, so wait for it before creating bare pods (see the CKNE sample lab). Each check has exactly one of
+the three-cluster CKA lab in the test fixtures, below). Setup runs on a cluster that has only just started: a new namespace has no `default` service account for a
+moment, so wait for it before creating bare pods (see the CKNE fixture lab). Each check has exactly one of
 `assert` or `script`. Asserts can use Chainsaw's JMESPath forms, such as
 `(length(spec.containers)): 1`. Before opening a pull request, prove the lab with a real cluster:
 `pnpm --filter @lfct/lab-controller selftest <lab-id>` (some checks must fail before the solution, and all
@@ -240,7 +241,7 @@ time up (the terminal freezes first); practice mode adds a Check button per task
 lab: `pnpm --filter @lfct/lab-controller selftest <mock-id>`.
 
 Match the real exam's layout: its duration, its pass mark (66% for CKA and CKAD, 67% for CKS) and task weights
-that add up per domain to the curriculum's domain weights (a unit test checks this for the CKAD and CKS samples).
+that add up per domain to the curriculum's domain weights (a unit test checks this for the CKAD and CKS fixture mocks).
 
 ### Multiple-choice mock exams
 
@@ -286,29 +287,27 @@ file format described above, and it validates with the same schemas as the inges
 - Items that learners have already used cannot be deleted, only unpublished; ingested items cannot be deleted
   in the app (remove the file instead).
 
-## The sample set
+## The sample set and the test fixtures
 
-The app ships with **mock content only**: 13 lessons (one of them, CKA Services, the template for the rich lesson format), 74 questions, 4 labs, 4 practical mock exams (CKA full and
-half, CKAD, CKS) and 3 multiple-choice mock exams (KCNA full and quick, KCSA) across KCNA, KCSA, CKA, CKAD, CKS and
-CKNE, written to
-exercise the app (a long lesson, two very short ones, a lesson tagged for two certs, competencies with no
-lesson, and one deliberately broken question). It is not study material. Every sample file sits under a
-`sample/` folder and sets `mock: true`; the app labels it "Sample content".
+There is no sample content any more: everything under `content/` is real study material. The app used to ship a
+mock sample set to exercise its features before real content existed. The sample lessons were removed when the real
+CKA lessons arrived, and the sample questions, labs and mock exams (74 questions, 4 labs, 4 practical and 3
+multiple-choice mock exams) became **test fixtures** ([ADR 0025](../docs/adr/0025-sample-set-becomes-test-fixtures.md)).
 
-To remove it:
+- They live in `platform/packages/curriculum/test/fixtures/sample-content/`, in the same layout as this folder,
+  marked `mock: true` and under `sample/` folders. They are good examples of each format, labs and mock exams
+  especially.
+- Only tests load them: `loadContent(curriculum, { testFixtures: true })`, or `CONTENT_TEST_FIXTURES=true` for
+  `pnpm curriculum:ingest` (the browser tests set it). `pnpm curriculum:validate` checks them too, and
+  `pnpm --filter @lfct/lab-controller selftest <lab-id>` can still prove the fixture labs.
+- To try the quiz, lab and mock exam players locally before real ones exist, ingest with the fixtures:
+  `CONTENT_TEST_FIXTURES=true DATABASE_URL=... pnpm curriculum:ingest`. The next ingest without it removes them.
 
-- **From a database**, in one step: ingest with the sample set left out. Rows that are no longer in the
-  content are deleted, and the run is recorded on the admin page.
-
-  ```sh
-  CONTENT_INCLUDE_SAMPLE=false DATABASE_URL=... pnpm curriculum:ingest
-  ```
-
-- **From the repository**, when real content replaces it: delete `content/lessons/sample/`,
-  `content/questions/sample/`, `content/labs/sample/` and `content/mocks/sample/`.
-
-Learner progress points at content by id, so removing items leaves no broken rows: progress on items that no
-longer exist is simply not shown.
+Older databases are cleaned up by the ingest and the setup script: the retired sample items are deleted by id, even
+copies edited in the app (`RETIRED_SAMPLE_LESSON_IDS` and `RETIRED_SAMPLE_PREFIX` in
+`platform/packages/curriculum/src/db/ingest.ts`), and learner rows on them are cleared
+(`platform/apps/web/scripts/retire-sample-content.ts`). Private notes are kept; a note on a missing item is simply
+not shown.
 
 ## Curriculum status
 

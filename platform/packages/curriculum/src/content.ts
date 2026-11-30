@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import * as z from "zod";
 import { KeySchema } from "./schema.ts";
@@ -9,10 +10,17 @@ import { DiagramsSchema, VideoSchema, lessonMediaProblems } from "./lesson-media
 
 /**
  * Lessons and question banks. Lessons are MDX files with YAML front matter under content/lessons;
- * question banks are YAML files under content/questions. Items marked `mock: true` are the Phase 1
- * sample set: they show a "Sample content" label in the app, live under a `sample/` folder, and the
- * ingest can leave them out (CONTENT_INCLUDE_SAMPLE=false) so they are removed in one step.
+ * question banks are YAML files under content/questions. Items marked `mock: true` show a "Sample content"
+ * label in the app and live under a `sample/` folder. The old sample questions, labs and mock exams are no
+ * longer content: they are test fixtures (TEST_FIXTURES_DIR), loaded only when a test asks for them.
  */
+
+/**
+ * The test fixture set: the former sample questions, labs and mock exams, in the content/ layout. Unit and browser
+ * tests load it next to the real content (`testFixtures: true`, or CONTENT_TEST_FIXTURES=true for the ingest) so
+ * the quiz, lab and mock exam features have something to run on. It never ships to learners.
+ */
+export const TEST_FIXTURES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../test/fixtures/sample-content");
 
 const CompetencyRefSchema = z.string().regex(/^[a-z]{2,6}\/[a-z0-9-]+\/[a-z0-9-]+$/, "must be <cert>/<domain>/<competency>");
 
@@ -287,19 +295,24 @@ function certOf(ref: string): string {
 }
 
 export interface LoadContentOptions {
-  /** Include items marked `mock: true` (default true). Production sets CONTENT_INCLUDE_SAMPLE=false once real content exists. */
-  includeSample?: boolean;
+  /** Also load the test fixture set (TEST_FIXTURES_DIR). Tests only; default false. */
+  testFixtures?: boolean;
 }
 
 /** Loads and validates lessons, question banks and labs against the curriculum. Throws ContentError listing every problem. */
 export async function loadContent(curriculum: Curriculum, opts: LoadContentOptions = {}): Promise<Content> {
-  const includeSample = opts.includeSample ?? true;
+  const roots = [curriculum.contentDir, ...(opts.testFixtures ? [TEST_FIXTURES_DIR] : [])];
+  /** Every matching file under <root>/<kind> for each root: real content first, then the fixtures. */
+  const walkAll = async (kind: string, ext: RegExp) => (await Promise.all(roots.map((r) => walk(path.join(r, kind), ext)))).flat();
   const problems: string[] = [];
   const lessons: Lesson[] = [];
   const questions: Question[] = [];
   const labs: Lab[] = [];
   const quizMocks: QuizMock[] = [];
-  const rel = (full: string) => path.relative(curriculum.contentDir, full).split(path.sep).join("/");
+  const rel = (full: string) =>
+    full.startsWith(TEST_FIXTURES_DIR + path.sep)
+      ? `test-fixtures/${path.relative(TEST_FIXTURES_DIR, full).split(path.sep).join("/")}`
+      : path.relative(curriculum.contentDir, full).split(path.sep).join("/");
   const checkRefs = (file: string, where: string, refs: string[]) => {
     for (const ref of refs) {
       if (!curriculum.competencies.has(ref)) problems.push(`${file}: ${where}: unknown competency "${ref}"`);
@@ -307,7 +320,7 @@ export async function loadContent(curriculum: Curriculum, opts: LoadContentOptio
   };
 
   const lessonIds = new Set<string>();
-  for (const full of await walk(path.join(curriculum.contentDir, "lessons"), /\.mdx$/)) {
+  for (const full of await walkAll("lessons", /\.mdx$/)) {
     const file = rel(full);
     const text = await readFile(full, "utf8");
     const fm = FRONT_MATTER.exec(text);
@@ -329,13 +342,12 @@ export async function loadContent(curriculum: Curriculum, opts: LoadContentOptio
     const body = text.slice(fm[0].length).trim();
     if (body.length === 0) problems.push(`${file}: empty lesson body`);
     problems.push(...lessonMediaProblems({ ...meta, body }).map((p) => `${file}: ${p}`));
-    if (!includeSample && meta.mock) continue;
     const cert = certOf(meta.competencies[0]!);
     lessons.push({ ...meta, cert, body, file, hash: hashOf({ meta, body }) });
   }
 
   const questionIds = new Set<string>();
-  for (const full of await walk(path.join(curriculum.contentDir, "questions"), /\.ya?ml$/)) {
+  for (const full of await walkAll("questions", /\.ya?ml$/)) {
     const file = rel(full);
     let raw: unknown;
     try {
@@ -356,7 +368,6 @@ export async function loadContent(curriculum: Curriculum, opts: LoadContentOptio
       if (questionIds.has(q.id)) problems.push(`${file}: questions.${i}: duplicate question id ${q.id}`);
       questionIds.add(q.id);
       checkRefs(file, `questions.${i}.competencies`, q.competencies);
-      if (!includeSample && bank.mock) continue;
       questions.push({ ...q, cert: certOf(q.competencies[0]!), mock: bank.mock, file, hash: hashOf(q) });
     }
   }
@@ -366,8 +377,8 @@ export async function loadContent(curriculum: Curriculum, opts: LoadContentOptio
   const labIds = new Set<string>();
   const quizMockFiles: { m: QuizMockInput; file: string }[] = [];
   const labFiles = [
-    ...(await walk(path.join(curriculum.contentDir, "labs"), /\.ya?ml$/)).map((full) => ({ full, kind: "lab" as const })),
-    ...(await walk(path.join(curriculum.contentDir, "mocks"), /\.ya?ml$/)).map((full) => ({ full, kind: "mock" as const })),
+    ...(await walkAll("labs", /\.ya?ml$/)).map((full) => ({ full, kind: "lab" as const })),
+    ...(await walkAll("mocks", /\.ya?ml$/)).map((full) => ({ full, kind: "mock" as const })),
   ];
   for (const { full, kind } of labFiles) {
     const file = rel(full);
@@ -407,7 +418,6 @@ export async function loadContent(curriculum: Curriculum, opts: LoadContentOptio
     if (kind === "mock") problems.push(...mockProblems(lab).map((p) => `${file}: ${p}`));
     else if (lab.passPercent !== undefined) problems.push(`${file}: passPercent: only mock exams (content/mocks) have a pass mark`);
     lab.tasks.forEach((t, i) => t.competency && checkRefs(file, `tasks.${i}.competency`, [t.competency]));
-    if (!includeSample && lab.mock) continue;
     labs.push({ ...lab, kind, cert: certOf(lab.competencies[0]!), file, hash: hashOf(lab) });
   }
 
@@ -419,7 +429,6 @@ export async function loadContent(curriculum: Curriculum, opts: LoadContentOptio
       if (!questionIds.has(id)) problems.push(`${file}: questions.${i}: unknown question "${id}"`);
       else if (cert !== undefined && cert !== m.cert) problems.push(`${file}: questions.${i}: "${id}" is a ${cert} question, not ${m.cert}`);
     });
-    if (!includeSample && m.mock) continue;
     quizMocks.push({ ...m, file, hash: hashOf(m) });
   }
 

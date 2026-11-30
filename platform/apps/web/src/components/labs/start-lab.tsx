@@ -35,6 +35,7 @@ export function StartLab({
   block,
   bootSeconds,
   queued,
+  quiet = [],
 }: {
   lab: Pick<LabRow, "id" | "tier" | "minutes">;
   usage: LabUsage;
@@ -43,6 +44,8 @@ export function StartLab({
   bootSeconds?: number | undefined;
   /** The learner's place in line, when they are waiting for any lab or mock. */
   queued?: { labId: string; position: number } | null | undefined;
+  /** Reasons the page already explains once at the top (the lab list), so each card does not repeat them. */
+  quiet?: StartBlock["reason"][];
 }) {
   if (block?.reason === "active-session") {
     return (
@@ -68,7 +71,7 @@ export function StartLab({
       <p className="text-[13px] text-muted-foreground">
         {bootEstimate(lab.tier, bootSeconds)} · uses up to {lab.minutes} of your {usage.minutesLeft} remaining lab minutes
       </p>
-      {block ? (
+      {block && !quiet.includes(block.reason) ? (
         <p role="status" className="max-w-[60ch] rounded-md bg-warning-soft px-3 py-2 text-sm text-foreground">
           {blockMessage(block, usage, lab.minutes)}
         </p>

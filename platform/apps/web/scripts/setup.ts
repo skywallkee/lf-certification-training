@@ -1,8 +1,9 @@
 /**
  * One-step database setup for the local Docker stack (the compose "setup" service) and fresh clones:
- * applies both migration sets, ingests the curriculum and content (sample set included), and seeds the
- * sample learners the first time only, so `docker compose up` again keeps your progress. The sample cohort for the
- * admin analytics page is added on its own when it is missing.
+ * applies both migration sets, ingests the curriculum and content, and seeds the sample learners the first time
+ * only, so `docker compose up` again keeps your progress. The sample cohort for the admin analytics page is added on
+ * its own when it is missing. Learner rows left on the removed sample lessons, questions, labs and mock exams are
+ * cleared on every run (retire-sample-content.ts).
  * Set SEED=always to reset the sample learners, or SEED=never to skip them.
  *
  * Everything runs in this one process, so the container image can ship it as a single bundled file
@@ -14,6 +15,7 @@ import { migrateAll } from "./migrate.ts";
 import { drizzle } from "drizzle-orm/node-postgres";
 import * as schema from "../src/db/schema.ts";
 import { todayIn } from "../src/lib/dates.ts";
+import { retireSampleContent } from "./retire-sample-content.ts";
 import { COHORT_DOMAIN, seedCohort } from "./seed-cohort.ts";
 import { seedDiscussions } from "./seed-discussions.ts";
 import { SAMPLE_EMAILS, SAMPLE_USERS, seed } from "./seed.ts";
@@ -25,13 +27,21 @@ if (!url) {
 }
 try {
   await migrateAll(url);
-  console.log(await ingestAll(url, { includeSample: process.env.CONTENT_INCLUDE_SAMPLE !== "false" }));
+  console.log(await ingestAll(url, { testFixtures: process.env.CONTENT_TEST_FIXTURES === "true" }));
 } catch (err) {
   if (err instanceof CurriculumError || err instanceof ContentError) {
     console.error(err.message);
     process.exit(1);
   }
   throw err;
+}
+
+{
+  // Older databases still hold learner rows on the removed sample lessons, questions, labs and mock exams.
+  const pool = new pg.Pool({ connectionString: url, max: 1 });
+  const removed = await retireSampleContent(pool);
+  if (removed > 0) console.log(`Removed ${removed} learner rows (progress, answers, quizzes, lab sessions, discussions and the like) left on the removed sample content.`);
+  await pool.end();
 }
 
 const mode = process.env.SEED ?? "if-missing";

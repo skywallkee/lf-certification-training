@@ -32,11 +32,12 @@ describe("authoring: editor JSON, validation and file export", () => {
   let ctx: AuthoringContext;
   beforeAll(async () => {
     curriculum = await loadCurriculum();
-    content = await loadContent(curriculum);
+    // The real content plus the test fixtures (the old sample questions, labs and mock exams), so every item type is here.
+    content = await loadContent(curriculum, { testFixtures: true });
     ctx = { competencies: new Set(curriculum.competencies.keys()), certs: curriculum.certs };
   });
 
-  it("accepts every sample item and round-trips it through its file format", () => {
+  it("accepts every item, real and fixture, and round-trips it through its file format", () => {
     const items: [ItemType, Record<string, unknown>][] = [
       ...content.lessons.map((l) => ["lesson", l] as unknown as [ItemType, Record<string, unknown>]),
       ...content.questions.map((q) => ["question", q] as unknown as [ItemType, Record<string, unknown>]),

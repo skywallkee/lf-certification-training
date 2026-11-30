@@ -23,7 +23,8 @@ const config = loadConfig();
 const provider: LabProvider = config.provider === "fake" ? new FakeProvider(0) : new DockerProvider(config.docker);
 
 const only = process.argv.slice(2);
-const content = await loadContent(await loadCurriculum());
+// The test fixtures hold the only labs and mock exams so far; ids never clash with real content.
+const content = await loadContent(await loadCurriculum(), { testFixtures: true });
 const labs = content.labs.filter((l) => only.length === 0 || only.includes(l.id));
 if (labs.length === 0) {
   console.error(only.length > 0 ? `No lab matches ${only.join(", ")}` : "No labs found");

@@ -83,7 +83,7 @@ export default async function AdminPage() {
                     <th scope="col" className="py-2 font-semibold">Lessons</th>
                     <th scope="col" className="py-2 font-semibold">Questions</th>
                     <th scope="col" className="py-2 font-semibold">Labs</th>
-                    <th scope="col" className="py-2 font-semibold">Sample set</th>
+                    <th scope="col" className="py-2 font-semibold">Test fixtures</th>
                   </tr>
                 </thead>
                 <tbody>

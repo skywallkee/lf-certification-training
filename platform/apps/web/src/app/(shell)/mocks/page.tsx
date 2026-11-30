@@ -78,7 +78,7 @@ export default async function MocksPage({ searchParams }: { searchParams: Promis
         ) : null}
         {certs.length === 0 ? (
           <Card>
-            <p className="text-[15px] text-muted-foreground">No mock exams yet. Run pnpm curriculum:ingest to load the sample mock exams.</p>
+            <p className="text-[15px] text-muted-foreground">No mock exams yet. Mock exams appear here as they are written.</p>
           </Card>
         ) : (
           certs.map((cert) => {

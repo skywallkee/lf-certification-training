@@ -1,4 +1,4 @@
-import { lab } from "@lfct/curriculum/db";
+import { lab, question as questionTable } from "@lfct/curriculum/db";
 import { eq } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "../src/db/schema.ts";
@@ -8,7 +8,9 @@ type Ids = Record<"new" | "mid" | "golden" | "admin", string>;
 /**
  * Sample discussions (ADR 0022), so the feature can be tried without writing posts first: a lesson thread with an
  * accepted answer and a spoiler, a question thread, a lab thread, a mock task thread and one reported post in the
- * moderation queue. Marked as sample text in the posts themselves. Development and test databases only.
+ * moderation queue. Marked as sample text in the posts themselves. The question, lab and mock task threads are only
+ * added when that item exists (the test fixtures have them; the real content may not yet). Development and test
+ * databases only.
  */
 export async function seedDiscussions(db: NodePgDatabase<typeof schema>, ids: Ids, now = new Date()): Promise<number> {
   const at = (hoursAgo: number) => new Date(now.getTime() - hoursAgo * 3_600_000);
@@ -18,18 +20,19 @@ export async function seedDiscussions(db: NodePgDatabase<typeof schema>, ids: Id
   };
   let n = 0;
 
-  const lesson = { targetType: "lesson" as const, targetId: "sample-cka-rbac" };
+  // On the CKA Course introduction lesson, the first real lesson, so it exists in every database.
+  const lesson = { targetType: "lesson" as const, targetId: "cka-course-introduction" };
   const q1 = await post({
     ...lesson,
     userId: ids.mid,
-    body: "(Sample post) Why does `kubectl auth can-i list pods --as=system:serviceaccount:dev:app` say **no** after I created the Role? The RoleBinding is in `default`.",
+    body: "(Sample post) I set `alias k=kubectl`, but Tab completion stopped working for `k`. It still works for `kubectl`. What am I missing?",
     createdAt: at(30),
   });
   const a1 = await post({
     ...lesson,
     parentId: q1,
     userId: ids.golden,
-    body: "(Sample post) A RoleBinding only grants access in its own namespace. Create it in `dev`, where the service account and the pods are.",
+    body: "(Sample post) Completion is registered for the name `kubectl` only. Register it for the alias too, after loading the kubectl completion script.",
     accepted: true,
     createdAt: at(28),
   });
@@ -37,14 +40,14 @@ export async function seedDiscussions(db: NodePgDatabase<typeof schema>, ids: Id
     ...lesson,
     parentId: q1,
     userId: ids.admin,
-    body: "(Sample post) The full fix, if you want it:\n\n```sh\nkubectl -n dev create rolebinding app-read --role=pod-reader --serviceaccount=dev:app\n```",
+    body: "(Sample post) The two lines for your `~/.bashrc`:\n\n```sh\nsource <(kubectl completion bash)\ncomplete -o default -F __start_kubectl k\n```",
     spoiler: true,
     createdAt: at(27),
   });
   const tip = await post({
     ...lesson,
     userId: ids.golden,
-    body: "(Sample post) Exam tip: `kubectl create role --dry-run=client -o yaml` writes the YAML for you, so you never type `apiGroups` by hand.",
+    body: "(Sample post) Exam tip: `kubectl explain deployment.spec --recursive` shows every field, so you rarely need to search the docs for a field name.",
     createdAt: at(50),
   });
   n += 4;
@@ -57,16 +60,19 @@ export async function seedDiscussions(db: NodePgDatabase<typeof schema>, ids: Id
   ]);
 
   const question = { targetType: "question" as const, targetId: "sample-cka-001" };
-  const q2 = await post({ ...question, userId: ids.new, body: "(Sample post) Does this depend on whether the cluster has a default StorageClass at all?", createdAt: at(10) });
-  await post({
-    ...question,
-    parentId: q2,
-    userId: ids.mid,
-    body: "(Sample post) Yes. With a default class the claim gets it and is provisioned; without one it stays Pending.",
-    spoiler: true,
-    createdAt: at(9),
-  });
-  n += 2;
+  const [hasQuestion] = await db.select({ id: questionTable.id }).from(questionTable).where(eq(questionTable.id, question.targetId));
+  if (hasQuestion) {
+    const q2 = await post({ ...question, userId: ids.new, body: "(Sample post) Does this depend on whether the cluster has a default StorageClass at all?", createdAt: at(10) });
+    await post({
+      ...question,
+      parentId: q2,
+      userId: ids.mid,
+      body: "(Sample post) Yes. With a default class the claim gets it and is provisioned; without one it stays Pending.",
+      spoiler: true,
+      createdAt: at(9),
+    });
+    n += 2;
+  }
 
   const [rbacLab] = await db.select({ id: lab.id }).from(lab).where(eq(lab.id, "sample-cka-rbac-pod-reader"));
   if (rbacLab) {
@@ -94,13 +100,12 @@ export async function seedDiscussions(db: NodePgDatabase<typeof schema>, ids: Id
   ]);
   n += 1;
 
-  // The mid-path learner follows the RBAC lesson discussion (they posted in it).
+  // The mid-path learner follows the lesson discussion (they posted in it).
   await db.insert(schema.discussionFollow).values([
     { userId: ids.mid, ...lesson },
     { userId: ids.golden, ...lesson },
     { userId: ids.admin, ...lesson },
-    { userId: ids.new, ...question },
-    { userId: ids.mid, ...question },
+    ...(hasQuestion ? [{ userId: ids.new, ...question }, { userId: ids.mid, ...question }] : []),
   ]);
   return n;
 }
