@@ -6,6 +6,7 @@ import { Sparkline } from "@/components/mocks/score-trend";
 import { PageHeader } from "@/components/page-header";
 import { ReadinessRing } from "@/components/readiness-ring";
 import { StatusChip } from "@/components/status-chip";
+import { cn } from "@/lib/utils";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { formatLong } from "@/lib/dates";
@@ -142,7 +143,7 @@ function CertCard({ p }: { p: CertProgress }) {
           </p>
           <div className="flex flex-wrap gap-2">
             {weakest ? (
-              <Link href={`/practice?cert=${code}&domains=${weakest.key}`} className={buttonVariants({ size: "sm" })}>
+              <Link href={`/practice?cert=${code}&domains=${weakest.key}`} className={cn(buttonVariants({ size: "sm" }), "h-auto max-w-full whitespace-normal py-2 text-left")}>
                 Practise {weakest.name}
               </Link>
             ) : (

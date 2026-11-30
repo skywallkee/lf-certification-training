@@ -3,6 +3,7 @@ import Link from "next/link";
 import { DomainWeightBar, weakestDomain } from "@/components/domain-weight-bar";
 import { ReadinessHistory } from "@/components/readiness-history";
 import { ReadinessRing } from "@/components/readiness-ring";
+import { cn } from "@/lib/utils";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { evidenceSummary, HALF_LIFE_DAYS, MIN_ANSWERS, MIN_DOMAINS } from "@/lib/readiness";
@@ -27,7 +28,7 @@ export default async function ReadinessPage({ params }: { params: Promise<{ code
       </nav>
       <header className="mb-6 flex flex-wrap items-end justify-between gap-4">
         <h1 className="text-[30px] font-bold">{cert.code} readiness</h1>
-        <Link href={`/practice?cert=${cert.code}${weakest ? `&domains=${weakest.key}` : ""}`} className={buttonVariants()}>
+        <Link href={`/practice?cert=${cert.code}${weakest ? `&domains=${weakest.key}` : ""}`} className={cn(buttonVariants(), "h-auto max-w-full whitespace-normal py-2 text-left")}>
           {weakest ? `Practise ${weakest.name}` : `Practise ${cert.code}`}
         </Link>
       </header>
