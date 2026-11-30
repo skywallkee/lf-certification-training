@@ -15,6 +15,7 @@ import { getDashboard, type CertProgress } from "@/server/dashboard";
 import { getStreak } from "@/server/progress";
 import { requireOnboarded } from "@/server/session";
 import { learnerToday } from "@/server/today";
+import { cn } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Progress" };
 
@@ -142,7 +143,7 @@ function CertCard({ p }: { p: CertProgress }) {
           </p>
           <div className="flex flex-wrap gap-2">
             {weakest ? (
-              <Link href={`/practice?cert=${code}&domains=${weakest.key}`} className={buttonVariants({ size: "sm" })}>
+              <Link href={`/practice?cert=${code}&domains=${weakest.key}`} className={cn(buttonVariants({ size: "sm" }), "h-auto max-w-full whitespace-normal py-1.5 text-left")}>
                 Practise {weakest.name}
               </Link>
             ) : (
