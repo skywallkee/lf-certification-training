@@ -9,7 +9,7 @@ import { buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { en } from "@/messages/en";
 import { getCatalog } from "@/server/catalog";
-import { blockFor, getBootTimes, getCapacity, getHistory, getUsage, listLabs } from "@/server/labs";
+import { blockFor, getBootTimes, getCapacity, getHistory, getUsage, listLabs, queueEntryFor } from "@/server/labs";
 import { requireUser } from "@/server/session";
 
 export const metadata: Metadata = { title: "Labs" };
@@ -48,7 +48,7 @@ export default async function LabsPage() {
         <QuotaMeter usage={usage} capacity={capacity} />
         {sharedBlock ? (
           <p role="status" className="rounded-lg border border-warning bg-warning-soft px-4 py-3 text-sm">
-            {sharedBlock.reason === "controller-down" ? en.labs.controllerDown : en.labs.capacity}
+            {sharedBlock.reason === "controller-down" ? en.labs.controllerDown : en.labs.capacity(sharedBlock.waiting)}
           </p>
         ) : null}
         {labs.length === 0 ? (
@@ -84,7 +84,7 @@ export default async function LabsPage() {
                         </p>
                       ) : null}
                       <div className="mt-auto">
-                        <StartLab lab={lab} usage={usage} block={blockFor(lab, usage, capacity)} bootSeconds={bootTimes.get(lab.id)} quiet={["controller-down", "capacity"]} />
+                        <StartLab lab={lab} usage={usage} block={blockFor(lab, usage, capacity)} bootSeconds={bootTimes.get(lab.id)} queued={queueEntryFor(user.id, capacity)} quiet={["controller-down", "capacity"]} />
                       </div>
                     </Card>
                   </li>
