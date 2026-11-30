@@ -1,0 +1,728 @@
+---
+id: cka-resource-limits
+title: "Resource limits: the ceiling on what a container may use"
+summary: "What a limit is and how it differs from a request, how the kernel enforces CPU and memory limits in two very different ways, how LimitRange and ResourceQuota set limits for a whole namespace, and how to read and fix an OOMKilled container in the exam."
+minutes: 20
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+docs:
+  - title: "Kubernetes docs: Resource Management for Pods and Containers"
+    url: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+  - title: "Kubernetes docs: Limit Ranges"
+    url: https://kubernetes.io/docs/concepts/policy/limit-range/
+  - title: "Kubernetes docs: Resource Quotas"
+    url: https://kubernetes.io/docs/concepts/policy/resource-quotas/
+  - title: "Kubernetes docs: Pod Quality of Service Classes"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/
+  - title: "Kubernetes docs: Assign Memory Resources to Containers and Pods"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/
+  - title: "Kubernetes docs: Resize CPU and Memory Resources assigned to Containers"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/
+mock: false
+diagrams:
+  enforcement:
+    title: "From a line of YAML to a kernel rule"
+    caption: "A limit is not checked by Kubernetes itself. The kubelet hands it to the container runtime, which writes it into the container's cgroup, and the Linux kernel enforces it: CPU by slowing the container down, memory by killing it."
+    nodes:
+      - { id: spec, label: "Pod spec", sub: "limits: 500m, 256Mi", icon: file, col: 0, row: 0 }
+      - { id: kubelet, label: "kubelet", sub: "on the Pod's node", icon: process, col: 1, row: 0 }
+      - { id: runtime, label: "containerd", sub: "creates the cgroup", icon: container, col: 2, row: 0 }
+      - { id: cgroup, label: "cgroup", sub: "cpu.max, memory.max", icon: config, col: 2, row: 1, tone: primary }
+      - { id: kernel, label: "Linux kernel", sub: "enforces both", icon: process, col: 1, row: 1 }
+      - { id: throttle, label: "CPU over limit", sub: "throttled, not killed", icon: container, col: 0, row: 2, tone: success }
+      - { id: oom, label: "Memory over limit", sub: "OOMKilled, restarted", icon: container, col: 2, row: 2, tone: warning }
+    edges:
+      - { from: spec, to: kubelet, label: "watch" }
+      - { from: kubelet, to: runtime, label: "CRI" }
+      - { from: runtime, to: cgroup, label: "writes" }
+      - { from: cgroup, to: kernel, label: "read by" }
+      - { from: kernel, to: throttle, label: "cpu" }
+      - { from: kernel, to: oom, label: "memory" }
+  admission:
+    title: "Namespace rules at admission"
+    caption: "A LimitRange fills in missing requests and limits and checks each container against its minimum and maximum. A ResourceQuota then checks the namespace total. A Pod that breaks either rule is refused and never exists."
+    nodes:
+      - { id: pod, label: "New Pod", sub: "no resources set", icon: pod, col: 0, row: 0 }
+      - { id: lr, label: "LimitRange", sub: "defaults, min, max", icon: config, col: 1, row: 0, tone: primary }
+      - { id: quota, label: "ResourceQuota", sub: "namespace total", icon: policy, col: 2, row: 0 }
+      - { id: reject, label: "403 Forbidden", sub: "Pod never exists", icon: policy, col: 1, row: 1, tone: warning }
+      - { id: ok, label: "Pod stored", sub: "limits filled in", icon: database, col: 2, row: 1, tone: success }
+    edges:
+      - { from: pod, to: lr, label: "create" }
+      - { from: lr, to: quota, label: "then" }
+      - { from: lr, to: reject, label: "over max" }
+      - { from: quota, to: reject, label: "over total" }
+      - { from: quota, to: ok, label: "fits" }
+    groups:
+      - { id: admission, label: "API server admission", nodes: [lr, quota] }
+  qos:
+    title: "Limits decide who dies first"
+    caption: "Kubernetes derives a quality of service class from the requests and limits you set. When a node runs out of memory, Pods with nothing set go first and Pods whose requests equal their limits go last."
+    nodes:
+      - { id: be, label: "BestEffort", sub: "nothing set", icon: pod, col: 0, row: 0, tone: warning }
+      - { id: bu, label: "Burstable", sub: "request below limit", icon: pod, col: 1, row: 0 }
+      - { id: gu, label: "Guaranteed", sub: "request = limit", icon: pod, col: 2, row: 0, tone: success }
+      - { id: node, label: "Node out of memory", sub: "who goes first?", icon: node, col: 1, row: 1, tone: primary }
+    edges:
+      - { from: node, to: be, label: "first" }
+      - { from: node, to: bu, label: "next" }
+      - { from: node, to: gu, label: "last" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Resource limits"
+      narration: >-
+        A request tells Kubernetes how much a container needs. A limit tells it how much the container may take.
+        In this lesson you will see how a limit is written, how the node enforces it, and what to do when a
+        container is killed for crossing it.
+      visual:
+        kind: title
+        heading: "Resource limits"
+        subheading: "The ceiling on what a container may use"
+    - id: problem
+      title: "The problem a limit solves"
+      narration: >-
+        A node is shared by many containers. Without a limit, one container with a memory leak can eat all the
+        memory on the node. Then its neighbours are the ones that suffer, even though they did nothing wrong.
+        A limit keeps the damage inside the container that caused it.
+      visual:
+        kind: points
+        heading: "Why limits?"
+        items:
+          - "One node, many containers"
+          - "No limit: a leak can take the whole node"
+          - "The neighbours pay for it"
+          - "A limit keeps the damage in one container"
+    - id: yaml
+      title: "Writing a limit"
+      narration: >-
+        Limits live in the resources block of each container, right next to the requests. This container asks for
+        a quarter of a CPU and 128 mebibytes of memory, which is what the scheduler reserves for it. It may use up
+        to half a CPU and 256 mebibytes, and no more. The space between the request and the limit is room to burst
+        when the node has capacity to spare.
+      visual:
+        kind: code
+        heading: "A container with requests and limits"
+        lang: yaml
+        code: |
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: web
+          spec:
+            containers:
+              - name: web
+                image: nginx:1.29-alpine
+                resources:
+                  requests:
+                    cpu: 250m
+                    memory: 128Mi
+                  limits:
+                    cpu: 500m
+                    memory: 256Mi
+        steps: ["9-15", "10-12", "13-15", "10-15"]
+    - id: enforcement
+      title: "Who enforces a limit"
+      narration: >-
+        Kubernetes itself does not police limits. The kubelet on the node reads the Pod and passes the limits to
+        the container runtime. The runtime writes them into the container's cgroup, and from then on the Linux
+        kernel enforces them. A container that wants more CPU than its limit is throttled, which means it runs
+        slower but keeps running. A container that takes more memory than its limit is killed, and the kubelet
+        starts it again.
+      visual:
+        kind: diagram
+        diagram: enforcement
+        steps:
+          - [spec]
+          - [kubelet, spec-kubelet]
+          - [runtime, kubelet-runtime, cgroup, runtime-cgroup, kernel, cgroup-kernel]
+          - [throttle, kernel-throttle]
+          - [oom, kernel-oom]
+    - id: oom
+      title: "Reading an out of memory kill"
+      narration: >-
+        Here is what a memory kill looks like. The Pod keeps restarting and ends up in crash loop back off.
+        Describe it and look at the last state of the container. The reason is out of memory killed, and the
+        exit code is 137. The fix is to raise the memory limit, or to make the application use less.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get pod hungry"
+            out: "NAME     READY   STATUS             RESTARTS      AGE\nhungry   0/1     CrashLoopBackOff   4 (20s ago)   2m"
+          - cmd: "kubectl describe pod hungry | grep -A 3 'Last State'"
+            out: "    Last State:     Terminated\n      Reason:       OOMKilled\n      Exit Code:    137"
+          - cmd: "kubectl get pod hungry -o jsonpath='{.spec.containers[0].resources.limits}'"
+            out: "{\"memory\":\"64Mi\"}"
+    - id: defaults
+      title: "What you get when you leave things out"
+      narration: >-
+        What happens if you leave something out? With no limit at all, a container may use whatever the node has
+        free. With a limit but no request, Kubernetes copies the limit into the request, so the container reserves
+        its full ceiling. And a limit can never be lower than the request, because the API server refuses that
+        Pod.
+      visual:
+        kind: points
+        heading: "Leaving things out"
+        items:
+          - "No limit: the node is the only ceiling"
+          - "Limit only: the request becomes equal to the limit"
+          - "Limit below request: the Pod is refused"
+    - id: limitrange
+      title: "Defaults for a namespace: LimitRange"
+      narration: >-
+        You cannot trust everyone to write limits, so a namespace can supply them. A LimitRange does that for
+        each container. Default is the limit given to a container that sets none. Default request does the same
+        for the request. Max is the highest limit anyone may ask for, and min is the lowest request.
+      visual:
+        kind: code
+        heading: "A LimitRange in namespace shop"
+        lang: yaml
+        code: |
+          apiVersion: v1
+          kind: LimitRange
+          metadata:
+            name: container-limits
+            namespace: shop
+          spec:
+            limits:
+              - type: Container
+                default:
+                  cpu: 500m
+                  memory: 256Mi
+                defaultRequest:
+                  cpu: 100m
+                  memory: 128Mi
+                max:
+                  cpu: "1"
+                  memory: 1Gi
+                min:
+                  cpu: 50m
+                  memory: 32Mi
+        steps: ["1-5", "8", "9-11", "12-14", "15-20"]
+    - id: admission
+      title: "Checked when the Pod is created"
+      narration: >-
+        These namespace rules run inside the API server, at the moment a Pod is created. First the LimitRange
+        fills in what is missing and checks each container. Then the resource quota checks the total for the whole
+        namespace. If either check fails, the request is refused with a forbidden error and the Pod never exists.
+        If both pass, the Pod is stored with its limits filled in. Pods that were already running are not
+        touched.
+      visual:
+        kind: diagram
+        diagram: admission
+        steps:
+          - [pod]
+          - [lr, pod-lr, admission]
+          - [quota, lr-quota]
+          - [reject, lr-reject, quota-reject]
+          - [ok, quota-ok]
+    - id: qos
+      title: "Limits and quality of service"
+      narration: >-
+        Requests and limits also decide how safe a Pod is when its node runs out of memory. A Pod with nothing
+        set is best effort, and it is removed first. A Pod with requests below its limits is burstable. A Pod
+        where every request equals its limit is guaranteed, and it is the last to go.
+      visual:
+        kind: diagram
+        diagram: qos
+        steps:
+          - [node]
+          - [be, node-be]
+          - [bu, node-bu]
+          - [gu, node-gu]
+    - id: change
+      title: "Changing limits"
+      narration: >-
+        To change limits on a Deployment, use kubectl set resources. It edits the Pod template, so the Deployment
+        rolls out new Pods with the new values. Then read the limits back to prove the change. The rollout
+        status tells you when the new Pods are ready.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl set resources deployment web --limits=cpu=500m,memory=256Mi"
+            out: "deployment.apps/web resource requirements updated"
+          - cmd: "kubectl get deploy web -o jsonpath='{.spec.template.spec.containers[0].resources}'"
+            out: "{\"limits\":{\"cpu\":\"500m\",\"memory\":\"256Mi\"}}"
+          - cmd: "kubectl rollout status deployment web"
+            out: "deployment \"web\" successfully rolled out"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Exit code 137 with the reason out of memory killed always means the memory limit. Watch the units, because
+        a small letter M on a memory value means thousandths of a byte, not mebibytes. If a bare Pod is refused in
+        a namespace, read the error, because it names the LimitRange or quota rule that was broken. And if a
+        Deployment has too few Pods, describe its ReplicaSet, because that is where the refusal is recorded.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "OOMKilled, exit code 137: raise the memory limit"
+          - "Memory is Mi or Gi, never a small m"
+          - "A refused Pod names the rule it broke"
+          - "Missing Pods: describe the ReplicaSet"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A limit is the most a container may use, and the kernel enforces it. Too much CPU means throttling, and
+        too much memory means the container is killed. Only requests count for scheduling, so limits on a node
+        can add up to more than it has. A LimitRange gives a namespace defaults and bounds, and a resource quota
+        caps the total. Now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "A limit is a ceiling, enforced by the kernel"
+          - "CPU is throttled, memory is OOMKilled"
+          - "Scheduling uses requests, never limits"
+          - "LimitRange per container, ResourceQuota per namespace"
+          - "Practice: write, break and fix a limit"
+---
+
+## Why limits exist
+
+A node is a shared machine. Every container on it draws from the same CPU cores and the same memory, and by default
+nothing stops one container from taking as much as it can get. One runaway loop or one memory leak is then enough
+to slow down or kill every other workload on that node, including the kubelet itself.
+
+The previous lesson covered **requests**: what a container needs, which the scheduler reserves for it. A **limit**
+is the other half of the `resources` block: the most the container is allowed to use, however much is free.
+
+<KeyIdea>
+A request is a promise **to** the container: this much is reserved for you. A limit is a promise **about** the
+container: it will never use more than this. Requests are used by the scheduler when placing the Pod; limits are
+enforced by the Linux kernel while the container runs.
+</KeyIdea>
+
+| | Request | Limit |
+|---|---------|-------|
+| Meaning | The amount set aside for the container | The most the container may use |
+| Used by | kube-scheduler, to pick a node | The kernel on the node, all the time |
+| If the container wants more | It may take it, if the node has spare | CPU: slowed down. Memory: killed |
+| If you leave it out | Nothing is reserved | The node is the only ceiling |
+
+## Writing a limit
+
+Limits are set **per container**, under `resources.limits`, next to the requests:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  containers:
+    - name: web
+      image: nginx:1.29-alpine
+      resources:
+        requests:
+          cpu: 250m
+          memory: 128Mi
+        limits:
+          cpu: 500m
+          memory: 256Mi
+```
+
+This container has 250m CPU and 128Mi reserved, and may **burst** up to 500m and 256Mi when the node has room. A
+Pod's total is the sum over its containers; each container is still held to its own limit.
+
+The units are the same as for requests:
+
+| Resource | Written as | Meaning |
+|----------|-----------|---------|
+| CPU | `1`, `0.5`, `500m` | Cores. `1000m` is one core, so `500m` and `0.5` are the same half core |
+| Memory | `256Mi`, `1Gi` | Powers of two: `1Mi` is 1,048,576 bytes |
+| Memory | `256M`, `1G` | Powers of ten: `1M` is 1,000,000 bytes, slightly less than `1Mi` |
+| Ephemeral storage | `2Gi` | Local disk used by the container's writable layer, logs and `emptyDir` volumes |
+
+<Callout kind="warning" title="A small m on memory is a trap">
+`memory: 400m` is valid and means 0.4 **bytes**, because `m` always means "thousandths". The container can never
+start under such a limit. For memory, write `Mi` or `Gi`.
+</Callout>
+
+## How a limit is enforced
+
+<Diagram id="enforcement" />
+
+No Kubernetes component watches your container and compares its usage with the limit. The limit travels down to the
+kernel once, when the container is created:
+
+1. The **kubelet** on the Pod's node reads the Pod spec.
+2. It passes the limits to the **container runtime** through the CRI.
+3. The runtime creates a **cgroup** for the container and writes the limits into it: `cpu.max` and `memory.max` on
+   cgroup v2.
+4. From then on the **Linux kernel** enforces those two files, with no further help from Kubernetes.
+
+CPU and memory are enforced in very different ways, and this difference is the heart of the lesson.
+
+| | CPU limit | Memory limit |
+|---|-----------|--------------|
+| Kind of resource | Compressible: it can be handed out more slowly | Incompressible: memory in use cannot be taken back |
+| What the kernel does | **Throttles**: the container must wait for its next time slice | **Kills** a process in the container (the OOM killer) |
+| What you see | The application is slow; nothing is logged in the Pod | `OOMKilled`, exit code 137, restart count goes up |
+| Does the container stop? | No | Yes, and the kubelet restarts it under the Pod's `restartPolicy` |
+
+**CPU.** A limit of `500m` gives the container 50 ms of CPU time in every 100 ms period. Once it has used its 50 ms,
+all its threads are paused until the next period starts. The container never crashes because of a CPU limit; it
+just gets slower, which can show up as failed liveness probes or timeouts rather than as an obvious error.
+
+**Memory.** When a container tries to take more memory than its limit, the kernel's out-of-memory killer ends a
+process inside it. If that process is the container's main process, the container stops with reason `OOMKilled`.
+The Pod is **not** moved or deleted: the kubelet restarts the container in place, with a growing delay, so a
+container that always overruns ends up in `CrashLoopBackOff`.
+
+<DeepDive title="See the limit from inside the container">
+On a node with cgroup v2 (every current distribution), the container can read its own limits:
+
+```bash
+kubectl exec web -- cat /sys/fs/cgroup/cpu.max        # 50000 100000  -> 50 ms per 100 ms = 500m
+kubectl exec web -- cat /sys/fs/cgroup/memory.max     # 268435456     -> 256Mi
+kubectl exec web -- cat /sys/fs/cgroup/cpu.stat       # nr_throttled counts the paused periods
+```
+
+A container with no limit shows `max` in both files. Note that tools such as `free` and `nproc` inside the
+container still report the whole **node**, which is why some applications size their heap or thread pool too large
+and run into their limit.
+
+Memory counts more than the heap: files written to an `emptyDir` with `medium: Memory` and the page cache charged
+to the container are included as well.
+</DeepDive>
+
+### Limits do not take part in scheduling
+
+The scheduler only adds up **requests**. Limits are ignored when a node is chosen, so the limits of the Pods on a
+node may add up to far more than the node has. This is called **overcommit**, and it is normal:
+
+```text
+Allocated resources:
+  Resource   Requests      Limits
+  cpu        1450m (72%)   3500m (175%)
+  memory     1800Mi (47%)  5Gi (134%)
+```
+
+Overcommit works as long as the containers do not all burst at once. When they do, CPU is shared out in proportion
+to the requests, and for memory the node has to get rid of something. That is where quality of service comes in.
+
+### Limits decide the quality of service class
+
+<Diagram id="qos" />
+
+Kubernetes sorts every Pod into one of three classes, based only on its requests and limits:
+
+| Class | Rule | Under memory pressure |
+|-------|------|-----------------------|
+| `Guaranteed` | **Every** container has CPU and memory limits, and each request equals its limit | Last to be killed or evicted |
+| `Burstable` | At least one request or limit is set, but the Pod is not Guaranteed | In the middle; those furthest above their requests go first |
+| `BestEffort` | No requests and no limits anywhere in the Pod | First to go |
+
+You never write the class yourself. Read it with
+`kubectl get pod web -o jsonpath='{.status.qosClass}'`.
+
+### What you get when you leave something out
+
+| You write | What the container gets |
+|-----------|-------------------------|
+| Request and limit | Exactly what you wrote |
+| Request only | The request is reserved; no ceiling (or the namespace default limit, if a LimitRange sets one) |
+| Limit only | The **request is set equal to the limit**, so the full ceiling is reserved |
+| Neither | Nothing reserved, no ceiling (or the namespace defaults, if a LimitRange sets them) |
+| Limit lower than request | The API server rejects the Pod: `must be less than or equal to cpu limit` |
+
+The "limit only" row surprises people: a Pod with just `limits.cpu: "2"` asks the scheduler for two whole cores and
+may stay `Pending` on a small node.
+
+## Limits for a whole namespace
+
+Writing limits into every Pod relies on everybody remembering to do so. Two namespaced objects let an administrator
+set the rules once. The Namespaces lesson introduced both; here is how they relate to limits.
+
+<Diagram id="admission" />
+
+### LimitRange: defaults and bounds per container
+
+```yaml
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: container-limits
+  namespace: shop
+spec:
+  limits:
+    - type: Container
+      default:            # limit for a container that sets none
+        cpu: 500m
+        memory: 256Mi
+      defaultRequest:     # request for a container that sets none
+        cpu: 100m
+        memory: 128Mi
+      max:                # no container may have a limit above this
+        cpu: "1"
+        memory: 1Gi
+      min:                # no container may have a request below this
+        cpu: 50m
+        memory: 32Mi
+```
+
+| Field | What it does |
+|-------|--------------|
+| `default` | The **limit** given to a container that has none. The name is easy to misread |
+| `defaultRequest` | The **request** given to a container that has none |
+| `max` | The highest limit allowed |
+| `min` | The lowest request allowed |
+| `maxLimitRequestRatio` | How many times larger than its request a limit may be, which caps bursting |
+
+A LimitRange works at **admission**: the API server changes or rejects the Pod while it is being created. Two
+consequences follow.
+
+- **Existing Pods are not touched.** A new or changed LimitRange only affects Pods created afterwards. To apply it
+  to a Deployment's Pods, restart them: `kubectl rollout restart deployment web`.
+- **A rejected Pod never exists.** The error comes straight back to whoever created it:
+
+```text
+Error from server (Forbidden): pods "big" is forbidden: maximum cpu usage per Container is 1, but limit is 2
+```
+
+Besides `type: Container`, a LimitRange can set `min` and `max` for `type: Pod` (the sum over all containers) and
+for `type: PersistentVolumeClaim` (the requested storage size).
+
+<Callout kind="warning" title="A default limit below your request">
+Defaults are filled in before anything is checked. If a container sets `requests.cpu: 700m` and no limit, in a
+namespace whose `default` CPU limit is `500m`, the Pod ends up with a request above its limit and is rejected. Set
+both values in the Pod, or keep `default` at or above the largest request you expect.
+</Callout>
+
+### ResourceQuota: a total for the namespace
+
+A LimitRange looks at one container at a time. A **ResourceQuota** caps the sum over the whole namespace:
+
+```yaml
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: compute
+  namespace: shop
+spec:
+  hard:
+    requests.cpu: "2"
+    requests.memory: 4Gi
+    limits.cpu: "4"
+    limits.memory: 8Gi
+    pods: "10"
+```
+
+Once a quota tracks `limits.cpu` or `limits.memory`, **every** new Pod in the namespace must set that limit, or it
+is rejected. That is the reason the two objects are used together: the LimitRange supplies the defaults, then the
+quota counts them.
+
+| | LimitRange | ResourceQuota |
+|---|------------|---------------|
+| Scope | One container, Pod or claim at a time | The total of the namespace |
+| Can fill in missing values | Yes (`default`, `defaultRequest`) | No, it only counts and refuses |
+| Typical error | `maximum cpu usage per Container is 1, but limit is 2` | `exceeded quota: compute, requested: limits.memory=1Gi, used: limits.memory=7680Mi, limited: limits.memory=8Gi` |
+| Create it with | A manifest (there is no `kubectl create limitrange`) | `kubectl create quota`, or a manifest |
+
+<DeepDive title="Newer ways to set and change limits">
+Two features that are newer than most study material:
+
+- **Resizing a running Pod.** For a long time a Pod's resources could not be changed after creation. Since
+  Kubernetes v1.35 in-place resize is stable: CPU and memory requests and limits of a running Pod can be changed
+  through the `resize` subresource, without recreating the Pod:
+
+  ```bash
+  kubectl patch pod web --subresource resize --patch \
+    '{"spec":{"containers":[{"name":"web","resources":{"limits":{"memory":"512Mi"}}}]}}'
+  ```
+
+  A resize cannot change the Pod's QoS class, and a container's `resizePolicy` can ask for a restart when memory
+  changes. A plain `kubectl edit pod` of the resources is still refused; only the subresource accepts the change.
+- **Pod-level resources.** Recent versions also accept `spec.resources` on the Pod itself, a shared budget for all
+  its containers together, in addition to the per-container values.
+
+For the exam, per-container limits and changing them through the workload's Pod template remain the standard way.
+</DeepDive>
+
+## Using it
+
+<Example title="Add limits to a Pod quickly">
+`kubectl run` has no flag for limits. Generate the manifest and let `kubectl set resources` fill in the block, so
+you do not have to type the indentation by hand:
+
+```bash
+kubectl run web --image=nginx:1.29-alpine --dry-run=client -o yaml \
+  | kubectl set resources --local -f - \
+      --requests=cpu=250m,memory=128Mi --limits=cpu=500m,memory=256Mi -o yaml > web.yaml
+kubectl apply -f web.yaml
+```
+
+Check what the API server stored and which class the Pod received:
+
+```bash
+kubectl get pod web -o jsonpath='{.spec.containers[0].resources}{"\n"}{.status.qosClass}{"\n"}'
+```
+
+```text
+{"limits":{"cpu":"500m","memory":"256Mi"},"requests":{"cpu":"250m","memory":"128Mi"}}
+Burstable
+```
+</Example>
+
+<Example title="Find and fix an OOMKilled container">
+The Pod `hungry` keeps restarting:
+
+```bash
+kubectl get pod hungry
+```
+
+```text
+NAME     READY   STATUS             RESTARTS      AGE
+hungry   0/1     CrashLoopBackOff   4 (20s ago)   2m
+```
+
+`CrashLoopBackOff` only says "it keeps stopping". The reason is in the container's **last state**:
+
+```bash
+kubectl describe pod hungry | grep -A 4 "Last State"
+```
+
+```text
+    Last State:     Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+```
+
+Exit code 137 is 128 + 9: the process was ended with signal 9 (`SIGKILL`). Together with the reason `OOMKilled` it
+means the container crossed its memory limit. Compare the limit with what the application needs:
+
+```bash
+kubectl get pod hungry -o jsonpath='{.spec.containers[0].resources}'     # {"limits":{"memory":"64Mi"},...}
+kubectl top pod hungry --containers                                      # usage just before the kill, if metrics-server runs
+```
+
+Raise the limit. For a bare Pod, export it, change the value and recreate it:
+
+```bash
+kubectl get pod hungry -o yaml > hungry.yaml     # set limits.memory: 256Mi
+kubectl replace --force -f hungry.yaml
+```
+
+If the Pod belongs to a Deployment, change the template instead; a rollout replaces the Pods:
+
+```bash
+kubectl set resources deployment hungry --limits=memory=256Mi
+kubectl rollout status deployment hungry
+```
+</Example>
+
+<Example title="Give a namespace default limits">
+Every container in `shop` that sets nothing should get a 100m / 128Mi request and a 500m / 256Mi limit, and nobody
+may ask for more than 1 CPU. Apply the LimitRange shown above, then prove that it works:
+
+```bash
+kubectl apply -f limitrange.yaml
+kubectl -n shop describe limitrange container-limits
+```
+
+```text
+Type        Resource  Min   Max  Default Request  Default Limit  Max Limit/Request Ratio
+----        --------  ---   ---  ---------------  -------------  -----------------------
+Container   cpu       50m   1    100m             500m           -
+Container   memory    32Mi  1Gi  128Mi            256Mi          -
+```
+
+```bash
+kubectl -n shop run plain --image=nginx:1.29-alpine
+kubectl -n shop get pod plain -o jsonpath='{.spec.containers[0].resources}'
+```
+
+```text
+{"limits":{"cpu":"500m","memory":"256Mi"},"requests":{"cpu":"100m","memory":"128Mi"}}
+```
+
+The Pod was created without resources, and the stored object has them. `kubectl describe pod plain` also shows an
+annotation that names the LimitRanger plugin and the values it set.
+</Example>
+
+<Example title="Find out why a Deployment has too few Pods">
+`kubectl -n shop get deploy api` shows `1/3` ready, and there are no Pending Pods. The missing Pods were **refused
+at admission**, so they do not exist and have no events of their own. The ReplicaSet that tried to create them
+holds the reason:
+
+```bash
+kubectl -n shop describe rs -l app=api | grep -A 3 Events
+```
+
+```text
+Warning  FailedCreate  replicaset-controller  Error creating: pods "api-7c9d8-x2x4q" is forbidden:
+exceeded quota: compute, requested: limits.memory=1Gi, used: limits.memory=7680Mi, limited: limits.memory=8Gi
+```
+
+The namespace's limits already add up to 7680Mi of the 8Gi allowed, so another 1Gi does not fit. Lower the limit
+in the Deployment, scale something else down, or raise the quota:
+
+```bash
+kubectl -n shop describe quota compute            # Used and Hard, side by side
+kubectl -n shop set resources deployment api --limits=memory=128Mi
+```
+</Example>
+
+## Tricks
+
+<Trick title="137 plus OOMKilled means the memory limit">
+`kubectl describe pod` showing `Last State: Terminated`, `Reason: OOMKilled`, `Exit Code: 137` has one cause: the
+container went over `resources.limits.memory`. Do not look for it in the application logs; the kernel kills the
+process before it can write anything.
+</Trick>
+
+<Trick title="Let kubectl write the resources block">
+`kubectl set resources` works on Deployments, StatefulSets and DaemonSets directly
+(`kubectl set resources deploy web -c web --limits=cpu=500m,memory=256Mi`), and with `--local -f file -o yaml` on a
+manifest that is not in the cluster yet. Use `-c` to pick one container; without it every container is changed.
+</Trick>
+
+<Trick title="Look up the field names, do not memorise them">
+`kubectl explain pod.spec.containers.resources` and `kubectl explain limitrange.spec.limits` list the exact field
+names. The one to check every time is the LimitRange pair: `default` is the default **limit**, `defaultRequest` is
+the default request.
+</Trick>
+
+<Trick title="See every limit on a node at once">
+`kubectl describe node <name>` lists each Pod on the node with its CPU and memory requests and limits, followed by
+the `Allocated resources` totals. A `Limits` percentage above 100 is overcommit, not an error.
+</Trick>
+
+<Trick title="A refused Pod leaves its message one level up">
+A Pod rejected by a LimitRange or ResourceQuota never exists, so `kubectl get pods` shows nothing. For a bare Pod
+the error is printed by `kubectl apply`. For a Deployment, read the events of its ReplicaSet (`kubectl describe rs`)
+or `kubectl get events --field-selector reason=FailedCreate`.
+</Trick>
+
+## Common mistakes
+
+- **Expecting a CPU limit to kill the container.** CPU is throttled, never killed. A container that restarts was
+  not stopped by its CPU limit; look at memory, probes or the application itself.
+- **Thinking limits affect scheduling.** Only requests do. The exception is a container with a limit and no
+  request, where the request is set equal to the limit.
+- **Writing `memory: 256m`.** That is a quarter of a byte. Use `Mi` or `Gi`.
+- **Putting `resources` under the Pod `spec` by habit.** Limits belong to each container:
+  `spec.containers[].resources.limits`.
+- **Creating a LimitRange and expecting running Pods to change.** It only acts on Pods created afterwards.
+  Restart the workload to pick it up.
+- **Editing the limits of a running Pod with `kubectl edit pod`.** That is refused. Change the Deployment's
+  template, recreate the Pod with `kubectl replace --force -f`, or use the `resize` subresource on a recent cluster.
+- **Reading `default` in a LimitRange as "default request".** It is the default limit.
+- **Setting a very low memory limit "to be safe".** A limit below what the application needs at start gives an
+  endless `OOMKilled` loop. Measure first (`kubectl top pod --containers`), then set the limit with some headroom.
+
+## Recap
+
+- A **limit** is the most a container may use; a request is what is reserved for it. Both live under
+  `spec.containers[].resources`.
+- The kubelet passes limits to the runtime, which writes them into the container's cgroup; the **kernel** enforces
+  them.
+- Over the **CPU** limit the container is throttled. Over the **memory** limit it is `OOMKilled` (exit code 137)
+  and restarted in place.
+- The scheduler ignores limits, so limits on a node can exceed its capacity. Requests and limits together give the
+  Pod its **QoS class**.
+- A **LimitRange** sets per-container defaults, minimums and maximums; a **ResourceQuota** caps the namespace
+  total. Both act at admission, on new Pods only.
