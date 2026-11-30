@@ -7,6 +7,7 @@ import { PageHeader } from "@/components/page-header";
 import { ReadinessRing } from "@/components/readiness-ring";
 import { StatusChip } from "@/components/status-chip";
 import { buttonVariants } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import { Card, CardTitle } from "@/components/ui/card";
 import { formatLong } from "@/lib/dates";
 import { pct } from "@/lib/readiness";
@@ -142,7 +143,11 @@ function CertCard({ p }: { p: CertProgress }) {
           </p>
           <div className="flex flex-wrap gap-2">
             {weakest ? (
-              <Link href={`/practice?cert=${code}&domains=${weakest.key}`} className={buttonVariants({ size: "sm" })}>
+              // Domain names can be long: the label wraps on a narrow phone instead of widening the page.
+              <Link
+                href={`/practice?cert=${code}&domains=${weakest.key}`}
+                className={cn(buttonVariants({ size: "sm" }), "whitespace-normal py-1.5 text-center")}
+              >
                 Practise {weakest.name}
               </Link>
             ) : (
