@@ -1,0 +1,633 @@
+---
+id: cka-self-healing-applications
+title: "Self-healing applications: three layers that repair your Pods"
+summary: "How Kubernetes repairs an application without you: the kubelet restarts containers, controllers replace Pods, the node controller moves work off dead nodes, and probes tell them all what healthy means."
+minutes: 18
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+docs:
+  - title: "Kubernetes docs: Pod lifecycle"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/
+  - title: "Kubernetes docs: Liveness, readiness and startup probes"
+    url: https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/
+  - title: "Kubernetes docs: Configure liveness, readiness and startup probes"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/
+  - title: "Kubernetes docs: Taints and tolerations (taint based evictions)"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
+diagrams:
+  layers:
+    title: "Three layers of self-healing"
+    caption: "Each failure is repaired by a different component. A bare Pod only gets the first layer."
+    nodes:
+      - { id: kubelet, label: "kubelet", sub: "on the Pod's node", icon: node, col: 0, row: 0, tone: primary }
+      - { id: container, label: "Container exits", sub: "or fails liveness", icon: container, col: 2, row: 0, tone: warning }
+      - { id: rs, label: "ReplicaSet ctrl", sub: "counts the Pods", icon: replicaset, col: 0, row: 1, tone: primary }
+      - { id: pod, label: "Pod is gone", sub: "deleted or evicted", icon: pod, col: 2, row: 1, tone: warning }
+      - { id: nlc, label: "Node controller", sub: "watches heartbeats", icon: control-plane, col: 0, row: 2, tone: primary }
+      - { id: node, label: "Node is down", sub: "NotReady", icon: node, col: 2, row: 2, tone: warning }
+    edges:
+      - { from: kubelet, to: container, label: "restarts" }
+      - { from: rs, to: pod, label: "replaces" }
+      - { from: nlc, to: node, label: "evicts Pods" }
+  probes:
+    title: "Three probes, three different consequences"
+    caption: "The kubelet runs every probe from the node. Only the liveness and startup probes ever restart a container."
+    nodes:
+      - { id: kubelet, label: "kubelet", sub: "runs the probes", icon: node, col: 0, row: 1, tone: primary }
+      - { id: startup, label: "startupProbe", sub: "has it started yet?", icon: policy, col: 1, row: 0 }
+      - { id: liveness, label: "livenessProbe", sub: "is it still working?", icon: policy, col: 1, row: 1 }
+      - { id: readiness, label: "readinessProbe", sub: "can it take traffic?", icon: policy, col: 1, row: 2 }
+      - { id: kill-slow, label: "Restart", sub: "never came up", icon: container, col: 2, row: 0, tone: warning }
+      - { id: kill-stuck, label: "Restart", sub: "stuck or deadlocked", icon: container, col: 2, row: 1, tone: warning }
+      - { id: no-traffic, label: "No traffic", sub: "out of the Service", icon: service, col: 2, row: 2, tone: muted }
+    edges:
+      - { from: kubelet, to: startup }
+      - { from: kubelet, to: liveness }
+      - { from: kubelet, to: readiness }
+      - { from: startup, to: kill-slow, label: "fails" }
+      - { from: liveness, to: kill-stuck, label: "fails" }
+      - { from: readiness, to: no-traffic, label: "fails" }
+  node-failure:
+    title: "What happens when a node dies"
+    caption: "The Pod on the dead node is not moved. It is evicted after five minutes, and the ReplicaSet creates a new Pod that the scheduler places on a healthy node."
+    nodes:
+      - { id: worker, label: "Node worker-1", sub: "NotReady", icon: node, col: 0, row: 0, tone: warning }
+      - { id: nlc, label: "Node controller", sub: "no heartbeats seen", icon: control-plane, col: 2, row: 0, tone: primary }
+      - { id: old, label: "Pod web-…-4kq2x", sub: "evicted after 300 s", icon: pod, col: 0, row: 1, tone: muted }
+      - { id: rs, label: "ReplicaSet web", sub: "wants 3, counts 2", icon: replicaset, col: 0, row: 2 }
+      - { id: new, label: "Pod web-…-x7p2d", sub: "on worker-2", icon: pod, col: 2, row: 2, tone: success }
+    edges:
+      - { from: nlc, to: worker, label: "taints" }
+      - { from: worker, to: old, label: "ran here", dashed: true }
+      - { from: old, to: rs, label: "one short", dashed: true }
+      - { from: rs, to: new, label: "creates" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Self-healing applications"
+      narration: >-
+        Containers crash, Pods get deleted and nodes die. Kubernetes repairs all three without waking you up. In this
+        lesson you will see who does each repair, how probes tell Kubernetes what healthy means, and how to read a
+        repair after it happened.
+      visual:
+        kind: title
+        heading: "Self-healing applications"
+        subheading: "Three layers that repair your Pods"
+    - id: layers
+      title: "Three layers of repair"
+      narration: >-
+        Healing is not one feature but three layers, and each has its own repairer. When a container exits, the
+        kubelet on that node restarts it inside the same Pod. When a whole Pod is gone, the ReplicaSet controller
+        sees that the count is short and creates a new one. And when a node stops answering, the node controller
+        evicts its Pods so that they can be replaced elsewhere.
+      visual:
+        kind: diagram
+        diagram: layers
+        steps:
+          - [kubelet, rs, nlc]
+          - [kubelet, container, kubelet-container]
+          - [rs, pod, rs-pod]
+          - [nlc, node, nlc-node]
+    - id: restart
+      title: "Layer one: container restarts"
+      narration: >-
+        The restart policy of the Pod decides what the kubelet does when a container exits. The default is Always,
+        and it is the only value a Deployment accepts. Restarts happen in place, so the Pod keeps its name, its
+        address and its node. Each restart waits twice as long as the one before, up to five minutes, and that wait
+        is what crash loop back off means.
+      visual:
+        kind: points
+        heading: "restartPolicy"
+        items:
+          - "Always, OnFailure or Never: set once for the whole Pod"
+          - "Default Always, required by Deployments"
+          - "Same Pod, same IP, same node: only RESTARTS goes up"
+          - "Back-off 10 s, 20 s, 40 s … up to 5 minutes = CrashLoopBackOff"
+    - id: probes
+      title: "Probes: what healthy means"
+      narration: >-
+        Without probes, a container is healthy as long as its main process runs. Probes let the kubelet ask the
+        application itself. The startup probe gives a slow application time to come up, and holds back the other two
+        until it passes. The liveness probe catches an application that is stuck, and a failure restarts the
+        container. The readiness probe decides whether the Pod receives traffic, and a failure only takes it out of
+        the Service.
+      visual:
+        kind: diagram
+        diagram: probes
+        steps:
+          - [kubelet]
+          - [startup, liveness, readiness, kubelet-startup, kubelet-liveness, kubelet-readiness]
+          - [startup, kill-slow, startup-kill-slow]
+          - [liveness, kill-stuck, liveness-kill-stuck]
+          - [readiness, no-traffic, readiness-no-traffic]
+    - id: manifest
+      title: "Probes in a manifest"
+      narration: >-
+        Probes belong to a container, next to its image. This liveness probe asks for a page every ten seconds, and
+        three failures in a row restart the container. The readiness probe uses the same kind of check, but failing
+        it only stops the traffic. The startup probe allows thirty tries of five seconds, so the application has two
+        and a half minutes to start.
+      visual:
+        kind: code
+        heading: "web.yaml (Pod template)"
+        lang: yaml
+        code: |
+          containers:
+            - name: web
+              image: nginx:1.29
+              ports:
+                - containerPort: 80
+              livenessProbe:
+                httpGet:
+                  path: /
+                  port: 80
+                periodSeconds: 10
+                failureThreshold: 3
+              readinessProbe:
+                httpGet:
+                  path: /
+                  port: 80
+                periodSeconds: 5
+              startupProbe:
+                httpGet:
+                  path: /
+                  port: 80
+                periodSeconds: 5
+                failureThreshold: 30
+        steps: ["1-5", "6-11", "12-16", "17-22"]
+    - id: pod-gone
+      title: "Layer two: a Pod disappears"
+      narration: >-
+        Delete one Pod of a Deployment and watch. The old Pod terminates, and a new one with a different name is
+        already starting. Nothing was restarted: the ReplicaSet created a fresh Pod from its template. A Pod that
+        nobody owns would simply be gone.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl delete pod web-5d4f8c7b9d-4kq2x"
+            out: "pod \"web-5d4f8c7b9d-4kq2x\" deleted"
+          - cmd: "kubectl get pods -l app=web"
+            out: "NAME                   READY   STATUS              RESTARTS   AGE\nweb-5d4f8c7b9d-9wzjm   1/1     Running             0          9m\nweb-5d4f8c7b9d-tb7hn   1/1     Running             0          9m\nweb-5d4f8c7b9d-x7p2d   0/1     ContainerCreating   0          2s"
+    - id: node-down
+      title: "Layer three: a node dies"
+      narration: >-
+        A node stops sending heartbeats. The node controller marks it not ready and puts a taint on it. Every Pod
+        tolerates that taint for five minutes, and is then evicted. The ReplicaSet now counts one Pod too few, and it
+        creates a replacement that the scheduler places on a healthy node.
+      visual:
+        kind: diagram
+        diagram: node-failure
+        steps:
+          - [worker]
+          - [nlc, nlc-worker]
+          - [old, worker-old]
+          - [rs, old-rs, new, rs-new]
+    - id: reading
+      title: "Reading a repair afterwards"
+      narration: >-
+        The restarts column tells you that the kubelet has been repairing a container. Describe the Pod to see why
+        the last one ended, with the reason and the exit code. The logs of the crashed container are still there,
+        behind the previous flag.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get pod api-6f7c9d8b5-kx2vq"
+            out: "NAME                  READY   STATUS    RESTARTS      AGE\napi-6f7c9d8b5-kx2vq   1/1     Running   4 (2m ago)    21m"
+          - cmd: "kubectl describe pod api-6f7c9d8b5-kx2vq | grep -A4 'Last State'"
+            out: "    Last State:     Terminated\n      Reason:       Error\n      Exit Code:    137\n      Started:      Mon, 30 Nov 2026 10:02:11 +0000\n      Finished:     Mon, 30 Nov 2026 10:04:41 +0000"
+          - cmd: "kubectl logs api-6f7c9d8b5-kx2vq --previous"
+            out: "level=error msg=\"worker pool blocked, health endpoint timed out\""
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Let kubectl explain list the probe fields, so you never type them from memory. Read the events at the bottom
+        of describe, because failed probes are written there in plain words. Check the endpoints of the Service when
+        a running Pod gets no traffic. And remember that a restart count that keeps growing means the repair works
+        but the cause is still there.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "kubectl explain pod.spec.containers.livenessProbe"
+          - "describe pod: probe failures are in the events"
+          - "Running but no traffic? Look at the Service's endpoints"
+          - "Growing RESTARTS: healing works, the cause remains"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        The kubelet restarts containers, in the same Pod. Controllers replace Pods, with new names and addresses. The
+        node controller evicts Pods from a dead node after five minutes. Probes define what healthy and ready mean.
+        Now create a Deployment, delete a Pod, break a probe, and watch each repair happen.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Container exits → kubelet restarts it in place"
+          - "Pod gone → its controller creates a new one"
+          - "Node down → Pods evicted after 5 minutes, then replaced"
+          - "Liveness restarts, readiness stops traffic, startup buys time"
+          - "Practise: delete a Pod, break a probe, read the events"
+---
+
+## Why self-healing exists
+
+Things fail all the time in a cluster. A process runs out of memory and is killed. An application deadlocks and stops
+answering while its process is still there. Someone deletes the wrong Pod. A node loses power. With plain containers
+on plain servers, each of these means a person has to notice and start something again by hand.
+
+Kubernetes takes that job over. You state what should be running, and several independent components keep comparing
+that with what really runs and repair the difference. That is all "self-healing" means: it is not one feature you
+switch on, but the normal result of how Kubernetes works.
+
+<KeyIdea>
+Self-healing happens in three layers. The **kubelet** restarts a failed container inside its Pod. A **controller**
+(ReplicaSet, Deployment, DaemonSet, StatefulSet, Job) replaces a Pod that is gone. The **node controller** evicts Pods
+from a dead node so they can be replaced elsewhere. **Probes** tell all of them what "healthy" means for your
+application.
+</KeyIdea>
+
+<Callout kind="note" title="Where this sits in the exam">
+"Understand the primitives used to create robust, self-healing, application deployments" is a line in the CKA
+curriculum. The primitives are the ones in this lesson: restart policies, the workload controllers and probes. Probes
+are examined in more depth in the CKAD exam, but a CKA task can still ask you to add one, or hand you a Pod that keeps
+restarting because of one.
+</Callout>
+
+## What it is: three layers of repair
+
+<Diagram id="layers" />
+
+| What failed | Who notices | What it does | What you see |
+|-------------|-------------|--------------|--------------|
+| A container exits, or fails its liveness probe | The **kubelet** on the node | Restarts the container inside the same Pod | `RESTARTS` goes up; Pod name, IP and node stay the same |
+| A Pod is deleted or evicted | The Pod's **controller** in kube-controller-manager | Creates a new Pod from its template | A new Pod name and IP, `RESTARTS` at 0 |
+| A node stops reporting | The **node controller** in kube-controller-manager | Taints the node; Pods are evicted after 5 minutes | Node `NotReady`, old Pods `Terminating`, new Pods on other nodes |
+
+The layers stack. A Pod you created directly (a "bare" Pod) only has the first layer: the kubelet restarts its
+containers, but if the Pod is deleted or its node dies, nothing brings it back. That is the practical reason to run
+applications through a Deployment, even with a single replica.
+
+## How it works
+
+### Layer one: the kubelet restarts containers
+
+When a container's main process exits, the kubelet looks at the Pod's `restartPolicy` and decides whether to start it
+again. The field is set once for the Pod and applies to all its containers.
+
+| `restartPolicy` | The container is restarted when | Used by |
+|-----------------|--------------------------------|---------|
+| `Always` (default) | It exits for any reason, even with exit code 0 | Deployments, ReplicaSets, DaemonSets, StatefulSets (the only value they accept) |
+| `OnFailure` | It exits with a non-zero exit code | Jobs that should retry in place |
+| `Never` | Never | Jobs that should fail fast, one-off debug Pods |
+
+A restart happens **in place**: same Pod, same node, same IP address, same volumes. Only the container is new, and the
+`RESTARTS` column counts how often this has happened.
+
+The kubelet does not restart a crashing container in a tight loop. The first restart is immediate, then it waits 10
+seconds, 20, 40 and so on, up to a maximum of 5 minutes. While it is waiting, `kubectl get pods` shows
+`CrashLoopBackOff`. That status is not an error of its own: it means "this container keeps exiting, and I am pausing
+before the next try". Once a container has run for 10 minutes without a problem, the delay is reset.
+
+### Layer two: controllers replace Pods
+
+A Pod is never repaired or moved. When one is gone, its controller creates another from the template. For a
+Deployment, that is the ReplicaSet controller: it counts the Pods that match its selector, compares the number with
+`spec.replicas` and creates or deletes Pods until they agree.
+
+The other workload controllers heal in their own way:
+
+| Controller | What it keeps true |
+|------------|--------------------|
+| ReplicaSet (through a Deployment) | A fixed number of interchangeable Pods |
+| DaemonSet | One Pod on every matching node |
+| StatefulSet | Pods with stable names (`db-0`, `db-1`); a missing one is recreated with the **same** name and storage |
+| Job | A number of **successful** completions; failed Pods are retried up to `backoffLimit` |
+
+The replacement Pod has a new name, a new IP address and an empty filesystem. Anything the old Pod kept in its
+container or in an `emptyDir` is lost. Clients keep working only because they talk to a Service, which follows the
+Pods by label and not by address.
+
+### Layer three: the node controller evicts Pods from dead nodes
+
+<Diagram id="node-failure" />
+
+Every kubelet sends heartbeats to the API server. When they stop, the node controller (part of
+kube-controller-manager) acts in steps:
+
+1. After a grace period of under a minute, it sets the node's `Ready` condition to `Unknown`. `kubectl get nodes`
+   shows `NotReady`.
+2. It adds the taint `node.kubernetes.io/unreachable` with the effect `NoExecute` (or `node.kubernetes.io/not-ready`
+   when the kubelet itself reports that it is not ready).
+3. Every Pod carries a toleration for those two taints with `tolerationSeconds: 300`, added automatically when the Pod
+   was created. So the Pods stay bound to the node for **5 minutes**, in case it comes back.
+4. After that the Pods are evicted, which means deleted. The ReplicaSet sees too few Pods and creates replacements,
+   and the scheduler puts them on healthy nodes.
+
+So a Deployment recovers from a dead node on its own, but not instantly: expect a little under six minutes with the
+defaults. During that time the Service already stops sending traffic to those Pods, because a Pod on a `NotReady`
+node is marked not ready.
+
+<DeepDive title="Why the old Pods show Terminating for so long">
+Deleting a Pod is a request to its kubelet to stop the containers, and the kubelet on a dead node cannot answer. The
+old Pods therefore stay in `Terminating` (older versions showed `Unknown`) until the node returns or is removed from
+the cluster. This is harmless for a Deployment, because the ReplicaSet does not count terminating Pods and has
+already created the replacements.
+
+Two controllers behave differently on purpose:
+
+- **DaemonSet** Pods tolerate the two taints without a time limit. They are never evicted: a DaemonSet Pod belongs
+  to its node, and there is nowhere else to run it.
+- **StatefulSet** Pods are not replaced while the old Pod is still `Terminating`, because two Pods named `db-0`
+  writing to the same volume could corrupt data. If you are sure the node is gone for good, delete the Node object
+  or force-delete the Pod with `kubectl delete pod db-0 --grace-period=0 --force`.
+
+You can shorten or lengthen the five minutes per Pod by writing the toleration yourself:
+
+```yaml
+tolerations:
+  - key: node.kubernetes.io/unreachable
+    operator: Exists
+    effect: NoExecute
+    tolerationSeconds: 30
+```
+</DeepDive>
+
+## Probes: telling Kubernetes what healthy means
+
+Without probes, the kubelet knows only one thing about a container: whether its main process is running. That misses
+two common cases. An application can be **running but broken** (deadlocked, out of connections), and it can be
+**running but not ready** (still loading data, waiting for a database). Probes are checks the kubelet runs against
+the container to find out.
+
+<Diagram id="probes" />
+
+| Probe | Question | When it fails | Without it |
+|-------|----------|---------------|------------|
+| `livenessProbe` | Is the application still working? | The kubelet kills the container and restarts it according to `restartPolicy` | Only a process that exits is restarted |
+| `readinessProbe` | Can it serve requests right now? | The Pod is marked not ready and removed from the endpoints of its Services. **No restart** | The Pod counts as ready the moment its containers start |
+| `startupProbe` | Has it finished starting? | The container is killed and restarted | Liveness and readiness start checking straight away |
+
+While a startup probe has not yet succeeded, the other two probes are switched off. That is its whole purpose: a slow
+application gets time to start without you having to make the liveness probe slow for the rest of its life.
+
+Each probe uses one of four checks:
+
+| Check | Succeeds when |
+|-------|---------------|
+| `httpGet` (path, port) | The response status is 200 to 399 |
+| `tcpSocket` (port) | The port accepts a connection |
+| `exec` (command) | The command, run inside the container, exits with 0 |
+| `grpc` (port) | The gRPC health check answers `SERVING` |
+
+And the same timing fields apply to all of them:
+
+| Field | Meaning | Default |
+|-------|---------|---------|
+| `initialDelaySeconds` | Wait after the container starts before the first check | 0 |
+| `periodSeconds` | Time between checks | 10 |
+| `timeoutSeconds` | How long one check may take | 1 |
+| `failureThreshold` | Failures in a row before the probe counts as failed | 3 |
+| `successThreshold` | Successes in a row before it counts as passed again (must be 1 for liveness and startup) | 1 |
+
+With the defaults, a liveness probe needs three failures ten seconds apart, so a stuck container is restarted after
+roughly 30 seconds. A startup probe with `periodSeconds: 5` and `failureThreshold: 30` gives the application
+5 × 30 = 150 seconds to come up.
+
+<Callout kind="warning" title="A liveness probe can do more harm than good">
+A liveness probe that is too strict, or that checks something outside the container such as a database, restarts
+healthy containers. If the database is slow, every replica fails the probe, every replica is restarted, and a small
+problem becomes an outage. Keep liveness probes cheap and local to the process, and use the **readiness** probe for
+"I cannot serve right now".
+</Callout>
+
+<DeepDive title="How readiness connects to Services and rollouts">
+The readiness probe sets the Pod's `Ready` condition, and two other parts of Kubernetes read that condition:
+
+- **Services.** The EndpointSlice controller lists only ready Pods as endpoints that may receive traffic. A Pod that
+  fails readiness keeps running and keeps its IP; it just stops receiving requests through the Service until the
+  probe passes again.
+- **Deployments.** A rolling update only removes an old Pod once a new Pod is ready. Without a readiness probe a new
+  Pod is "ready" as soon as its process starts, so a version that starts and then fails can replace every healthy
+  Pod. With one, a broken version never becomes ready and the rollout stops while the old Pods keep serving.
+
+So readiness is also a self-healing primitive: it removes a sick Pod from service and puts it back when it recovers,
+without a restart.
+</DeepDive>
+
+## Using it
+
+<Example title="Watch a controller replace a Pod">
+Create a Deployment with three replicas, delete one Pod and watch the repair.
+
+```bash
+kubectl create deployment web --image=nginx:1.29 --replicas=3
+kubectl get pods -l app=web -o wide
+kubectl delete pod web-5d4f8c7b9d-4kq2x
+kubectl get pods -l app=web -o wide
+```
+
+```text
+NAME                   READY   STATUS    RESTARTS   AGE   IP            NODE
+web-5d4f8c7b9d-9wzjm   1/1     Running   0          9m    10.244.1.12   worker-1
+web-5d4f8c7b9d-tb7hn   1/1     Running   0          9m    10.244.2.8    worker-2
+web-5d4f8c7b9d-x7p2d   1/1     Running   0          6s    10.244.2.9    worker-2
+```
+
+The replacement has a new name, a new IP, possibly another node, and `RESTARTS` is 0. It is a new Pod, not a
+restarted one. The ReplicaSet's events record who made it:
+
+```bash
+kubectl describe replicaset web-5d4f8c7b9d | tail -3
+```
+
+```text
+  Normal  SuccessfulCreate  6s  replicaset-controller  Created pod: web-5d4f8c7b9d-x7p2d
+```
+</Example>
+
+<Example title="Watch the kubelet restart a container">
+Kill the main process of one container. In the nginx image, process 1 is nginx itself:
+
+```bash
+kubectl exec web-5d4f8c7b9d-9wzjm -- /bin/sh -c "kill 1"
+kubectl get pod web-5d4f8c7b9d-9wzjm -o wide
+```
+
+```text
+NAME                   READY   STATUS    RESTARTS     AGE   IP            NODE
+web-5d4f8c7b9d-9wzjm   1/1     Running   1 (4s ago)   12m   10.244.1.12   worker-1
+```
+
+Same name, same IP, same node, and `RESTARTS` is now 1. This was the kubelet, not the ReplicaSet: from the
+ReplicaSet's point of view nothing was ever missing.
+</Example>
+
+<Example title="Add a liveness probe and watch it fire">
+This Pod creates the file `/tmp/healthy`, removes it after 30 seconds and keeps running. The process never exits, so
+without a probe Kubernetes would consider it healthy forever.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: liveness-demo
+spec:
+  containers:
+    - name: app
+      image: busybox:1.36
+      command: ["sh", "-c", "touch /tmp/healthy; sleep 30; rm -f /tmp/healthy; sleep 600"]
+      livenessProbe:
+        exec:
+          command: ["cat", "/tmp/healthy"]
+        initialDelaySeconds: 5
+        periodSeconds: 5
+```
+
+```bash
+kubectl apply -f liveness-demo.yaml
+kubectl describe pod liveness-demo | tail -6
+```
+
+```text
+  Normal   Started    50s               kubelet  Started container app
+  Warning  Unhealthy  5s (x3 over 15s)  kubelet  Liveness probe failed: cat: can't open '/tmp/healthy': No such file or directory
+  Normal   Killing    5s                kubelet  Container app failed liveness probe, will be restarted
+```
+
+Three failures five seconds apart (`failureThreshold` defaults to 3), then the kubelet kills the container and starts
+a new one. The new container creates the file again, so the cycle repeats and `RESTARTS` keeps growing.
+</Example>
+
+<Example title="Add readiness and liveness probes to a Deployment">
+A task says: "Pods of the Deployment `web` must only receive traffic when nginx answers on port 80, and must be
+restarted if it stops answering." `kubectl create` has no flags for probes, so edit the Deployment:
+
+```bash
+kubectl edit deployment web
+```
+
+```yaml
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.29
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 10
+            periodSeconds: 10
+```
+
+Saving changes the Pod template, so a rollout starts. Finish with the check that proves it worked:
+
+```bash
+kubectl rollout status deployment/web
+kubectl describe deployment web | grep -E "Liveness|Readiness"
+```
+
+```text
+    Liveness:   http-get http://:80/ delay=10s timeout=1s period=10s #success=1 #failure=3
+    Readiness:  http-get http://:80/ delay=0s timeout=1s period=5s #success=1 #failure=3
+```
+</Example>
+
+<Example title="Find out why a container keeps restarting">
+A Pod shows a growing restart count. Three commands give you the cause:
+
+```bash
+kubectl get pod api-6f7c9d8b5-kx2vq                 # how many restarts, and how recent
+kubectl describe pod api-6f7c9d8b5-kx2vq            # Last State, exit code, events
+kubectl logs api-6f7c9d8b5-kx2vq --previous         # what the container said before it died
+```
+
+In `describe`, read the `Last State` block of the container and then the events:
+
+| What you find | What it means |
+|---------------|---------------|
+| `Reason: OOMKilled`, exit code 137 | The container went over its memory limit. Raise the limit or fix the leak |
+| `Reason: Error`, exit code 1 (or another small number) | The application exited by itself. The cause is in `logs --previous` |
+| `Reason: Completed`, exit code 0 | The command finished. With `restartPolicy: Always` it is restarted anyway: the command is wrong for a long-running Pod |
+| Event `Liveness probe failed`, then `Killing` | The probe restarted it. Check the probe's path, port and timing before blaming the application |
+| Event `Readiness probe failed`, no restarts, `READY 0/1` | The Pod runs but gets no traffic. Check the probe's path and port |
+</Example>
+
+## Tricks
+
+<Trick title="Let kubectl explain write the probe for you">
+You do not have to remember the field names:
+
+```bash
+kubectl explain pod.spec.containers.livenessProbe
+kubectl explain pod.spec.containers.livenessProbe.httpGet
+```
+
+The three probes have exactly the same fields, so one probe you got right can be copied and renamed.
+</Trick>
+
+<Trick title="Tell a restart from a replacement in one look">
+`kubectl get pods` answers "who healed this?". A high `RESTARTS` with an old `AGE` is the kubelet restarting a
+container. A young `AGE` with `RESTARTS` at 0 next to older siblings is a controller replacing a Pod. Then you know
+whether to read the Pod's events or the ReplicaSet's.
+</Trick>
+
+<Trick title="Running but no traffic: check the endpoints">
+When a Pod is `Running` but shows `0/1` in `READY`, its readiness probe is failing and the Service skips it:
+
+```bash
+kubectl get endpointslices -l kubernetes.io/service-name=web
+kubectl describe pod <pod> | grep -i readiness
+```
+
+An empty endpoint list with running Pods almost always means a readiness probe with the wrong port or path.
+</Trick>
+
+<Trick title="Watch a repair live">
+`kubectl get pods -w` prints a line each time a Pod changes, so you see `Terminating`, `ContainerCreating` and
+`Running` as they happen. `kubectl get events --sort-by=.lastTimestamp` gives the same story afterwards, with the
+component that acted in each line.
+</Trick>
+
+<Trick title="See the tolerations Kubernetes added">
+```bash
+kubectl get pod <pod> -o jsonpath='{.spec.tolerations}'
+```
+
+Every Pod shows the two `NoExecute` tolerations with `tolerationSeconds: 300`. They are the reason Pods wait five
+minutes before leaving a dead node.
+</Trick>
+
+## Common mistakes
+
+- **Expecting a bare Pod to come back.** The kubelet restarts its containers, but a deleted Pod, or one on a node that
+  died, is gone. Use a Deployment.
+- **Reading `CrashLoopBackOff` as the problem.** It is the kubelet waiting between restarts. The problem is whatever
+  makes the container exit: look at `kubectl logs --previous` and the exit code.
+- **Mixing up liveness and readiness.** Liveness **restarts** the container. Readiness only **stops traffic**. Using
+  a liveness probe for "the database is slow" restarts healthy Pods for nothing.
+- **A probe on the wrong port or path.** With a wrong liveness probe the container restarts forever; with a wrong
+  readiness probe the Pod never receives traffic. The events in `kubectl describe pod` name the probe that failed.
+- **No start-up time for a slow application.** If the liveness probe starts before the application is up, the
+  container is killed before it ever becomes healthy. Add a `startupProbe`, or at least `initialDelaySeconds`.
+- **Expecting instant recovery from a dead node.** Pods wait about five minutes before they are evicted. Until then
+  the Deployment runs with fewer ready Pods.
+- **Thinking self-healing fixes the cause.** A restart clears a stuck process, not a bad image, a missing ConfigMap
+  or a wrong command. Those loop until you fix the Pod template.
+
+## Recap
+
+- A container that exits or fails its liveness probe is restarted **in place** by the kubelet, according to
+  `restartPolicy` (default `Always`), with a growing back-off shown as `CrashLoopBackOff`.
+- A Pod that is gone is **replaced** by its controller with a new Pod: new name, new IP. Bare Pods are not replaced.
+- Pods on a dead node are evicted after **5 minutes** (`tolerationSeconds: 300`) and recreated on healthy nodes.
+- Probes define health: **liveness** restarts, **readiness** removes from Service endpoints, **startup** holds the
+  other two back for slow applications.
+- To read a repair: `RESTARTS`, `kubectl describe pod` (Last State, exit code, events) and `kubectl logs --previous`.
