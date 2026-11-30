@@ -41,6 +41,7 @@ export const PRONUNCIATIONS: readonly Entry[] = [
   { pattern: w("kubeconfigs?", "gi"), say: plural("kube config") },
   { pattern: w("k8s", "gi"), say: "Kubernetes" },
   { pattern: w("k3s", "gi"), say: "K three S" },
+  { pattern: w("cAdvisor", "gi"), say: "C advisor" },
 
   // Container runtimes and their tools.
   { pattern: w("crictl", "gi"), say: "C R I control" },
