@@ -46,7 +46,7 @@ test("the admin creates a question as a draft, fixes its problems and publishes 
 
   await expect(page).toHaveURL(/\/admin\/content\/question\/e2e-authored-question\?saved=new/);
   await expect(page.getByText("Created as a draft.")).toBeVisible();
-  expect(await query("SELECT published, origin, mock FROM question WHERE id = $1", ["e2e-authored-question"])).toEqual([{ published: false, origin: "app", mock: true }]);
+  expect(await query("SELECT published, origin, mock FROM question WHERE id = $1", ["e2e-authored-question"])).toEqual([{ published: false, origin: "app", mock: false }]);
   await expectAccessible(page, "/admin/content/question/[id]");
 
   await page.getByRole("button", { name: "Publish" }).click();

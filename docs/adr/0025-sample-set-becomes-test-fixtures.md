@@ -39,5 +39,5 @@ and browser tests for quizzes, review, readiness, labs, mock exams, discussions 
   questions arrive.
 - The sample learner discussions on a question, a lab and a mock task are only seeded where those items exist (the
   test database).
-- New items made in the admin editor are still marked sample content by default (product default E2); that default
-  is unchanged here.
+- New items made in the admin editor now start as real content, not sample (product default E2 switched off,
+  2026-11-30). The "Sample content" box stays in the editor for placeholder items.
