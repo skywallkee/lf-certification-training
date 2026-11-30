@@ -26,7 +26,7 @@ describe("lesson MDX written in the admin editor", () => {
     expect(files.length).toBeGreaterThan(0);
     for (const file of files) {
       const text = await readFile(path.join(dir, file), "utf8");
-      expect(mdxProblems(text.replace(/^---[\s\S]*?---\n/, "")), file).toEqual([]);
+      expect(mdxProblems(text.replace(/^---\n[\s\S]*?\n---\n/, "")), file).toEqual([]);
     }
   });
 

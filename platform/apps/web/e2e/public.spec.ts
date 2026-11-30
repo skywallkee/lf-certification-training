@@ -13,6 +13,8 @@ test("visitors can browse certs and read a lesson without an account", async ({ 
   // Lessons come as a numbered course in collapsible sections; the first section starts open.
   const lessons = page.getByRole("region", { name: "Lessons" });
   await expect(lessons.getByText("Section 1: Introduction")).toBeVisible();
+  // The header totals the course: lesson count and length in hours, summed from each lesson's estimated minutes.
+  await expect(lessons.getByText(/^\d+ lessons · \d+(\.5)? h · \d+ of \d+ topics covered$/)).toBeVisible();
   const coreConcepts = lessons.locator("details").filter({ hasText: "Section 2: Core Concepts" });
   await expect(coreConcepts.getByRole("link", { name: /^Lesson 25 · / })).toBeHidden();
   await coreConcepts.getByText("Section 2: Core Concepts").click();
