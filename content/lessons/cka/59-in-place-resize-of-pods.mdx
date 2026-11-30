@@ -1,0 +1,543 @@
+---
+id: cka-in-place-resize-of-pods
+title: "In-place resize of Pods: change CPU and memory without a restart"
+summary: "How to change the CPU and memory of a running Pod through the resize subresource, what the kubelet does with the request, how resizePolicy decides whether a container restarts, and how to read a resize that is pending or refused."
+minutes: 16
+competencies:
+  - cka/workloads-scheduling/configure-workload-autoscaling
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+docs:
+  - title: "Kubernetes docs: Resize CPU and Memory Resources assigned to Containers"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/
+  - title: "Kubernetes docs: Resource Management for Pods and Containers"
+    url: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+  - title: "Kubernetes docs: Pod Lifecycle (resizing Pods)"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/
+  - title: "Kubernetes docs: Autoscaling Workloads"
+    url: https://kubernetes.io/docs/concepts/workloads/autoscaling/
+diagrams:
+  recreate-vs-resize:
+    title: "Two ways to give a Pod more CPU"
+    caption: "The old way replaces the Pod: a new name, a new IP address, an empty cache and dropped connections. An in-place resize keeps the same Pod and, by default, the same running container."
+    nodes:
+      - { id: old-pod, label: "Pod web-7d9", sub: "cpu 250m", icon: pod, col: 0, row: 0 }
+      - { id: recreate, label: "Delete and recreate", sub: "edit the Deployment", icon: process, col: 1, row: 0, tone: warning }
+      - { id: new-pod, label: "Pod web-5c4", sub: "cpu 500m, new IP", icon: pod, col: 2, row: 0, tone: muted }
+      - { id: same-pod, label: "Pod web-7d9", sub: "cpu 250m", icon: pod, col: 0, row: 1 }
+      - { id: resize, label: "Resize in place", sub: "patch the Pod", icon: process, col: 1, row: 1, tone: primary }
+      - { id: resized-pod, label: "Pod web-7d9", sub: "cpu 500m, same IP", icon: pod, col: 2, row: 1, tone: success }
+    edges:
+      - { from: old-pod, to: recreate }
+      - { from: recreate, to: new-pod }
+      - { from: same-pod, to: resize }
+      - { from: resize, to: resized-pod }
+  resize-flow:
+    title: "What happens after you patch the resize subresource"
+    caption: "The API server only records what you want. The kubelet on the Pod's node decides whether it fits, asks the container runtime to change the limits of the running container, and then reports the real values in the Pod's status."
+    nodes:
+      - { id: you, label: "kubectl patch", sub: "--subresource resize", icon: user, col: 0, row: 0 }
+      - { id: api, label: "API server", sub: "checks, stores spec", icon: control-plane, col: 1, row: 0 }
+      - { id: kubelet, label: "kubelet", sub: "does it fit the node?", icon: node, col: 2, row: 0, tone: primary }
+      - { id: runtime, label: "containerd", sub: "update the container", icon: process, col: 2, row: 1 }
+      - { id: cgroup, label: "cgroup", sub: "cpu.max, memory.max", icon: config, col: 1, row: 1 }
+      - { id: status, label: "Pod status", sub: "the actual values", icon: file, col: 0, row: 1, tone: success }
+    edges:
+      - { from: you, to: api, label: "PATCH" }
+      - { from: api, to: kubelet, label: "watch" }
+      - { from: kubelet, to: runtime, label: "CRI call" }
+      - { from: runtime, to: cgroup, label: "writes" }
+      - { from: cgroup, to: status, label: "report" }
+  resize-outcomes:
+    title: "The three answers of the kubelet"
+    caption: "A resize is a request, not a guarantee. The Pod is never moved to another node and no other Pod is evicted to make room, so the answer depends on what is free on the node right now."
+    nodes:
+      - { id: request, label: "Resize request", sub: "cpu 500m to 2", icon: pod, col: 0, row: 1 }
+      - { id: fits, label: "Fits now", sub: "PodResizeInProgress", icon: node, col: 1, row: 0, tone: success }
+      - { id: deferred, label: "No room right now", sub: "Pending: Deferred", icon: node, col: 1, row: 1, tone: warning }
+      - { id: infeasible, label: "Bigger than the node", sub: "Pending: Infeasible", icon: node, col: 1, row: 2, tone: warning }
+      - { id: applied, label: "Applied", sub: "status = spec", icon: pod, col: 2, row: 0, tone: success }
+      - { id: retried, label: "Retried later", sub: "when room frees up", icon: process, col: 2, row: 1 }
+      - { id: unchanged, label: "Never applied", sub: "patch a smaller value", icon: user, col: 2, row: 2, tone: muted }
+    edges:
+      - { from: request, to: fits }
+      - { from: request, to: deferred }
+      - { from: request, to: infeasible }
+      - { from: fits, to: applied }
+      - { from: deferred, to: retried }
+      - { from: infeasible, to: unchanged }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "In-place resize of Pods"
+      narration: >-
+        For years, the resources of a Pod were fixed the moment it was created. If a container needed more memory,
+        the Pod had to be deleted and created again. Today you can change the CPU and memory of a Pod while it keeps
+        running. In this lesson you will see how to ask for a resize, what happens underneath, and how to tell
+        whether it worked.
+      visual:
+        kind: title
+        heading: "In-place resize of Pods"
+        subheading: "Change CPU and memory without a restart"
+    - id: problem
+      title: "The problem it solves"
+      narration: >-
+        Replacing a Pod is expensive for some applications. A database has to warm its cache again. A long batch job
+        loses hours of work. Open connections are dropped, and the new Pod gets a new address. All of that just to
+        change one number.
+      visual:
+        kind: points
+        heading: "What a recreated Pod loses"
+        items:
+          - "Warm caches and in-memory state"
+          - "Progress of long-running jobs"
+          - "Open connections, and its IP address"
+          - "Time: pull, start, become ready"
+    - id: two-ways
+      title: "Recreate or resize"
+      narration: >-
+        Here are the two ways side by side. Change the resources in a Deployment, and it replaces every Pod with a
+        new one. Resize a Pod in place, and it stays the same Pod. It keeps its name, its address and, by default,
+        its running container.
+      visual:
+        kind: diagram
+        diagram: recreate-vs-resize
+        steps:
+          - [old-pod, same-pod]
+          - [recreate, new-pod, old-pod-recreate, recreate-new-pod]
+          - [resize, same-pod-resize]
+          - [resized-pod, resize-resized-pod]
+    - id: how-it-works
+      title: "How a resize travels"
+      narration: >-
+        You send the new values to a special address of the Pod, the resize subresource. The API server checks the
+        request and stores it in the spec, which is now what you want. The kubelet on the Pod's node sees the change
+        and decides whether the node has room. If it does, it asks the container runtime to update the running
+        container. The runtime rewrites the limits in the container's cgroup, and the Linux kernel enforces them at
+        once. Finally the kubelet writes the real values into the Pod's status.
+      visual:
+        kind: diagram
+        diagram: resize-flow
+        steps:
+          - [you, you-api]
+          - [api]
+          - [kubelet, api-kubelet]
+          - [runtime, kubelet-runtime]
+          - [cgroup, runtime-cgroup]
+          - [status, cgroup-status]
+    - id: resize-policy
+      title: "Restart or not: resizePolicy"
+      narration: >-
+        Each container can say what a resize should do to it. That is the resize policy, a list with one entry per
+        resource. Not required means the change is applied to the running container. Restart container means the
+        kubelet restarts that one container to apply it. Memory is the usual candidate, because many programs size
+        their heap once, at startup.
+      visual:
+        kind: code
+        heading: "resizePolicy, per container"
+        lang: yaml
+        code: |
+          spec:
+            containers:
+              - name: app
+                image: nginx:1.29
+                resizePolicy:
+                  - resourceName: cpu
+                    restartPolicy: NotRequired
+                  - resourceName: memory
+                    restartPolicy: RestartContainer
+                resources:
+                  requests: { cpu: 250m, memory: 128Mi }
+                  limits: { cpu: 500m, memory: 256Mi }
+        steps: ["3-12", "5-9", "6-7", "8-9", "10-12"]
+    - id: doing-it
+      title: "Resizing a Pod"
+      narration: >-
+        A normal patch of the resources is refused, because that part of a Pod cannot be edited directly. Add the
+        subresource flag, and the same patch is accepted. Then compare the status with the spec to see that the new
+        value is really in force. The restart count shows that the container never stopped.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl patch pod web -p '{\"spec\":{\"containers\":[{\"name\":\"app\",\"resources\":{\"limits\":{\"cpu\":\"1\"}}}]}}'"
+            out: "The Pod \"web\" is invalid: spec: Forbidden: pod updates may not change fields other than ..."
+          - cmd: "kubectl patch pod web --subresource resize -p '{\"spec\":{\"containers\":[{\"name\":\"app\",\"resources\":{\"limits\":{\"cpu\":\"1\"}}}]}}'"
+            out: "pod/web patched"
+          - cmd: "kubectl get pod web -o jsonpath='{.status.containerStatuses[0].resources}'"
+            out: "{\"limits\":{\"cpu\":\"1\",\"memory\":\"256Mi\"},\"requests\":{\"cpu\":\"250m\",\"memory\":\"128Mi\"}}"
+          - cmd: "kubectl get pod web -o jsonpath='{.status.containerStatuses[0].restartCount}'"
+            out: "0"
+    - id: outcomes
+      title: "Three possible answers"
+      narration: >-
+        A resize is a request, and the kubelet can answer in three ways. If the node has room, the resize is in
+        progress and soon applied. If the node is too full right now, the resize is pending and deferred, and the
+        kubelet tries again when room frees up. If you asked for more than the node could ever give, it is pending
+        and infeasible, and nothing changes until you patch a smaller value.
+      visual:
+        kind: diagram
+        diagram: resize-outcomes
+        steps:
+          - [request]
+          - [fits, applied, request-fits, fits-applied]
+          - [deferred, retried, request-deferred, deferred-retried]
+          - [infeasible, unchanged, request-infeasible, infeasible-unchanged]
+    - id: limits
+      title: "What a resize cannot do"
+      narration: >-
+        Some things stay fixed. Only CPU and memory can be resized. The quality of service class of the Pod is
+        decided at creation and cannot change. The Pod never moves to a bigger node. And a resize changes one Pod,
+        not the Deployment that created it.
+      visual:
+        kind: points
+        heading: "The limits"
+        items:
+          - "Only cpu and memory"
+          - "The QoS class must stay the same"
+          - "Same node: no move, no eviction of others"
+          - "One Pod only: the Deployment template is untouched"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        In the exam, use kubectl edit with the subresource flag if writing a patch by hand feels slow. Always check
+        the status, not the spec, because the spec only shows what you asked for. When a resize does not happen,
+        read the conditions in kubectl describe. And if the task is about a Deployment, change the Deployment
+        instead.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "kubectl edit pod web --subresource resize"
+          - "Verify in status.containerStatuses[].resources"
+          - "Stuck? Read Conditions in kubectl describe pod"
+          - "A Deployment task: kubectl set resources deploy/web"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        An in-place resize changes the CPU and memory of a running Pod through the resize subresource. The kubelet
+        decides whether it fits and applies it through the container runtime. The resize policy decides whether a
+        container restarts. The spec shows what you want, and the status shows what is in force. Now try it
+        yourself: resize a Pod and watch its restart count stay at zero.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "kubectl patch pod NAME --subresource resize"
+          - "The kubelet decides: applied, Deferred or Infeasible"
+          - "resizePolicy: NotRequired or RestartContainer"
+          - "spec = wanted, status = in force"
+---
+
+## Why it exists
+
+For most of Kubernetes' history, the `resources` of a container were fixed when the Pod was created. To give a
+container more memory you changed the Deployment, and the Deployment replaced every Pod: new Pods were created with
+the new values and the old ones were deleted.
+
+For a stateless web server that is fine. For other workloads, a restart is the expensive part:
+
+- A database or cache starts cold and is slow until its memory is warm again.
+- A batch job or a machine learning run loses the work it has not saved.
+- Clients with long-lived connections (websockets, streams, game sessions) are cut off.
+- A Pod that takes minutes to start leaves the application short of capacity while it does.
+
+All of that only to change one number. **In-place Pod resize** removes the restart: you change the CPU and memory
+of a Pod that is already running, and it stays the same Pod on the same node.
+
+<Diagram id="recreate-vs-resize" />
+
+<KeyIdea>
+An in-place resize changes the CPU and memory requests and limits of a running Pod through the Pod's `resize`
+subresource. The Pod keeps its name, node and IP address, and its containers keep running unless their
+`resizePolicy` asks for a restart.
+</KeyIdea>
+
+<Callout kind="note" title="Which versions have it">
+The feature (also called in-place Pod vertical scaling) appeared as alpha in Kubernetes v1.27, has been on by
+default since v1.33, and is stable since v1.35. Since v1.33 a resize must go through the `resize` subresource, and
+`kubectl` needs to be v1.32 or newer to know the `--subresource resize` flag. Run `kubectl version` to see what your
+cluster offers.
+</Callout>
+
+## What it is
+
+Three pieces make up the feature.
+
+| Piece | Where | What it does |
+|-------|-------|--------------|
+| The `resize` subresource | `/api/v1/namespaces/NS/pods/NAME/resize` | The only door through which the `resources` of a running Pod may be changed |
+| `resizePolicy` | `spec.containers[].resizePolicy` | Says, per resource, whether the container must restart for the change |
+| Resize status | `status.containerStatuses[].resources` and `status.conditions` | Shows what is really in force, and why a resize has not happened yet |
+
+### Desired and actual
+
+After a resize, the same numbers exist in two places, and the difference between them is the whole point:
+
+| Field | Meaning |
+|-------|---------|
+| `spec.containers[].resources` | What you **asked for**. Changes the moment the API server accepts your patch. |
+| `status.containerStatuses[].resources` | What the running container **really has**. Changes when the kubelet has applied the resize. |
+| `status.containerStatuses[].allocatedResources` | The requests the kubelet has **set aside** on the node for the container. |
+
+When spec and status agree and no resize condition is present, the resize is finished.
+
+### resizePolicy
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  containers:
+    - name: app
+      image: nginx:1.29
+      resizePolicy:
+        - resourceName: cpu
+          restartPolicy: NotRequired        # the default: apply to the running container
+        - resourceName: memory
+          restartPolicy: RestartContainer   # restart this container to apply the change
+      resources:
+        requests: { cpu: 250m, memory: 128Mi }
+        limits: { cpu: 500m, memory: 256Mi }
+```
+
+| `restartPolicy` | Effect of a resize | Use it when |
+|-----------------|--------------------|-------------|
+| `NotRequired` (default) | The limits of the running container are changed. No restart. | The program adapts on its own, which is nearly always true for CPU |
+| `RestartContainer` | The kubelet restarts **that container** (not the Pod) with the new values. `restartCount` goes up by one. | The program reads its memory size once at startup: a Java heap, a database buffer pool |
+
+Things to know about the policy:
+
+- It is set **per container and per resource**. Leave it out and both CPU and memory use `NotRequired`.
+- It is part of the Pod you create. You cannot add or change it on a running Pod, so it has to be right in the
+  manifest (or in the Deployment's Pod template).
+- If one patch changes CPU and memory together and either of them says `RestartContainer`, the container restarts.
+- If the Pod's own `restartPolicy` is `Never`, every `resizePolicy` must be `NotRequired`: a container that may never
+  be restarted cannot be restarted for a resize.
+
+## How it works
+
+<Diagram id="resize-flow" />
+
+1. **You patch the subresource.** `kubectl patch pod web --subresource resize ...` sends the new `resources` to the
+   Pod's `/resize` endpoint. A normal update of the Pod is refused, because `resources` is not one of the few fields
+   that may be changed on a running Pod.
+2. **The API server validates and stores.** It checks that only CPU and memory change, that the Pod's QoS class
+   would stay the same, and that LimitRange and ResourceQuota still allow the new values. Then it writes them to the
+   Pod's `spec`. Nothing has happened to the container yet.
+3. **The kubelet decides.** The kubelet on the Pod's node sees the new spec. It adds up what the other Pods on the
+   node have been allocated and checks whether the new requests fit into what the node can hand out
+   (its allocatable resources).
+4. **The runtime applies.** If it fits, the kubelet records the new allocation and calls the container runtime
+   (containerd or CRI-O) through the CRI. The runtime rewrites the container's cgroup settings: `cpu.max` for the CPU
+   limit, `cpu.weight` for the CPU request, `memory.max` for the memory limit. The kernel enforces the new values
+   immediately. The process inside is not signalled and not restarted.
+5. **The kubelet reports.** It writes the values that are now in force to `status.containerStatuses[].resources` and
+   removes the resize conditions.
+
+If the container's policy for the changed resource is `RestartContainer`, step 4 is a restart of that container
+with the new values instead of a live update.
+
+### When the node says no
+
+<Diagram id="resize-outcomes" />
+
+The scheduler is not asked again and the Pod is never moved. Whether a bigger request fits depends only on the node
+the Pod already runs on. The kubelet tells you its answer in the Pod's conditions:
+
+| Condition | Reason | Meaning | What you do |
+|-----------|--------|---------|-------------|
+| `PodResizeInProgress` | | Accepted and allocated; the change is being applied | Wait. Usually a moment. |
+| `PodResizePending` | `Deferred` | Does not fit **right now**, but could later (for example when another Pod leaves) | Wait, or free up room. The kubelet retries by itself. |
+| `PodResizePending` | `Infeasible` | Can **never** fit on this node, for example more CPU than the node has | Patch again with a value that fits, or recreate the Pod so it can be scheduled elsewhere |
+
+In both pending cases the container keeps running with its **old** values, `spec` already shows the new ones, and
+`restartCount` does not change. The condition's `message` gives the reason, for example
+`Node didn't have enough capacity: cpu, requested: 4000, capacity: 2000`.
+
+<DeepDive title="Details behind the scenes">
+- **The scheduler stays careful.** While a resize is pending or in progress, the scheduler counts the largest of
+  the desired, the allocated and the actual requests of the Pod when it places other Pods. A node is therefore never
+  filled with new Pods on the assumption that a shrink has already happened.
+- **Order of retries.** When several resizes are deferred on one node, the kubelet retries them by Pod priority
+  first, then QoS class (Guaranteed before Burstable), then by how long they have waited.
+- **Lowering a memory limit is best effort.** With `NotRequired`, the kubelet checks that the container currently
+  uses less than the new limit before it applies it. If usage is higher, the resize stays in progress instead of
+  killing the container. Usage can still jump right after the check, so an OOM kill is unlikely but possible.
+- **The application may not notice.** A live CPU change is used by the kernel at once. A program that sized its
+  thread pool or heap from the limits at startup keeps its old sizes until it is restarted. That is the reason
+  `RestartContainer` exists.
+- **Which request did the kubelet see?** Every spec change raises `metadata.generation`. `status.observedGeneration`
+  and the `observedGeneration` in each resize condition tell you which generation the status refers to.
+</DeepDive>
+
+## What can and cannot be resized
+
+| Rule | Detail |
+|------|--------|
+| Only CPU and memory | Ephemeral storage, hugepages, GPUs and other extended resources keep their original values |
+| The QoS class is fixed | A Guaranteed Pod must keep requests equal to limits. A Burstable Pod may not become Guaranteed. A BestEffort Pod may not get requests or limits. |
+| No removing | A request or limit that is set can be changed to another value, not removed |
+| Which containers | App containers and sidecar containers (restartable init containers) yes. Ephemeral containers no. |
+| Same node | The Pod is not rescheduled, and no other Pod is evicted to make room |
+| Linux only | Windows Pods cannot be resized in place |
+| Node settings | Pods pinned by the static CPU manager or Memory manager policy cannot be resized. With swap in use, memory can only be resized with `RestartContainer`. |
+
+<Callout kind="warning" title="Guaranteed Pods: change both numbers">
+A Pod whose requests equal its limits is in the Guaranteed QoS class. If you raise only the limit, the Pod would
+become Burstable, and the API server rejects the patch. Patch `requests` and `limits` to the same new value in one
+command.
+</Callout>
+
+### A Pod is not a Deployment
+
+A resize acts on **one Pod**. It does not touch the Deployment, ReplicaSet or StatefulSet that owns it:
+
+| You change | What happens |
+|------------|--------------|
+| `resources` in a Deployment's Pod template | A rolling update: every Pod is replaced by a new one with the new values |
+| `resources` of one Pod through `resize` | That Pod changes in place. The template still has the old values, so the next Pod the controller creates (after a scale-up, a rollout or a node failure) gets the old values again. |
+
+Use an in-place resize for a quick fix on a running Pod, for bare Pods, and as the mechanism under automation: the
+Vertical Pod Autoscaler can use it to apply its recommendations without evicting Pods, which a later lesson covers.
+For a lasting change to a workload, also change the template.
+
+## Using it
+
+<Example title="Give a running Pod more CPU, without a restart">
+The Pod `web` in namespace `shop` has one container `app` with a CPU request of 250m and a limit of 500m. Raise them
+to 500m and 1.
+
+```bash
+kubectl -n shop patch pod web --subresource resize --patch \
+  '{"spec":{"containers":[{"name":"app","resources":{"requests":{"cpu":"500m"},"limits":{"cpu":"1"}}}]}}'
+```
+
+The container is matched by `name`, and only the values you list change; memory stays as it was. Verify in the
+status, and check that nothing restarted:
+
+```bash
+kubectl -n shop get pod web -o jsonpath='{.status.containerStatuses[0].resources}{"\n"}'
+# {"limits":{"cpu":"1","memory":"256Mi"},"requests":{"cpu":"500m","memory":"128Mi"}}
+kubectl -n shop get pod web -o jsonpath='{.status.containerStatuses[0].restartCount}{"\n"}'
+# 0
+```
+</Example>
+
+<Example title="Resize memory on a container that must restart for it">
+The Pod from the manifest above has `restartPolicy: RestartContainer` for memory. Raise its memory to 256Mi request
+and 512Mi limit:
+
+```bash
+kubectl patch pod web --subresource resize --patch \
+  '{"spec":{"containers":[{"name":"app","resources":{"requests":{"memory":"256Mi"},"limits":{"memory":"512Mi"}}}]}}'
+kubectl get pod web
+# NAME   READY   STATUS    RESTARTS     AGE
+# web    1/1     Running   1 (4s ago)   12m
+```
+
+`RESTARTS` went from 0 to 1 and `AGE` kept counting: the container was restarted, the Pod was not replaced. Its name,
+node and IP address are the same as before.
+</Example>
+
+<Example title="Find out why a resize does not happen">
+Someone asked for 4 CPUs for `web` on a node that has 2. The patch was accepted, yet nothing changed:
+
+```bash
+kubectl get pod web -o jsonpath='{.spec.containers[0].resources.requests.cpu}{"\n"}'
+# 4                          <- what was asked for
+kubectl get pod web -o jsonpath='{.status.containerStatuses[0].resources.requests.cpu}{"\n"}'
+# 500m                       <- what the container really has
+kubectl get pod web -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}' | grep Resize
+# PodResizePending   Infeasible   Node didn't have enough capacity: cpu, requested: 4000, capacity: 2000
+```
+
+`Infeasible` means waiting will not help. Check what the node can give, then ask for something that fits:
+
+```bash
+kubectl describe node node01 | grep -A6 "Allocated resources"
+kubectl patch pod web --subresource resize --patch \
+  '{"spec":{"containers":[{"name":"app","resources":{"requests":{"cpu":"1"},"limits":{"cpu":"1"}}}]}}'
+```
+
+Had the reason been `Deferred`, the request would fit on the node if it were less full. Then you can wait, or scale
+down or move another workload, and the kubelet applies the resize on its own.
+</Example>
+
+<Example title="Resize with an editor instead of a JSON patch">
+If the JSON is slow to type, open the Pod through the same subresource and change the numbers in the editor:
+
+```bash
+kubectl edit pod web --subresource resize
+```
+
+Change the values under `spec.containers[].resources`, save and quit. Changes to any other field are refused.
+</Example>
+
+## Tricks
+
+<Trick title="Watch spec and status side by side">
+One line shows what was asked for and what is in force:
+
+```bash
+kubectl get pod web -o custom-columns='NAME:.metadata.name,WANTED:.spec.containers[0].resources.requests,ACTUAL:.status.containerStatuses[0].resources.requests,RESTARTS:.status.containerStatuses[0].restartCount'
+```
+
+Add `-w` to watch the `ACTUAL` column change.
+</Trick>
+
+<Trick title="Let explain remind you of the field names">
+`kubectl explain pod.spec.containers.resizePolicy` prints the two field names, `resourceName` and `restartPolicy`,
+and the allowed values. `kubectl explain pod.status.containerStatuses.resources` documents where the actual values
+are.
+</Trick>
+
+<Trick title="Read the conditions in describe">
+`kubectl describe pod web` lists the conditions near the top and the events at the bottom. A resize that is stuck
+shows `PodResizePending` or `PodResizeInProgress` there, with the reason, without any JSONPath.
+</Trick>
+
+<Trick title="For a workload, set resources on the template">
+When the task names a Deployment and a restart of its Pods is acceptable, one command changes the template and rolls
+it out:
+
+```bash
+kubectl set resources deployment web -c app --requests=cpu=500m,memory=256Mi --limits=cpu=1,memory=512Mi
+```
+
+An in-place resize of one of its Pods would be lost with the next rollout.
+</Trick>
+
+<Trick title="Check the QoS class before you patch">
+`kubectl get pod web -o jsonpath='{.status.qosClass}'` tells you which rule applies: `Guaranteed` means requests
+and limits must change together, `BestEffort` means the Pod cannot be given resources in place at all.
+</Trick>
+
+## Common mistakes
+
+- **Forgetting `--subresource resize`.** A plain `kubectl edit pod` or `kubectl patch pod` that changes `resources`
+  fails with `Forbidden: pod updates may not change fields other than ...`. Add the flag.
+- **Checking the spec and calling it done.** The spec changes as soon as the patch is accepted. Only
+  `status.containerStatuses[].resources` proves that the container has the new values.
+- **Breaking the QoS class.** Raising only the limit of a Guaranteed Pod, making requests equal to limits on a
+  Burstable Pod, or adding resources to a BestEffort Pod is rejected by the API server.
+- **Expecting the Pod to move.** A resize that does not fit stays pending. To get onto a bigger node, the Pod has to
+  be recreated.
+- **Resizing a Pod when the task meant the workload.** The Deployment's template still has the old values, and the
+  next rollout or scale-up brings them back.
+- **Expecting the program to use the new memory.** With `NotRequired` the limit changes, but a program that sized
+  itself at startup does not. Set `RestartContainer` for memory on such containers when you write the manifest.
+- **An old kubectl.** Before v1.32, `kubectl` rejects `--subresource resize` as an invalid subresource.
+
+## Recap
+
+- `kubectl patch pod NAME --subresource resize` (or `kubectl edit` with the same flag) changes the CPU and memory of
+  a running Pod. The Pod keeps its name, node and IP address.
+- The kubelet decides whether the node has room and applies the change through the container runtime to the
+  container's cgroup.
+- `resizePolicy` per container and resource: `NotRequired` (default, no restart) or `RestartContainer`.
+- `spec` is what you asked for, `status.containerStatuses[].resources` is what is in force. `PodResizePending` with
+  `Deferred` or `Infeasible` explains a resize that has not happened.
+- Only CPU and memory, the QoS class cannot change, and the owning Deployment's template is not touched.
