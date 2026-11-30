@@ -106,10 +106,12 @@ describe.skipIf(!url)("content ingest", () => {
     expect(result.content).toMatchObject(sizes(content));
     expect(await counts()).toEqual({ lessons: content.lessons.length, questions: content.questions.length, runs: before + 1 });
     const sections = await pool.query("SELECT key, position, cardinality(lesson_ids)::int AS n FROM lesson_section WHERE cert_code = 'CKA' ORDER BY position");
-    expect(sections.rows).toEqual([
+    expect(sections.rows.slice(0, 2)).toEqual([
       { key: "introduction", position: 0, n: 2 },
       { key: "core-concepts", position: 1, n: 23 },
     ]);
+    // Section 3 (Scheduling) fills up one lesson at a time.
+    expect(sections.rows.slice(2).map((r) => [r.key, r.position])).toEqual(sections.rows.length > 2 ? [["scheduling", 2]] : []);
   });
 
   it("removes the items marked mock in one step", async () => {
