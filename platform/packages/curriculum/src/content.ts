@@ -37,6 +37,12 @@ export const LessonFrontMatterSchema = z.strictObject({
   competencies: z.array(CompetencyRefSchema).min(1),
   docs: z.array(DocLinkSchema).default([]),
   mock: z.boolean().default(false),
+  /**
+   * The course section this lesson belongs to: a section key from content/lessons/<cert>/sections.yaml. Required for
+   * every lesson of a cert that has a sections file (sample lessons aside). Order within the section comes from the
+   * NN- number of the file name.
+   */
+  section: KeySchema.optional(),
   /** Diagrams the body places with <Diagram id="..." /> and the video reuses (lesson-media.ts). */
   diagrams: DiagramsSchema,
   /** The narrated, animated lesson video (lesson-media.ts). */
@@ -44,8 +50,10 @@ export const LessonFrontMatterSchema = z.strictObject({
 });
 
 /**
- * content/lessons/<cert>/sections.yaml: the course outline of one cert. Sections are shown in this order on the cert
- * page, and lessons are numbered across them ("Lesson 1" is the first lesson of the first section).
+ * content/lessons/<cert>/sections.yaml: the sections of one cert's course, in order. It lists no lessons: each lesson
+ * names its section in its front matter (`section: <key>`), so adding a lesson never touches this shared file. Sections
+ * are shown in this order on the cert page, and lessons are numbered across them in file order ("Lesson 1" is the first
+ * lesson of the first section). A section may be declared before any lesson uses it; the page hides it until then.
  */
 export const LessonSectionsFileSchema = z.strictObject({
   cert: z.string().regex(/^[A-Z]{2,6}$/, "an upper-case cert code such as CKA"),
@@ -53,8 +61,12 @@ export const LessonSectionsFileSchema = z.strictObject({
     .array(
       z.strictObject({
         key: KeySchema,
-        title: z.string().trim().min(1).max(80),
-        lessons: z.array(KeySchema).min(1),
+        title: z
+          .string()
+          .trim()
+          .min(1)
+          .max(80)
+          .refine((t) => !/^section\b/i.test(t), 'the page adds "Section N: " itself; leave it out of the title'),
       }),
     )
     .min(1),
@@ -259,13 +271,14 @@ export interface Lesson extends z.infer<typeof LessonFrontMatterSchema> {
   hash: string;
 }
 
-/** One section of a cert's course outline (sections.yaml), with its lessons in order. */
+/** One section of a cert's course outline (sections.yaml), with the lessons that name it, in file order. */
 export interface LessonSection {
   cert: string;
   key: string;
   title: string;
   /** 0-based position within the cert's outline. */
   position: number;
+  /** Ids of the lessons whose front matter names this section, in file order. Empty for a section not written yet. */
   lessonIds: string[];
   file: string;
 }
@@ -486,14 +499,15 @@ export async function loadContent(curriculum: Curriculum, opts: LoadContentOptio
 }
 
 /**
- * Reads every lessons/<cert>/sections.yaml and checks it against the loaded lessons: each listed lesson exists and
- * belongs to the file's cert, appears once, sections are listed in file order, and every lesson file of that cert
- * (sample lessons aside) is in a section, so a new lesson cannot drop off the outline.
+ * Reads every lessons/<cert>/sections.yaml and builds the outline from the lessons' `section` front matter: every lesson
+ * of a cert with a sections file (sample lessons aside) names a section declared there, and sections follow file order
+ * (no lesson file sits in an earlier section than the file before it), so lesson numbers match file numbers.
  */
 async function loadLessonSections(files: string[], rel: (full: string) => string, lessons: Lesson[], problems: string[]): Promise<LessonSection[]> {
   const out: LessonSection[] = [];
-  const byId = new Map(lessons.map((l) => [l.id, l]));
   const certs = new Set<string>();
+  // Certs with a sections file, valid or not, by folder: a broken file is reported once, not on every lesson.
+  const withFile = new Set(files.map((full) => path.basename(path.dirname(full)).toUpperCase()));
   for (const full of files) {
     const file = rel(full);
     let raw: unknown;
@@ -511,27 +525,36 @@ async function loadLessonSections(files: string[], rel: (full: string) => string
     const { cert, sections } = parsed.data;
     if (certs.has(cert)) problems.push(`${file}: a second sections file for ${cert}`);
     certs.add(cert);
-    const keys = new Set<string>();
-    const seen = new Set<string>();
-    let previousFile = "";
+    const position = new Map<string, number>();
     sections.forEach((s, i) => {
-      if (keys.has(s.key)) problems.push(`${file}: sections.${i}: duplicate section key ${s.key}`);
-      keys.add(s.key);
-      s.lessons.forEach((id, j) => {
-        const where = `${file}: sections.${i}.lessons.${j}`;
-        const lesson = byId.get(id);
-        if (!lesson) return void problems.push(`${where}: unknown lesson "${id}"`);
-        if (lesson.cert !== cert) problems.push(`${where}: "${id}" is a ${lesson.cert} lesson, not ${cert}`);
-        if (seen.has(id)) problems.push(`${where}: "${id}" is listed twice`);
-        seen.add(id);
-        if (lesson.file < previousFile) problems.push(`${where}: "${id}" (${lesson.file}) is out of file order; lessons are numbered in file order`);
-        previousFile = lesson.file;
-      });
-      out.push({ cert, key: s.key, title: s.title, position: i, lessonIds: s.lessons, file });
+      if (position.has(s.key)) problems.push(`${file}: sections.${i}: duplicate section key ${s.key}`);
+      else position.set(s.key, i);
     });
-    for (const l of lessons) {
-      if (l.cert === cert && !l.mock && !seen.has(l.id)) problems.push(`${file}: lesson ${l.id} (${l.file}) is in no section`);
+    const lessonIds = sections.map(() => [] as string[]);
+    const own = lessons.filter((l) => l.cert === cert && !l.mock).sort((a, b) => a.file.localeCompare(b.file));
+    let previous: Lesson | undefined;
+    for (const l of own) {
+      if (l.section === undefined) {
+        problems.push(`${l.file}: section: required; name one of the ${cert} sections in ${file} (${[...position.keys()].join(", ")})`);
+        continue;
+      }
+      const at = position.get(l.section);
+      if (at === undefined) {
+        problems.push(`${l.file}: section: unknown section "${l.section}"; ${file} declares ${[...position.keys()].join(", ")}`);
+        continue;
+      }
+      if (previous !== undefined && at < position.get(previous.section!)!) {
+        problems.push(
+          `${l.file}: section: "${l.section}" comes before "${previous.section}" (${previous.file}) in ${file}; lessons are numbered in file order, so renumber the file or fix its section`,
+        );
+      }
+      lessonIds[at]!.push(l.id);
+      previous = l;
     }
+    sections.forEach((s, i) => out.push({ cert, key: s.key, title: s.title, position: i, lessonIds: lessonIds[i]!, file }));
+  }
+  for (const l of lessons) {
+    if (l.section !== undefined && !withFile.has(l.cert)) problems.push(`${l.file}: section: ${l.cert} has no lessons/${l.cert.toLowerCase()}/sections.yaml`);
   }
   return out;
 }

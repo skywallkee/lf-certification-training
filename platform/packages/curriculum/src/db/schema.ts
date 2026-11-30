@@ -138,6 +138,8 @@ export const lesson = pgTable(
     video: jsonb("video").$type<Video>(),
     competencyRefs: text("competency_refs").array().notNull(),
     mock: boolean("mock").notNull().default(false),
+    /** The course section the front matter names (a key of lesson_section), or null. Kept so editor exports keep it. */
+    section: text("section"),
     /** "file": loaded from content/ by the ingest. "app": created or edited in the admin editor; the ingest leaves it alone. */
     origin: text("origin").$type<"file" | "app">().notNull().default("file"),
     /** Drafts are hidden from learners until an admin publishes them. Ingested items are always published. */
@@ -149,7 +151,10 @@ export const lesson = pgTable(
   (t) => [index("lesson_cert_idx").on(t.certCode), index("lesson_refs_idx").using("gin", t.competencyRefs)],
 );
 
-/** A cert's course outline, one row per section of content/lessons/<cert>/sections.yaml. Replaced on every ingest. */
+/**
+ * A cert's course outline, one row per section of content/lessons/<cert>/sections.yaml, with the ids of the lessons
+ * whose front matter names it. Replaced on every ingest.
+ */
 export const lessonSection = pgTable(
   "lesson_section",
   {

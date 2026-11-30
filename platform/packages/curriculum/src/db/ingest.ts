@@ -192,6 +192,7 @@ export async function ingestContent(db: Db, content: Content): Promise<ContentIn
         video: l.video ?? null,
         competencyRefs: l.competencies,
         mock: l.mock,
+        section: l.section ?? null,
         file: l.file,
         contentHash: l.hash,
       };

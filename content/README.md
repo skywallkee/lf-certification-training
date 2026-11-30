@@ -28,7 +28,7 @@ so content changes ship without an app release.
 | `curriculum/certs/<code>.yaml` | Domains, weights and competencies for one certification |
 | `curriculum/programs.yaml` | Kubestronaut and Golden Kubestronaut membership, with dates |
 | `curriculum/schema/` | Generated JSON Schemas (`pnpm curriculum:schema`); editors use them via the `yaml-language-server` comment |
-| `lessons/` | MDX lessons with YAML front matter, and `<cert>/sections.yaml` course outlines |
+| `lessons/` | MDX lessons with YAML front matter (each names its `section`), and `<cert>/sections.yaml` section lists |
 | `questions/` | Multiple-choice question banks in YAML |
 | `labs/` | Lab definitions with tasks, Chainsaw or shell checks, hints and reference solutions |
 | `mocks/` | Mock exams: practical ones in the lab format, multiple-choice ones with `format: multiple-choice` |
@@ -40,6 +40,7 @@ One MDX file per lesson. The front matter is checked by `pnpm curriculum:validat
 ```mdx
 ---
 id: storage-classes                # unique, lowercase, used in URLs and progress records
+section: storage                   # the course section, a key from lessons/<cert>/sections.yaml
 title: "Storage classes and dynamic provisioning"
 summary: "One or two sentences shown on the competency page and in search."
 minutes: 12                        # reading time
@@ -60,22 +61,32 @@ Markdown body. GitHub tables and fenced code blocks work.
 ### Lesson pages and course sections
 
 Every lesson has its own page, `/certs/<cert>/lessons/<id>`, numbered by its place in the course ("Lesson 4"). A
-cert's course outline lives in `lessons/<cert>/sections.yaml`; the cert page shows each section as a collapsible
-group ("Section 2: Core Concepts") and numbers lessons across sections in this order:
+cert's sections are declared in `lessons/<cert>/sections.yaml`, in course order, and each lesson names its section in
+its own front matter ([ADR 0028](../docs/adr/0028-lessons-name-their-own-section.md)). The cert page shows each
+section as a collapsible group ("Section 2: Core Concepts") and numbers lessons across sections in file order:
 
 ```yaml
+# lessons/cka/sections.yaml: sections only, no lessons
 cert: CKA
 sections:
   - key: introduction          # unique within the file, lowercase; used as the #section-<key> anchor
     title: Introduction        # the page adds "Section N: "
-    lessons:                   # lesson ids, in file order
-      - cka-course-introduction
-      - cka-about-cka-certification
+  - key: core-concepts
+    title: Core Concepts
 ```
 
-To add a section, append it with its lessons; to add a lesson, put its id in the right section. `pnpm curriculum:validate`
-fails when a lesson file of that cert is in no section, is listed twice or under the wrong cert, or when a section lists
-lessons out of file order. Lessons created in the admin editor that no section lists yet appear under "More lessons".
+```yaml
+# lessons/cka/02-about-cka-certification.mdx front matter
+id: cka-about-cka-certification
+section: introduction          # a key from sections.yaml
+```
+
+To add a lesson, name its section in the front matter and number the file after the lesson before it; never edit
+`sections.yaml` for a lesson. To add a section, append it to `sections.yaml` once (it stays hidden until a lesson
+names it). `pnpm curriculum:validate` fails when a lesson of that cert names no section or an unknown one, when a
+section title starts with "Section", or when a lesson file sits in an earlier section than the file before it
+(lessons are numbered in file order). Lessons created in the admin editor that name no section appear under "More
+lessons".
 Competency pages list the lessons that cover them and link to their pages.
 
 Lessons are trusted content written in this repository and reviewed in pull requests: the app evaluates the
