@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { stringify } from "yaml";
-import { ContentError, loadContent, loadCurriculum, mockProblems, TEST_FIXTURES_DIR, type Curriculum, type LabInput } from "../src/index.ts";
+import { compareFileOrder, ContentError, loadContent, loadCurriculum, mockProblems, TEST_FIXTURES_DIR, type Curriculum, type LabInput } from "../src/index.ts";
 
 describe("content in the repository", () => {
   let curriculum: Curriculum;
@@ -52,7 +52,7 @@ describe("content in the repository", () => {
     for (const l of lessons) expect(cka.find((s) => s.key === l.section)?.lessonIds, l.file).toContain(l.id);
     const files = new Map(lessons.map((l) => [l.id, l.file]));
     const ordered = cka.flatMap((s) => s.lessonIds).map((id) => files.get(id)!);
-    expect(ordered).toEqual(lessons.map((l) => l.file).sort());
+    expect(ordered).toEqual(lessons.map((l) => l.file).sort(compareFileOrder));
     // Lesson N is the file numbered NN for sections 1 and 2. Later files keep increasing numbers across sections,
     // with gaps allowed while a section is still being written.
     const numbers = ordered.map((file) => Number(/^lessons\/cka\/(\d+)-/.exec(file)?.[1]));
@@ -338,6 +338,15 @@ describe("lesson sections validation", () => {
     problems = await problemsOf();
     expect(problems).toContain('sections.1.title: the page adds "Section N: " itself');
     expect(problems).not.toContain("CKA has no");
+  });
+
+  it("numbers lesson 100 after lesson 99, not between 10 and 11", async () => {
+    await rm(path.join(dir, "lessons/kcna/01-k.mdx"));
+    await put("lessons/cka/99-e.mdx", lesson("e", "two"));
+    await put("lessons/cka/100-f.mdx", lesson("f", "two"));
+    await put("lessons/cka/sections.yaml", outline({ key: "one", title: "One" }, { key: "two", title: "Two" }));
+    const content = await loadContent(curriculum);
+    expect(content.lessonSections.map((s) => s.lessonIds)).toEqual([["a", "b", "c"], ["e", "f"]]);
   });
 });
 
