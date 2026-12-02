@@ -267,7 +267,8 @@ export interface StudyCalendar {
 /**
  * Lays the work out day by day. Each study day adds its time to a running budget and takes the next items while
  * at least half of the next one fits, so a day is never off by more than half an item and the days even out. Items
- * the learner moved go on their day first and use that day's budget.
+ * the learner moved go on their day on top of what the day already holds: a move never pushes another item out, so a
+ * day takes as many items as the learner puts there, and the plan after it simply ends sooner.
  */
 export function buildCalendar(input: { today: IsoDate; examOn: IsoDate; items: WorkItem[]; time: StudyTime; pins?: Record<string, IsoDate> }): StudyCalendar {
   const { today, examOn, items, time } = input;
@@ -276,12 +277,13 @@ export function buildCalendar(input: { today: IsoDate; examOn: IsoDate; items: W
   const last = lastWorkDay(examOn);
   const scale = Number.isFinite(feasibility.factor) && feasibility.factor > 1 ? feasibility.factor : 1;
 
-  // A move holds while its day is a study day before the exam; otherwise the item goes back in line.
+  // A move holds while its day is before the exam's rest day, whatever time the day has (a day off included: it
+  // then holds just what the learner put there); otherwise the item goes back in line.
   const pinned = new Map<IsoDate, WorkItem[]>();
   const queue: WorkItem[] = [];
   for (const item of items) {
     const day = input.pins?.[item.key];
-    if (day && day >= today && day <= last && minutesOn(time, day) > 0) pinned.set(day, [...(pinned.get(day) ?? []), item]);
+    if (day && day >= today && day <= last) pinned.set(day, [...(pinned.get(day) ?? []), item]);
     else queue.push(item);
   }
 
@@ -300,12 +302,13 @@ export function buildCalendar(input: { today: IsoDate; examOn: IsoDate; items: W
       days.push({ date, phase: "rest", set, custom, review, items: [], minutes: review });
       continue;
     }
-    if (set <= 0) {
+    if (set <= 0 && !pinned.has(date)) {
       days.push({ date, phase: "off", set, custom, review: 0, items: [], minutes: 0 });
       continue;
     }
     const placed: PlacedItem[] = (pinned.get(date) ?? []).map((i) => ({ ...i, pinned: true }));
-    budget += contentMinutes(set) * scale - placed.reduce((s, i) => s + i.minutes, 0);
+    // Moved items come on top of the day's own share: they take no budget, so nothing planned here is pushed out.
+    budget += contentMinutes(set) * scale;
     while (queue.length > 0 && budget + 1e-6 >= queue[0]!.minutes / 2) {
       const item = queue.shift()!;
       budget -= item.minutes;

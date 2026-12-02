@@ -66,6 +66,14 @@ test("a learner sets study time, takes a day off and moves an item on the calend
   for (const day of ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]) await page.getByLabel(day, { exact: true }).selectOption("60");
   for (const day of ["Saturday", "Sunday"]) await page.getByLabel(day, { exact: true }).selectOption("0");
   await expect(page.getByText("5 h a week over 5 days.")).toBeVisible();
+  // Every day offers the same list, and any other number of minutes through "Custom".
+  const optionsOf = (day: string) => page.getByLabel(day, { exact: true }).locator("option").allTextContents();
+  expect(await optionsOf("Monday")).toEqual(await optionsOf("Sunday"));
+  await page.getByLabel("Saturday", { exact: true }).selectOption("custom");
+  await page.getByLabel("Saturday, minutes").fill("50");
+  await expect(page.getByText("5 h 50 min a week over 6 days.")).toBeVisible();
+  await page.getByLabel("Saturday", { exact: true }).selectOption("0");
+  await expect(page.getByText("5 h a week over 5 days.")).toBeVisible();
   await page.getByRole("button", { name: "Save study time" }).click();
   await expect(page.getByText("Study time saved. Your plan is updated.")).toBeVisible();
   const [prefs] = await query<{ m: number[]; h: number }>("select study_minutes m, hours_per_week h from profile where user_id = $1", [id]);
@@ -75,7 +83,7 @@ test("a learner sets study time, takes a day off and moves an item on the calend
   const cells = cka.locator("[data-day]");
   const days = await cells.evaluateAll((els) => els.map((e) => ({ day: e.getAttribute("data-day")!, items: [...e.querySelectorAll("[data-item]")].map((i) => i.getAttribute("data-item")!) })));
   const busy = days.filter((d) => d.items.length > 0);
-  expect(busy.length).toBeGreaterThan(3);
+  expect(busy.length).toBeGreaterThan(4);
   const [, off, from, to] = busy as [unknown, (typeof busy)[number], (typeof busy)[number], (typeof busy)[number]];
   await cka.locator(`[data-day="${off.day}"]`).click({ position: { x: 12, y: 12 } });
   await cka.getByRole("button", { name: "Take this day off" }).click();
@@ -90,6 +98,20 @@ test("a learner sets study time, takes a day off and moves an item on the calend
   await expect(cka.locator(`[data-day="${to.day}"] [data-item="${key}"]`)).toBeVisible();
   expect(await query("select day::text from study_pin where user_id = $1 and item_key = $2", [id, key])).toEqual([{ day: to.day }]);
 
+  // More than the day would take on its own: a second item pulled in stays next to the first, and nothing the
+  // day held is pushed out. The items stay when the day's time changes, too.
+  const held = await cka.locator(`[data-day="${to.day}"]`).click({ position: { x: 12, y: 12 } }).then(() => cka.getByRole("button", { name: /^Move / }).count());
+  const far = busy[4]!;
+  const extra = await cka.locator(`[data-day="${far.day}"] [data-item]`).first().getAttribute("data-item");
+  await cka.locator(`[data-day="${far.day}"] [data-item]`).first().dragTo(cka.locator(`[data-day="${to.day}"]`));
+  await expect(cka.getByRole("button", { name: /^Move / })).toHaveCount(held + 1);
+  await cka.getByLabel("Study time on this day").selectOption("15");
+  await expect(cka.getByText(/^Study time for .* saved\.$/)).toBeVisible();
+  expect((await query<{ item_key: string }>("select item_key from study_pin where user_id = $1 order by item_key", [id])).map((r) => r.item_key)).toEqual([key, extra].sort());
+  await expect(cka.getByText("moved here by you")).toHaveCount(2);
+  await cka.getByRole("button", { name: "Back to my usual time" }).click();
+  await expect(cka.getByText(/is back to your usual time\.$/)).toBeVisible();
+
   // The same move without dragging: open the day, move its first item back by date.
   await cka.locator(`[data-day="${to.day}"]`).click({ position: { x: 12, y: 12 } });
   await cka.getByRole("button", { name: /^Move / }).first().click();
@@ -99,8 +121,9 @@ test("a learner sets study time, takes a day off and moves an item on the calend
   await expectAccessible(page, "plan page with an open day");
 
   // Undo everything, so later tests see the seeded plan.
-  await cka.getByRole("button", { name: "Undo my moves" }).click();
-  await expect(cka.getByRole("button", { name: "Undo my moves" })).toHaveCount(0);
+  await cka.getByRole("button", { name: "Reorder" }).click();
+  await expect(cka.getByText(/^Reordered: /)).toBeVisible();
+  expect(await query("select 1 from study_pin where user_id = $1", [id])).toEqual([]);
   await cka.locator(`[data-day="${off.day}"]`).click({ position: { x: 12, y: 12 } });
   await cka.getByRole("button", { name: "Back to my usual time" }).click();
   await expect(cka.getByText(/is back to your usual time\.$/)).toBeVisible();
