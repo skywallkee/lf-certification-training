@@ -52,7 +52,7 @@ test("lesson code blocks are highlighted and can be copied", async ({ page, cont
 });
 
 test("a competency without a lesson says the lesson is coming", async ({ page }) => {
-  await page.goto("/certs/cka/domains/storage/competencies/configure-volume-types-access-modes");
+  await page.goto("/certs/kcna/domains/kubernetes-fundamentals/competencies/administration");
   await expect(page.getByRole("heading", { name: "Lesson coming" })).toBeVisible();
   await expect(page.getByText("2 questions tagged with this competency.")).toBeVisible();
 });

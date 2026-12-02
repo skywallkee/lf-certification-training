@@ -150,6 +150,7 @@ async function loadCatalog(): Promise<Catalog> {
         competencyRefs: lesson.competencyRefs,
         mock: lesson.mock,
         section: lesson.section,
+        file: lesson.file,
       })
       .from(lesson)
       .where(eq(lesson.published, true))
@@ -160,6 +161,9 @@ async function loadCatalog(): Promise<Catalog> {
       .from(lessonSection)
       .orderBy(asc(lessonSection.certCode), asc(lessonSection.position)),
   ]);
+
+  // Lessons are numbered in file order with numbers compared as numbers: "100-x.mdx" follows "99-x.mdx".
+  lessonRows.sort((a, b) => a.file.localeCompare(b.file, "en", { numeric: true }));
 
   const certs = new Map<string, CatalogCert>();
   const byVersion = new Map<string, CatalogCert>();
