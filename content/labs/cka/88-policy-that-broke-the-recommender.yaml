@@ -1,0 +1,269 @@
+id: cka-network-policy-fix-the-recommender
+title: "The policy that broke the recommender"
+summary: "An egress policy was meant to let one app call one service and nothing else. It cut off everything. Find both faults and fix them without opening the door wide."
+lessons: [cka-developing-network-policies]
+competencies:
+  - cka/servicing-networking/define-enforce-network-policies
+  - cka/servicing-networking/connectivity-between-pods
+  - cka/troubleshooting/troubleshoot-services-networking
+type: fix
+level: 3
+minutes: 20
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Network Policies"
+    url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+  - title: "Kubernetes docs: Debugging DNS Resolution"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/dns-debugging-resolution/
+
+scenario: |
+  Larkspur's machine learning team runs a recommender in the namespace `ml`. It has one job on the network:
+  fetch the product list from `http://catalog.shop`. Yesterday the team added the NetworkPolicy
+  `recommender-egress` so that the recommender can call the catalog and nothing else. Since then it cannot call
+  anything at all, and its log says only "bad address". The team wants the lock to stay. It just has to let
+  the right call through.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: ml
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: catalog
+    template:
+      metadata:
+        labels:
+          app: catalog
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: catalog
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    selector:
+      app: catalog
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: ledger
+    template:
+      metadata:
+        labels:
+          app: ledger
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: ledger
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    selector:
+      app: ledger
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: recommender
+    namespace: ml
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: recommender
+    template:
+      metadata:
+        labels:
+          app: recommender
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: recommender
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: recommender-egress
+    namespace: ml
+  spec:
+    podSelector:
+      matchLabels:
+        app: recommender
+    policyTypes:
+      - Egress
+    egress:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                team: shop
+        ports:
+          - protocol: TCP
+            port: 80
+
+setup: |
+  for ns in ml shop payments; do kubectl -n "$ns" wait --for=condition=Available deployment --all --timeout=150s; done
+
+tasks:
+  - id: fix
+    title: Let the recommender reach the catalog, and only the catalog
+    weight: 100
+    goal: |
+      From the `recommender` Pods in `ml` (label `app=recommender`), `wget -qO- -T 3 http://catalog.shop` must
+      return the catalog's page. The name has to resolve, and the connection on port 80 has to get through.
+
+      The recommender must stay locked in otherwise: it must not be able to open connections to other
+      services, such as the `ledger` in `payments`.
+
+      You can test with `kubectl -n ml exec deploy/recommender -- wget -qO- -T 3 http://catalog.shop`.
+    hints:
+      - "A call to a service by name is two connections, not one. Test them separately: first the name, then the address."
+      - "A policy sees only labels, on Pods and on namespaces, and an egress policy also applies to the lookup of names. See 'Egress and the DNS trap' in the lesson."
+      - "Compare the namespace label the policy asks for with the labels the namespace shop really has, and make the two agree. Then allow egress on port 53, UDP and TCP, to the cluster's DNS. Keep everything else closed."
+    checks:
+      - id: resolves-names
+        description: The recommender can resolve service names
+        failMessage: The recommender cannot resolve the name of the catalog service.
+        wait: 30s
+        script: |
+          kubectl -n ml exec deploy/recommender -- nslookup -timeout=3 catalog.shop.svc.cluster.local > /dev/null
+      - id: reaches-catalog
+        description: The recommender fetches the catalog by name
+        failMessage: wget http://catalog.shop from the recommender does not return the catalog's page.
+        wait: 30s
+        script: |
+          kubectl -n ml exec deploy/recommender -- wget -q -T 3 -O - http://catalog.shop | grep -qi nginx
+      - id: still-locked-in
+        guard: true
+        description: The recommender cannot connect to the ledger in payments
+        failMessage: The recommender can open connections it has no business with, or it is no longer running. Keep it locked in.
+        wait: 20s
+        script: |
+          kubectl -n ml exec deploy/recommender -- true
+          ip=$(kubectl -n payments get service ledger -o jsonpath='{.spec.clusterIP}')
+          if kubectl -n ml exec deploy/recommender -- wget -q -T 3 -O /dev/null "http://$ip"; then exit 1; fi
+      - id: same-apps
+        guard: true
+        description: The recommender and the catalog keep their labels
+        failMessage: The recommender or the catalog was relabelled or removed. Fix the network rules, not the apps.
+        script: |
+          [ "$(kubectl -n ml get pods -l app=recommender --field-selector=status.phase=Running -o name | wc -l)" = 1 ]
+          [ "$(kubectl -n shop get pods -l app=catalog --field-selector=status.phase=Running -o name | wc -l)" = 1 ]
+
+solutions:
+  - title: Repair the policy, select shop by its built-in label and allow DNS to kube-system
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: recommender-egress
+        namespace: ml
+      spec:
+        podSelector:
+          matchLabels:
+            app: recommender
+        policyTypes:
+          - Egress
+        egress:
+          - to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: shop
+            ports:
+              - protocol: TCP
+                port: 80
+          - to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: kube-system
+                podSelector:
+                  matchLabels:
+                    k8s-app: kube-dns
+            ports:
+              - protocol: UDP
+                port: 53
+              - protocol: TCP
+                port: 53
+      YAML
+  - title: Give the namespace the label the policy expects, and add a second policy for DNS
+    script: |
+      kubectl label namespace shop team=shop
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: ml-dns
+        namespace: ml
+      spec:
+        podSelector: {}
+        policyTypes:
+          - Egress
+        egress:
+          - ports:
+              - protocol: UDP
+                port: 53
+              - protocol: TCP
+                port: 53
+      YAML
+
+wrong:
+  - title: The policy deleted
+    fails: still-locked-in
+    script: |
+      kubectl -n ml delete networkpolicy recommender-egress
+  - title: All egress allowed to make the error go away
+    fails: still-locked-in
+    script: |
+      kubectl -n ml patch networkpolicy recommender-egress --type=json -p '[{"op":"replace","path":"/spec/egress","value":[{}]}]'
+  - title: DNS opened, the namespace label left as it was
+    fails: reaches-catalog
+    script: |
+      kubectl -n ml patch networkpolicy recommender-egress --type=json \
+        -p '[{"op":"add","path":"/spec/egress/-","value":{"ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]}}]'
+  - title: The namespace label fixed, DNS still blocked
+    fails: resolves-names
+    script: |
+      kubectl label namespace shop team=shop

@@ -1,0 +1,328 @@
+id: cka-network-policy-protect-the-database
+title: "Only the web tier may reach the orders database"
+summary: "Write a network policy that lets one app talk to a database and keeps every other Pod out, without cutting off anything else."
+lessons: [cka-network-policy]
+competencies:
+  - cka/servicing-networking/define-enforce-network-policies
+  - cka/servicing-networking/connectivity-between-pods
+type: build
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Network Policies"
+    url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+  - title: "Kubernetes docs: Declare Network Policy"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/declare-network-policy/
+
+scenario: |
+  Larkspur's orders database runs in the namespace `shop` and answers on port 5432 to anybody who asks. Last
+  night a price crawler that also lives in `shop` hammered it by mistake, and the reports team's exporter in
+  another namespace turned out to read from it directly as well. The shop team wants this to stop: the web
+  tier is the only client the database has ever been meant to have.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: orders-db-conf
+    namespace: shop
+  data:
+    default.conf: |
+      server {
+        listen 5432;
+        location / {
+          default_type text/plain;
+          return 200 "orders-db: 3 orders waiting\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: orders-db
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: orders-db
+    template:
+      metadata:
+        labels:
+          app: orders-db
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: orders-db
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - name: conf
+                mountPath: /etc/nginx/conf.d
+        volumes:
+          - name: conf
+            configMap:
+              name: orders-db-conf
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: orders-db
+    namespace: shop
+  spec:
+    selector:
+      app: orders-db
+    ports:
+      - port: 5432
+        targetPort: 5432
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: web
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: web
+    template:
+      metadata:
+        labels:
+          app: web
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: web
+    namespace: shop
+  spec:
+    selector:
+      app: web
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: price-crawler
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: price-crawler
+    template:
+      metadata:
+        labels:
+          app: price-crawler
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: price-crawler
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: exporter
+    namespace: reports
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: exporter
+    template:
+      metadata:
+        labels:
+          app: exporter
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: exporter
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl -n shop wait --for=condition=Available deployment --all --timeout=150s
+  kubectl -n reports wait --for=condition=Available deployment --all --timeout=150s
+
+tasks:
+  - id: protect
+    title: Let only the web tier in
+    weight: 100
+    goal: |
+      Pods of the Deployment `orders-db` in `shop` (label `app=orders-db`) must accept connections on TCP port
+      5432 only from Pods labelled `app=web` in the namespace `shop`. Every other Pod, in `shop` or in any other
+      namespace, must be unable to connect to the database.
+
+      Nothing else may change: the `web` Pods must stay reachable for everybody, as they are now.
+
+      You can test from inside a Pod, for example:
+      `kubectl -n shop exec deploy/price-crawler -- wget -qO- -T 3 http://orders-db:5432`
+    hints:
+      - "Two questions decide the whole policy: which Pods are you protecting, and who may still come in?"
+      - "A Pod that a policy selects for ingress refuses everything that no rule allows. Pods that no policy selects stay open. See 'Isolation: the rule that explains everything' in the lesson."
+      - "Write one NetworkPolicy in shop that selects the database Pods by label and has a single ingress rule: from Pods with the web label, on port 5432. Then test one allowed and two blocked clients, each with a timeout."
+    checks:
+      - id: web-reaches-db
+        description: The web Pods reach the database on port 5432
+        failMessage: A web Pod cannot reach the database on port 5432.
+        wait: 20s
+        script: |
+          kubectl -n shop exec deploy/web -- wget -q -T 3 -O - http://orders-db:5432 | grep -q orders-db
+      - id: crawler-blocked
+        description: The price crawler in shop cannot reach the database
+        failMessage: The price crawler can still connect to the database, or it is no longer running.
+        wait: 20s
+        script: |
+          kubectl -n shop exec deploy/price-crawler -- true
+          if kubectl -n shop exec deploy/price-crawler -- wget -q -T 3 -O /dev/null http://orders-db:5432; then exit 1; fi
+      - id: other-namespace-blocked
+        description: The exporter in reports cannot reach the database
+        failMessage: A Pod from another namespace can still connect to the database, or the exporter is no longer running.
+        wait: 20s
+        script: |
+          kubectl -n reports exec deploy/exporter -- true
+          if kubectl -n reports exec deploy/exporter -- wget -q -T 3 -O /dev/null http://orders-db.shop:5432; then exit 1; fi
+      - id: web-stays-open
+        guard: true
+        description: The web Pods are still reachable from other Pods
+        failMessage: The web tier can no longer be reached by other Pods. Protect the database only.
+        wait: 20s
+        script: |
+          kubectl -n reports exec deploy/exporter -- wget -q -T 3 -O /dev/null http://web.shop
+          kubectl -n shop exec deploy/price-crawler -- wget -q -T 3 -O /dev/null http://web
+      - id: same-apps
+        guard: true
+        description: The apps keep their labels and replicas
+        failMessage: A Deployment was scaled or relabelled. The apps stay as they are; only the network rules change.
+        script: |
+          [ "$(kubectl -n shop get pods -l app=web --field-selector=status.phase=Running -o name | wc -l)" = 2 ]
+          [ "$(kubectl -n shop get pods -l app=orders-db --field-selector=status.phase=Running -o name | wc -l)" = 1 ]
+          [ "$(kubectl -n shop get pods -l app=price-crawler --field-selector=status.phase=Running -o name | wc -l)" = 1 ]
+
+solutions:
+  - title: One policy on the database with a Pod selector and the port
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: orders-db-from-web
+        namespace: shop
+      spec:
+        podSelector:
+          matchLabels:
+            app: orders-db
+        policyTypes:
+          - Ingress
+        ingress:
+          - from:
+              - podSelector:
+                  matchLabels:
+                    app: web
+            ports:
+              - protocol: TCP
+                port: 5432
+      YAML
+  - title: Namespace and Pod selector combined in one peer, written with expressions
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: db-clients
+        namespace: shop
+      spec:
+        podSelector:
+          matchExpressions:
+            - key: app
+              operator: In
+              values: ["orders-db"]
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: shop
+                podSelector:
+                  matchLabels:
+                    app: web
+            ports:
+              - port: 5432
+      YAML
+
+wrong:
+  - title: Every Pod of the namespace allowed in
+    fails: crawler-blocked
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: orders-db-from-shop
+        namespace: shop
+      spec:
+        podSelector:
+          matchLabels:
+            app: orders-db
+        ingress:
+          - from:
+              - podSelector: {}
+            ports:
+              - port: 5432
+      YAML
+  - title: Two list items where one was meant, which lets every namespace in
+    fails: other-namespace-blocked
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: orders-db-from-web
+        namespace: shop
+      spec:
+        podSelector:
+          matchLabels:
+            app: orders-db
+        ingress:
+          - from:
+              - namespaceSelector: {}
+              - podSelector:
+                  matchLabels:
+                    app: web
+            ports:
+              - port: 5432
+      YAML
+  - title: The whole namespace locked down to protect one app
+    fails: web-stays-open
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: shop-lockdown
+        namespace: shop
+      spec:
+        podSelector: {}
+        ingress:
+          - from:
+              - podSelector:
+                  matchLabels:
+                    app: web
+      YAML

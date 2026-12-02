@@ -1,0 +1,389 @@
+id: cka-network-policy-default-deny-payments
+title: "Close the payments namespace by default"
+summary: "Put a default-deny policy on a namespace, then open exactly one path into it from another namespace, without cutting the namespace's own outgoing calls."
+lessons: [cka-network-policy]
+competencies:
+  - cka/servicing-networking/define-enforce-network-policies
+  - cka/servicing-networking/connectivity-between-pods
+type: build
+level: 3
+minutes: 20
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Network Policies"
+    url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+
+scenario: |
+  Larkspur's payment provider audits the `payments` namespace next month, and its rule is simple: nothing gets
+  in unless somebody wrote down why. Today every Pod in the cluster can call the `ledger` and even the `vault`.
+  The only caller with a reason is the shop: Pods in the namespace `shop` post orders to the ledger on port 80.
+  The apps in `payments` themselves call out to other services all day, and that must keep working.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: ledger
+    template:
+      metadata:
+        labels:
+          app: ledger
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: ledger
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    selector:
+      app: ledger
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: vault
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: vault
+    template:
+      metadata:
+        labels:
+          app: vault
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: vault
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: vault
+    namespace: payments
+  spec:
+    selector:
+      app: vault
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: web
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: web
+    template:
+      metadata:
+        labels:
+          app: web
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: web
+    namespace: shop
+  spec:
+    selector:
+      app: web
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: exporter
+    namespace: reports
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: exporter
+    template:
+      metadata:
+        labels:
+          app: exporter
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: exporter
+            image: nginx:1.29-alpine
+
+setup: |
+  for ns in payments shop reports; do kubectl -n "$ns" wait --for=condition=Available deployment --all --timeout=150s; done
+
+tasks:
+  - id: default-deny
+    title: Nothing gets into payments by default
+    weight: 50
+    goal: |
+      No Pod in `payments` may accept an incoming connection unless a policy allows it. This must hold for
+      every Pod in the namespace, whatever its labels, including Pods that are created later.
+
+      Outgoing connections from Pods in `payments` must keep working.
+    hints:
+      - "You cannot list Pods that do not exist yet. Which selector matches all Pods of a namespace, now and later?"
+      - "A policy that selects Pods for ingress and allows nothing is a wall. A policy isolates only the directions it names. See 'Isolate a whole namespace' in the lesson."
+      - "Create a NetworkPolicy in payments with an empty podSelector, the policy type Ingress and no ingress rules. Leave Egress out of it."
+    checks:
+      - id: vault-closed
+        description: The vault accepts no connection from shop, from reports or from inside payments
+        failMessage: A Pod can still connect to the vault.
+        wait: 20s
+        script: |
+          kubectl -n shop exec deploy/web -- true
+          kubectl -n reports exec deploy/exporter -- true
+          kubectl -n payments exec deploy/ledger -- true
+          if kubectl -n shop exec deploy/web -- wget -q -T 3 -O /dev/null http://vault.payments; then exit 1; fi
+          if kubectl -n reports exec deploy/exporter -- wget -q -T 3 -O /dev/null http://vault.payments; then exit 1; fi
+          if kubectl -n payments exec deploy/ledger -- wget -q -T 3 -O /dev/null http://vault; then exit 1; fi
+      - id: covers-every-pod
+        description: A policy isolates every Pod of payments for ingress, whatever its labels
+        failMessage: No policy in payments selects all Pods for ingress. A Pod with new labels, created tomorrow, would be open.
+        script: |
+          kubectl -n payments get networkpolicy -o json | jq -e '
+            [.items[] | select(((.spec.podSelector.matchLabels // {}) | length) == 0
+              and ((.spec.podSelector.matchExpressions // []) | length) == 0
+              and ((.spec.policyTypes // ["Ingress"]) | index("Ingress") != null))] | length > 0' > /dev/null
+      - id: outgoing-works
+        guard: true
+        description: Pods in payments can still call out
+        failMessage: Pods in payments can no longer make outgoing calls. Close the way in, not the way out.
+        wait: 20s
+        script: |
+          kubectl -n payments exec deploy/ledger -- wget -q -T 3 -O /dev/null http://web.shop
+          kubectl -n payments exec deploy/vault -- wget -q -T 3 -O /dev/null http://web.shop
+
+  - id: allow-shop
+    title: Open the ledger to the shop
+    weight: 50
+    goal: |
+      Pods in the namespace `shop` must be able to reach the `ledger` Pods (label `app=ledger`) in `payments`
+      on TCP port 80. Pods from any other namespace must stay locked out of the ledger, and the vault from the
+      first task stays closed to everybody.
+    hints:
+      - "Policies add up. The wall from the first task stays, and a second policy cuts one door into it."
+      - "A peer can be chosen by the labels of its namespace. Every namespace carries one label that Kubernetes sets itself. See 'Who may be allowed: the four kinds of peers' in the lesson."
+      - "Add a NetworkPolicy in payments that selects the ledger Pods and allows ingress from a namespaceSelector matching shop, on port 80. `kubectl get namespace shop --show-labels` shows the label to match."
+    checks:
+      - id: shop-reaches-ledger
+        description: Pods in shop reach the ledger on port 80
+        failMessage: A Pod in shop cannot reach the ledger on port 80.
+        wait: 20s
+        script: |
+          kubectl -n shop exec deploy/web -- wget -q -T 3 -O /dev/null http://ledger.payments
+      - id: others-locked-out
+        description: Pods in reports cannot reach the ledger
+        failMessage: A Pod from a namespace other than shop can connect to the ledger, or the exporter is no longer running.
+        wait: 20s
+        script: |
+          kubectl -n reports exec deploy/exporter -- true
+          if kubectl -n reports exec deploy/exporter -- wget -q -T 3 -O /dev/null http://ledger.payments; then exit 1; fi
+
+solutions:
+  - title: A default-deny policy and a door for the shop's namespace label
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: default-deny-ingress
+        namespace: payments
+      spec:
+        podSelector: {}
+        policyTypes:
+          - Ingress
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: ledger-from-shop
+        namespace: payments
+      spec:
+        podSelector:
+          matchLabels:
+            app: ledger
+        policyTypes:
+          - Ingress
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: shop
+            ports:
+              - protocol: TCP
+                port: 80
+      YAML
+  - title: A label of your own on the shop namespace, chosen with an expression
+    script: |
+      kubectl label namespace shop larkspur.example/may-post-orders=true
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: payments-closed
+        namespace: payments
+      spec:
+        podSelector: {}
+        policyTypes: ["Ingress"]
+        ingress: []
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: orders-in
+        namespace: payments
+      spec:
+        podSelector:
+          matchLabels:
+            app: ledger
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchExpressions:
+                    - key: larkspur.example/may-post-orders
+                      operator: In
+                      values: ["true"]
+            ports:
+              - port: 80
+      YAML
+
+wrong:
+  - title: Both directions denied, which also cuts the outgoing calls
+    fails: outgoing-works
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: default-deny-all
+        namespace: payments
+      spec:
+        podSelector: {}
+        policyTypes:
+          - Ingress
+          - Egress
+      YAML
+  - title: A wall around each app that exists today, and none for tomorrow's
+    fails: covers-every-pod
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: vault-closed
+        namespace: payments
+      spec:
+        podSelector:
+          matchLabels:
+            app: vault
+        policyTypes:
+          - Ingress
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: ledger-from-shop
+        namespace: payments
+      spec:
+        podSelector:
+          matchLabels:
+            app: ledger
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: shop
+            ports:
+              - port: 80
+      YAML
+  - title: The ledger opened to every namespace
+    fails: others-locked-out
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: default-deny-ingress
+        namespace: payments
+      spec:
+        podSelector: {}
+        policyTypes:
+          - Ingress
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: ledger-open
+        namespace: payments
+      spec:
+        podSelector:
+          matchLabels:
+            app: ledger
+        ingress:
+          - from:
+              - namespaceSelector: {}
+            ports:
+              - port: 80
+      YAML
+  - title: The door cut for the whole namespace instead of the ledger
+    fails: vault-closed
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: payments-from-shop
+        namespace: payments
+      spec:
+        podSelector: {}
+        policyTypes:
+          - Ingress
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: shop
+      YAML
