@@ -1,0 +1,226 @@
+id: cka-coredns-company-domain
+title: "Teach the cluster a company domain"
+summary: "Find the DNS server every pod uses, then change CoreDNS so that names under a company domain are answered by the company's own DNS server."
+lessons: [cka-coredns-in-kubernetes]
+competencies:
+  - cka/servicing-networking/coredns
+type: build
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine, rancher/mirrored-coredns-coredns:1.14.7]
+docs:
+  - title: "Kubernetes docs: Customizing DNS Service"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/
+  - title: "Kubernetes docs: Debugging DNS Resolution"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/dns-debugging-resolution/
+
+scenario: |
+  Larkspur's warehouse systems live outside the cluster under the domain `larkspur.internal`. Their names are
+  known only to the company DNS server, which is reachable from the cluster at `10.43.0.53`. Pods in the
+  cluster ask CoreDNS, and CoreDNS has never heard of that domain, so the shop cannot find the warehouse.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: infra
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: company-dns
+    namespace: infra
+  data:
+    Corefile: |
+      larkspur.internal:53 {
+          hosts {
+              10.99.0.10 warehouse.larkspur.internal
+              10.99.0.11 returns.larkspur.internal
+              10.99.0.12 billing.larkspur.internal
+          }
+          log
+          errors
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: company-dns
+    namespace: infra
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: company-dns
+    template:
+      metadata:
+        labels:
+          app: company-dns
+      spec:
+        containers:
+          - name: dns
+            image: rancher/mirrored-coredns-coredns:1.14.7
+            args: ["-conf", "/etc/company-dns/Corefile"]
+            volumeMounts:
+              - name: config
+                mountPath: /etc/company-dns
+        volumes:
+          - name: config
+            configMap:
+              name: company-dns
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: company-dns
+    namespace: infra
+  spec:
+    clusterIP: 10.43.0.53
+    selector:
+      app: company-dns
+    ports:
+      - name: dns
+        port: 53
+        protocol: UDP
+      - name: dns-tcp
+        port: 53
+        protocol: TCP
+
+setup: |
+  kubectl -n infra rollout status deployment/company-dns --timeout=150s
+  kubectl -n kube-system rollout status deployment/coredns --timeout=150s
+
+tasks:
+  - id: inventory
+    title: Find the cluster's DNS server
+    weight: 25
+    goal: |
+      Before you change anything, write down where pods send their DNS questions: save the IP address that
+      a normal pod in this cluster is given as its name server to `/opt/answers/cluster-dns.txt`.
+    hints:
+      - "Every pod is told where to ask. In which file inside a pod would you look?"
+      - "The address belongs to a Service in front of the CoreDNS pods. See 'How Pods are pointed at CoreDNS' in the lesson."
+      - "Read /etc/resolv.conf in any pod, or look at the Services in kube-system, and save only the address."
+    checks:
+      - id: cluster-dns-address
+        description: /opt/answers/cluster-dns.txt holds the address pods use as their name server
+        failMessage: The file is missing, or it does not hold the address that pods get as their name server.
+        runIn: workstation
+        script: |
+          want=$(kubectl -n kube-system get service kube-dns -o jsonpath='{.spec.clusterIP}')
+          [ -n "$want" ] && [ "$(tr -d '[:space:]' < /opt/answers/cluster-dns.txt)" = "$want" ]
+
+  - id: company-domain
+    title: Send the company domain to the company DNS server
+    weight: 75
+    goal: |
+      Every pod in the cluster, without any change to the pods, must be able to resolve names under
+      `larkspur.internal`. The company DNS server at `10.43.0.53` stays the only place that knows those
+      names: whatever it knows today or learns tomorrow must resolve in the cluster.
+
+      Try `warehouse.larkspur.internal`, which the company server answers with `10.99.0.10`. Names of
+      Services in the cluster must keep working.
+    hints:
+      - "Ask the company server directly first (nslookup takes a server as its second argument), then ask the cluster's DNS. Where is the difference decided?"
+      - "CoreDNS reads its Corefile from a ConfigMap. A Corefile can hold more than one server block, each for its own domain."
+      - "Add a block for larkspur.internal that forwards to 10.43.0.53, make CoreDNS load it, then test from a fresh pod and read the CoreDNS log if it fails."
+    checks:
+      - id: warehouse-resolves
+        description: A new pod resolves warehouse.larkspur.internal to 10.99.0.10
+        failMessage: A fresh pod cannot resolve warehouse.larkspur.internal to 10.99.0.10 yet.
+        wait: 60s
+        script: |
+          got=$(kubectl -n default run "probe-$RANDOM" --rm -i --quiet --restart=Never --image=nginx:1.29-alpine --command -- getent hosts warehouse.larkspur.internal | awk 'NR == 1 { print $1 }')
+          [ "$got" = 10.99.0.10 ]
+      - id: whole-domain
+        description: Other names of the company domain resolve too, answered by the company server
+        failMessage: Only some names under larkspur.internal resolve. The whole domain must be answered by the company server.
+        wait: 30s
+        script: |
+          got=$(kubectl -n default run "probe-$RANDOM" --rm -i --quiet --restart=Never --image=nginx:1.29-alpine --command -- getent hosts billing.larkspur.internal | awk 'NR == 1 { print $1 }')
+          [ "$got" = 10.99.0.12 ]
+      - id: cluster-names
+        guard: true
+        description: Names of Services in the cluster still resolve
+        failMessage: A fresh pod can no longer resolve kubernetes.default.svc.cluster.local. Cluster DNS must keep working.
+        wait: 60s
+        script: |
+          want=$(kubectl -n default get service kubernetes -o jsonpath='{.spec.clusterIP}')
+          got=$(kubectl -n default run "probe-$RANDOM" --rm -i --quiet --restart=Never --image=nginx:1.29-alpine --command -- getent hosts kubernetes.default.svc.cluster.local | awk 'NR == 1 { print $1 }')
+          [ -n "$want" ] && [ "$got" = "$want" ]
+
+solutions:
+  - title: A server block for the domain in the Corefile
+    script: |
+      kubectl -n kube-system get service kube-dns -o jsonpath='{.spec.clusterIP}' > /opt/answers/cluster-dns.txt
+      kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}' > Corefile
+      cp Corefile Corefile.backup
+      cat >> Corefile <<'EOF'
+
+      larkspur.internal:53 {
+          errors
+          cache 30
+          forward . 10.43.0.53
+      }
+      EOF
+      kubectl -n kube-system create configmap coredns --from-file=Corefile --dry-run=client -o yaml > coredns-patch.yaml
+      kubectl -n kube-system patch configmap coredns --patch-file coredns-patch.yaml
+      kubectl -n kube-system rollout restart deployment coredns
+      kubectl -n kube-system rollout status deployment coredns --timeout=120s
+  - title: The extra ConfigMap that this cluster's Corefile imports
+    script: |
+      kubectl run peek --image=nginx:1.29-alpine --restart=Never
+      kubectl wait --for=condition=Ready pod/peek --timeout=120s
+      kubectl exec peek -- awk '$1 == "nameserver" { print $2 }' /etc/resolv.conf > /opt/answers/cluster-dns.txt
+      kubectl delete pod peek --now
+      kubectl apply -f - <<'EOF'
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: coredns-custom
+        namespace: kube-system
+      data:
+        larkspur.server: |
+          larkspur.internal:53 {
+              errors
+              forward . 10.43.0.53
+          }
+      EOF
+      kubectl -n kube-system rollout restart deployment coredns
+      kubectl -n kube-system rollout status deployment coredns --timeout=120s
+
+wrong:
+  - title: Two host entries copied into CoreDNS instead of forwarding the domain
+    fails: whole-domain
+    script: |
+      kubectl -n kube-system get configmap coredns -o jsonpath='{.data.NodeHosts}' > NodeHosts
+      printf '10.99.0.10 warehouse.larkspur.internal\n10.99.0.11 returns.larkspur.internal\n' >> NodeHosts
+      kubectl -n kube-system create configmap coredns --from-file=NodeHosts --dry-run=client -o yaml > coredns-patch.yaml
+      kubectl -n kube-system patch configmap coredns --patch-file coredns-patch.yaml
+      kubectl -n kube-system rollout restart deployment coredns
+      kubectl -n kube-system rollout status deployment coredns --timeout=120s
+  - title: One pod with its own DNS settings, which helps no other pod
+    fails: warehouse-resolves
+    script: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: warehouse-client
+      spec:
+        dnsPolicy: None
+        dnsConfig:
+          nameservers: ["10.43.0.53"]
+        containers:
+          - name: client
+            image: nginx:1.29-alpine
+      EOF
+  - title: A block for the wrong domain
+    fails: warehouse-resolves
+    script: |
+      kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}' > Corefile
+      printf '\ninternal.larkspur:53 {\n    forward . 10.43.0.53\n}\n' >> Corefile
+      kubectl -n kube-system create configmap coredns --from-file=Corefile --dry-run=client -o yaml > coredns-patch.yaml
+      kubectl -n kube-system patch configmap coredns --patch-file coredns-patch.yaml
+      kubectl -n kube-system rollout restart deployment coredns
+      kubectl -n kube-system rollout status deployment coredns --timeout=120s

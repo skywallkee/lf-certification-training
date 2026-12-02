@@ -1,0 +1,172 @@
+id: cka-dns-nobody-finds-the-catalog
+title: "Nobody can find the catalog"
+summary: "Name resolution is down in the whole cluster. Follow a lookup from a pod to CoreDNS, find every fault on the way and repair it."
+lessons: [cka-explore-dns]
+competencies:
+  - cka/troubleshooting/troubleshoot-services-networking
+  - cka/troubleshooting/troubleshoot-cluster-components
+  - cka/servicing-networking/coredns
+type: fix
+level: 3
+minutes: 20
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Debugging DNS Resolution"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/dns-debugging-resolution/
+  - title: "Kubernetes docs: Customizing DNS Service"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/
+
+scenario: |
+  Monday morning at Larkspur Outfitters, and the shop is down. The `storefront` pods in `shop` are not ready:
+  they cannot find the `catalog` Service any more, although nobody on the shop team changed anything. Over
+  the weekend a colleague "tidied up" the cluster's DNS. Lookups fail in every namespace.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: catalog
+    template:
+      metadata:
+        labels:
+          app: catalog
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    selector:
+      app: catalog
+    ports:
+      - port: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            env:
+              - name: CATALOG_URL
+                value: http://catalog
+            readinessProbe:
+              exec:
+                command: ["sh", "-c", "wget -q -T 2 -O /dev/null \"$CATALOG_URL\""]
+              periodSeconds: 5
+              timeoutSeconds: 4
+              failureThreshold: 1
+
+# The shop starts healthy. Then the weekend's "tidying" happens: a typing mistake in the Corefile, CoreDNS
+# restarted on it, and the selector of the DNS Service changed to a label no pod carries.
+setup: |
+  kubectl -n shop rollout status deployment/catalog --timeout=150s
+  kubectl -n shop rollout status deployment/storefront --timeout=150s
+  kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}' | sed -E 's/^([[:space:]]*)forward /\1forwrd /' > /tmp/Corefile
+  grep -q forwrd /tmp/Corefile
+  kubectl -n kube-system create configmap coredns --from-file=Corefile=/tmp/Corefile --dry-run=client -o yaml > /tmp/coredns-patch.yaml
+  kubectl -n kube-system patch configmap coredns --patch-file /tmp/coredns-patch.yaml
+  kubectl -n kube-system patch service kube-dns --type=json -p '[{"op":"replace","path":"/spec/selector/k8s-app","value":"coredns"}]'
+  kubectl -n kube-system delete pod -l k8s-app=kube-dns --wait=false
+  timeout 150 sh -c 'until [ -z "$(kubectl -n shop get deployment storefront -o jsonpath="{.status.readyReplicas}")" ]; do sleep 2; done'
+  rm -f /tmp/Corefile /tmp/coredns-patch.yaml
+
+tasks:
+  - id: names
+    title: Bring name resolution back
+    weight: 100
+    goal: |
+      Repair the cluster's DNS so that every pod can resolve Service names again, and the `storefront` pods
+      in `shop` become ready on their own.
+
+      The fault is in the cluster's DNS, not in the shop: leave the `storefront` Deployment exactly as it
+      is. There may be more than one thing wrong.
+    hints:
+      - "Start a client pod and try a lookup. Does it time out, or does it get an answer that says the name does not exist? That decides where to look."
+      - "Walk the path: the pod's resolv.conf, the Service at that address, its endpoints, the CoreDNS pods and their log."
+      - "A Service without endpoints selects no pod: compare its selector with the pods' labels. A CoreDNS pod that keeps crashing names the faulty Corefile line in its log."
+    checks:
+      - id: names-resolve
+        description: A new pod resolves the catalog Service by its full name
+        failMessage: A fresh pod still cannot resolve catalog.shop.svc.cluster.local through the cluster's DNS.
+        wait: 60s
+        script: |
+          want=$(kubectl -n shop get service catalog -o jsonpath='{.spec.clusterIP}')
+          got=$(kubectl -n default run "probe-$RANDOM" --rm -i --quiet --restart=Never --image=nginx:1.29-alpine --command -- getent hosts catalog.shop.svc.cluster.local | awk 'NR == 1 { print $1 }')
+          [ -n "$want" ] && [ "$got" = "$want" ]
+      - id: storefront-ready
+        description: Both storefront pods are ready
+        failMessage: The storefront pods are not ready yet. They become ready once they can reach the catalog by name.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.readyReplicas}')" = 2 ]
+      - id: storefront-untouched
+        guard: true
+        description: The storefront Deployment is as the shop team left it
+        failMessage: The storefront Deployment was changed. Repair the cluster's DNS and leave the shop's Deployment as it was.
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.metadata.generation}')" = 1 ]
+
+solutions:
+  - title: Repair the selector, then the Corefile, and restart CoreDNS
+    script: |
+      kubectl -n kube-system patch service kube-dns -p '{"spec":{"selector":{"k8s-app":"kube-dns"}}}'
+      kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}' | sed 's/forwrd /forward /' > Corefile
+      kubectl -n kube-system create configmap coredns --from-file=Corefile --dry-run=client -o yaml > coredns-patch.yaml
+      kubectl -n kube-system patch configmap coredns --patch-file coredns-patch.yaml
+      kubectl -n kube-system rollout restart deployment coredns
+      kubectl -n kube-system rollout status deployment coredns --timeout=120s
+  - title: Edit the ConfigMap in place, replace the crashing pod, set the selector
+    script: |
+      kubectl -n kube-system get configmap coredns -o yaml | sed 's/forwrd /forward /' | kubectl replace -f -
+      kubectl -n kube-system delete pod -l k8s-app=kube-dns
+      kubectl -n kube-system set selector service kube-dns k8s-app=kube-dns
+      kubectl -n kube-system wait --for=condition=Ready pod -l k8s-app=kube-dns --timeout=120s
+
+wrong:
+  - title: Only the Service's selector repaired, CoreDNS still crashing
+    fails: names-resolve
+    script: |
+      kubectl -n kube-system patch service kube-dns -p '{"spec":{"selector":{"k8s-app":"kube-dns"}}}'
+  - title: Only the Corefile repaired, the Service still selects nothing
+    fails: names-resolve
+    script: |
+      kubectl -n kube-system get configmap coredns -o yaml | sed 's/forwrd /forward /' | kubectl replace -f -
+      kubectl -n kube-system delete pod -l k8s-app=kube-dns
+      kubectl -n kube-system wait --for=condition=Ready pod -l k8s-app=kube-dns --timeout=120s
+  - title: The catalog's address written into the storefront pods
+    fails: storefront-untouched
+    script: |
+      ip=$(kubectl -n shop get service catalog -o jsonpath='{.spec.clusterIP}')
+      kubectl -n shop patch deployment storefront -p "{\"spec\":{\"template\":{\"spec\":{\"hostAliases\":[{\"ip\":\"$ip\",\"hostnames\":[\"catalog\"]}]}}}}"
+      kubectl -n shop rollout status deployment storefront --timeout=120s
