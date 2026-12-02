@@ -40,8 +40,10 @@ if (process.env.NARRATOR_URL && process.env.NEXT_PHASE !== "phase-production-bui
         headers: { authorization: `Bearer ${remindersSecret()}` },
         signal: AbortSignal.timeout(60 * 60_000),
       });
-      if (res.ok) console.log("[narration] prewarm:", JSON.stringify(await res.json()));
-      else console.error(`[narration] prewarm returned ${res.status}`);
+      if (res.ok) {
+        const r = (await res.json()) as { lessons: number; made: number; cached: number; failed: number };
+        console.info(`[narration] start-up check of ${r.lessons} lesson video(s): ${r.cached} sentence(s) already cached, ${r.made} narrated now, ${r.failed} failed`);
+      } else console.error(`[narration] prewarm returned ${res.status}`);
     } catch (error) {
       console.error("[narration] prewarm failed:", error instanceof Error ? error.message : error);
     }
