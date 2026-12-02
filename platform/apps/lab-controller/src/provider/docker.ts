@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { Duplex } from "node:stream";
 import Docker from "dockerode";
 import WebSocket from "ws";
-import type { Config } from "../config.ts";
+import { type Config, METRICS_SERVER_IMAGE } from "../config.ts";
 import type { ExecOptions, ExecResult, LabProvider, ProvisionContext, Resources, TerminalConnection } from "./types.ts";
 
 /**
@@ -112,7 +112,7 @@ export class DockerProvider implements LabProvider {
 
     // Every container starts at once: the grader and the workstation wait for the kubeconfigs on their own.
     const startCluster = async (name: string): Promise<[string, string]> => {
-      const k3sArgs = ["server", "--disable=traefik,metrics-server", `--tls-san=${name}`, `--write-kubeconfig=/output/${name}.yaml`, "--write-kubeconfig-mode=644"];
+      const k3sArgs = ["server", `--disable=${k3sDisabledAddons(lab.images).join(",")}`, `--tls-san=${name}`, `--write-kubeconfig=/output/${name}.yaml`, "--write-kubeconfig-mode=644"];
       const cluster = await this.docker.createContainer({
         name: `${base}-${name}`,
         Hostname: `${name}-node`,
@@ -519,6 +519,11 @@ export function openTtyd(url: string, credential: string, size: { cols: number; 
     });
     ws.on("close", () => fireClose("terminal closed"));
   });
+}
+
+/** The k3s add-ons a lab's clusters start without: metrics-server stays on only for a lab that lists its image. */
+export function k3sDisabledAddons(labImages: string[]): string[] {
+  return labImages.includes(METRICS_SERVER_IMAGE) ? ["traefik"] : ["traefik", "metrics-server"];
 }
 
 /** "nginx:1.27" -> "docker.io/library/nginx:1.27", as containerd lists it. */

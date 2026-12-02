@@ -333,8 +333,14 @@ Things to know when writing checks:
 - The seed and setup run on a cluster that has only just started: a new namespace has no `default` service account
   for a moment, so wait for it before creating bare pods (see the CKNE fixture lab).
 
+- Clusters start without metrics-server, to boot faster. A lab that needs `kubectl top` or autoscaling on CPU lists
+  `rancher/mirrored-metrics-server:v0.9.0` in `images`: its cluster then runs the metrics-server that k3s ships.
+  Metrics take about a minute to appear, so wait for them in `setup` (`until kubectl top pod ...; do sleep 2; done`).
+
 Before opening a pull request, prove the lab with a real cluster:
-`pnpm --filter @lfct/lab-controller selftest <lab-id>`.
+`pnpm --filter @lfct/lab-controller selftest <lab-id>`. On a pull request, CI runs the self-test only for the lab
+files the pull request changed (the "Labs" workflow). Every lab is tested each night and whenever the lab engine
+changes.
 
 ### The theme
 
