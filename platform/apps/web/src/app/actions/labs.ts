@@ -4,7 +4,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import * as z from "zod";
-import { EXTEND_MINUTES, type CheckResult } from "@lfct/labs";
+import { EXTEND_MINUTES, type CheckProgress } from "@lfct/labs";
 import { getDb } from "@/db";
 import { labHintUse, labSession } from "@/db/schema";
 import {
@@ -18,6 +18,7 @@ import {
   getUsage,
   canOpen,
   leaveQueue,
+  publicProgress,
   startOrQueue,
   type StartOrQueue,
 } from "@/server/labs";
@@ -60,9 +61,13 @@ export async function startLabAction(form: FormData): Promise<void> {
   redirect(`/labs/sessions/${sessionId}`);
 }
 
-export type CheckState = { ok: true; results: CheckResult[]; score: number; at: string } | { ok: false; error: string };
+export type CheckState = { ok: true; progress: CheckProgress } | { ok: false; error: string };
 
-/** "Check my work": grades the cluster now. Results are stored by the controller and returned here. */
+/**
+ * "Check my work": asks the controller to grade the cluster now. The checks run in the background (some wait a
+ * minute or more for an outcome); this returns the run as it starts and the player follows it through
+ * /api/labs/sessions/<id>/check.
+ */
 export async function checkLabAction(sessionId: string): Promise<CheckState> {
   const id = SessionId.parse(sessionId);
   const user = await requireUser(`/labs/sessions/${id}`);
@@ -70,21 +75,24 @@ export async function checkLabAction(sessionId: string): Promise<CheckState> {
   if (!session || session.status !== "ready") return { ok: false, error: "This lab is not running." };
   if (session.mode !== "lab") return { ok: false, error: "Mock exams check one task at a time, in practice mode only." };
   try {
-    const out = await callController<{ results: CheckResult[]; score: number }>(`/sessions/${id}/check`);
-    return { ok: true, results: out.results.map(({ detail: _detail, ...r }) => r), score: out.score, at: new Date().toISOString() };
+    const out = await callController<{ progress: CheckProgress }>(`/sessions/${id}/check`, { timeoutMs: 15_000 });
+    return { ok: true, progress: publicProgress(out.progress) };
   } catch (err) {
     return { ok: false, error: err instanceof ControllerError ? err.message : "Checking failed. Try again." };
   }
 }
 
-/** Finish: grade one last time, delete the cluster, show the results. */
+/**
+ * Finish: the controller grades one last time and deletes the cluster, in the background. The player shows
+ * "Grading" meanwhile and opens the results when the session has ended.
+ */
 export async function finishLabAction(form: FormData): Promise<void> {
   const id = SessionId.parse(form.get("session"));
   const user = await requireUser(`/labs/sessions/${id}`);
   const session = await getSession(id, user.id);
   if (!session) redirect("/labs");
   try {
-    await callController(`/sessions/${id}/finish`, { timeoutMs: 180_000 });
+    await callController(`/sessions/${id}/finish`, { timeoutMs: 15_000 });
   } catch (err) {
     // The controller is gone: end the row so the learner is not stuck; the sweeper removes leftovers later.
     await getDb()
@@ -93,7 +101,8 @@ export async function finishLabAction(form: FormData): Promise<void> {
       .where(and(eq(labSession.id, id), sql`${labSession.status} in ('requested', 'booting', 'ready')`));
   }
   revalidatePath("/labs");
-  redirect(`/labs/history/${id}`);
+  // The session page shows the grading and moves on to the results by itself.
+  redirect(`/labs/sessions/${id}`);
 }
 
 export type ExtendState = { ok: true; expiresAt: string } | { ok: false; error: string };

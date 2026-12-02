@@ -2,9 +2,10 @@
 
 import { useState, type ReactNode } from "react";
 import { CheckCircle2, ChevronLeft, ChevronRight, CircleDashed, Copy, Flag, Lightbulb, Loader2, XCircle } from "lucide-react";
-import type { CheckResult } from "@lfct/labs/status";
+import type { CheckProgress, CheckResult } from "@lfct/labs/status";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { en } from "@/messages/en";
 import type { PlayerTask } from "./lab-player";
 
 type TaskState = "passed" | "failed" | "unchecked" | "checking";
@@ -20,6 +21,8 @@ export function ExercisePanel(props: {
   bodies: Record<string, ReactNode>;
   states: Record<string, TaskState | undefined>;
   results: CheckResult[];
+  /** Checks that are not true yet and are still being tried while a check runs. */
+  waiting?: CheckProgress["waiting"];
   hints: Record<string, string[]>;
   multiCluster: boolean;
   canAct: boolean;
@@ -45,6 +48,7 @@ export function ExercisePanel(props: {
   const task = tasks[current]!;
   const flagged = flags.includes(task.id);
   const results = props.results.filter((r) => r.taskId === task.id);
+  const waiting = (props.waiting ?? []).filter((w) => w.taskId === task.id);
   const shown = props.hints[task.id] ?? [];
   const contextCommand = `kubectl config use-context ${task.cluster}`;
   const unsolved = tasks.filter((t) => props.states[t.id] !== "passed").length;
@@ -133,7 +137,7 @@ export function ExercisePanel(props: {
 
         <div className="text-[15px]">{props.bodies[task.id]}</div>
 
-        {results.length > 0 ? (
+        {results.length + waiting.length > 0 ? (
           <ul className="flex flex-col gap-1.5" aria-label={`Checks for ${noun.toLowerCase()} ${current + 1}`}>
             {results.map((r) => (
               <li key={r.checkId} className="flex items-start gap-2 text-sm">
@@ -149,7 +153,23 @@ export function ExercisePanel(props: {
                 </span>
               </li>
             ))}
+            {waiting.map((w) => (
+              <li key={w.checkId} className="flex items-start gap-2 text-sm">
+                <Loader2 aria-hidden="true" className="mt-0.5 size-4 shrink-0 animate-spin text-primary motion-reduce:animate-none" />
+                <span>
+                  {w.message ? `${w.message} ` : null}
+                  <span className="text-muted-foreground">{en.labs.checkStillTrying(w.secondsLeft)}</span>
+                </span>
+              </li>
+            ))}
           </ul>
+        ) : null}
+
+        {props.states[task.id] === "checking" && waiting.length === 0 ? (
+          <p className="flex items-start gap-2 text-sm text-muted-foreground">
+            <Loader2 aria-hidden="true" className="mt-0.5 size-4 shrink-0 animate-spin motion-reduce:animate-none" />
+            {en.labs.checkTaskRunning}
+          </p>
         ) : null}
 
         {props.renderActions?.(task)}

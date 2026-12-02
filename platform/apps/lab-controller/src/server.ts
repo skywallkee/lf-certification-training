@@ -9,8 +9,9 @@ import type { TerminalRelay } from "./relay.ts";
  *
  *   GET  /health                    liveness and provider name (no auth)
  *   POST /sessions/:id/provision    start booting a `requested` session (202)
- *   POST /sessions/:id/check        grade now, returns { results, score }; ?task=<id> grades one task (mock practice)
- *   POST /sessions/:id/finish       final grading, delete resources, returns { score }
+ *   POST /sessions/:id/check        start grading in the background (202, the run's progress); ?task=<id> grades one task (mock practice)
+ *   GET  /sessions/:id/check        progress of the newest grading run: verdicts so far, checks still waiting, the score when done
+ *   POST /sessions/:id/finish       start the final grading and the deletion in the background (202); the session's status tells the rest
  *   POST /sessions/:id/kill         delete resources without grading (admin)
  *
  * Requests whose Host is `<docs site>.localhost` go to the docs viewer proxy instead (see docs-proxy.ts).
@@ -39,16 +40,18 @@ export function createServer(deps: {
       const url = new URL(req.url ?? "/", "http://localhost");
       if (req.method === "GET" && url.pathname === "/health") return send(200, { ok: true, provider: deps.providerName });
       const match = /^\/sessions\/([0-9a-f-]{36})\/(provision|check|finish|kill)$/.exec(url.pathname);
-      if (!match || req.method !== "POST") return send(404, { error: "not found" });
+      const progress = match && req.method === "GET" && match[2] === "check";
+      if (!match || (req.method !== "POST" && !progress)) return send(404, { error: "not found" });
       if (!authorized(req)) return send(401, { error: "unauthorized" });
       const [, id, action] = match as unknown as [string, string, string];
+      if (progress) return send(200, { progress: deps.sessions.checkProgress(id) });
       switch (action) {
         case "provision":
           return (await deps.sessions.startProvisioning(id)) ? send(202, { ok: true }) : send(409, { error: "session is not waiting to start" });
         case "check":
-          return send(200, await deps.sessions.check(id, url.searchParams.get("task") ?? undefined));
+          return send(202, { progress: await deps.sessions.startCheck(id, url.searchParams.get("task") ?? undefined) });
         case "finish":
-          return send(200, await deps.sessions.end(id, "finished", "Finished by the learner."));
+          return send(202, { ending: await deps.sessions.startEnd(id, "finished", "Finished by the learner.") });
         case "kill":
           return send(200, await deps.sessions.end(id, "killed", "Ended by an admin."));
       }

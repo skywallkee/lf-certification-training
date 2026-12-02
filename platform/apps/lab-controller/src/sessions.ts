@@ -1,5 +1,5 @@
-import { EXTEND_MINUTES, START_WINDOW_MINUTES, isActive, scoreOf, type BootStepKey, type CheckResult, bootStepIndex } from "@lfct/labs";
-import { and, eq, inArray, lt } from "drizzle-orm";
+import { EXTEND_MINUTES, START_WINDOW_MINUTES, isActive, scoreOf, type BootStepKey, type CheckProgress, type CheckResult, bootStepIndex } from "@lfct/labs";
+import { and, eq, inArray, isNull, lt } from "drizzle-orm";
 import { runChecks } from "./grader.ts";
 import type { Db, LabRow, SessionRow } from "./db.ts";
 import { schema } from "./db.ts";
@@ -15,19 +15,29 @@ export interface GradeOutcome {
 
 type EndReason = "finished" | "expired" | "killed" | "failed";
 
+/** A grading run the controller keeps in memory while it works and until the next one replaces it. */
+interface Run {
+  progress: CheckProgress;
+  abort: AbortController;
+  outcome: Promise<GradeOutcome>;
+}
+
 /**
  * Session lifecycle. The web app inserts `requested` rows; everything after that happens here, one operation at a
  * time per session.
  */
 export class Sessions {
   private readonly locks = new Map<string, Promise<unknown>>();
+  /** The newest grading run of each live session: what the player's progress display reads. */
+  private readonly runs = new Map<string, Run>();
+  private runCounter = 0;
   /** Called when a session ends, so open terminals can be closed. */
   onEnded: (sessionId: string) => void = () => undefined;
 
   constructor(
     private readonly db: Db,
     private readonly provider: LabProvider,
-    private readonly opts: { bootTimeoutSeconds: number },
+    private readonly opts: { bootTimeoutSeconds: number; checkRetryMs?: number },
   ) {}
 
   /** Serialises operations on one session. */
@@ -117,30 +127,107 @@ export class Sessions {
     }
   }
 
-  private async grade(session: SessionRow, lab: LabRow, kind: "check" | "final", onlyTask?: string): Promise<GradeOutcome> {
-    const results = await runChecks(this.provider, session.id, session.resources as Resources, lab, onlyTask);
-    const score = scoreOf(lab.tasks, results);
-    const [run] = await this.db.insert(labCheckRun).values({ sessionId: session.id, kind, results, score }).returning({ id: labCheckRun.id });
-    return { results, score, runId: run!.id };
+  /**
+   * Starts a grading run in the background and returns it at once. The run takes its turn behind whatever the
+   * session is doing; its progress is in `runs` from the first moment.
+   */
+  private startRun(session: SessionRow, lab: LabRow, kind: "check" | "final", onlyTask?: string): Run {
+    const abort = new AbortController();
+    const total = lab.tasks.filter((t) => onlyTask === undefined || t.id === onlyTask).reduce((n, t) => n + t.checks.length, 0);
+    const progress: CheckProgress = { run: ++this.runCounter, kind, ...(onlyTask !== undefined ? { taskId: onlyTask } : {}), state: "running", total, done: 0, results: [], waiting: [] };
+    const outcome = (async (): Promise<GradeOutcome> => {
+      try {
+        const results = await runChecks(this.provider, session.id, session.resources as Resources, lab, onlyTask, {
+          signal: abort.signal,
+          retryMs: this.opts.checkRetryMs,
+          onProgress: (p) => {
+            progress.done = p.results.length;
+            // A final grading tells how far it is, never what passed or failed: results show once the session has ended.
+            progress.waiting = kind === "check" ? p.waiting : p.waiting.map(({ message: _message, ...w }) => w);
+            if (kind === "check") progress.results = p.results;
+          },
+        });
+        const score = scoreOf(lab.tasks, results);
+        const [row] = await this.db.insert(labCheckRun).values({ sessionId: session.id, kind, results, score }).returning({ id: labCheckRun.id });
+        progress.state = "done";
+        progress.done = results.length;
+        progress.waiting = [];
+        if (kind === "check") {
+          progress.results = results;
+          progress.score = score;
+        }
+        return { results, score, runId: row!.id };
+      } catch (err) {
+        progress.state = "failed";
+        progress.waiting = [];
+        progress.error = abort.signal.aborted ? "The lab ended before the checks were done." : "The checks could not be run. Try again.";
+        throw err;
+      }
+    })();
+    // Whoever awaits the outcome sees the error; nobody has to.
+    outcome.catch((err) => {
+      if (!abort.signal.aborted) console.error(`[lab ${session.id}] ${kind} grading failed`, err);
+    });
+    const run = { progress, abort, outcome };
+    this.runs.set(session.id, run);
+    return run;
   }
 
   /**
-   * "Check my work": grades the cluster as it is now. Mock exams: refused in exam mode (no feedback until the
-   * end, enforced here and not only in the player); practice mode checks one task at a time.
+   * "Check my work": starts grading the cluster as it is now and returns the run's progress at once; the checks
+   * go on in the background (see checkProgress). Pressed again while a run is going, it returns that run. Mock
+   * exams: refused in exam mode (no feedback until the end, enforced here and not only in the player); practice
+   * mode checks one task at a time.
    */
-  check(sessionId: string, taskId?: string): Promise<GradeOutcome> {
-    return this.withLock(sessionId, async () => {
-      const found = await this.get(sessionId);
-      if (!found) throw new HttpError(404, "no such session");
-      const { session, lab } = found;
-      if (session.status !== "ready") throw new HttpError(409, "the lab is not running");
-      if (session.mode === "exam") throw new HttpError(403, "exam mode gives no feedback until the end");
-      if (session.mode === "practice") {
-        if (!session.startedAt) throw new HttpError(409, "the mock exam has not started");
-        if (!taskId || !lab.tasks.some((t) => t.id === taskId)) throw new HttpError(400, "practice mode checks one task: name it");
-      }
-      return this.grade(session, lab, "check", taskId);
-    });
+  async startCheck(sessionId: string, taskId?: string): Promise<CheckProgress> {
+    return this.snapshot(await this.beginCheck(sessionId, taskId));
+  }
+
+  /** Starts a check as startCheck does and waits for its outcome. */
+  async check(sessionId: string, taskId?: string): Promise<GradeOutcome> {
+    return (await this.beginCheck(sessionId, taskId)).outcome;
+  }
+
+  private async beginCheck(sessionId: string, taskId?: string): Promise<Run> {
+    const found = await this.get(sessionId);
+    if (!found) throw new HttpError(404, "no such session");
+    const { session, lab } = found;
+    if (session.status !== "ready" || session.endingAt) throw new HttpError(409, "the lab is not running");
+    if (session.mode === "exam") throw new HttpError(403, "exam mode gives no feedback until the end");
+    if (session.mode === "practice") {
+      if (!session.startedAt) throw new HttpError(409, "the mock exam has not started");
+      if (!taskId || !lab.tasks.some((t) => t.id === taskId)) throw new HttpError(400, "practice mode checks one task: name it");
+    }
+    // No await between here and startRun, so two presses cannot start two runs.
+    const current = this.runs.get(sessionId);
+    if (current?.progress.state === "running") {
+      if (current.progress.kind === "check" && current.progress.taskId === taskId) return current;
+      throw new HttpError(409, "another check is still running");
+    }
+    return this.startRun(session, lab, "check", taskId);
+  }
+
+  /** Where the session's newest grading run stands, or null if there has been none since the controller started. */
+  checkProgress(sessionId: string): CheckProgress | null {
+    const run = this.runs.get(sessionId);
+    return run ? this.snapshot(run) : null;
+  }
+
+  private snapshot(run: Run): CheckProgress {
+    return { ...run.progress, results: [...run.progress.results], waiting: [...run.progress.waiting] };
+  }
+
+  /**
+   * Finish, from the learner: marks the session as ending and returns at once; grading and deleting go on in the
+   * background, and the player follows them through the session's status. Returns false when there is nothing
+   * to end.
+   */
+  async startEnd(sessionId: string, reason: EndReason, message?: string): Promise<boolean> {
+    const found = await this.get(sessionId);
+    if (!found || !isActive(found.session.status)) return false;
+    await this.db.update(labSession).set({ endingAt: new Date() }).where(and(eq(labSession.id, sessionId), isNull(labSession.endingAt)));
+    void this.end(sessionId, reason, message).catch((err) => console.error(`[lab ${sessionId}] ending failed`, err));
+    return true;
   }
 
   /**
@@ -148,6 +235,9 @@ export class Sessions {
    * Safe to call twice.
    */
   end(sessionId: string, reason: EndReason, message?: string): Promise<{ score: number | null }> {
+    // A "Check my work" that is still waiting for its checks would hold the session up for minutes: stop it.
+    const interim = this.runs.get(sessionId);
+    if (interim?.progress.kind === "check" && interim.progress.state === "running") interim.abort.abort();
     return this.withLock(sessionId, async () => {
       const found = await this.get(sessionId);
       if (!found) {
@@ -155,10 +245,19 @@ export class Sessions {
         return { score: null };
       }
       const { session, lab } = found;
-      if (!isActive(session.status)) return { score: session.score };
+      if (!isActive(session.status)) {
+        this.runs.delete(sessionId);
+        return { score: session.score };
+      }
       const mock = session.mode !== "lab";
       // Tell players opened from now on (a refresh, another tab) that the session is ending.
       await this.db.update(labSession).set({ endingAt: new Date() }).where(eq(labSession.id, sessionId));
+      // No check starts from here on; one that slipped in before is stopped, and its last attempt awaited.
+      const running = this.runs.get(sessionId);
+      if (running?.progress.state === "running") {
+        running.abort.abort();
+        await running.outcome.catch(() => undefined);
+      }
       // Mock exams freeze the terminal before grading, so no command runs while the checks do.
       if (mock) this.onEnded(sessionId);
       let score: number | null = null;
@@ -166,7 +265,7 @@ export class Sessions {
       const gradable = session.status === "ready" && reason !== "killed" && (!mock || session.startedAt !== null);
       if (gradable) {
         try {
-          score = (await this.grade(session, lab, "final")).score;
+          score = (await this.startRun(session, lab, "final").outcome).score;
         } catch (err) {
           console.error(`[lab ${sessionId}] final grading failed`, err);
         }
@@ -176,6 +275,7 @@ export class Sessions {
         .update(labSession)
         .set({ status: reason, endedAt: new Date(), score, statusMessage: message ?? null })
         .where(eq(labSession.id, sessionId));
+      this.runs.delete(sessionId);
       this.onEnded(sessionId);
       return { score };
     });

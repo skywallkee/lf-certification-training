@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState, useTransition, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { BookOpen, ListChecks, Loader2 } from "lucide-react";
 import type { PlayerState } from "@lfct/labs/player";
 import { taskStates, type CheckResult } from "@lfct/labs/status";
@@ -18,6 +18,7 @@ import { DocsPanel, type DocsLink } from "./docs-panel";
 import { ExercisePanel } from "./exercise-panel";
 import { SessionTimer } from "./session-timer";
 import { TerminalPane } from "./terminal-pane";
+import { useCheckRun } from "./use-check-run";
 import { usePlayerState } from "./use-player-state";
 import { TabTitle } from "./tab-title";
 
@@ -73,8 +74,6 @@ export function LabPlayer(props: PlayerProps) {
   const [poll, setPoll] = useState<Poll>(props.initial);
   const [skewMs, setSkewMs] = useState(() => new Date(props.initial.now).getTime() - Date.now());
   const [check, setCheck] = useState(props.lastCheck);
-  const [checkError, setCheckError] = useState<string | null>(null);
-  const [checking, startChecking] = useTransition();
   const [hints, setHints] = useState<Record<string, string[]>>(() => Object.fromEntries(props.tasks.map((t) => [t.id, t.hints])));
   const [notice, setNotice] = useState<string | null>(null);
   const [elapsed, setElapsed] = useState(0);
@@ -89,6 +88,11 @@ export function LabPlayer(props: PlayerProps) {
   const ended = !["requested", "booting", "ready"].includes(poll.status);
   const ending = !ended && (poll.ending || finishing);
   const ready = poll.status === "ready" && !ending;
+  // Checks run in the background on the lab controller; `run` is the one going on (or the last one) as it stands.
+  const { progress: run, error: checkError, start: startCheck, checking } = useCheckRun(props.sessionId, {
+    watch: ending,
+    onDone: (p) => setCheck({ results: p.results, score: p.score ?? 0, at: new Date().toISOString() }),
+  });
 
   const refresh = useCallback(async () => {
     const res = await fetch(`/api/labs/sessions/${props.sessionId}`, { cache: "no-store" }).catch(() => null);
@@ -132,14 +136,7 @@ export function LabPlayer(props: PlayerProps) {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const runCheck = () => {
-    setCheckError(null);
-    startChecking(async () => {
-      const out = await checkLabAction(props.sessionId);
-      if (out.ok) setCheck({ results: out.results, score: out.score, at: out.at });
-      else setCheckError(out.error);
-    });
-  };
+  const runCheck = () => void startCheck(() => checkLabAction(props.sessionId));
 
   const extend = async () => {
     const out = await extendLabAction(props.sessionId);
@@ -155,9 +152,17 @@ export function LabPlayer(props: PlayerProps) {
     else setNotice(out.error);
   };
 
-  const states = taskStates(props.tasks, check?.results);
+  // While a check runs, its verdicts show as they arrive; a task is "checking" until all of its checks are in.
+  const live = checking && run?.kind === "check" && run.state === "running" ? run : null;
+  const shown = live ? live.results : (check?.results ?? []);
+  const states: Record<string, "passed" | "failed" | "unchecked" | "checking"> = taskStates(props.tasks, live ? shown : check?.results);
+  if (checking) {
+    for (const t of props.tasks) if (shown.filter((r) => r.taskId === t.id).length < t.checks.length) states[t.id] = "checking";
+  }
+  const waiting = live?.waiting ?? [];
   const passed = check?.results.filter((r) => r.passed).length ?? 0;
   const total = check?.results.length ?? 0;
+  const grading = ending && run?.kind === "final" ? run : null;
 
   return (
     <div className="flex h-dvh min-h-[600px] flex-col">
@@ -254,7 +259,12 @@ export function LabPlayer(props: PlayerProps) {
 
           <div id="panel-exercises" role="tabpanel" aria-labelledby="tab-exercises" hidden={tab !== "exercises"} className="flex min-h-0 flex-1 flex-col gap-4">
             <div aria-live="polite" className="text-sm">
-              {checkError ? (
+              {checking ? (
+                <p className="rounded-md bg-primary-soft px-3 py-2">
+                  <strong>{live ? en.labs.checkProgress(live.done, live.total) : en.labs.checking}</strong>
+                  {waiting.length > 0 ? ` ${en.labs.checkWaiting(waiting.length)}` : null}
+                </p>
+              ) : checkError ? (
                 <p className="rounded-md bg-destructive-soft px-3 py-2 text-destructive">{checkError}</p>
               ) : check ? (
                 <p className="rounded-md bg-muted px-3 py-2">
@@ -268,8 +278,9 @@ export function LabPlayer(props: PlayerProps) {
               sessionId={props.sessionId}
               tasks={props.tasks}
               bodies={props.bodies}
-              states={checking ? Object.fromEntries(props.tasks.map((t) => [t.id, "checking" as const])) : states}
-              results={check?.results ?? []}
+              states={states}
+              results={shown}
+              waiting={waiting}
               hints={hints}
               multiCluster={props.multiCluster}
               canAct={ready}
@@ -291,7 +302,10 @@ export function LabPlayer(props: PlayerProps) {
             <section aria-live="polite" className="flex flex-1 flex-col items-center justify-center gap-3 rounded-lg border bg-card p-8 text-center">
               <Loader2 aria-hidden="true" className="size-8 animate-spin text-primary motion-reduce:animate-none" />
               <h2 className="text-lg font-semibold">Grading and deleting your lab…</h2>
-              <p className="text-sm text-muted-foreground">Your results open here when it is done.</p>
+              <p className="text-sm text-muted-foreground">
+                {grading && grading.state === "running" ? `${en.labs.checkProgress(grading.done, grading.total)} ` : null}
+                Your results open here when it is done.
+              </p>
             </section>
           ) : ready ? (
             <TerminalPane sessionId={props.sessionId} onEnded={refresh} />

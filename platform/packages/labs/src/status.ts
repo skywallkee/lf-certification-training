@@ -37,6 +37,34 @@ export interface CheckResult {
   guard?: boolean;
 }
 
+/**
+ * A grading run as the lab controller reports it while it works in the background: "Check my work", one task's
+ * check in a practice mock exam, or the final grading when a session ends. The web app starts a run and then asks
+ * for this every second or two, so no request ever waits for the checks themselves.
+ */
+export interface CheckProgress {
+  /** Counts up with every run the controller starts, so a client can tell a new run from the one it saw. */
+  run: number;
+  kind: "check" | "final";
+  /** The one task a practice-mode check is about. */
+  taskId?: string;
+  state: "running" | "done" | "failed";
+  /** Checks in this run, and how many of them have their verdict. */
+  total: number;
+  done: number;
+  /** Verdicts so far, in the lab's order. Always empty for a final grading: its results show once the lab has ended. */
+  results: CheckResult[];
+  /**
+   * Checks that are not true yet and are still being tried: the seconds each has left and, for a learner's own
+   * check (never for a final grading), what to say about it meanwhile.
+   */
+  waiting: { taskId: string; checkId: string; secondsLeft: number; message?: string }[];
+  /** Set when the run is done. */
+  score?: number;
+  /** Set when the run failed as a whole (the checks could not be run). */
+  error?: string;
+}
+
 export interface TaskWeight {
   id: string;
   weight: number;

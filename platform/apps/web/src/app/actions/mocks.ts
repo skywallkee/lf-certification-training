@@ -4,10 +4,10 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import * as z from "zod";
-import { MOCK_MODES, type CheckResult } from "@lfct/labs";
+import { MOCK_MODES, type CheckProgress } from "@lfct/labs";
 import { getDb } from "@/db";
 import { labSession } from "@/db/schema";
-import { callController, ControllerError, getCapacity, getSession, getUsage, startOrQueue, type StartOrQueue } from "@/server/labs";
+import { callController, ControllerError, getCapacity, getSession, getUsage, publicProgress, startOrQueue, type StartOrQueue } from "@/server/labs";
 import { getMock, getMockAttemptsUsed, mockBlockFor } from "@/server/mocks";
 import { canOpen } from "@/server/labs";
 import { requireUser } from "@/server/session";
@@ -78,9 +78,12 @@ export async function beginMockAction(sessionId: string): Promise<BeginState> {
   return { ok: true, expiresAt: row.expiresAt.toISOString(), startedAt: row.startedAt.toISOString() };
 }
 
-export type TaskCheckState = { ok: true; taskId: string; results: CheckResult[]; at: string } | { ok: false; error: string };
+export type TaskCheckState = { ok: true; progress: CheckProgress } | { ok: false; error: string };
 
-/** Practice mode only: grades one task now. The controller refuses it in exam mode. */
+/**
+ * Practice mode only: asks the controller to grade one task now; the player follows the run through
+ * /api/labs/sessions/<id>/check. The controller refuses it in exam mode.
+ */
 export async function checkMockTaskAction(sessionId: string, taskId: string): Promise<TaskCheckState> {
   const id = SessionId.parse(sessionId);
   const task = z.string().min(1).max(64).parse(taskId);
@@ -89,21 +92,24 @@ export async function checkMockTaskAction(sessionId: string, taskId: string): Pr
   if (!session || session.status !== "ready" || !session.startedAt) return { ok: false, error: "This attempt is not running." };
   if (session.mode !== "practice") return { ok: false, error: "Exam mode gives no feedback until the end." };
   try {
-    const out = await callController<{ results: CheckResult[] }>(`/sessions/${id}/check?task=${encodeURIComponent(task)}`);
-    return { ok: true, taskId: task, results: out.results.map(({ detail: _detail, ...r }) => r), at: new Date().toISOString() };
+    const out = await callController<{ progress: CheckProgress }>(`/sessions/${id}/check?task=${encodeURIComponent(task)}`, { timeoutMs: 15_000 });
+    return { ok: true, progress: publicProgress(out.progress) };
   } catch (err) {
     return { ok: false, error: err instanceof ControllerError ? err.message : "Checking failed. Try again." };
   }
 }
 
-/** Submit (or time up): freeze the terminal, grade every task, delete the clusters, show the results. */
+/**
+ * Submit (or time up): the controller freezes the terminal, grades every task and deletes the clusters, in the
+ * background. The player shows "Grading" meanwhile and opens the results when the attempt has ended.
+ */
 export async function submitMockAction(form: FormData): Promise<void> {
   const id = SessionId.parse(form.get("session"));
   const user = await requireUser(`/mocks/attempts/${id}`);
   const session = await getSession(id, user.id);
   if (!session || session.mode === "lab") redirect("/mocks");
   try {
-    await callController(`/sessions/${id}/finish`, { timeoutMs: 300_000 });
+    await callController(`/sessions/${id}/finish`, { timeoutMs: 15_000 });
   } catch (err) {
     // The controller is gone: end the row so the learner is not stuck; the sweeper removes leftovers later.
     await getDb()
@@ -112,5 +118,6 @@ export async function submitMockAction(form: FormData): Promise<void> {
       .where(and(eq(labSession.id, id), sql`${labSession.status} in ('requested', 'booting', 'ready')`));
   }
   revalidatePath("/mocks");
-  redirect(`/mocks/results/${id}`);
+  // The attempt page shows the grading and moves on to the results by itself.
+  redirect(`/mocks/attempts/${id}`);
 }

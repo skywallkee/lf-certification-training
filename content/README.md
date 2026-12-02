@@ -280,7 +280,8 @@ tasks:
           [ "$(kubectl auth can-i get secrets -n shop --as=system:serviceaccount:ci:deployer)" = no ]
       - id: storefront-ready
         description: Both copies of the storefront are ready
-        wait: 60s                  # how long to wait for the outcome (default 5 s, up to 120s)
+        wait: 60s                  # how long to keep trying for the outcome (default 5 s, up to 120s); the learner
+                                   # sees the check as "not true yet" meanwhile, and other tasks are checked
         assert:                    # a Chainsaw assert: a partial object to match
           apiVersion: apps/v1
           kind: Deployment
@@ -333,6 +334,10 @@ Things to know when writing checks:
 - A script runs with `set -eo pipefail`, so every line counts. A line that starts with `!` is the exception: bash
   never stops on it. To test that something is **not** allowed, compare the output:
   `[ "$(kubectl auth can-i get secrets ...)" = no ]`.
+- A task's checks run in the order written, and a check starts when the one before it has its verdict. Tasks are
+  checked side by side: while one task's check waits, the next task's checks are tried. So a check must not count
+  on the time another *task* took; give it its own `wait`
+  ([ADR 0034](../docs/adr/0034-grading-runs-in-the-background.md)).
 - Each check has exactly one of `assert` or `script`. Asserts can use Chainsaw's JMESPath forms, such as
   `(length(spec.containers)): 1`.
 - With more than one cluster, the learner switches context per task (`kubectl config use-context c2`), as in the
