@@ -1,0 +1,460 @@
+id: cka-capstone-core-concepts
+title: "Capstone: Open the outlet store"
+summary: "Section capstone. Take over a half-finished namespace: get its Deployment running under a Pod limit, repair its Service, open it on a node port, add a Pod that calls another namespace, and write it all down as a manifest."
+lessons:
+  - cka-kubectl-apply-command
+  - cka-deployments
+  - cka-services
+  - cka-services-cluster-ip
+  - cka-namespaces
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+  - cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+  - cka/troubleshooting/troubleshoot-services-networking
+type: fix
+level: 3
+minutes: 30
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Deployments"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/
+  - title: "Kubernetes docs: Service"
+    url: https://kubernetes.io/docs/concepts/services-networking/service/
+  - title: "Kubernetes docs: Resource Quotas"
+    url: https://kubernetes.io/docs/concepts/policy/resource-quotas/
+  - title: "Kubernetes docs: DNS for Services and Pods"
+    url: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/
+
+scenario: |
+  Larkspur Outfitters opens an outlet store on Friday. A colleague set up the namespace `outlet` for it, got
+  half-way and left on holiday. The Deployment `outlet-web` has no ready copy, its Service answers nobody, and
+  the outlet is not reachable from outside the cluster yet. The catalogue it sells from belongs to another team
+  and runs in the namespace `shop`.
+
+  You take over. The goals are independent, but the later ones are easier once the first is done.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: outlet
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: catalog-conf
+    namespace: shop
+  data:
+    default.conf: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "catalog: 214 items in stock\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: catalog
+    template:
+      metadata:
+        labels:
+          app: catalog
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - name: conf
+                mountPath: /etc/nginx/conf.d
+        volumes:
+          - name: conf
+            configMap:
+              name: catalog-conf
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    selector:
+      app: catalog
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: v1
+  kind: ResourceQuota
+  metadata:
+    name: team-limit
+    namespace: outlet
+  spec:
+    hard:
+      pods: "3"
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: outlet-web-conf
+    namespace: outlet
+  data:
+    default.conf: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "outlet store: open\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: outlet-admin
+    namespace: outlet
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: outlet-admin
+    template:
+      metadata:
+        labels:
+          app: outlet-admin
+          tier: web
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: outlet-web
+    namespace: outlet
+  spec:
+    replicas: 3
+    selector:
+      matchLabels:
+        app: outlet-web
+    template:
+      metadata:
+        labels:
+          app: outlet-web
+          tier: web
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: ngnix:1.29-alpine
+            volumeMounts:
+              - name: conf
+                mountPath: /etc/nginx/conf.d
+        volumes:
+          - name: conf
+            configMap:
+              name: outlet-web-conf
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: outlet-web
+    namespace: outlet
+  spec:
+    selector:
+      app: outlet
+    ports:
+      - port: 80
+        targetPort: 8080
+
+# The admin tool takes one of the three Pods the quota allows, so only two Pods of outlet-web exist, and neither
+# can pull its image.
+setup: |
+  kubectl -n shop rollout status deployment/catalog --timeout=150s
+  kubectl -n outlet rollout status deployment/outlet-admin --timeout=150s
+  timeout 90 sh -c 'until kubectl -n outlet get pods -l app=outlet-web --no-headers 2>/dev/null | grep -Eq "ErrImagePull|ImagePullBackOff"; do sleep 1; done'
+
+tasks:
+  - id: running
+    title: Get the outlet running
+    weight: 25
+    goal: |
+      The Deployment `outlet-web` in `outlet` must have three ready copies running the image
+      `nginx:1.29-alpine`. More than one thing stands in the way.
+
+      The outlet team is allowed five Pods in its namespace and not one more: a limit on the number of Pods
+      must stay in force in `outlet`.
+    hints:
+      - "Count the Pods of outlet-web. Fewer exist than the Deployment asks for, and those that exist have a problem of their own."
+      - "A Pod that does not start says why in its events. A Pod that was never created leaves its reason on the ReplicaSet, and `kubectl describe namespace` shows what the namespace allows."
+      - "Correct the image name of the container, and raise the Pod limit of the namespace to five. If the rollout stays stuck afterwards, restart it."
+    checks:
+      - id: three-ready
+        description: outlet-web has three ready copies on nginx:1.29-alpine
+        failMessage: outlet-web does not have three ready copies on nginx:1.29-alpine yet.
+        wait: 60s
+        script: |
+          d=$(kubectl -n outlet get deployment outlet-web -o json)
+          [ "$(jq -r '.spec.template.spec.containers[0].image' <<<"$d")" = nginx:1.29-alpine ]
+          [ "$(jq -r '.spec.replicas' <<<"$d")" = 3 ]
+          [ "$(jq -r '.status.observedGeneration' <<<"$d")" = "$(jq -r '.metadata.generation' <<<"$d")" ]
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = 3 ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" = 3 ]
+      - id: pod-limit
+        guard: true
+        description: The namespace outlet still allows five Pods at most
+        failMessage: Nothing limits the number of Pods in outlet to five or fewer any more.
+        script: |
+          kubectl -n outlet get resourcequota -o json \
+            | jq -e '[.items[].spec.hard.pods // empty | tonumber | select(. <= 5)] | length > 0' >/dev/null
+
+  - id: service
+    title: Repair the Service
+    weight: 20
+    goal: |
+      Inside the cluster, the outlet is called by the name `outlet-web`. A request to
+      `http://outlet-web.outlet.svc.cluster.local` from any namespace must be answered by a Pod of the
+      Deployment `outlet-web`, and never by any other Pod.
+    hints:
+      - "Ask the Service which Pods it found: `kubectl -n outlet get endpointslices`."
+      - "A Service finds Pods by label and sends traffic to a port of the container. Both must match what the Pods really have."
+      - "Compare the Service's selector with the labels of the outlet-web Pods, and its target port with the port nginx listens on. Pick a label that only those Pods carry."
+    checks:
+      - id: service-answers
+        description: outlet-web.outlet answers with the outlet's page from another namespace
+        failMessage: A request to http://outlet-web.outlet.svc.cluster.local from another namespace gets no answer from the outlet.
+        wait: 30s
+        script: |
+          kubectl -n default run "probe-$RANDOM" --rm -i --quiet --restart=Never --image=busybox:1.37 -- \
+            wget -qO- -T 3 http://outlet-web.outlet.svc.cluster.local | grep -q 'outlet store'
+      - id: only-outlet-web
+        guard: true
+        description: Only Pods of outlet-web stand behind the Service
+        failMessage: The Service outlet-web also sends traffic to Pods that do not belong to the Deployment outlet-web.
+        script: |
+          [ "$(kubectl -n outlet get endpointslices -l kubernetes.io/service-name=outlet-web -o jsonpath='{.items[*].endpoints[*].targetRef.name}' | tr ' ' '\n' | grep -v '^$' | grep -vc '^outlet-web-')" = 0 ]
+
+  - id: outside
+    title: Open the outlet to customers
+    weight: 15
+    goal: |
+      Customers come from outside the cluster. The outlet's page must answer on port `30080` of the node.
+    hints:
+      - "One Service type opens a port on every node."
+      - "A NodePort Service picks a port between 30000 and 32767 by itself unless you name one. See 'NodePort in depth' in the Services lesson."
+      - "Change the existing Service, or add a second one for the same Pods, with the type NodePort and the node port 30080."
+    checks:
+      - id: node-port
+        description: The outlet answers on port 30080 of the node
+        failMessage: The outlet's page does not answer on port 30080 of the node.
+        wait: 15s
+        script: |
+          node=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+          curl -fsS -m 3 "http://$node:30080" | grep -q 'outlet store'
+
+  - id: stock
+    title: Run the stock check next to it
+    weight: 20
+    goal: |
+      The buying team needs a Pod named `stock-check` in `outlet`, from the image `nginx:1.29-alpine`, with the
+      label `team=outlet`. Their script inside it reads the address of the catalogue from the environment
+      variable `CATALOG_URL`.
+
+      Set that variable so that `wget -qO- "$CATALOG_URL"` run inside the Pod returns the page of the Service
+      `catalog`, which lives in the namespace `shop`.
+    hints:
+      - "The Pod and the Service it calls are in different namespaces. What does the short name `catalog` mean from inside `outlet`?"
+      - "A Service has a DNS name that includes its namespace. See 'Names across namespaces' in the Namespaces lesson."
+      - "Create the Pod with the label and an environment variable whose value is a URL with the Service name followed by its namespace. Mind the Pod limit from the first goal."
+    checks:
+      - id: stock-check-runs
+        description: The Pod stock-check runs in outlet with the image and the label asked for
+        failMessage: No running Pod stock-check with the image nginx:1.29-alpine and the label team=outlet exists in outlet.
+        wait: 30s
+        assert:
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: stock-check
+            namespace: outlet
+            labels:
+              team: outlet
+          spec:
+            (containers[0].image): nginx:1.29-alpine
+          status:
+            phase: Running
+      - id: stock-check-reaches
+        description: CATALOG_URL leads from stock-check to the catalogue in shop
+        failMessage: Inside stock-check, the address in CATALOG_URL does not return the catalogue's page.
+        wait: 10s
+        script: |
+          kubectl -n outlet exec stock-check -- sh -c 'wget -qO- -T 3 "$CATALOG_URL"' | grep -q '^catalog:'
+
+  - id: manifest
+    title: Write it down
+    weight: 20
+    goal: |
+      The colleague worked by hand and left no file behind. Save manifests for the Deployment `outlet-web` and
+      the Service `outlet-web`, as they are once they work, in the one file `/opt/answers/outlet-web.yaml` on
+      your workstation, so that the outlet can be rebuilt from it.
+    hints:
+      - "kubectl can print any object it knows as YAML."
+      - "One file can hold several objects, separated by `---` or as a list. `kubectl create --dry-run=client -f <file>` tells you whether kubectl can read it."
+      - "Once the first two goals pass, print both objects with `-o yaml` into the file, or write the file yourself and apply it."
+    checks:
+      - id: manifest-file
+        description: /opt/answers/outlet-web.yaml describes the working Deployment and Service
+        failMessage: The file is missing or unreadable, or it does not hold both the Deployment outlet-web (three copies, the right image) and the Service outlet-web with the selector that works.
+        runIn: workstation
+        script: |
+          live=$(kubectl -n outlet get service outlet-web -o json | jq -c '.spec.selector')
+          kubectl create --dry-run=client -o json -f /opt/answers/outlet-web.yaml | jq -s -e --argjson live "$live" '
+            [.[] | if .kind == "List" then .items[] else . end] as $objects
+            | ([$objects[] | select(.kind == "Deployment" and .metadata.name == "outlet-web")
+                | select(.spec.replicas == 3 and .spec.template.spec.containers[0].image == "nginx:1.29-alpine")] | length == 1)
+            and ([$objects[] | select(.kind == "Service" and .metadata.name == "outlet-web")
+                | select(.spec.selector == $live)] | length == 1)' >/dev/null
+
+solutions:
+  - title: With kubectl commands, then saved from the cluster
+    script: |
+      kubectl -n outlet patch resourcequota team-limit --type=merge -p '{"spec":{"hard":{"pods":"5"}}}'
+      kubectl -n outlet set image deployment/outlet-web web=nginx:1.29-alpine
+      kubectl -n outlet rollout status deployment/outlet-web --timeout=120s
+      kubectl -n outlet patch service outlet-web --type=json -p '[
+        {"op":"replace","path":"/spec/selector","value":{"app":"outlet-web"}},
+        {"op":"replace","path":"/spec/type","value":"NodePort"},
+        {"op":"replace","path":"/spec/ports/0/targetPort","value":80},
+        {"op":"add","path":"/spec/ports/0/nodePort","value":30080}]'
+      # Pods of the broken release count against the limit until they are gone.
+      timeout 60 sh -c 'until [ "$(kubectl -n outlet get resourcequota team-limit -o jsonpath="{.status.used.pods}")" -le 4 ]; do sleep 1; done'
+      kubectl -n outlet run stock-check --image=nginx:1.29-alpine --labels=team=outlet --env=CATALOG_URL=http://catalog.shop
+      kubectl -n outlet get deployment,service outlet-web -o yaml > /opt/answers/outlet-web.yaml
+  - title: From a file, with a second Service for the node port
+    script: |
+      kubectl -n outlet delete resourcequota team-limit
+      kubectl -n outlet create quota outlet-pods --hard=pods=5
+      cat > /opt/answers/outlet-web.yaml <<'YAML'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: outlet-web
+        namespace: outlet
+      spec:
+        replicas: 3
+        selector:
+          matchLabels:
+            app: outlet-web
+        template:
+          metadata:
+            labels:
+              app: outlet-web
+              tier: web
+          spec:
+            terminationGracePeriodSeconds: 2
+            containers:
+              - name: web
+                image: nginx:1.29-alpine
+                volumeMounts:
+                  - name: conf
+                    mountPath: /etc/nginx/conf.d
+            volumes:
+              - name: conf
+                configMap:
+                  name: outlet-web-conf
+      ---
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: outlet-web
+        namespace: outlet
+      spec:
+        selector:
+          app: outlet-web
+        ports:
+          - port: 80
+            targetPort: 80
+      ---
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: outlet-web-public
+        namespace: outlet
+      spec:
+        type: NodePort
+        selector:
+          app: outlet-web
+        ports:
+          - port: 80
+            targetPort: 80
+            nodePort: 30080
+      YAML
+      kubectl apply -f /opt/answers/outlet-web.yaml
+      kubectl -n outlet rollout status deployment/outlet-web --timeout=120s
+      # Pods of the broken release count against the limit until they are gone.
+      timeout 60 sh -c 'until [ "$(kubectl -n outlet get resourcequota outlet-pods -o jsonpath="{.status.used.pods}")" -le 4 ]; do sleep 1; done'
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: stock-check
+        namespace: outlet
+        labels:
+          team: outlet
+      spec:
+        containers:
+          - name: stock-check
+            image: nginx:1.29-alpine
+            env:
+              - name: CATALOG_URL
+                value: http://catalog.shop.svc.cluster.local
+      YAML
+
+wrong:
+  - title: Deleting the Pod limit instead of raising it
+    fails: pod-limit
+    script: |
+      kubectl -n outlet delete resourcequota team-limit
+      kubectl -n outlet set image deployment/outlet-web web=nginx:1.29-alpine
+      kubectl -n outlet rollout status deployment/outlet-web --timeout=120s
+  - title: A selector on the tier label, which the admin tool carries too
+    fails: only-outlet-web
+    script: |
+      kubectl -n outlet patch service outlet-web --type=json -p '[
+        {"op":"replace","path":"/spec/selector","value":{"tier":"web"}},
+        {"op":"replace","path":"/spec/ports/0/targetPort","value":80}]'
+  - title: A NodePort Service on whatever port the cluster picks
+    fails: node-port
+    script: |
+      kubectl -n outlet patch resourcequota team-limit --type=merge -p '{"spec":{"hard":{"pods":"5"}}}'
+      kubectl -n outlet set image deployment/outlet-web web=nginx:1.29-alpine
+      kubectl -n outlet rollout status deployment/outlet-web --timeout=120s
+      kubectl -n outlet patch service outlet-web --type=json -p '[
+        {"op":"replace","path":"/spec/selector","value":{"app":"outlet-web"}},
+        {"op":"replace","path":"/spec/type","value":"NodePort"},
+        {"op":"replace","path":"/spec/ports/0/targetPort","value":80}]'
+  - title: The short Service name, which only works inside shop
+    fails: stock-check-reaches
+    script: |
+      kubectl -n outlet patch resourcequota team-limit --type=merge -p '{"spec":{"hard":{"pods":"5"}}}'
+      timeout 60 sh -c 'until kubectl -n outlet run stock-check --image=nginx:1.29-alpine --labels=team=outlet --env=CATALOG_URL=http://catalog; do sleep 2; done'
+  - title: A file with the Deployment alone
+    fails: manifest-file
+    script: |
+      kubectl -n outlet get deployment outlet-web -o yaml > /opt/answers/outlet-web.yaml

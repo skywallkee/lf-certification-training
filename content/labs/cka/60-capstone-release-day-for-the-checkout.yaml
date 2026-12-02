@@ -1,0 +1,500 @@
+id: cka-capstone-application-lifecycle
+title: "Capstone: Release day for the checkout"
+summary: "Section capstone. One Deployment, five jobs: get it past a broken init container, feed it from a ConfigMap and a Secret, add probes, release a new version with no gap, and prepare it for autoscaling."
+lessons:
+  - cka-vertical-pod-autoscaling
+  - cka-rolling-updates-and-rollbacks
+  - cka-commands-and-arguments-in-kubernetes
+  - cka-configure-environment-variables-in-applications
+  - cka-self-healing-applications
+competencies:
+  - cka/workloads-scheduling/application-deployments-perform-rolling-update
+  - cka/workloads-scheduling/configmaps-secrets-configure-applications
+  - cka/workloads-scheduling/configure-workload-autoscaling
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: fix
+level: 3
+minutes: 30
+images: [nginx:1.28-alpine, nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Deployments"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/
+  - title: "Kubernetes docs: Init Containers"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/init-containers/
+  - title: "Kubernetes docs: Define a Command and Arguments for a Container"
+    url: https://kubernetes.io/docs/tasks/inject-data-application/define-command-argument-container/
+  - title: "Kubernetes docs: Define Environment Variables for a Container"
+    url: https://kubernetes.io/docs/tasks/inject-data-application/define-environment-variable-container/
+  - title: "Kubernetes docs: Configure Liveness, Readiness and Startup Probes"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/
+  - title: "Kubernetes docs: Horizontal Pod Autoscaling"
+    url: https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/
+
+scenario: |
+  The winter sale at Larkspur Outfitters starts tomorrow, and the payments team moved `checkout` to a new
+  manifest this morning. Since then it has no ready copy at all. The team also left a list of things that
+  must be true before the sale: settings from the shared ConfigMap, health checks, the new version, and an
+  autoscaler.
+
+  Everything happens on the Deployment `checkout` in the namespace `payments`. The app answers on port 80:
+  `/` shows the settings it runs with, and `/healthz` says whether it is well. One way to look at it:
+  `kubectl -n payments exec deploy/checkout -- wget -qO- localhost`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: ledger-conf
+    namespace: payments
+  data:
+    default.conf: |
+      server {
+        listen 5432;
+        location / {
+          default_type text/plain;
+          return 200 "ledger: open\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: ledger
+    template:
+      metadata:
+        labels:
+          app: ledger
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: ledger
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - name: conf
+                mountPath: /etc/nginx/conf.d
+        volumes:
+          - name: conf
+            configMap:
+              name: ledger-conf
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    selector:
+      app: ledger
+    ports:
+      - port: 5432
+        targetPort: 5432
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: checkout-settings
+    namespace: payments
+  data:
+    currency: EUR
+    payment_mode: live
+  ---
+  apiVersion: v1
+  kind: Secret
+  metadata:
+    name: gateway
+    namespace: payments
+  stringData:
+    token: larkspur-gateway-token-7731
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: checkout-template
+    namespace: payments
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "checkout mode=${PAYMENT_MODE} currency=${CURRENCY}\n";
+        }
+        location = /healthz {
+          default_type text/plain;
+          return 200 "ok\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: checkout
+    namespace: payments
+  spec:
+    replicas: 4
+    selector:
+      matchLabels:
+        app: checkout
+    template:
+      metadata:
+        labels:
+          app: checkout
+      spec:
+        terminationGracePeriodSeconds: 2
+        initContainers:
+          - name: wait-for-ledger
+            image: busybox:1.37
+            command: ["sh", "-c"]
+            args: ["until", "nc", "-z", "-w", "2", "ledger", "5432;", "do", "sleep", "2;", "done"]
+        containers:
+          - name: web
+            image: nginx:1.28-alpine
+            ports:
+              - name: http
+                containerPort: 80
+            env:
+              - name: PAYMENT_MODE
+                value: live
+              - name: CURRENCY
+                value: USD
+            volumeMounts:
+              - name: template
+                mountPath: /etc/nginx/templates
+        volumes:
+          - name: template
+            configMap:
+              name: checkout-template
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: checkout
+    namespace: payments
+  spec:
+    selector:
+      app: checkout
+    ports:
+      - port: 80
+        targetPort: 80
+
+setup: |
+  kubectl -n payments rollout status deployment/ledger --timeout=150s
+  timeout 90 sh -c 'until kubectl -n payments get pods -l app=checkout --no-headers 2>/dev/null | grep -Eq "Init:(Error|CrashLoopBackOff)"; do sleep 1; done'
+
+tasks:
+  - id: start
+    title: Get checkout to start
+    weight: 25
+    goal: |
+      `checkout` has no ready copy. Get all four copies ready.
+
+      The team's rule stays: no copy of `checkout` may start before the Service `ledger` accepts connections
+      on port 5432. Repair the gate that enforces it. Do not remove it.
+    hints:
+      - "The status column of the Pods says in which phase they fail. That container has logs too: `kubectl logs <pod> -c <name>`."
+      - "With `command` and `args`, every list item is one argument. A shell given `-c` runs only the next single argument as its script. See 'How it works: from the Pod spec to a process' in the commands and arguments lesson."
+      - "Rewrite the init container so that the whole loop is one string after `sh -c`, then follow the rollout."
+    checks:
+      - id: four-ready
+        description: All four copies of checkout are ready
+        failMessage: checkout does not have four ready copies of its current version yet.
+        wait: 60s
+        script: |
+          d=$(kubectl -n payments get deployment checkout -o json)
+          [ "$(jq -r '.status.observedGeneration' <<<"$d")" = "$(jq -r '.metadata.generation' <<<"$d")" ]
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" -ge 4 ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" -ge 4 ]
+      - id: gate-stays
+        guard: true
+        description: An init container still waits for the ledger
+        failMessage: Nothing holds checkout back until the ledger answers any more.
+        script: |
+          kubectl -n payments get deployment checkout -o json \
+            | jq -e '[.spec.template.spec.initContainers[]? | ((.command // []) + (.args // [])) | join(" ") | select(test("ledger"))] | length > 0' >/dev/null
+
+  - id: settings
+    title: Take the settings from where they live
+    weight: 25
+    goal: |
+      Larkspur charges in euros, but `checkout` shows `currency=USD`: somebody typed the value into the
+      Deployment. The right value is the key `currency` of the ConfigMap `checkout-settings`. The payment
+      gateway also needs its token, the key `token` of the Secret `gateway`.
+
+      The container must get both as environment variables, `CURRENCY` and `GATEWAY_TOKEN`, read from that
+      ConfigMap and that Secret. Neither value may be written into the Deployment.
+    hints:
+      - "An environment variable can hold a value, or a pointer to where the value lives."
+      - "`valueFrom` with `configMapKeyRef` or `secretKeyRef` reads one key. See 'Where a value can come from' in the environment variables lesson."
+      - "Replace the literal value of CURRENCY with a reference to the ConfigMap key, add GATEWAY_TOKEN with a reference to the Secret key, and ask the app what it shows after the rollout."
+    checks:
+      - id: currency-served
+        description: checkout shows the currency of the ConfigMap
+        failMessage: The copies of checkout behind the Service do not show currency=EUR.
+        wait: 30s
+        script: |
+          d=$(kubectl -n payments get deployment checkout -o json)
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = "$(jq -r '.status.replicas' <<<"$d")" ]
+          kubectl -n payments exec deploy/checkout -c web -- wget -qO- -T 3 http://checkout.payments.svc.cluster.local | grep -q 'currency=EUR'
+      - id: token-delivered
+        description: The container has the gateway token in GATEWAY_TOKEN
+        failMessage: The container of checkout has no environment variable GATEWAY_TOKEN with the token of the Secret gateway.
+        wait: 10s
+        script: |
+          want=$(kubectl -n payments get secret gateway -o jsonpath='{.data.token}' | base64 -d)
+          [ "$(kubectl -n payments exec deploy/checkout -c web -- printenv GATEWAY_TOKEN)" = "$want" ]
+      - id: from-the-source
+        description: Both variables point at the ConfigMap and the Secret
+        failMessage: CURRENCY or GATEWAY_TOKEN is not read from the key currency of checkout-settings and the key token of gateway. A value typed into the Deployment goes stale.
+        script: |
+          kubectl -n payments get deployment checkout -o json | jq -e '
+            [.spec.template.spec.containers[].env[]?] as $env
+            | ([$env[] | select(.name == "CURRENCY") | .valueFrom.configMapKeyRef | select(.name == "checkout-settings" and .key == "currency")] | length == 1)
+            and ([$env[] | select(.name == "GATEWAY_TOKEN") | .valueFrom.secretKeyRef | select(.name == "gateway" and .key == "token")] | length == 1)' >/dev/null
+
+  - id: probes
+    title: Add the health checks
+    weight: 15
+    goal: |
+      The app says how it is at `/healthz` on port 80. Kubernetes must use it twice: a copy gets no traffic
+      from the Service until `/healthz` answers, and a copy whose `/healthz` stops answering is restarted.
+      The copies must stay ready with both checks in place.
+    hints:
+      - "Two different probes do these two jobs."
+      - "Readiness decides about traffic, liveness about restarts. See 'Probes: telling Kubernetes what healthy means' in the self-healing lesson."
+      - "Give the container a readinessProbe and a livenessProbe, both an HTTP GET for /healthz on port 80, and watch the Pods become ready."
+    checks:
+      - id: holds-traffic
+        description: A readiness check on /healthz decides when a copy gets traffic
+        failMessage: No readiness probe asks /healthz, or the copies are not ready with it.
+        wait: 30s
+        script: |
+          d=$(kubectl -n payments get deployment checkout -o json)
+          jq -e '[.spec.template.spec.containers[] | select(.readinessProbe.httpGet.path == "/healthz")] | length == 1' <<<"$d" >/dev/null
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = "$(jq -r '.status.replicas' <<<"$d")" ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" -ge 4 ]
+      - id: restarts-hung
+        description: A liveness check on /healthz restarts a copy that stops answering
+        failMessage: No liveness probe asks /healthz, or the copies are not ready with it.
+        script: |
+          d=$(kubectl -n payments get deployment checkout -o json)
+          jq -e '[.spec.template.spec.containers[] | select(.livenessProbe.httpGet.path == "/healthz")] | length == 1' <<<"$d" >/dev/null
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" -ge 4 ]
+
+  - id: release
+    title: Release the new version with no gap
+    weight: 20
+    goal: |
+      Release the image `nginx:1.29-alpine` for `checkout`. For this release and every later one, the
+      Deployment must replace its copies step by step and never take a ready copy away before its
+      replacement is ready.
+    hints:
+      - "A Deployment's strategy has two numbers that set the pace of a rollout."
+      - "`maxUnavailable` is how many copies may be missing during a rollout, `maxSurge` how many extra ones may exist. See 'Setting the pace' in the rolling updates lesson."
+      - "Set maxUnavailable to zero in a RollingUpdate strategy, change the image, and follow the rollout until it completes."
+    checks:
+      - id: released
+        description: All copies of checkout run nginx:1.29-alpine
+        failMessage: checkout is not fully on nginx:1.29-alpine with its copies ready.
+        wait: 30s
+        script: |
+          d=$(kubectl -n payments get deployment checkout -o json)
+          [ "$(jq -r '.spec.template.spec.containers[0].image' <<<"$d")" = nginx:1.29-alpine ]
+          [ "$(jq -r '.status.observedGeneration' <<<"$d")" = "$(jq -r '.metadata.generation' <<<"$d")" ]
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = "$(jq -r '.status.replicas' <<<"$d")" ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" -ge 4 ]
+      - id: no-gap
+        description: A rollout never takes a ready copy away early
+        failMessage: The Deployment's strategy still allows a rollout to run with fewer ready copies than it asks for.
+        script: |
+          kubectl -n payments get deployment checkout -o json \
+            | jq -e '.spec.strategy | .type == "RollingUpdate" and (.rollingUpdate.maxUnavailable | tostring | . == "0" or . == "0%")' >/dev/null
+
+  - id: autoscale
+    title: Prepare for the rush
+    weight: 15
+    goal: |
+      Create an autoscaler for the Deployment `checkout`: at least 4 copies, at most 8, aiming at 70 percent
+      average CPU utilization. A percentage is a share of something, so give the autoscaler what it needs to
+      compute one for these Pods.
+
+      This lab cluster collects no metrics, so the autoscaler will show `<unknown>` for the current value.
+      That is expected here.
+    hints:
+      - "`kubectl autoscale` creates the object. What does CPU utilization compare the usage with?"
+      - "Utilization is usage divided by the CPU request of the containers. Without a request there is nothing to divide by. See 'The formula' in the autoscaler lesson."
+      - "Give the container of checkout a CPU request, then create a HorizontalPodAutoscaler with the bounds 4 and 8 and a CPU utilization target of 70."
+    checks:
+      - id: autoscaler
+        description: An autoscaler keeps checkout between 4 and 8 copies for 70 percent CPU
+        failMessage: No HorizontalPodAutoscaler in payments scales the Deployment checkout between 4 and 8 copies with a CPU utilization target of 70 percent.
+        script: |
+          kubectl -n payments get horizontalpodautoscalers.autoscaling -o json | jq -e '
+            [.items[] | select(.spec.scaleTargetRef.kind == "Deployment" and .spec.scaleTargetRef.name == "checkout")
+             | select(.spec.minReplicas == 4 and .spec.maxReplicas == 8)
+             | select([.spec.metrics[]? | select(.type == "Resource" and .resource.name == "cpu"
+                 and .resource.target.type == "Utilization" and .resource.target.averageUtilization == 70)] | length == 1)]
+            | length == 1' >/dev/null
+      - id: can-measure
+        description: Every container of checkout states how much CPU it asks for
+        failMessage: A container of checkout has no CPU request, so a CPU percentage cannot be computed for its Pods.
+        script: |
+          kubectl -n payments get deployment checkout -o json \
+            | jq -e '[.spec.template.spec.containers[] | select(.resources.requests.cpu == null)] | length == 0' >/dev/null
+
+solutions:
+  - title: Step by step with kubectl commands
+    script: |
+      kubectl -n payments patch deployment checkout --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/initContainers/0/command","value":["sh","-c","until nc -z -w 2 ledger 5432; do sleep 2; done"]},
+        {"op":"remove","path":"/spec/template/spec/initContainers/0/args"}]'
+      kubectl -n payments set env deployment/checkout --from=configmap/checkout-settings --keys=currency
+      kubectl -n payments set env deployment/checkout --from=secret/gateway --prefix=GATEWAY_
+      kubectl -n payments patch deployment checkout --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/containers/0/readinessProbe","value":{"httpGet":{"path":"/healthz","port":80},"periodSeconds":5}},
+        {"op":"add","path":"/spec/template/spec/containers/0/livenessProbe","value":{"httpGet":{"path":"/healthz","port":80},"periodSeconds":10}}]'
+      kubectl -n payments patch deployment checkout -p '{"spec":{"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":0,"maxSurge":1}}}}'
+      kubectl -n payments set resources deployment checkout --containers=web --requests=cpu=100m
+      kubectl -n payments set image deployment/checkout web=nginx:1.29-alpine
+      kubectl -n payments rollout status deployment/checkout --timeout=180s
+      kubectl -n payments autoscale deployment checkout --min=4 --max=8 --cpu-percent=70
+  - title: One corrected manifest, applied once
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: checkout
+        namespace: payments
+      spec:
+        replicas: 4
+        strategy:
+          type: RollingUpdate
+          rollingUpdate:
+            maxUnavailable: 0%
+            maxSurge: 50%
+        selector:
+          matchLabels:
+            app: checkout
+        template:
+          metadata:
+            labels:
+              app: checkout
+          spec:
+            terminationGracePeriodSeconds: 2
+            initContainers:
+              - name: wait-for-ledger
+                image: busybox:1.37
+                command:
+                  - sh
+                  - -c
+                  - until wget -q -T 2 -O /dev/null http://ledger:5432; do echo waiting for the ledger; sleep 2; done
+            containers:
+              - name: web
+                image: nginx:1.29-alpine
+                ports:
+                  - name: http
+                    containerPort: 80
+                env:
+                  - name: PAYMENT_MODE
+                    valueFrom:
+                      configMapKeyRef:
+                        name: checkout-settings
+                        key: payment_mode
+                  - name: CURRENCY
+                    valueFrom:
+                      configMapKeyRef:
+                        name: checkout-settings
+                        key: currency
+                  - name: GATEWAY_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: gateway
+                        key: token
+                resources:
+                  requests:
+                    cpu: 50m
+                    memory: 32Mi
+                readinessProbe:
+                  httpGet:
+                    path: /healthz
+                    port: http
+                livenessProbe:
+                  httpGet:
+                    path: /healthz
+                    port: http
+                  initialDelaySeconds: 5
+                volumeMounts:
+                  - name: template
+                    mountPath: /etc/nginx/templates
+            volumes:
+              - name: template
+                configMap:
+                  name: checkout-template
+      ---
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: checkout-cpu
+        namespace: payments
+      spec:
+        scaleTargetRef:
+          apiVersion: apps/v1
+          kind: Deployment
+          name: checkout
+        minReplicas: 4
+        maxReplicas: 8
+        metrics:
+          - type: Resource
+            resource:
+              name: cpu
+              target:
+                type: Utilization
+                averageUtilization: 70
+      YAML
+      kubectl -n payments rollout status deployment/checkout --timeout=180s
+
+wrong:
+  - title: Removing the init container instead of repairing it
+    fails: gate-stays
+    script: |
+      kubectl -n payments patch deployment checkout --type=json -p '[{"op":"remove","path":"/spec/template/spec/initContainers"}]'
+      kubectl -n payments rollout status deployment/checkout --timeout=120s
+  - title: The right values, typed into the Deployment
+    fails: from-the-source
+    script: |
+      kubectl -n payments patch deployment checkout --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/initContainers/0/command","value":["sh","-c","until nc -z -w 2 ledger 5432; do sleep 2; done"]},
+        {"op":"remove","path":"/spec/template/spec/initContainers/0/args"}]'
+      kubectl -n payments set env deployment/checkout CURRENCY=EUR GATEWAY_TOKEN=larkspur-gateway-token-7731
+      kubectl -n payments rollout status deployment/checkout --timeout=120s
+  - title: A readiness probe and no liveness probe
+    fails: restarts-hung
+    script: |
+      kubectl -n payments patch deployment checkout --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/initContainers/0/command","value":["sh","-c","until nc -z -w 2 ledger 5432; do sleep 2; done"]},
+        {"op":"remove","path":"/spec/template/spec/initContainers/0/args"},
+        {"op":"add","path":"/spec/template/spec/containers/0/readinessProbe","value":{"httpGet":{"path":"/healthz","port":80}}}]'
+      kubectl -n payments rollout status deployment/checkout --timeout=120s
+  - title: The new image at the default pace
+    fails: no-gap
+    script: |
+      kubectl -n payments patch deployment checkout --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/initContainers/0/command","value":["sh","-c","until nc -z -w 2 ledger 5432; do sleep 2; done"]},
+        {"op":"remove","path":"/spec/template/spec/initContainers/0/args"}]'
+      kubectl -n payments set image deployment/checkout web=nginx:1.29-alpine
+      kubectl -n payments rollout status deployment/checkout --timeout=120s
+  - title: An autoscaler for Pods without a CPU request
+    fails: can-measure
+    script: |
+      kubectl -n payments autoscale deployment checkout --min=4 --max=8 --cpu-percent=70
