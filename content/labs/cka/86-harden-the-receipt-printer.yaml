@@ -1,0 +1,194 @@
+id: cka-security-contexts-harden
+title: "Harden the receipt printer"
+summary: "Make a running app give up root, its capabilities and its writable root filesystem, and keep it working while you do."
+lessons: [cka-security-contexts]
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: fix
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Configure a Security Context for a Pod or Container"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/
+  - title: "Kubernetes docs: Volumes (emptyDir)"
+    url: https://kubernetes.io/docs/concepts/storage/volumes/#emptydir
+
+scenario: |
+  The receipt printer in Larkspur's `payments` namespace failed a security review. It runs as root, keeps
+  every default capability, could gain new privileges and may write anywhere in its container. The reviewers
+  gave the team until Friday. The app itself is simple: it keeps appending receipts to a file under `/work/out`
+  and needs no special rights for that. The image cannot be rebuilt this week, so the fix has to come from the
+  Deployment.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: receipts
+    namespace: payments
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: receipts
+    template:
+      metadata:
+        labels:
+          app: receipts
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: printer
+            image: nginx:1.29-alpine
+            command:
+              - sh
+              - -c
+              - |
+                mkdir -p /work/out || exit 1
+                while true; do
+                  echo "receipt $(date +%s)" >> /work/out/receipts.log || exit 1
+                  touch /work/ready
+                  sleep 3
+                done
+            readinessProbe:
+              exec:
+                command: ["test", "-f", "/work/ready"]
+              periodSeconds: 2
+
+setup: |
+  kubectl -n payments rollout status deployment/receipts --timeout=150s
+
+tasks:
+  - id: harden
+    title: Pass the security review
+    weight: 100
+    goal: |
+      Change the Deployment `receipts` in `payments` so that in every one of its running Pods the container
+      `printer`:
+
+      - runs as a user that is not root,
+      - has a read-only root filesystem,
+      - holds no Linux capabilities at all,
+      - and cannot gain new privileges.
+
+      The app must keep working: two ready replicas that still write receipts to `/work/out/receipts.log`.
+      Keep the image and the command as they are.
+    hints:
+      - "Apply the settings and watch the new Pod before you celebrate. One of the four requirements takes something away that the app needs."
+      - "Some settings exist at Pod level and at container level, others only on the container. A read-only root filesystem still allows writing into a mounted volume. See 'Write a hardened Pod from scratch' in the lesson."
+      - "Give the container a securityContext with a non-root user, a read-only root filesystem, all capabilities dropped and privilege escalation off. Mount an emptyDir at /work so that the app still has a place to write."
+    checks:
+      - id: still-printing
+        guard: true
+        description: Two ready replicas still write receipts
+        failMessage: The app is not healthy. It needs two ready replicas of the new version that write to /work/out/receipts.log. Look at the new Pod's status and logs.
+        wait: 60s
+        script: |
+          kubectl -n payments rollout status deployment/receipts --timeout=5s
+          [ "$(kubectl -n payments get deployment receipts -o jsonpath='{.spec.replicas}')" = 2 ]
+          [ "$(kubectl -n payments get deployment receipts -o jsonpath='{.status.readyReplicas}')" = 2 ]
+          for pod in $(kubectl -n payments get pods -l app=receipts -o json | jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name'); do
+            kubectl -n payments exec "$pod" -c printer -- test -s /work/out/receipts.log
+          done
+      - id: not-root
+        description: The printer runs as a user other than root in every Pod
+        failMessage: The process in a running Pod is still root.
+        script: |
+          pods=$(kubectl -n payments get pods -l app=receipts -o json | jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name')
+          [ -n "$pods" ]
+          for pod in $pods; do
+            uid=$(kubectl -n payments exec "$pod" -c printer -- sh -c "awk '/^Uid:/ { print \$3 }' /proc/1/status")
+            [ -n "$uid" ] && [ "$uid" != 0 ]
+          done
+      - id: read-only-root
+        description: The root filesystem of the printer is read-only in every Pod
+        failMessage: The root filesystem of a running Pod is still writable.
+        script: |
+          pods=$(kubectl -n payments get pods -l app=receipts -o json | jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name')
+          [ -n "$pods" ]
+          for pod in $pods; do
+            kubectl -n payments exec "$pod" -c printer -- sh -c "awk '\$2 == \"/\" { print \$4 }' /proc/mounts" | grep -qE '^ro(,|$)'
+          done
+      - id: no-capabilities
+        description: The printer holds no capabilities in any Pod
+        failMessage: The process in a running Pod could still use capabilities. Not being root is not enough.
+        script: |
+          pods=$(kubectl -n payments get pods -l app=receipts -o json | jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name')
+          [ -n "$pods" ]
+          for pod in $pods; do
+            caps=$(kubectl -n payments exec "$pod" -c printer -- sh -c "awk '/^CapBnd:/ { print \$2 }' /proc/1/status")
+            [ "$caps" = 0000000000000000 ]
+          done
+      - id: no-new-privileges
+        description: The printer cannot gain new privileges in any Pod
+        failMessage: The process in a running Pod may still gain privileges.
+        script: |
+          pods=$(kubectl -n payments get pods -l app=receipts -o json | jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name')
+          [ -n "$pods" ]
+          for pod in $pods; do
+            nnp=$(kubectl -n payments exec "$pod" -c printer -- sh -c "awk '/^NoNewPrivs:/ { print \$2 }' /proc/1/status")
+            [ "$nnp" = 1 ]
+          done
+      - id: same-app
+        guard: true
+        description: The printer still runs its own image and command
+        failMessage: The image or the command of the printer changed. Harden the app without replacing it.
+        script: |
+          [ "$(kubectl -n payments get deployment receipts -o jsonpath='{.spec.template.spec.containers[?(@.name=="printer")].image}')" = nginx:1.29-alpine ]
+          kubectl -n payments get deployment receipts -o jsonpath='{.spec.template.spec.containers[?(@.name=="printer")].command[2]}' | grep -q 'receipts.log'
+
+solutions:
+  - title: Everything on the container, plus an emptyDir for /work
+    script: |
+      kubectl -n payments patch deployment receipts --type=strategic -p '
+      spec:
+        template:
+          spec:
+            volumes:
+              - name: work
+                emptyDir: {}
+            containers:
+              - name: printer
+                volumeMounts:
+                  - name: work
+                    mountPath: /work
+                securityContext:
+                  runAsUser: 10001
+                  runAsNonRoot: true
+                  readOnlyRootFilesystem: true
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: ["ALL"]
+      '
+      kubectl -n payments rollout status deployment/receipts --timeout=120s
+  - title: The user at Pod level, the rest on the container
+    script: |
+      kubectl -n payments get deployment receipts -o json | jq '
+        .spec.template.spec.securityContext = {runAsUser: 1000, runAsGroup: 3000, fsGroup: 2000}
+        | .spec.template.spec.volumes = [{name: "scratch", emptyDir: {medium: "Memory"}}]
+        | .spec.template.spec.containers[0].volumeMounts = [{name: "scratch", mountPath: "/work"}]
+        | .spec.template.spec.containers[0].securityContext = {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+      ' | kubectl replace -f -
+      kubectl -n payments rollout status deployment/receipts --timeout=120s
+
+wrong:
+  - title: A read-only root filesystem with nowhere left to write
+    fails: still-printing
+    script: |
+      kubectl -n payments patch deployment receipts --type=strategic -p '{"spec":{"template":{"spec":{"containers":[{"name":"printer","securityContext":{"runAsUser":10001,"readOnlyRootFilesystem":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}}}'
+  - title: Not root any more, but the capabilities were never dropped
+    fails: no-capabilities
+    script: |
+      kubectl -n payments patch deployment receipts --type=strategic -p '{"spec":{"template":{"spec":{"volumes":[{"name":"work","emptyDir":{}}],"containers":[{"name":"printer","volumeMounts":[{"name":"work","mountPath":"/work"}],"securityContext":{"runAsUser":10001,"readOnlyRootFilesystem":true,"allowPrivilegeEscalation":false}}]}}}}'
+      kubectl -n payments rollout status deployment/receipts --timeout=120s
+  - title: Privilege escalation left at its default
+    fails: no-new-privileges
+    script: |
+      kubectl -n payments patch deployment receipts --type=strategic -p '{"spec":{"template":{"spec":{"volumes":[{"name":"work","emptyDir":{}}],"containers":[{"name":"printer","volumeMounts":[{"name":"work","mountPath":"/work"}],"securityContext":{"runAsUser":10001,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]}}}]}}}}'
+      kubectl -n payments rollout status deployment/receipts --timeout=120s
