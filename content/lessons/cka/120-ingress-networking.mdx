@@ -1,0 +1,497 @@
+---
+id: cka-ingress-networking
+section: networking
+title: "Ingress networking: how a request travels from the internet to a Pod"
+summary: "What an Ingress controller is made of, how it is exposed, the full path of a request from DNS to the Pod, why the controller talks to Pods directly, where TLS ends and where the client address goes, and a step by step way to find the broken link when an Ingress does not answer."
+minutes: 20
+competencies:
+  - cka/servicing-networking/ingress-controllers-ingress-resources
+  - cka/troubleshooting/troubleshoot-services-networking
+  - cka/servicing-networking/connectivity-between-pods
+docs:
+  - title: "Kubernetes docs: Ingress Controllers"
+    url: https://kubernetes.io/docs/concepts/services-networking/ingress-controllers/
+  - title: "Kubernetes docs: Ingress"
+    url: https://kubernetes.io/docs/concepts/services-networking/ingress/
+  - title: "Kubernetes docs: Set up Ingress on Minikube with the NGINX Ingress Controller"
+    url: https://kubernetes.io/docs/tasks/access-application-cluster/ingress-minikube/
+  - title: "Kubernetes docs: EndpointSlices"
+    url: https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/
+  - title: "Kubernetes docs: Debug Services"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
+mock: false
+diagrams:
+  controller-parts:
+    title: "What an Ingress controller installation contains"
+    caption: "The controller is an ordinary workload. It needs a Service so traffic can reach it, a ServiceAccount with RBAC so it can read the API, and an IngressClass so that Ingresses can choose it."
+    nodes:
+      - { id: svc, label: "Service", sub: "LoadBalancer/NodePort", icon: service, col: 0, row: 0, tone: warning }
+      - { id: deploy, label: "Deployment", sub: "controller Pods", icon: deployment, col: 1, row: 0, tone: primary }
+      - { id: cm, label: "ConfigMap", sub: "proxy defaults", icon: config, col: 2, row: 0 }
+      - { id: class, label: "IngressClass", sub: "name: nginx", icon: config, col: 0, row: 1 }
+      - { id: sa, label: "ServiceAccount", sub: "plus ClusterRole", icon: policy, col: 1, row: 1 }
+      - { id: hook, label: "Admission webhook", sub: "checks Ingresses", icon: process, col: 2, row: 1, tone: muted }
+    edges:
+      - { from: svc, to: deploy, label: "80, 443" }
+      - { from: cm, to: deploy, label: "config" }
+      - { from: sa, to: deploy, label: "runs as" }
+    groups:
+      - { id: ns, label: "Namespace ingress-nginx", nodes: [svc, deploy, cm, sa, hook] }
+  request-path:
+    title: "The path of one request"
+    caption: "The request enters through the controller's own Service, like any other traffic. The controller then picks a Pod itself and connects to the Pod's address. The application's Service is only used to find those Pods."
+    nodes:
+      - { id: client, label: "Client", sub: "shop.example.com", icon: internet, col: 0, row: 0 }
+      - { id: lb, label: "Load balancer", sub: "203.0.113.10:443", icon: gateway, col: 1, row: 0, tone: warning }
+      - { id: node, label: "Node", sub: "nodePort :30443", icon: node, col: 2, row: 0 }
+      - { id: ctrl, label: "Controller Pod", sub: "ends TLS, routes", icon: ingress, col: 2, row: 1, tone: primary }
+      - { id: pod, label: "shop Pod", sub: "10.244.2.4:8080", icon: pod, col: 1, row: 1, tone: success }
+      - { id: appsvc, label: "Service shop", sub: "ClusterIP, port 80", icon: service, col: 0, row: 1, tone: muted }
+    edges:
+      - { from: client, to: lb, label: "HTTPS" }
+      - { from: lb, to: node, label: ":30443" }
+      - { from: node, to: ctrl, label: "kube-proxy" }
+      - { from: ctrl, to: pod, label: "HTTP" }
+      - { from: appsvc, to: pod, label: "selects", dashed: true }
+  control-loop:
+    title: "How the controller knows where to send traffic"
+    caption: "The controller keeps a watch on the API server. A new Ingress, a scaled Deployment or a renewed certificate reaches the proxy within seconds, with no restart."
+    nodes:
+      - { id: ing, label: "Ingresses", sub: "rules", icon: file, col: 0, row: 0 }
+      - { id: eps, label: "EndpointSlices", sub: "ready Pod IPs", icon: pod, col: 0, row: 1 }
+      - { id: sec, label: "Secrets", sub: "TLS certificates", icon: secret, col: 0, row: 2 }
+      - { id: api, label: "API server", sub: "watch", icon: control-plane, col: 1, row: 1 }
+      - { id: ctrl, label: "Controller", sub: "builds the config", icon: ingress, col: 2, row: 1, tone: primary }
+      - { id: status, label: "Ingress status", sub: "ADDRESS column", icon: file, col: 2, row: 0, tone: success }
+    edges:
+      - { from: ing, to: api }
+      - { from: eps, to: api }
+      - { from: sec, to: api }
+      - { from: api, to: ctrl, label: "events" }
+      - { from: ctrl, to: status, label: "writes address", dashed: true }
+  debug-ladder:
+    title: "Where it can break, from the outside in"
+    caption: "Each hop has its own typical symptom. Start at the client and move inwards; the first hop that does not behave is the one to fix."
+    nodes:
+      - { id: s1, label: "1. Reach controller", sub: "timeout, refused", icon: gateway, col: 0, row: 0 }
+      - { id: s2, label: "2. Class picked up", sub: "no ADDRESS", icon: config, col: 1, row: 0 }
+      - { id: s3, label: "3. Rule matches", sub: "404 from the proxy", icon: ingress, col: 2, row: 0 }
+      - { id: s4, label: "4. Service has Pods", sub: "503", icon: service, col: 2, row: 1 }
+      - { id: s5, label: "5. Pod accepts", sub: "502, 504", icon: pod, col: 1, row: 1 }
+      - { id: s6, label: "6. App answers", sub: "404 from the app", icon: container, col: 0, row: 1, tone: success }
+    edges:
+      - { from: s1, to: s2 }
+      - { from: s2, to: s3 }
+      - { from: s3, to: s4 }
+      - { from: s4, to: s5 }
+      - { from: s5, to: s6 }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Ingress networking"
+      narration: >-
+        You can write an Ingress. Now let us follow a real request, hop by hop, from a browser to a Pod. Once you
+        know the path, you can find the broken hop when it fails.
+      visual:
+        kind: title
+        heading: "Ingress networking"
+        subheading: "From the internet to a Pod, hop by hop"
+    - id: parts
+      title: "What a controller is made of"
+      narration: >-
+        An Ingress controller is an ordinary workload in its own namespace. A Deployment runs the controller Pods. A
+        Service lets traffic reach them on ports 80 and 443. A ConfigMap holds the proxy defaults. A ServiceAccount
+        with a cluster role lets the controller read the API. And an Ingress class gives it the name that your
+        Ingresses use.
+      visual:
+        kind: diagram
+        diagram: controller-parts
+        steps:
+          - [ns]
+          - [deploy]
+          - [svc, svc-deploy]
+          - [cm, cm-deploy]
+          - [sa, sa-deploy]
+          - [class]
+    - id: path
+      title: "The path of a request"
+      narration: >-
+        A client looks up the host name and gets the address of a load balancer. The load balancer forwards to a
+        node port on one of the nodes. On the node, kube-proxy sends the connection to a controller Pod. The
+        controller ends TLS, reads the host and the path, and picks a rule. Then it connects straight to one of the
+        shop Pods, over plain HTTP. The shop Service is never in the path: it only tells the controller which Pods
+        exist.
+      visual:
+        kind: diagram
+        diagram: request-path
+        steps:
+          - [client, lb, client-lb]
+          - [node, lb-node]
+          - [ctrl, node-ctrl]
+          - [ctrl]
+          - [pod, ctrl-pod]
+          - [appsvc, appsvc-pod]
+    - id: loop
+      title: "How the controller stays current"
+      narration: >-
+        The controller watches three kinds of objects through the API server. Ingresses give it the rules.
+        Endpoint slices give it the addresses of the ready Pods. Secrets give it the certificates. Every change
+        arrives as an event, and the controller rebuilds its configuration. It also writes its own address back
+        into the status of each Ingress it serves.
+      visual:
+        kind: diagram
+        diagram: control-loop
+        steps:
+          - [api, ctrl, api-ctrl]
+          - [ing, ing-api]
+          - [eps, eps-api]
+          - [sec, sec-api]
+          - [ctrl, api-ctrl]
+          - [status, ctrl-status]
+    - id: look
+      title: "Look at a real one"
+      narration: >-
+        Find the controller in your cluster with three commands. List the Ingress classes to learn the class name.
+        List the Pods and Services in the controller's namespace to see how it is exposed. Here the HTTP port is
+        reachable on node port 30080.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get ingressclass"
+            out: "NAME    CONTROLLER             PARAMETERS   AGE\nnginx   k8s.io/ingress-nginx   <none>       9d"
+          - cmd: "kubectl -n ingress-nginx get pods,svc"
+            out: "pod/ingress-nginx-controller-7d4c9b   1/1   Running\nservice/ingress-nginx-controller   NodePort   10.104.22.9   80:30080/TCP,443:30443/TCP"
+          - cmd: "curl -s -o /dev/null -w '%{http_code}\\n' -H 'Host: shop.example.com' http://node01:30080/"
+            out: "200"
+    - id: debug
+      title: "Finding the broken hop"
+      narration: >-
+        When it does not work, walk the path from the outside in. A timeout or a refused connection means you never
+        reached the controller. An Ingress with no address means no controller picked it up. A 404 from the proxy
+        means no rule matched. A 503 means the Service has no ready Pods. A 502 means the Pod did not accept the
+        connection. And a 404 from the application means the routing is fine, and the path is wrong for the app.
+      visual:
+        kind: diagram
+        diagram: debug-ladder
+        steps:
+          - [s1]
+          - [s1]
+          - [s2, s1-s2]
+          - [s3, s2-s3]
+          - [s4, s3-s4]
+          - [s5, s4-s5]
+          - [s6, s5-s6]
+    - id: recap
+      title: "Recap"
+      narration: >-
+        The controller is a Deployment with its own Service. Traffic enters through that Service, not through the
+        application's. The controller connects to Pod addresses directly. TLS ends at the controller. Read the
+        status code to find the broken hop, and then try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Controller: Deployment, Service, RBAC, IngressClass"
+          - "Traffic enters through the controller's Service"
+          - "Controller to Pod IP, not through the ClusterIP"
+          - "TLS ends at the controller"
+          - "404 rule, 503 no endpoints, 502 Pod refused"
+---
+
+## Why it exists
+
+Lesson 118 treated the Ingress controller as a box that "does the routing". That is enough to write an Ingress. It
+is not enough when the Ingress exists and `curl` hangs, or answers 503. To fix that you need to know what the box
+is made of and which hops a request takes.
+
+<KeyIdea>
+An Ingress controller is an ordinary Pod running a reverse proxy. Traffic reaches it through **its own Service**,
+like any other workload. From there the controller connects **directly to the application's Pods**. Almost every
+Ingress problem is one of those two legs.
+</KeyIdea>
+
+## What it is
+
+### The parts of a controller installation
+
+Installing a controller, with a manifest or a Helm chart, creates a handful of ordinary objects, usually in a
+namespace of their own. The names below are those of the NGINX-based community controller; other controllers have
+the same parts under other names.
+
+<Diagram id="controller-parts" />
+
+| Object | Why it is needed |
+|--------|------------------|
+| **Deployment** (or DaemonSet) | Runs the controller Pods: the proxy plus the program that configures it |
+| **Service** of type LoadBalancer or NodePort | The door: exposes ports 80 and 443 of the controller Pods to the outside |
+| **ConfigMap** | Proxy defaults for all Ingresses: timeouts, log format, TLS versions |
+| **ServiceAccount, ClusterRole, ClusterRoleBinding** | Lets the controller watch Ingresses, Services, EndpointSlices and Secrets in all namespaces, and write Ingress status |
+| **IngressClass** | The name your Ingresses put in `ingressClassName`; its `spec.controller` identifies this controller |
+| **Admission webhook** (optional) | Checks every Ingress at `kubectl apply` time and rejects ones the proxy could not load |
+
+```bash
+kubectl get ingressclass
+kubectl -n ingress-nginx get deploy,pods,svc,cm
+```
+
+```text
+NAME    CONTROLLER             PARAMETERS   AGE
+nginx   k8s.io/ingress-nginx   <none>       9d
+
+NAME                                       READY   UP-TO-DATE   AVAILABLE
+deployment.apps/ingress-nginx-controller   1/1     1            1
+
+NAME                                           READY   STATUS    RESTARTS
+pod/ingress-nginx-controller-7d4c9b8f6-x2kqp   1/1     Running   0
+
+NAME                                         TYPE        CLUSTER-IP    EXTERNAL-IP   PORT(S)
+service/ingress-nginx-controller             NodePort    10.104.22.9   <none>        80:30080/TCP,443:30443/TCP
+service/ingress-nginx-controller-admission   ClusterIP   10.98.140.3   <none>        443/TCP
+```
+
+The Service line tells you how to reach the controller. Here it is a NodePort: HTTP on port 30080 and HTTPS on
+port 30443 of every node.
+
+## How it works
+
+### The path of one request
+
+<Diagram id="request-path" />
+
+1. **DNS.** The client resolves `shop.example.com`. The record points at the address in front of the controller: a
+   cloud load balancer, or a node. Kubernetes does not create this record for you.
+2. **Into the cluster.** The connection enters through the controller's Service, exactly as lessons 19 to 21
+   described for any Service: load balancer to node port, or straight to a node port.
+3. **To a controller Pod.** kube-proxy's rules on the node forward the connection to one of the controller Pods.
+4. **Routing.** The controller ends the TLS connection if the port is 443, reads the `Host` header and the path,
+   and finds the matching rule.
+5. **To an application Pod.** The controller opens a new HTTP connection to the **IP address and port of one
+   application Pod**.
+6. **Back.** The answer returns over the same two connections.
+
+### The application's Service is a phone book, not a hop
+
+Step 5 is the part most people get wrong. The Ingress names a Service, so it is natural to assume traffic flows
+through the Service's cluster IP. It does not. The controller looks up the Service's **EndpointSlices**, which list
+the ready Pods, and balances between those Pod addresses itself.
+
+That has consequences you can use:
+
+- The application's Service can be plain **ClusterIP**. It needs no node port.
+- The Service must still be **correct**: the right selector and the right `targetPort`. No endpoints means no
+  Pods to send to, and the controller answers `503`.
+- Only **ready** Pods receive traffic, because only they are listed. A failing readiness probe removes a Pod from
+  the Ingress as well as from the Service.
+- A **NetworkPolicy** on the application Pods sees connections coming from the controller Pods, so it must allow
+  the controller's namespace (lessons 87 and 88).
+
+### How the controller stays up to date
+
+<Diagram id="control-loop" />
+
+The controller holds a watch on the API server for Ingresses of its class, the Services and EndpointSlices they
+name, and the Secrets in their `tls` sections. When anything changes it rebuilds the proxy configuration. Scaling
+a Deployment from 2 to 5 Pods needs no change to the Ingress: three new addresses appear in the EndpointSlice and
+the controller starts using them.
+
+The controller also writes back. It puts the address clients should use into `status.loadBalancer` of every
+Ingress it serves, and `kubectl get ingress` shows that in the `ADDRESS` column. An empty `ADDRESS` after a minute
+is a strong sign that **no controller has accepted this Ingress**.
+
+### Where TLS ends, and what the Pod sees
+
+| Leg | Protocol | Notes |
+|-----|----------|-------|
+| Client to controller | HTTPS | The certificate comes from the Secret named in the Ingress's `tls` section |
+| Controller to Pod | HTTP | Plain, inside the cluster network, unless an annotation asks for HTTPS |
+
+Because the controller opens a new connection, the application Pod sees the **controller Pod's IP** as the client
+address. The real client address is passed in the HTTP header `X-Forwarded-For`, and the original scheme in
+`X-Forwarded-Proto`.
+
+If the host has no usable certificate, because the Secret is missing, in another namespace or issued for another
+name, the NGINX-based controller serves its built-in self-signed one, named "Kubernetes Ingress Controller Fake
+Certificate". Seeing that name in `curl -kv` output means the `tls` section is not working.
+
+## Ways to expose the controller
+
+| Method | How traffic arrives | Typical place |
+|--------|---------------------|---------------|
+| Service type **LoadBalancer** | Cloud load balancer on 80 and 443 | Managed clusters in a cloud |
+| Service type **NodePort** | Any node on a high port such as 30080 | kubeadm clusters, labs, the exam |
+| **hostNetwork** or **hostPort** | The node's own ports 80 and 443, no Service in between | Bare metal, often as a DaemonSet on edge nodes |
+
+<Callout kind="warning" title="With a NodePort, the port is part of the URL">
+A controller exposed as `80:30080/TCP` does not listen on port 80 of the nodes. `curl http://node01/` is refused;
+`curl http://node01:30080/` works. Read the port from `kubectl -n ingress-nginx get svc` before you test.
+</Callout>
+
+<DeepDive title="Details: client addresses, several controllers, and deploying one yourself">
+- **Keeping the client address.** With a NodePort or LoadBalancer Service, a node may forward the connection to a
+  controller Pod on another node and replace the source address on the way. Setting
+  `externalTrafficPolicy: Local` on the **controller's** Service keeps the client address up to the controller,
+  which then reports it in `X-Forwarded-For`.
+- **Several controllers.** Each has its own IngressClass, its own Service and so its own address. An Ingress
+  belongs to exactly one of them. This is how clusters separate public from internal traffic.
+- **The admission webhook can block you.** If the controller's Pods are down, creating an Ingress may fail with
+  `failed calling webhook "validate.nginx.ingress.kubernetes.io"`. The problem is the controller, not your YAML.
+- **Deploying one by hand** means creating everything in the table above. The pieces people forget are the RBAC
+  rules (the controller starts, then logs "forbidden" errors and never loads a rule) and the IngressClass (the
+  controller runs, and ignores every Ingress). In the exam the controller is normally installed already, or you
+  are given a manifest or a Helm chart to apply.
+- **Inside the cluster** other Pods can use the Ingress too, by calling the controller's Service, for example
+  `ingress-nginx-controller.ingress-nginx.svc`, with the right Host header. Usually they call the application's
+  Service directly instead.
+</DeepDive>
+
+## Using it: find the broken hop
+
+<Diagram id="debug-ladder" />
+
+| Symptom | The hop that fails | Check |
+|---------|--------------------|-------|
+| Timeout or "connection refused" | You never reached the controller | Controller Pods running? Its Service type and ports? Right node port? |
+| `ADDRESS` empty, proxy's default 404 for everything | No controller owns the Ingress | `kubectl get ingressclass`, `spec.ingressClassName` |
+| `404` with the proxy's own error page | No rule matched | Host header, path, `pathType`, namespace |
+| `503 Service Temporarily Unavailable` | The Service has no ready endpoints | Service name, selector, Pod readiness |
+| `502 Bad Gateway` or `504 Gateway Timeout` | The Pod did not accept or answer | Service `targetPort`, container port, NetworkPolicy, protocol |
+| `404` in the application's own format | Routing works; the app does not know the path | Rewrite (lesson 119) |
+| Certificate warning, "Fake Certificate" | TLS Secret not used | Secret name, namespace, type, host in `tls.hosts` |
+
+<Example title="A 503: the Service selects nothing">
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -H "Host: shop.example.com" http://node01:30080/
+```
+
+```text
+503
+```
+
+A 503 from the controller means the rule matched and there was nobody to send to. Look at the backends:
+
+```bash
+kubectl -n web describe ingress shop
+```
+
+```text
+Rules:
+  Host              Path  Backends
+  ----              ----  --------
+  shop.example.com
+                    /   shop:80 (<none>)
+```
+
+`<none>`: the Service exists and has no endpoints. Compare its selector with the Pod labels:
+
+```bash
+kubectl -n web get svc shop -o wide
+kubectl -n web get pods --show-labels
+```
+
+```text
+NAME   TYPE        CLUSTER-IP     PORT(S)   SELECTOR
+shop   ClusterIP   10.99.14.201   80/TCP    app=shop-web
+
+NAME                    READY   STATUS    LABELS
+shop-6c9f7b5d8-4hx2m    1/1     Running   app=shop
+```
+
+The selector says `app=shop-web`, the Pods carry `app=shop`. Fix the selector
+(`kubectl -n web set selector svc shop app=shop`) and the Ingress works without being touched.
+</Example>
+
+<Example title="A 404: which side returned it?">
+```bash
+curl -i -H "Host: shop.example.com" http://node01:30080/cart
+```
+
+Read the body and the headers. The proxy's own 404 is a tiny HTML page that names the proxy, such as `nginx`. The
+application's 404 looks like the application. If it is the proxy's:
+
+```bash
+kubectl get ingress -A                      # is there a rule for this host at all? In which class?
+kubectl -n web get ingress shop -o yaml     # host spelled right? path and pathType?
+```
+
+The usual causes: the request was sent without the `Host` header, the Ingress has `pathType: Exact` where a
+prefix was meant, or the Ingress names a class no controller serves.
+</Example>
+
+<Example title="A 502: the wrong port">
+```text
+shop:80 (10.244.2.4:80,10.244.1.7:80)
+```
+
+`describe` shows endpoints, so the selector is right. But the container listens on 8080 and the endpoints say
+port 80: the Service's `targetPort` is wrong. The controller connects to `10.244.2.4:80`, the Pod refuses, and the
+client gets a 502.
+
+```bash
+kubectl -n web get pod -l app=shop -o jsonpath='{.items[0].spec.containers[0].ports}'
+kubectl -n web patch svc shop -p '{"spec":{"ports":[{"port":80,"targetPort":8080}]}}'
+```
+</Example>
+
+<Example title="Ask the controller itself">
+The controller logs every request and every configuration problem:
+
+```bash
+kubectl -n ingress-nginx logs deploy/ingress-nginx-controller --tail=20
+```
+
+```text
+W1202 10:14:07 controller.go:1112] Service "web/shop" does not have any active Endpoint.
+10.244.0.1 - - [02/Dec/2026:10:14:09 +0000] "GET / HTTP/1.1" 503 190 "-" "curl/8.5.0" 76 0.000 [web-shop-80] [] - - - -
+```
+
+The warning names the Service, and the access line shows the status and which backend was chosen (`web-shop-80`).
+A request that never appears in this log never reached the controller: look at hop 1.
+</Example>
+
+## Tricks
+
+<Trick title="Test each leg separately">
+Skip the Ingress to test the second leg: `kubectl -n web run t --rm -it --restart=Never --image=busybox:1.37 -- wget -qO- -T 2 shop`.
+If the Service answers from inside the cluster, the application side is healthy and the problem is in the rule or
+in front of the controller.
+</Trick>
+
+<Trick title="The status code names the hop">
+Timeout: before the controller. Proxy 404: the rule. 503: no endpoints. 502 or 504: the Pod. Application 404: the
+path. Learn this list and most Ingress troubleshooting tasks take one `curl -i` and one `describe`.
+</Trick>
+
+<Trick title="Find the controller quickly">
+`kubectl get pods -A | grep -i -e ingress -e traefik -e gateway` finds the controller's namespace, and
+`kubectl get svc -A | grep -i ingress` shows how it is exposed. Do this before the first `curl`, so that you test
+the right address and port.
+</Trick>
+
+<Trick title="describe ingress is two checks in one">
+The `Backends` column shows the Pod addresses the controller will use, and the `Events` at the bottom show whether
+a controller has synchronised the Ingress (`Sync` events from the controller). No events and no address: wrong
+class or no controller.
+</Trick>
+
+## Common mistakes
+
+- **Testing on port 80 when the controller is a NodePort Service.** Use the node port from `get svc`.
+- **Giving the application Service a node port "for the Ingress".** Not needed; ClusterIP is enough.
+- **Assuming traffic goes through the Service's cluster IP.** It goes to Pod addresses, so a NetworkPolicy must
+  allow the controller Pods, and readiness decides who gets traffic.
+- **Fixing the Ingress when the Service is broken.** A 503 or 502 is almost always a selector or `targetPort`.
+- **Forgetting the Host header.** A rule with a host matches nothing when you call the bare address.
+- **Looking for the controller in `kube-system`.** It normally has its own namespace.
+- **Expecting the Pod to see the client's address.** It sees the controller; read `X-Forwarded-For`.
+- **Deleting the controller's Service or IngressClass while "cleaning up".** Every Ingress stops working at once.
+
+## Recap
+
+- A controller installation is a Deployment, a Service, a ConfigMap, RBAC and an IngressClass, in its own namespace.
+- A request takes two legs: outside to the controller through the controller's Service, then controller to a Pod
+  address taken from the application Service's EndpointSlices.
+- The controller watches Ingresses, EndpointSlices and Secrets, and writes the `ADDRESS` into the Ingress status.
+- TLS ends at the controller; the Pod sees the controller's address and the `X-Forwarded-For` header.
+- Troubleshoot from the outside in, and let the status code tell you which hop to look at.
