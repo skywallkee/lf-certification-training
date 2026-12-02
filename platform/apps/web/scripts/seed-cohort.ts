@@ -30,7 +30,7 @@ function rng(seed: number) {
 
 /** How often learners get each domain right before practice helps; unlisted domains sit at 0.72. */
 const DOMAIN_ACCURACY: Record<string, number> = {
-  "cka/storage": 0.36,
+  "cka/storage": 0.26,
   "cka/troubleshooting": 0.52,
   "cka/servicing-networking": 0.66,
   "cka/workloads-scheduling": 0.76,
@@ -65,6 +65,9 @@ async function insertChunks<T>(rows: T[], insert: (chunk: T[]) => Promise<unknow
 export async function seedCohort(db: Db, today: string): Promise<number> {
   await db.delete(schema.user).where(like(schema.user.email, `%@${COHORT_DOMAIN}`));
   const rand = rng(2026);
+  // Lab and mock sessions draw from a stream of their own: how many labs are loaded, and how many tasks each has,
+  // then never changes who answered which question, so the weak domains stay the ones described above.
+  const labRand = rng(7102);
   const questions = (await db.select({ id: question.id, certCode: question.certCode, refs: question.competencyRefs, options: question.options, knownIssue: question.knownIssue, published: question.published }).from(question)).filter(
     (q) => !q.knownIssue && q.published,
   );
@@ -134,30 +137,30 @@ export async function seedCohort(db: Db, today: string): Promise<number> {
       }
 
       // Labs and mock exams, ended before today so nothing shows as running.
-      const wantsMock = myMocks.length > 0 && progress > 0.4 && rand() < (pace.labsPerWeek / 7) * 0.35;
-      const wantsLab = !wantsMock && myLabs.length > 0 && rand() < pace.labsPerWeek / 7;
+      const wantsMock = myMocks.length > 0 && progress > 0.4 && labRand() < (pace.labsPerWeek / 7) * 0.35;
+      const wantsLab = !wantsMock && myLabs.length > 0 && labRand() < pace.labsPerWeek / 7;
       if (!wantsLab && !wantsMock) continue;
-      const row = wantsMock ? myMocks[Math.floor(rand() * myMocks.length)]! : myLabs[Math.floor(rand() * myLabs.length)]!;
-      const mode = wantsMock ? (rand() < 0.6 ? "exam" : "practice") : "lab";
-      const created = new Date(`${day}T${String(8 + Math.floor(rand() * 12)).padStart(2, "0")}:15:00Z`);
-      const outcome = rand();
+      const row = wantsMock ? myMocks[Math.floor(labRand() * myMocks.length)]! : myLabs[Math.floor(labRand() * myLabs.length)]!;
+      const mode = wantsMock ? (labRand() < 0.6 ? "exam" : "practice") : "lab";
+      const created = new Date(`${day}T${String(8 + Math.floor(labRand() * 12)).padStart(2, "0")}:15:00Z`);
+      const outcome = labRand();
       const status = outcome < 0.07 ? "failed" : outcome < 0.11 ? "killed" : outcome < 0.27 ? "expired" : "finished";
       const sessionId = randomUUID();
       if (status === "failed") {
         sessions.push({ id: sessionId, userId: id, labId: row.id, certCode: row.certCode, status, provider: "local-docker", minutes: row.minutes, mode, createdAt: created, endedAt: new Date(created.getTime() + 6 * 60_000), statusMessage: "Cluster did not become ready in time." });
         continue;
       }
-      const ready = new Date(created.getTime() + (60 + Math.floor(rand() * 90)) * row.clusters.length * 1000);
-      const started = mode === "lab" ? ready : new Date(ready.getTime() + (1 + Math.floor(rand() * 5)) * 60_000);
+      const ready = new Date(created.getTime() + (60 + Math.floor(labRand() * 90)) * row.clusters.length * 1000);
+      const started = mode === "lab" ? ready : new Date(ready.getTime() + (1 + Math.floor(labRand() * 5)) * 60_000);
       const expires = new Date(started.getTime() + row.minutes * 60_000);
-      const used = status === "expired" ? row.minutes : status === "killed" ? Math.round(row.minutes * 0.3) : Math.round(row.minutes * (0.45 + rand() * 0.5));
+      const used = status === "expired" ? row.minutes : status === "killed" ? Math.round(row.minutes * 0.3) : Math.round(row.minutes * (0.45 + labRand() * 0.5));
       const ended = status === "expired" ? expires : new Date(started.getTime() + used * 60_000);
       let score: number | null = null;
       if (status !== "killed") {
         const results = row.tasks.flatMap((t) => {
           const ref = t.competency ?? row.competencyRefs[0];
           const p = Math.min(0.95, (DOMAIN_ACCURACY[domainKey(ref)] ?? 0.72) + 0.06 + skill + progress * 0.08 - (status === "expired" ? 0.1 : 0));
-          const passed = rand() < p;
+          const passed = labRand() < p;
           return t.checks.map((c) => ({ taskId: t.id, checkId: c.id, passed, message: c.description }));
         });
         const total = row.tasks.reduce((s, t) => s + t.weight, 0) || 1;
