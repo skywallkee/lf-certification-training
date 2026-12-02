@@ -1,0 +1,547 @@
+---
+id: cka-ipam-weave
+section: networking
+title: "IPAM: how every Pod gets a unique IP address (with Weave Net as the example)"
+summary: "Who hands out Pod IP addresses and how duplicates are avoided: the ipam part of a CNI configuration, per-node ranges with host-local, cluster-wide pools as in Weave Net and Calico, and the commands that reveal the Pod range, a node's share and a Pod's gateway in any cluster."
+minutes: 18
+competencies:
+  - cka/servicing-networking/connectivity-between-pods
+  - cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+  - cka/troubleshooting/troubleshoot-services-networking
+docs:
+  - title: "Kubernetes docs: Cluster Networking"
+    url: https://kubernetes.io/docs/concepts/cluster-administration/networking/
+  - title: "Kubernetes docs: Network Plugins"
+    url: https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/
+  - title: "Kubernetes docs: kube-controller-manager (--cluster-cidr, --allocate-node-cidrs)"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/
+  - title: "Kubernetes docs: Creating a cluster with kubeadm (--pod-network-cidr)"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/create-cluster-kubeadm/#pod-network
+  - title: "CNI project: host-local IP address management plugin"
+    url: https://www.cni.dev/plugins/current/ipam/host-local/
+mock: false
+diagrams:
+  delegate:
+    title: "The main plugin delegates the address to an IPAM plugin"
+    caption: "Wiring and addressing are two jobs. The main plugin builds the interface and asks the plugin named in the ipam section for an address."
+    nodes:
+      - { id: runtime, label: "containerd", sub: "ADD for Pod web", icon: container, col: 0, row: 0 }
+      - { id: main, label: "Main plugin", sub: "bridge, flannel...", icon: process, col: 1, row: 0, tone: primary }
+      - { id: ipam, label: "IPAM plugin", sub: "host-local", icon: process, col: 2, row: 0, tone: warning }
+      - { id: pod, label: "Pod web", sub: "eth0 10.244.1.7", icon: pod, col: 1, row: 1, tone: success }
+      - { id: state, label: "State on the node", sub: "one file per IP", icon: file, col: 2, row: 1 }
+    edges:
+      - { from: runtime, to: main, label: "runs" }
+      - { from: main, to: ipam, label: "IP please" }
+      - { from: ipam, to: state, label: "records 10.244.1.7" }
+      - { from: main, to: pod, label: "assigns" }
+  per-node:
+    title: "Design 1: every node owns a slice"
+    caption: "The cluster range is cut into one fixed subnet per node. Each node hands out addresses from its own slice without asking anyone, so two nodes can never pick the same address."
+    nodes:
+      - { id: cluster, label: "Cluster Pod range", sub: "10.244.0.0/16", icon: cluster, col: 1, row: 0, tone: primary }
+      - { id: n1, label: "controlplane", sub: "10.244.0.0/24", icon: node, col: 0, row: 1 }
+      - { id: n2, label: "node01", sub: "10.244.1.0/24", icon: node, col: 1, row: 1 }
+      - { id: n3, label: "node02", sub: "10.244.2.0/24", icon: node, col: 2, row: 1 }
+      - { id: p2, label: "Pods on node01", sub: "10.244.1.2 to .254", icon: pod, col: 1, row: 2, tone: success }
+    edges:
+      - { from: cluster, to: n1, label: "podCIDR" }
+      - { from: cluster, to: n2, label: "podCIDR" }
+      - { from: cluster, to: n3, label: "podCIDR" }
+      - { from: n2, to: p2, label: "host-local" }
+  weave:
+    title: "Design 2: the plugin shares one pool (Weave Net)"
+    caption: "Weave Net takes 10.32.0.0/12 for the whole cluster. Its agents on the nodes agree among themselves who owns which part, and can pass free space to a node that runs out."
+    nodes:
+      - { id: pool, label: "Weave range", sub: "10.32.0.0/12", icon: cluster, col: 1, row: 0, tone: primary }
+      - { id: w1, label: "weave on node01", sub: "owns 10.32.0.0 up", icon: process, col: 0, row: 1 }
+      - { id: w2, label: "weave on node02", sub: "owns 10.38.0.0 up", icon: process, col: 1, row: 1 }
+      - { id: w3, label: "weave on node03", sub: "owns 10.44.0.0 up", icon: process, col: 2, row: 1 }
+      - { id: pod, label: "Pod on node02", sub: "10.38.0.3/12", icon: pod, col: 1, row: 2, tone: success }
+    edges:
+      - { from: pool, to: w1, label: "share" }
+      - { from: pool, to: w2, label: "share" }
+      - { from: pool, to: w3, label: "share" }
+      - { from: w1, to: w2, label: "agree", both: true }
+      - { from: w2, to: w3, label: "agree", both: true }
+      - { from: w2, to: pod, label: "allocates" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "IP address management"
+      narration: >-
+        Every Pod gets its own IP address, and no two Pods in the cluster may share one. Somebody has to keep that
+        list. That job is called IP address management, or IPAM. In this lesson you will see who does it, the two
+        ways it is designed, and how to find the Pod range of any cluster.
+      visual:
+        kind: title
+        heading: "IPAM"
+        subheading: "How every Pod gets a unique IP address"
+    - id: delegate
+      title: "Two jobs, two plugins"
+      narration: >-
+        The container runtime runs the main network plugin for a new Pod. The main plugin builds the interface, but
+        it does not choose the address. It asks the plugin named in the IPAM section of its configuration. That
+        plugin picks a free address and records it on the node. The main plugin then assigns it to the Pod.
+      visual:
+        kind: diagram
+        diagram: delegate
+        steps:
+          - [runtime, main, runtime-main]
+          - [main]
+          - [ipam, main-ipam]
+          - [state, ipam-state]
+          - [pod, main-pod]
+    - id: per-node
+      title: "A slice per node"
+      narration: >-
+        The first design cuts the cluster range into slices. Each node gets one slice, stored in the node object as
+        its pod CIDR. The node hands out addresses only from its own slice, with the host local plugin. No node
+        ever needs to ask another, so duplicates are impossible.
+      visual:
+        kind: diagram
+        diagram: per-node
+        steps:
+          - [cluster]
+          - [n1, n2, n3, cluster-n1, cluster-n2, cluster-n3]
+          - [p2, n2-p2]
+          - [n1, n2, n3]
+    - id: weave
+      title: "One shared pool"
+      narration: >-
+        The second design keeps one pool for the whole cluster. Weave Net is the classic example. Its default range
+        holds about one million addresses. The agents on the
+        nodes agree on who owns which part. Each agent then allocates addresses to the Pods on its node.
+      visual:
+        kind: diagram
+        diagram: weave
+        steps:
+          - [pool]
+          - [pool]
+          - [pool]
+          - [w1, w2, w3, pool-w1, pool-w2, pool-w3, w1-w2, w2-w3]
+          - [pod, w2-pod]
+    - id: config
+      title: "The ipam section"
+      narration: >-
+        In a configuration file, look for the IPAM section. The type names the plugin that hands out addresses. With
+        host local, the subnet is the range for this node. Plugins such as Weave Net and Calico have no subnet here,
+        because their agents manage the pool themselves.
+      visual:
+        kind: code
+        heading: "ipam in /etc/cni/net.d"
+        lang: json
+        code: |
+          {
+            "type": "bridge",
+            "bridge": "cni0",
+            "ipam": {
+              "type": "host-local",
+              "subnet": "10.244.1.0/24",
+              "routes": [{ "dst": "0.0.0.0/0" }]
+            }
+          }
+        steps: ["4-8", "5", "6", "1-9"]
+    - id: find
+      title: "Find the range"
+      narration: >-
+        Three commands find the Pod range of a cluster. Ask the nodes for their pod CIDR. Ask the controller manager
+        for its cluster CIDR flag. And look at the addresses the Pods really have.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get nodes -o custom-columns=NAME:.metadata.name,CIDR:.spec.podCIDR"
+            out: "NAME           CIDR\ncontrolplane   10.244.0.0/24\nnode01         10.244.1.0/24"
+          - cmd: "kubectl -n kube-system get pod -l component=kube-controller-manager -o yaml | grep cluster-cidr"
+            out: "    - --cluster-cidr=10.244.0.0/16"
+          - cmd: "kubectl get pods -A -o wide | awk '{print $7}' | sort -u | head -n 4"
+            out: "10.244.0.2\n10.244.0.3\n10.244.1.2\n10.244.1.3"
+    - id: weave-look
+      title: "Weave Net on a node"
+      narration: >-
+        On a cluster that uses Weave Net, the logs of the agent show the range. The bridge called weave on the node
+        has an address from it. And inside a Pod, the default route points at that bridge.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n kube-system logs ds/weave-net -c weave | grep ipalloc-range"
+            out: "... ipalloc-range:10.32.0.0/12 ..."
+          - cmd: "ip addr show weave | grep inet"
+            out: "inet 10.38.0.0/12 brd 10.47.255.255 scope global weave"
+          - cmd: "kubectl exec web -- ip route"
+            out: "default via 10.38.0.0 dev eth0\n10.32.0.0/12 dev eth0 scope link src 10.38.0.3"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Read the IPAM type first, because it tells you which design you are looking at. The node object gives you
+        the slice of each node. The plugin's logs or its own resources give you a shared pool. And the three
+        ranges, nodes, Pods and Services, must never overlap.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "ipam.type tells you the design"
+          - "kubectl get nodes: .spec.podCIDR"
+          - "Shared pool: plugin logs or its resources"
+          - "Nodes, Pods, Services: no overlap"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        The network plugin is responsible for unique Pod addresses, and it delegates the choice to an IPAM plugin.
+        Either each node owns a fixed slice of the cluster range, or the plugin's agents share one pool. Weave Net
+        shares a pool of about a million addresses. You can always find the range from the nodes, the controller
+        manager, or the plugin itself. Now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "The CNI plugin owns Pod addresses"
+          - "Slice per node, or one shared pool"
+          - "Weave Net: 10.32.0.0/12 by default"
+          - "Range: nodes, controller manager, plugin"
+---
+
+## Why IP address management is a problem at all
+
+The previous lesson showed that the container runtime runs a CNI plugin for every new Pod. Part of that job is to
+give the Pod an IP address, and the Kubernetes network model adds a hard condition: the address must be **unique in
+the whole cluster**, because Pods talk to each other by those addresses without NAT.
+
+On one machine that is easy: keep a list. In a cluster, three nodes may each start ten Pods in the same second. If
+each node just picked "the next free address" from the same range, two Pods would end up with `10.244.0.5`, and
+traffic for one would reach the other.
+
+Keeping track of which addresses exist, which are taken and who may hand out which is called **IP address
+management (IPAM)**. Kubernetes does not do it for Pods. The network plugin does.
+
+<KeyIdea>
+The CNI plugin is responsible for giving each Pod a unique address, and it delegates the choice to an **IPAM
+plugin**. Uniqueness comes from one of two designs: **each node owns a fixed slice** of the Pod range, or **the
+plugin's agents share one pool** and coordinate. Weave Net is the textbook example of the second.
+</KeyIdea>
+
+## What it is
+
+<Diagram id="delegate" />
+
+The CNI standard separates two jobs:
+
+- The **main plugin** (`bridge`, `flannel`, `calico`, `weave-net`) creates the interface and connects it.
+- The **IPAM plugin** decides which address, gateway and routes that interface gets.
+
+The main plugin finds its IPAM plugin in the `ipam` section of the configuration in `/etc/cni/net.d`:
+
+```json
+{
+  "type": "bridge",
+  "bridge": "cni0",
+  "ipam": {
+    "type": "host-local",
+    "subnet": "10.244.1.0/24",
+    "routes": [{ "dst": "0.0.0.0/0" }]
+  }
+}
+```
+
+`ipam.type` is, once more, the name of a binary in `/opt/cni/bin`.
+
+| IPAM plugin | How it works | Where you meet it |
+|-------------|--------------|-------------------|
+| `host-local` | Hands out addresses from a range given in the configuration. Remembers them in files on the node | Flannel, the plain `bridge` plugin, many simple setups |
+| `dhcp` | Asks a DHCP server on the network | Pods attached to an existing physical network |
+| `static` | Uses the address written in the configuration | Special cases and tests |
+| `calico-ipam` | Takes small blocks from a cluster-wide pool stored in the Kubernetes API | Calico |
+| built into the agent | The plugin's own daemon keeps the pool | Weave Net, Cilium |
+
+## How it works
+
+### Design 1: every node owns a slice
+
+<Diagram id="per-node" />
+
+The cluster gets one large Pod range, for example `10.244.0.0/16`. It is cut into equal subnets, one per node, and
+each node only ever uses its own. Nobody has to coordinate at Pod creation, and collisions cannot happen.
+
+Kubernetes helps with the cutting. When the controller manager runs with `--allocate-node-cidrs=true` and
+`--cluster-cidr=10.244.0.0/16` (which is what `kubeadm init --pod-network-cidr=10.244.0.0/16` sets), its node IPAM
+controller writes a slice into each Node object:
+
+```bash
+kubectl get nodes -o custom-columns=NAME:.metadata.name,PODCIDR:.spec.podCIDR
+```
+
+```text
+NAME           PODCIDR
+controlplane   10.244.0.0/24
+node01         10.244.1.0/24
+node02         10.244.2.0/24
+```
+
+Flannel reads the node's `podCIDR`, writes it to `/run/flannel/subnet.env`, and passes it to `host-local` as the
+`subnet`. `host-local` then keeps its books as plain files, one per address in use:
+
+```bash
+ls /var/lib/cni/networks/cbr0/
+```
+
+```text
+10.244.1.2  10.244.1.3  10.244.1.7  last_reserved_ip.0  lock
+```
+
+Each file is named after an IP and contains the ID of the container that holds it. The numbers explain a familiar
+limit: a `/24` has 254 usable addresses, the bridge takes one, and the kubelet allows 110 Pods per node by default,
+so a node's slice comfortably covers it. A `/16` cut into `/24` slices is enough for 256 nodes.
+
+### Design 2: one shared pool, as in Weave Net
+
+<Diagram id="weave" />
+
+Weave Net does not use node slices from Kubernetes. Each node runs a `weave` agent (a DaemonSet Pod), and the
+agents manage a single range together:
+
+- The default range is **`10.32.0.0/12`**. That is every address from `10.32.0.0` to `10.47.255.255`:
+  1,048,576 addresses.
+- When the cluster forms, the agents divide the range among themselves. With three nodes each owns roughly a third,
+  about 350,000 addresses.
+- An agent allocates addresses for the Pods on its node from the part it owns. If it runs low, it asks another
+  agent to hand over some free space. When a node is removed, its part can be reclaimed.
+- Every node has a bridge named `weave` with an address from the range. It is the gateway of the Pods on that node.
+
+Weave's configuration file shows the design by what is absent:
+
+```bash
+cat /etc/cni/net.d/10-weave.conflist
+```
+
+```json
+{
+  "cniVersion": "0.3.0",
+  "name": "weave",
+  "plugins": [
+    { "name": "weave", "type": "weave-net", "hairpinMode": true },
+    { "type": "portmap", "capabilities": { "portMappings": true }, "snat": true }
+  ]
+}
+```
+
+There is no `ipam` section with a subnet. The `weave-net` binary asks the local agent for an address. The range is
+a setting of the agent, changed with the environment variable `IPALLOC_RANGE` in the DaemonSet.
+
+<Callout kind="warning" title="Weave Net is a teaching example now">
+The company behind Weave Net closed in 2024 and the project is archived. It still appears in CKA courses because
+its IPAM is easy to explain, but do not expect to install it in the exam or on a new cluster. What transfers is the
+method: read the `ipam` type, then find the range in the place that design keeps it.
+</Callout>
+
+### The same idea in today's plugins
+
+| Plugin | Design | Where the range is kept | How to see it |
+|--------|--------|-------------------------|---------------|
+| Flannel | Slice per node (`host-local`) | Node `spec.podCIDR`, ConfigMap `kube-flannel-cfg` | `kubectl get nodes -o jsonpath='{.items[*].spec.podCIDR}'` |
+| Calico | Shared pool, handed out in blocks of 64 addresses (`/26`) per node | `IPPool` resources | `kubectl get ippools -o yaml` |
+| Cilium | Pool per cluster, a slice per node kept by the operator | `CiliumNode` resources | `kubectl get ciliumnodes -o yaml` |
+| Weave Net | Shared pool split between agents | Agent setting `IPALLOC_RANGE` | Logs of the `weave` container |
+
+### Three ranges that must not overlap
+
+A cluster has three kinds of addresses: **node** addresses (your real network), **Pod** addresses (this lesson) and
+**Service** addresses (the next lesson). If two of the ranges overlap, a packet for a Pod may be sent to a Service
+rule or out to the physical network. Weave's default `10.32.0.0/12` sits right next to kubeadm's default Service
+range `10.96.0.0/12`, and they do not overlap. A node network of `10.40.0.0/16`, however, would sit inside
+Weave's range and break things.
+
+<DeepDive title="Details worth knowing">
+- **Reading a /12.** The first 12 bits are fixed. `10.32` is `00001010.0010` followed by 20 free bits, so the
+  second number runs from 32 to 47. Exam questions sometimes ask "which of these addresses is in the Pod range?".
+- **The gateway.** With a bridge-based plugin the Pod's default gateway is the bridge on its node (`cni0`,
+  `weave`). With Calico the route points at the link-local address `169.254.1.1`, which the node answers for.
+- **Running out.** When a node's slice is full, new Pods stay in `ContainerCreating` with
+  `failed to allocate for range 0: no IP addresses available in range set`. A common cause is not real load but
+  **leaked** address files in `/var/lib/cni/networks/<name>/` after a crash of the runtime.
+- **Changing the cluster range later is hard.** Node slices are written once. Plan the size at `kubeadm init`.
+- **Dual stack.** A cluster can have an IPv4 and an IPv6 Pod range. Nodes then show `spec.podCIDRs` with two
+  entries, and Pods `status.podIPs` with two.
+</DeepDive>
+
+## Using it
+
+<Example title="Find the Pod range in any cluster">
+Task: "What is the range of IP addresses configured for Pods on this cluster?"
+
+Work from the generic sources to the plugin. First the nodes and the controller manager:
+
+```bash
+kubectl get nodes -o custom-columns=NAME:.metadata.name,PODCIDR:.spec.podCIDR
+kubectl -n kube-system get pod -l component=kube-controller-manager -o yaml | grep -E 'cluster-cidr|allocate-node'
+```
+
+```text
+NAME           PODCIDR
+controlplane   10.244.0.0/24
+node01         10.244.1.0/24
+    - --allocate-node-cidrs=true
+    - --cluster-cidr=10.244.0.0/16
+```
+
+On a kubeadm cluster the same value is recorded as `podSubnet`:
+
+```bash
+kubectl -n kube-system get cm kubeadm-config -o yaml | grep -i subnet
+```
+
+```text
+      podSubnet: 10.244.0.0/16
+      serviceSubnet: 10.96.0.0/12
+```
+
+If the columns are `<none>` or the Pods' real addresses do not fit, the plugin keeps its own pool. Ask it: for
+Calico `kubectl get ippools -o jsonpath='{.items[*].spec.cidr}'`, for Weave Net the agent's logs (next example).
+Always confirm with reality:
+
+```bash
+kubectl get pods -A -o wide
+```
+</Example>
+
+<Example title="Explore the IPAM of a Weave Net cluster">
+The classic lab questions, answered in order.
+
+**Which plugin, and how many agents?**
+
+```bash
+ls /etc/cni/net.d/
+kubectl -n kube-system get pods -l name=weave-net -o wide
+```
+
+```text
+10-weave.conflist
+NAME              READY   STATUS    RESTARTS   AGE   IP             NODE
+weave-net-4p7dx   2/2     Running   0          40m   192.168.1.10   controlplane
+weave-net-mknr5   2/2     Running   0          39m   192.168.1.11   node01
+```
+
+One agent per node, and its IP is the node's IP because it runs on the host network.
+
+**What range does Weave use?**
+
+```bash
+kubectl -n kube-system logs weave-net-mknr5 -c weave | grep ipalloc-range
+```
+
+```text
+INFO: 2026/11/30 09:12:44.101 Command line options: map[... ipalloc-range:10.32.0.0/12 ...]
+```
+
+**What is the bridge on this node, and its address?**
+
+```bash
+ip addr show weave
+```
+
+```text
+5: weave: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1376 qdisc noqueue state UP
+    inet 10.38.0.0/12 brd 10.47.255.255 scope global weave
+```
+
+**What is the default gateway of a Pod on `node01`?** Start a Pod there and look at its routes:
+
+```bash
+kubectl run gw-test --image=busybox:1.37 --restart=Never \
+  --overrides='{"spec":{"nodeName":"node01"}}' -- sleep 3600
+kubectl exec gw-test -- ip route
+```
+
+```text
+default via 10.38.0.0 dev eth0
+10.32.0.0/12 dev eth0 scope link  src 10.38.0.3
+```
+
+The gateway is the `weave` bridge of the node the Pod runs on, so the answer differs per node. That is why the
+question names a node.
+</Example>
+
+<Example title="Pods stuck because a node ran out of addresses">
+```bash
+kubectl describe pod api-7c9d | tail -n 3
+```
+
+```text
+  Warning  FailedCreatePodSandBox  8s  kubelet  Failed to create pod sandbox: ... plugin type="flannel"
+  failed (add): failed to allocate for range 0: no IP addresses available in range set:
+  10.244.1.1-10.244.1.254
+```
+
+Compare what the node thinks is in use with what really runs there:
+
+```bash
+ssh node01
+ls /var/lib/cni/networks/cbr0/ | grep -c '^10\.'
+crictl pods -q | wc -l
+```
+
+```text
+254
+31
+```
+
+254 reserved addresses for 31 sandboxes: the files are left over from an earlier crash. The clean repair is to
+drain the node, stop the kubelet and the runtime, remove the stale files and start again:
+
+```bash
+kubectl drain node01 --ignore-daemonsets --delete-emptydir-data
+systemctl stop kubelet containerd
+rm -f /var/lib/cni/networks/cbr0/10.*
+systemctl start containerd kubelet
+kubectl uncordon node01
+```
+
+If the count had matched real Pods, the fix would be capacity instead: fewer Pods on that node, or a cluster built
+with bigger slices.
+</Example>
+
+## Tricks
+
+<Trick title="One jsonpath for all node slices">
+`kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.podCIDR}{"\n"}{end}'` prints each
+node with its slice. For a single node, `kubectl describe node node01 | grep -i podcidr` is quicker to type.
+</Trick>
+
+<Trick title="Let a Pod tell you the gateway">
+You do not need to understand the plugin to answer "what is the default gateway of Pods on node X". Run a Pod on
+that node and read `ip route` inside it.
+</Trick>
+
+<Trick title="Search logs for the option, not for the story">
+Plugin agents print their settings at startup. `kubectl logs ... | grep -i -E 'cidr|range|subnet'` finds the range
+in Weave Net, Flannel and most others in one line.
+</Trick>
+
+<Trick title="Check the mask before comparing addresses">
+`10.38.0.3` looks unrelated to `10.32.0.0`, yet with `/12` both are in the same range (second number 32 to 47).
+Read the prefix length first.
+</Trick>
+
+## Common mistakes
+
+- **Thinking the API server assigns Pod IPs.** It assigns Service IPs. Pod IPs come from the CNI plugin on the
+  node.
+- **Trusting `--cluster-cidr` when the plugin has its own pool.** Weave Net and Calico can use a different range
+  from the one given to kubeadm. The Pods' real addresses decide.
+- **Mixing up the three ranges.** `--service-cluster-ip-range` on the API server is for Services, `--cluster-cidr`
+  on the controller manager is for Pods.
+- **Looking at the wrong node.** Bridge addresses, gateways and `host-local` files are per node.
+- **Installing a plugin whose range overlaps the node network.** Pods then cannot reach some real hosts, or the
+  nodes cannot reach each other.
+
+## Recap
+
+- Pod addresses must be unique across the cluster, and the CNI plugin, through its IPAM part, makes sure of it.
+- `ipam.type` in `/etc/cni/net.d` names the IPAM plugin. `host-local` uses a per-node subnet and keeps files in
+  `/var/lib/cni/networks`.
+- Design 1 gives each node a fixed slice (`node.spec.podCIDR`). Design 2 shares one pool between the plugin's
+  agents.
+- Weave Net uses `10.32.0.0/12` by default, about a million addresses, split among its agents.
+- Find the range from the nodes, from `--cluster-cidr`, or from the plugin, and keep node, Pod and Service ranges
+  apart.
