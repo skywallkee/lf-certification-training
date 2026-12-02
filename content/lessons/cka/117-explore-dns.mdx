@@ -1,0 +1,543 @@
+---
+id: cka-explore-dns
+section: networking
+title: "Explore DNS: follow a lookup through a live cluster and fix it when it breaks"
+summary: "A hands-on walk along the path of a DNS lookup: the tools to query from inside a Pod, the five stations between a Pod and an answer and the command that checks each one, how the kind of failure tells you where to look, and worked repairs for the faults an exam is likely to plant."
+minutes: 20
+competencies:
+  - cka/servicing-networking/coredns
+  - cka/troubleshooting/troubleshoot-services-networking
+  - cka/troubleshooting/troubleshoot-cluster-components
+docs:
+  - title: "Kubernetes docs: Debugging DNS Resolution"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/dns-debugging-resolution/
+  - title: "Kubernetes docs: DNS for Services and Pods"
+    url: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/
+  - title: "Kubernetes docs: Customizing DNS Service"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/
+  - title: "Kubernetes docs: Debug Services"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
+  - title: "Kubernetes docs: Debug Running Pods"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/
+mock: false
+diagrams:
+  path:
+    title: "Five stations between a Pod and an answer"
+    caption: "A lookup passes these stations in order. Each one has a single command that checks it, and the first station that fails is the fault."
+    nodes:
+      - { id: resolv, label: "1 resolv.conf", sub: "in the client Pod", icon: file, col: 0, row: 0, tone: primary }
+      - { id: svc, label: "2 Service kube-dns", sub: "ClusterIP reachable", icon: service, col: 1, row: 0, tone: primary }
+      - { id: eps, label: "3 Endpoints", sub: "CoreDNS Pod IPs", icon: config, col: 2, row: 0, tone: primary }
+      - { id: core, label: "4 CoreDNS Pods", sub: "Running and Ready", icon: dns, col: 2, row: 1, tone: primary }
+      - { id: corefile, label: "5 Corefile", sub: "plugins and upstream", icon: file, col: 1, row: 1, tone: primary }
+      - { id: answer, label: "Answer", sub: "an IP address", icon: service, col: 0, row: 1, tone: success }
+    edges:
+      - { from: resolv, to: svc, label: "query" }
+      - { from: svc, to: eps, label: "selects" }
+      - { from: eps, to: core, label: "delivered to" }
+      - { from: core, to: corefile, label: "reads" }
+      - { from: corefile, to: answer, label: "returns" }
+  symptoms:
+    title: "What fails tells you where to look"
+    caption: "Test one cluster name and one external name from the affected Pod. The combination of results points at one part of the path."
+    nodes:
+      - { id: test, label: "Two lookups", sub: "cluster + external", icon: pod, col: 1, row: 0 }
+      - { id: both, label: "Both time out", sub: "server not reached", icon: dns, col: 0, row: 1, tone: warning }
+      - { id: inside, label: "Cluster name fails", sub: "external works", icon: dns, col: 1, row: 1, tone: warning }
+      - { id: outside, label: "External fails", sub: "cluster works", icon: dns, col: 2, row: 1, tone: warning }
+      - { id: f1, label: "Stations 1 to 4", sub: "resolv.conf to Pods", icon: service, col: 0, row: 2, tone: primary }
+      - { id: f2, label: "The name itself", sub: "or kubernetes plugin", icon: config, col: 1, row: 2, tone: primary }
+      - { id: f3, label: "forward", sub: "and upstream DNS", icon: internet, col: 2, row: 2, tone: primary }
+    edges:
+      - { from: test, to: both }
+      - { from: test, to: inside }
+      - { from: test, to: outside }
+      - { from: both, to: f1, label: "check" }
+      - { from: inside, to: f2, label: "check" }
+      - { from: outside, to: f3, label: "check" }
+  ndots:
+    title: "Why an external name costs four queries"
+    caption: "With ndots:5, a name with fewer than five dots is tried with every search suffix before it is tried as written. Only the last query succeeds."
+    nodes:
+      - { id: app, label: "Pod", sub: "kubernetes.io", icon: pod, col: 0, row: 0 }
+      - { id: s1, label: "+ default.svc…", sub: "NXDOMAIN", icon: dns, col: 1, row: 0, tone: muted }
+      - { id: s2, label: "+ svc.cluster.local", sub: "NXDOMAIN", icon: dns, col: 2, row: 0, tone: muted }
+      - { id: s3, label: "+ cluster.local", sub: "NXDOMAIN", icon: dns, col: 2, row: 1, tone: muted }
+      - { id: s4, label: "kubernetes.io.", sub: "as written", icon: dns, col: 1, row: 1, tone: primary }
+      - { id: ok, label: "Answer", sub: "from upstream", icon: internet, col: 0, row: 1, tone: success }
+    edges:
+      - { from: app, to: s1, label: "try 1" }
+      - { from: s1, to: s2, label: "try 2" }
+      - { from: s2, to: s3, label: "try 3" }
+      - { from: s3, to: s4, label: "try 4" }
+      - { from: s4, to: ok, label: "found" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Explore DNS"
+      narration: >-
+        You know the names, and you know the server. Now you will walk the whole path of a lookup in a live cluster.
+        Along the way you get one command for each station, and a way to read a failure so that you know where to
+        start.
+      visual:
+        kind: title
+        heading: "Explore DNS"
+        subheading: "Follow a lookup, and fix it when it breaks"
+    - id: tools
+      title: "Ask from a Pod"
+      narration: >-
+        Always ask from inside a Pod. A throwaway busybox Pod runs one lookup and removes itself. A healthy answer
+        names the server first, and then the address of the Service.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl run dns-test --rm -it --restart=Never --image=busybox:1.28 -- nslookup kubernetes.default"
+            out: "Server:    10.96.0.10\nAddress 1: 10.96.0.10 kube-dns.kube-system.svc.cluster.local\n\nName:      kubernetes.default\nAddress 1: 10.96.0.1 kubernetes.default.svc.cluster.local"
+    - id: path
+      title: "Five stations"
+      narration: >-
+        A lookup passes five stations. It starts with the resolv.conf file in the client Pod. The query goes to the
+        kube-dns Service. The Service needs endpoints, the addresses of the CoreDNS Pods. Those Pods must be running
+        and ready. They answer according to the Corefile. Only then does an address come back.
+      visual:
+        kind: diagram
+        diagram: path
+        steps:
+          - [resolv, svc, eps, core, corefile]
+          - [resolv]
+          - [svc, resolv-svc]
+          - [eps, svc-eps]
+          - [core, eps-core]
+          - [corefile, core-corefile]
+          - [answer, corefile-answer]
+    - id: checks
+      title: "One command per station"
+      narration: >-
+        Each station has one command. Read the resolv.conf file of the client. Get the kube-dns Service and compare
+        its address. List its endpoints. Get the CoreDNS Pods. And read their logs.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl exec client -- cat /etc/resolv.conf"
+            out: "search default.svc.cluster.local svc.cluster.local cluster.local\nnameserver 10.96.0.10\noptions ndots:5"
+          - cmd: "kubectl -n kube-system get svc kube-dns"
+            out: "kube-dns   ClusterIP   10.96.0.10   <none>   53/UDP,53/TCP,9153/TCP   12d"
+          - cmd: "kubectl -n kube-system get endpointslices -l k8s-app=kube-dns"
+            out: "kube-dns-7xv9k   IPv4   9153,53,53   10.244.0.2,10.244.0.3   12d"
+          - cmd: "kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide"
+            out: "coredns-6f6b679f8f-4kq2n   1/1   Running   0   12d   10.244.0.2   controlplane\ncoredns-6f6b679f8f-x9wlb   1/1   Running   0   12d   10.244.0.3   controlplane"
+          - cmd: "kubectl -n kube-system logs -l k8s-app=kube-dns --tail=5"
+            out: ".:53\n[INFO] plugin/reload: Running configuration SHA512 = 5f1c...\nCoreDNS-1.12.1"
+    - id: symptoms
+      title: "Read the failure"
+      narration: >-
+        Before you check anything, run two lookups, a cluster name and an external name. If both time out, the
+        server is not reached, so check the first four stations. If only the cluster name fails, look at the name
+        itself, or the kubernetes plugin. If only the external name fails, look at forward and the upstream servers.
+      visual:
+        kind: diagram
+        diagram: symptoms
+        steps:
+          - [test]
+          - [both, test-both, f1, both-f1]
+          - [inside, test-inside, f2, inside-f2]
+          - [outside, test-outside, f3, outside-f3]
+    - id: ndots
+      title: "Four queries for one name"
+      narration: >-
+        One more thing you will see in the logs. A Pod looks up an external name. Because of the ndots option, the
+        resolver first tries it with each of the three search suffixes, and each attempt fails. Only the fourth
+        query, the name as written, is answered.
+      visual:
+        kind: diagram
+        diagram: ndots
+        steps:
+          - [app]
+          - [app]
+          - [s1, s2, s3, app-s1, s1-s2, s2-s3]
+          - [s4, s3-s4, ok, s4-ok]
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Test with the name kubernetes.default, because that Service always exists. Tell a timeout from a wrong
+        name before you change anything. Use the label kube-dns for Pods, logs and endpoints. And after every fix,
+        run the same lookup again.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "kubernetes.default exists in every cluster"
+          - "Timeout: server. NXDOMAIN: name"
+          - "-l k8s-app=kube-dns everywhere"
+          - "Repeat the lookup after the fix"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A lookup goes from the Pod's resolv.conf to the kube-dns Service, its endpoints, the CoreDNS Pods and the
+        Corefile. Check them in that order. Two test lookups tell you which part to suspect. Now try the practice
+        questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "resolv.conf, Service, endpoints, Pods, Corefile"
+          - "First failing station is the fault"
+          - "One cluster name and one external name"
+---
+
+## Why explore instead of memorise
+
+The last two lessons explained cluster DNS: the names in "DNS in Kubernetes" and the server in "CoreDNS in
+Kubernetes". In the exam, and at work, DNS never appears as a question about theory. It appears as "the frontend
+cannot reach the backend" or "fix name resolution in this cluster", on a cluster you have never seen.
+
+What helps then is a route you have walked before: the path one lookup takes, a command for every station on it,
+and the habit of letting the failure tell you where to begin. This lesson walks that route on a healthy cluster
+first, then breaks it in the ways that are likely to be planted.
+
+<KeyIdea>
+A lookup travels **Pod `resolv.conf` → Service `kube-dns` → its endpoints → CoreDNS Pods → Corefile**. Check the
+stations in that order and stop at the first one that is wrong. Before that, two test lookups (one cluster name,
+one external name) tell you which half of the path to suspect.
+</KeyIdea>
+
+## The tools
+
+All DNS tests are run **from inside a Pod**, because nodes do not use cluster DNS.
+
+| Tool | Typical use | Notes |
+|------|-------------|-------|
+| `nslookup <name>` | Quick "does it resolve, and who answered?" | Uses the search list. Present in busybox |
+| `nslookup <name> <server>` | Ask one specific server, for example a CoreDNS Pod IP | Skips the Service |
+| `dig <fqdn> +short` | Exact answers, record types (`SRV`, `PTR`) | Does **not** use the search list unless you add `+search` |
+| `host <name>` | Like nslookup, one line per answer | In the dnsutils image |
+| `cat /etc/resolv.conf` | What the Pod was told to do | Works in almost every image |
+| `getent hosts <name>` | Resolve exactly as an application would | For images without nslookup |
+
+Two ways to get a Pod with tools:
+
+```bash
+# one lookup, then gone
+kubectl run dns-test --rm -it --restart=Never --image=busybox:1.28 -- nslookup kubernetes.default
+
+# a Pod that stays, with dig and host (the manifest from the Kubernetes documentation)
+kubectl apply -f https://k8s.io/examples/admin/dns/dnsutils.yaml
+kubectl exec -it dnsutils -- dig web.apps.svc.cluster.local +short
+```
+
+A healthy answer has two parts: the **server** that answered and the **result**.
+
+```text
+Server:    10.96.0.10
+Address 1: 10.96.0.10 kube-dns.kube-system.svc.cluster.local
+
+Name:      kubernetes.default
+Address 1: 10.96.0.1 kubernetes.default.svc.cluster.local
+```
+
+`kubernetes.default` is the best test name: the Service `kubernetes` in `default` exists in every cluster.
+
+<Callout kind="tip" title="Run the test where the problem is">
+A test Pod in `default` on a healthy node proves little about an application in `payroll` on `node02`. Add
+`-n payroll` to match the namespace (and its network policies), and
+`--overrides='{"spec":{"nodeName":"node02"}}'` to match the node.
+</Callout>
+
+## How to walk the path
+
+<Diagram id="path" />
+
+| Station | Command | Healthy result |
+|---------|---------|----------------|
+| 1. The Pod's resolver | `kubectl exec <pod> -- cat /etc/resolv.conf` | `nameserver` is the kube-dns ClusterIP, `search` starts with the Pod's namespace |
+| 2. The Service | `kubectl -n kube-system get svc kube-dns` | Exists, ClusterIP matches station 1, ports 53/UDP and 53/TCP |
+| 3. The endpoints | `kubectl -n kube-system get endpointslices -l k8s-app=kube-dns` | One address per CoreDNS Pod |
+| 4. The CoreDNS Pods | `kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide` | `1/1 Running`, few restarts |
+| 5. The configuration | `kubectl -n kube-system logs -l k8s-app=kube-dns` and `get cm coredns -o yaml` | No errors, `kubernetes` and `forward` lines are sensible |
+
+### Reading the failure first
+
+<Diagram id="symptoms" />
+
+The text of the error is evidence. From the affected Pod, look up `kubernetes.default` and an external name such
+as `kubernetes.io`:
+
+| What you see | What it means | Where to look |
+|--------------|---------------|---------------|
+| `connection timed out; no servers could be reached` for both | The query never got an answer | Stations 1 to 4, kube-proxy on that node, a NetworkPolicy that blocks port 53 |
+| `NXDOMAIN` or `can't resolve` for one cluster name, other cluster names work | The server works. This name does not exist | The name: namespace missing, typo, Service not created |
+| Every cluster name fails, external names work | CoreDNS runs but has no cluster data | The `kubernetes` line of the Corefile, CoreDNS's permissions, its connection to the API server |
+| Cluster names work, external names fail (`SERVFAIL` or timeout) | Forwarding is broken | The `forward` line, the node's `/etc/resolv.conf`, the upstream servers |
+| Works from some nodes only | Per-node problem | kubelet `clusterDNS` on that node, its kube-proxy, its network plugin |
+
+### What the CoreDNS Pods' status means
+
+| Status | Usual cause | Evidence |
+|--------|-------------|----------|
+| `Pending` | No network plugin yet, or no node to schedule on | `kubectl describe pod`: node NotReady, `FailedScheduling` |
+| `ContainerCreating` | The network plugin fails on that node | Events: `FailedCreatePodSandBox` |
+| `CrashLoopBackOff` | Corefile syntax error, or a forwarding loop | Logs: `Error during parsing`, `Loop ... detected` |
+| `Running` but `0/1` | Cannot reach the API server, or lost its permissions | Logs: `Still waiting on: "kubernetes"`, `forbidden` |
+| No Pods at all | Deployment scaled to zero or deleted | `kubectl -n kube-system get deploy coredns` |
+
+### What you see when you turn on logging
+
+Adding the `log` plugin to the Corefile makes CoreDNS print each query. It also shows the effect of `ndots:5`:
+
+<Diagram id="ndots" />
+
+```text
+[INFO] 10.244.1.5:41822 - 6327 "A IN kubernetes.io.default.svc.cluster.local. udp 58 false 512" NXDOMAIN qr,aa,rd 151 0.000146s
+[INFO] 10.244.1.5:36912 - 2281 "A IN kubernetes.io.svc.cluster.local. udp 50 false 512" NXDOMAIN qr,aa,rd 143 0.000091s
+[INFO] 10.244.1.5:52301 - 9014 "A IN kubernetes.io.cluster.local. udp 46 false 512" NXDOMAIN qr,aa,rd 139 0.000087s
+[INFO] 10.244.1.5:47733 - 4410 "A IN kubernetes.io. udp 31 false 512" NOERROR qr,rd,ra 60 0.012337s
+```
+
+Three `NXDOMAIN` lines before the real answer are normal, not a fault. Each line gives the client's Pod IP, the
+record type, the exact name asked and the result code, which makes the log the best witness when someone claims
+"DNS is broken": you can see what was really asked.
+
+<DeepDive title="Details worth knowing">
+- **Ask a CoreDNS Pod directly** to split the path in two: `nslookup kubernetes.default.svc.cluster.local
+  10.244.0.2`. If that works and the Service address does not, CoreDNS is fine and the fault is between the Pod
+  and the Service: kube-proxy, the endpoints or a NetworkPolicy.
+- **Policies and DNS.** A NetworkPolicy that isolates a namespace for egress blocks lookups unless it allows UDP
+  and TCP port 53 to the DNS Pods. The symptom is a timeout from Pods in that namespace only.
+- **`dig` needs full names.** `dig web.apps` asks for exactly `web.apps.` and gets `NXDOMAIN`. Use the full name
+  or `+search`.
+- **Images without tools.** `kubectl debug -it <pod> --image=busybox:1.28 --target=<container>` adds a temporary
+  container that shares the Pod's network and resolver, so you test with the Pod's own `/etc/resolv.conf`.
+- **Stale answers.** Answers are cached for up to 30 seconds by CoreDNS, and some applications cache for much
+  longer. After a fix, test with a fresh Pod before deciding that it did not work.
+</DeepDive>
+
+## Using it
+
+<Example title="Explore a healthy cluster">
+Run the whole route once, so that you know what "good" looks like.
+
+```bash
+kubectl run client --image=busybox:1.28 --restart=Never -- sleep 3600
+kubectl exec client -- cat /etc/resolv.conf
+```
+
+```text
+search default.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:5
+```
+
+```bash
+kubectl -n kube-system get svc kube-dns
+kubectl -n kube-system get endpointslices -l k8s-app=kube-dns
+kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide
+```
+
+```text
+NAME       TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)                  AGE
+kube-dns   ClusterIP   10.96.0.10   <none>        53/UDP,53/TCP,9153/TCP   12d
+NAME             ADDRESSTYPE   PORTS        ENDPOINTS               AGE
+kube-dns-7xv9k   IPv4          9153,53,53   10.244.0.2,10.244.0.3   12d
+NAME                       READY   STATUS    RESTARTS   AGE   IP           NODE
+coredns-6f6b679f8f-4kq2n   1/1     Running   0          12d   10.244.0.2   controlplane
+coredns-6f6b679f8f-x9wlb   1/1     Running   0          12d   10.244.0.3   controlplane
+```
+
+The same three numbers appear at every station: `10.96.0.10` in the Pod and on the Service, `10.244.0.2` and
+`10.244.0.3` in the endpoints and on the Pods. Now the lookups:
+
+```bash
+kubectl exec client -- nslookup kubernetes.default
+kubectl exec client -- nslookup kube-dns.kube-system
+kubectl exec client -- nslookup kubernetes.io
+kubectl exec client -- nslookup 10.96.0.10
+```
+
+The last one is a reverse lookup and answers `kube-dns.kube-system.svc.cluster.local`.
+</Example>
+
+<Example title="Fix: the application uses the wrong name">
+Task: "The `webapp` Pod in `default` reports `Can't connect to MySQL server on 'mysql'`. Fix it without changing
+the database."
+
+```bash
+kubectl exec webapp -- nslookup mysql
+kubectl exec webapp -- nslookup kubernetes.default
+```
+
+```text
+nslookup: can't resolve 'mysql'
+Name:      kubernetes.default
+Address 1: 10.96.0.1 kubernetes.default.svc.cluster.local
+```
+
+DNS works, the name does not. Find where the Service really is:
+
+```bash
+kubectl get svc -A | grep mysql
+```
+
+```text
+payroll   mysql   ClusterIP   10.103.132.104   <none>   3306/TCP   20m
+```
+
+The Service is in `payroll`, so from `default` it is `mysql.payroll`. The Pod belongs to a Deployment, so change
+the Deployment:
+
+```bash
+kubectl set env deploy/webapp DB_HOST=mysql.payroll
+kubectl exec deploy/webapp -- nslookup mysql.payroll
+```
+
+```text
+Name:      mysql.payroll
+Address 1: 10.103.132.104 mysql.payroll.svc.cluster.local
+```
+</Example>
+
+<Example title="Fix: every lookup times out">
+```bash
+kubectl exec client -- nslookup kubernetes.default
+```
+
+```text
+;; connection timed out; no servers could be reached
+command terminated with exit code 1
+```
+
+Nothing answered, so walk the stations. Station 1 and 2 agree on `10.96.0.10`. Station 3:
+
+```bash
+kubectl -n kube-system get endpointslices -l k8s-app=kube-dns
+```
+
+```text
+NAME             ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+kube-dns-7xv9k   IPv4          <unset>   <unset>     12d
+```
+
+No endpoints. Either there are no ready Pods, or the Service does not select them:
+
+```bash
+kubectl -n kube-system get pods -l k8s-app=kube-dns
+kubectl -n kube-system get svc kube-dns -o jsonpath='{.spec.selector}'
+```
+
+```text
+NAME                       READY   STATUS    RESTARTS   AGE
+coredns-6f6b679f8f-4kq2n   1/1     Running   0          12d
+coredns-6f6b679f8f-x9wlb   1/1     Running   0          12d
+{"k8s-app":"core-dns"}
+```
+
+The Pods are healthy and labelled `k8s-app=kube-dns`. The Service selects `core-dns`. Correct the selector:
+
+```bash
+kubectl -n kube-system patch svc kube-dns -p '{"spec":{"selector":{"k8s-app":"kube-dns"}}}'
+kubectl -n kube-system get endpointslices -l k8s-app=kube-dns
+kubectl exec client -- nslookup kubernetes.default
+```
+
+Had station 4 shown no Pods, the fix would have been `kubectl -n kube-system scale deploy coredns --replicas=2`.
+</Example>
+
+<Example title="Fix: CoreDNS crashes after a configuration change">
+```bash
+kubectl -n kube-system get pods -l k8s-app=kube-dns
+kubectl -n kube-system logs -l k8s-app=kube-dns --tail=3
+```
+
+```text
+NAME                       READY   STATUS             RESTARTS      AGE
+coredns-6f6b679f8f-8hx2m   0/1     CrashLoopBackOff   5 (20s ago)   3m
+coredns-6f6b679f8f-jq9rd   0/1     CrashLoopBackOff   5 (14s ago)   3m
+/etc/coredns/Corefile:8 - Error during parsing: Unknown directive 'kubernets'
+```
+
+The log gives the file, the line and the word. Line 8 of the Corefile is line 8 below `Corefile: |` in the
+ConfigMap:
+
+```bash
+kubectl -n kube-system edit cm coredns        # kubernets -> kubernetes
+kubectl -n kube-system rollout restart deploy coredns
+kubectl -n kube-system rollout status deploy coredns
+kubectl exec client -- nslookup kubernetes.default
+```
+
+If the log says `Loop (127.0.0.1:... -> :53) detected for zone "."` instead, the Corefile is fine and CoreDNS
+is forwarding to itself: point `forward` at real upstream servers (`forward . 8.8.8.8`), or fix the kubelet's
+`resolvConf` as described in the previous lesson.
+</Example>
+
+<Example title="Fix: only names outside the cluster fail">
+```bash
+kubectl exec client -- nslookup kubernetes.default
+kubectl exec client -- nslookup kubernetes.io
+```
+
+```text
+Name:      kubernetes.default
+Address 1: 10.96.0.1 kubernetes.default.svc.cluster.local
+;; connection timed out; no servers could be reached
+```
+
+The path to CoreDNS works, and so does the `kubernetes` plugin. What is left is forwarding:
+
+```bash
+kubectl -n kube-system get cm coredns -o yaml | grep forward
+kubectl -n kube-system logs -l k8s-app=kube-dns --tail=2
+```
+
+```text
+        forward . 10.0.0.53
+[ERROR] plugin/errors: 2 kubernetes.io. A: read udp 10.244.0.2:51234->10.0.0.53:53: i/o timeout
+```
+
+CoreDNS forwards to `10.0.0.53`, which does not answer. Restore the default (`forward . /etc/resolv.conf`) or
+name a working server, restart the Deployment and repeat both lookups.
+</Example>
+
+## Tricks
+
+<Trick title="Keep one client Pod for the whole task">
+`kubectl run client --image=busybox:1.28 --restart=Never -- sleep 3600` once, then `kubectl exec client -- ...`
+for every test. It is faster than a new `--rm -it` Pod each time and its output is easy to redirect to a file.
+</Trick>
+
+<Trick title="Timeout or NXDOMAIN decides the direction">
+A timeout means no server answered: look at the path. `NXDOMAIN` or "can't resolve" means a server answered "no
+such name": look at the name. Do not edit CoreDNS for an `NXDOMAIN` on one name.
+</Trick>
+
+<Trick title="Bypass the Service to cut the problem in half">
+`kubectl exec client -- nslookup kubernetes.default.svc.cluster.local <coredns-pod-ip>`. If the Pod IP answers and
+`10.96.0.10` does not, leave CoreDNS alone and check the Service, its endpoints and kube-proxy.
+</Trick>
+
+<Trick title="Let the log name the line">
+CoreDNS reports configuration errors as `Corefile:<line> - Error during parsing`. Read the log before reading the
+ConfigMap.
+</Trick>
+
+## Common mistakes
+
+- **Testing from the node's shell.** The node does not use cluster DNS, so the result says nothing.
+- **Using `dig` with a short name** and concluding that DNS is broken. `dig` ignores the search list.
+- **Restarting CoreDNS as the first step.** If the fault is a wrong name, a selector or a kubelet setting, a
+  restart changes nothing and costs time.
+- **Fixing the Pod instead of its Deployment.** An environment variable changed with `kubectl edit pod` is
+  refused or lost. Change the owner.
+- **Testing from a different namespace or node** than the failing application.
+- **Reading the three `NXDOMAIN` lines of the search list as errors.**
+- **Skipping the retest.** A fix is finished when the original lookup, from the original place, succeeds.
+
+## Recap
+
+- Test from inside a Pod, with `kubernetes.default` and one external name.
+- A lookup passes `resolv.conf`, the `kube-dns` Service, its endpoints, the CoreDNS Pods and the Corefile. Check
+  them in order.
+- Timeouts point at the path, `NXDOMAIN` at the name, external-only failures at `forward`.
+- The label `k8s-app=kube-dns` finds the Pods, the logs and the endpoints.
+- Repeat the failing lookup after every fix.

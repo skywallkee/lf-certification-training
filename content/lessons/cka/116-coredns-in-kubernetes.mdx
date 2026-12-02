@@ -1,0 +1,629 @@
+---
+id: cka-coredns-in-kubernetes
+section: networking
+title: "CoreDNS in Kubernetes: the server behind every cluster name"
+summary: "How cluster DNS is put together: the CoreDNS Deployment, its Corefile in a ConfigMap and the kube-dns Service, how the kubelet points every Pod at it through resolv.conf, what each line of the Corefile does, and how to change it safely or repair it when lookups fail."
+minutes: 22
+competencies:
+  - cka/servicing-networking/coredns
+  - cka/troubleshooting/troubleshoot-services-networking
+  - cka/troubleshooting/troubleshoot-cluster-components
+docs:
+  - title: "Kubernetes docs: Customizing DNS Service"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/
+  - title: "Kubernetes docs: DNS for Services and Pods (Pod DNS policy and config)"
+    url: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#pod-s-dns-policy
+  - title: "Kubernetes docs: Debugging DNS Resolution"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/dns-debugging-resolution/
+  - title: "Kubernetes docs: Using CoreDNS for Service Discovery"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/coredns/
+  - title: "Kubernetes docs: Kubelet configuration (clusterDNS, clusterDomain, resolvConf)"
+    url: https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/
+mock: false
+diagrams:
+  parts:
+    title: "The four objects of cluster DNS"
+    caption: "All of them live in kube-system. The Service keeps its old name kube-dns, and the Pods keep the label k8s-app=kube-dns, so that nothing had to change when CoreDNS replaced kube-dns."
+    nodes:
+      - { id: svc, label: "Service kube-dns", sub: "10.96.0.10:53", icon: service, col: 0, row: 0, tone: primary }
+      - { id: deploy, label: "Deployment coredns", sub: "2 replicas", icon: deployment, col: 1, row: 0 }
+      - { id: cm, label: "ConfigMap coredns", sub: "key Corefile", icon: config, col: 2, row: 0, tone: warning }
+      - { id: p1, label: "Pod coredns-…", sub: "k8s-app=kube-dns", icon: pod, col: 0, row: 1, tone: success }
+      - { id: p2, label: "Pod coredns-…", sub: "k8s-app=kube-dns", icon: pod, col: 1, row: 1, tone: success }
+      - { id: api, label: "API server", sub: "Services, Pods", icon: control-plane, col: 2, row: 1 }
+    edges:
+      - { from: svc, to: p1, label: "selects" }
+      - { from: svc, to: p2, label: "selects" }
+      - { from: deploy, to: p2, label: "runs" }
+      - { from: cm, to: p2, label: "mounted as /etc/coredns" }
+      - { from: p2, to: api, label: "watches" }
+  wiring:
+    title: "How a Pod learns where DNS is"
+    caption: "Nobody configures DNS in a Pod by hand. The kubelet knows the address of the kube-dns Service from its own configuration and writes it into every Pod it starts."
+    nodes:
+      - { id: kcfg, label: "kubelet config", sub: "clusterDNS", icon: file, col: 0, row: 0, tone: warning }
+      - { id: kubelet, label: "kubelet", sub: "starts the Pod", icon: process, col: 1, row: 0 }
+      - { id: resolv, label: "/etc/resolv.conf", sub: "nameserver 10.96.0.10", icon: file, col: 2, row: 0, tone: primary }
+      - { id: pod, label: "App container", sub: "looks up web.apps", icon: pod, col: 2, row: 1 }
+      - { id: svc, label: "Service kube-dns", sub: "10.96.0.10", icon: service, col: 1, row: 1, tone: primary }
+      - { id: core, label: "CoreDNS Pod", sub: "answers", icon: dns, col: 0, row: 1, tone: success }
+    edges:
+      - { from: kcfg, to: kubelet, label: "read by" }
+      - { from: kubelet, to: resolv, label: "writes" }
+      - { from: resolv, to: pod, label: "used by" }
+      - { from: pod, to: svc, label: "UDP 53" }
+      - { from: svc, to: core, label: "to a Pod" }
+  query:
+    title: "One query through the Corefile"
+    caption: "Cluster names are answered by the kubernetes plugin from what CoreDNS has watched. Every other name falls through to forward, which asks the node's DNS servers."
+    nodes:
+      - { id: q, label: "Query", sub: "from a Pod", icon: pod, col: 0, row: 0 }
+      - { id: cache, label: "cache", sub: "seen it before?", icon: process, col: 1, row: 0 }
+      - { id: k8s, label: "kubernetes", sub: "cluster.local names", icon: dns, col: 2, row: 0, tone: primary }
+      - { id: ans, label: "Service or Pod IP", sub: "answer", icon: service, col: 2, row: 1, tone: success }
+      - { id: fwd, label: "forward", sub: "every other name", icon: proxy, col: 1, row: 1, tone: warning }
+      - { id: up, label: "Upstream DNS", sub: "node's resolv.conf", icon: internet, col: 0, row: 1 }
+    edges:
+      - { from: q, to: cache, label: "arrives" }
+      - { from: cache, to: k8s, label: "miss" }
+      - { id: k8s-ans, from: k8s, to: ans, label: "web.apps.svc.cluster.local" }
+      - { from: k8s, to: fwd, label: "not mine" }
+      - { from: fwd, to: up, label: "asks" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "CoreDNS in Kubernetes"
+      narration: >-
+        Every name in a cluster is answered by one small server, CoreDNS. In this lesson you will see the objects it
+        is made of, how every Pod is pointed at it, what its configuration file says, and how to change or repair
+        it.
+      visual:
+        kind: title
+        heading: "CoreDNS in Kubernetes"
+        subheading: "The server behind every cluster name"
+    - id: parts
+      title: "Four objects"
+      narration: >-
+        Cluster DNS is four objects in the kube-system namespace. A Deployment runs two CoreDNS Pods. A ConfigMap
+        holds their configuration, the Corefile, and is mounted into the Pods. A Service named kube-dns gives them
+        one fixed address. And the Pods watch the API server, so they always know every Service.
+      visual:
+        kind: diagram
+        diagram: parts
+        steps:
+          - [svc, deploy, cm]
+          - [deploy, p1, p2, deploy-p2]
+          - [cm, cm-p2]
+          - [svc, svc-p1, svc-p2]
+          - [api, p2-api]
+    - id: wiring
+      title: "Pointing Pods at it"
+      narration: >-
+        How does a Pod find the DNS server? The kubelet has the address of the kube-dns Service in its own
+        configuration. When it starts a Pod, it writes that address into the Pod's resolv.conf file. The
+        application looks up a name and the query goes to the Service. The Service sends it to one of the CoreDNS
+        Pods.
+      visual:
+        kind: diagram
+        diagram: wiring
+        steps:
+          - [pod]
+          - [kcfg, kubelet, kcfg-kubelet]
+          - [resolv, kubelet-resolv]
+          - [pod, resolv-pod, svc, pod-svc]
+          - [core, svc-core]
+    - id: resolv
+      title: "Inside the Pod"
+      narration: >-
+        This is the file the kubelet writes. The search line holds the suffixes that complete short names, starting
+        with the Pod's own namespace. The nameserver is the kube-dns Service. And the option ndots five means that
+        a name with fewer than five dots is tried with the suffixes first.
+      visual:
+        kind: code
+        heading: "/etc/resolv.conf in a Pod in namespace default"
+        lang: text
+        code: |
+          search default.svc.cluster.local svc.cluster.local cluster.local
+          nameserver 10.96.0.10
+          options ndots:5
+        steps: ["1-3", "1", "2", "3"]
+    - id: corefile
+      title: "The Corefile"
+      narration: >-
+        And this is the configuration of CoreDNS. One block serves every name on port 53. Each line inside is a
+        plugin. The kubernetes plugin answers the names of the cluster domain. The forward plugin sends every other
+        name to the DNS servers of the node. Cache remembers answers, and reload picks up changes to this file.
+      visual:
+        kind: code
+        heading: "ConfigMap coredns, key Corefile"
+        lang: text
+        code: |
+          .:53 {
+              errors
+              health {
+                 lameduck 5s
+              }
+              ready
+              kubernetes cluster.local in-addr.arpa ip6.arpa {
+                 pods insecure
+                 fallthrough in-addr.arpa ip6.arpa
+                 ttl 30
+              }
+              prometheus :9153
+              forward . /etc/resolv.conf
+              cache 30
+              loop
+              reload
+              loadbalance
+          }
+        steps: ["1-18", "1", "2-17", "7-11", "13", "14-16"]
+    - id: query
+      title: "One query"
+      narration: >-
+        Follow one query. It arrives and the cache is checked. On a miss, the kubernetes plugin looks at the name.
+        A cluster name is answered with the address of the Service. Any other name is not its business, so it goes
+        to forward. Forward asks the upstream DNS servers.
+      visual:
+        kind: diagram
+        diagram: query
+        steps:
+          - [q]
+          - [cache, q-cache]
+          - [k8s, cache-k8s]
+          - [ans, k8s-ans]
+          - [fwd, k8s-fwd]
+          - [up, fwd-up]
+    - id: look
+      title: "Find the parts"
+      narration: >-
+        Three commands show the whole setup. The Pods carry the label kube-dns. The Service has the address that
+        every Pod uses. And the ConfigMap holds the Corefile.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n kube-system get pods -l k8s-app=kube-dns"
+            out: "NAME                       READY   STATUS    RESTARTS   AGE\ncoredns-6f6b679f8f-4kq2n   1/1     Running   0          12d\ncoredns-6f6b679f8f-x9wlb   1/1     Running   0          12d"
+          - cmd: "kubectl -n kube-system get svc kube-dns"
+            out: "NAME       TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)                  AGE\nkube-dns   ClusterIP   10.96.0.10   <none>        53/UDP,53/TCP,9153/TCP   12d"
+          - cmd: "kubectl -n kube-system get configmap coredns -o yaml"
+            out: "data:\n  Corefile: |\n    .:53 {\n        errors\n        ..."
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Save a copy of the ConfigMap before you edit it. After an edit, restart the Deployment instead of waiting
+        for the reload. Read the logs of the CoreDNS Pods, because a broken Corefile is named there with its line.
+        And compare the nameserver in a Pod with the address of the kube-dns Service.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "Back up the ConfigMap first"
+          - "kubectl rollout restart deploy coredns"
+          - "kubectl logs -l k8s-app=kube-dns"
+          - "Pod nameserver = kube-dns ClusterIP"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        CoreDNS runs as a Deployment behind the Service kube-dns. Its Corefile lives in a ConfigMap. The kubelet
+        writes the address of the Service, and the search list, into every Pod. The kubernetes plugin answers
+        cluster names and forward handles the rest. Now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Deployment coredns, Service kube-dns"
+          - "Corefile in ConfigMap coredns"
+          - "kubelet clusterDNS fills resolv.conf"
+          - "kubernetes plugin inside, forward outside"
+---
+
+## Why you need to know the server
+
+The previous lesson treated cluster DNS as a black box that turns `web.apps` into an IP. That is enough until
+something goes wrong, and DNS problems are loud: when name resolution fails, **every** application in the cluster
+that calls another by name fails at once, with errors that mention the application and not DNS.
+
+The server in that box is **CoreDNS**. The CoreDNS lesson earlier in this section showed it as a standalone
+program configured with a Corefile. Here it runs inside the cluster, as ordinary Kubernetes objects that you can
+list, edit, scale and break. An administrator has to know which objects those are, how Pods are pointed at them,
+and what the configuration says.
+
+<KeyIdea>
+Cluster DNS is a **Deployment `coredns`** behind a **Service `kube-dns`**, configured by a **ConfigMap `coredns`**,
+all in `kube-system`. The **kubelet** writes the Service's IP into each Pod's `/etc/resolv.conf`. The Corefile's
+`kubernetes` plugin answers cluster names, and `forward` sends everything else to the node's DNS.
+</KeyIdea>
+
+## What it is made of
+
+<Diagram id="parts" />
+
+| Object (in `kube-system`) | Role |
+|---------------------------|------|
+| Deployment `coredns` | Runs the CoreDNS Pods, two replicas with kubeadm, spread over nodes where possible |
+| ConfigMap `coredns` | Holds one key, `Corefile`: the whole configuration. Mounted into the Pods at `/etc/coredns/Corefile` |
+| Service `kube-dns` | The stable address of DNS: `10.96.0.10` on a kubeadm cluster, ports 53/UDP, 53/TCP and 9153 for metrics |
+| ServiceAccount `coredns` with ClusterRole `system:coredns` | Lets CoreDNS list and watch Services, EndpointSlices, Pods and namespaces |
+
+Before CoreDNS, the cluster DNS server was a program called kube-dns. When CoreDNS replaced it, the **Service
+name `kube-dns`** and the **Pod label `k8s-app=kube-dns`** were kept so that nothing depending on them broke. So
+you look for the Deployment by `coredns` and for the Pods and the Service by `kube-dns`.
+
+The Deployment starts CoreDNS with one argument that ties it to the ConfigMap:
+
+```bash
+kubectl -n kube-system get deploy coredns -o yaml | grep -B 1 -A 8 'args:'
+```
+
+```text
+      - args:
+        - -conf
+        - /etc/coredns/Corefile
+        image: registry.k8s.io/coredns/coredns:v1.12.1
+        ...
+      volumes:
+      - configMap:
+          items:
+          - key: Corefile
+            path: Corefile
+          name: coredns
+        name: config-volume
+```
+
+## How it works
+
+### How Pods are pointed at CoreDNS
+
+<Diagram id="wiring" />
+
+The link between a Pod and the DNS Service is the **kubelet**. Its configuration file,
+`/var/lib/kubelet/config.yaml`, contains:
+
+```yaml
+clusterDNS:
+  - 10.96.0.10
+clusterDomain: cluster.local
+```
+
+For every Pod it starts, the kubelet generates `/etc/resolv.conf` from those two values and the Pod's namespace:
+
+```bash
+kubectl exec web -- cat /etc/resolv.conf
+```
+
+```text
+search default.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:5
+```
+
+| Line | Comes from | Meaning |
+|------|------------|---------|
+| `nameserver` | kubelet `clusterDNS` | Send every lookup to the `kube-dns` Service |
+| `search` | Pod namespace + kubelet `clusterDomain` | Suffixes that complete short names (previous lesson) |
+| `options ndots:5` | fixed | A name with fewer than five dots is tried with each search suffix first, and as written last |
+
+The address in `clusterDNS` and the ClusterIP of the `kube-dns` Service must be the same number. kubeadm arranges
+that: it gives the Service the tenth address of the Service range and writes the same address to every kubelet.
+If the two ever differ, Pods send their queries to an address where nobody answers.
+
+### Reading the Corefile
+
+```bash
+kubectl -n kube-system get configmap coredns -o yaml
+```
+
+```text
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns
+  namespace: kube-system
+data:
+  Corefile: |
+    .:53 {
+        errors
+        health {
+           lameduck 5s
+        }
+        ready
+        kubernetes cluster.local in-addr.arpa ip6.arpa {
+           pods insecure
+           fallthrough in-addr.arpa ip6.arpa
+           ttl 30
+        }
+        prometheus :9153
+        forward . /etc/resolv.conf {
+           max_concurrent 1000
+        }
+        cache 30
+        loop
+        reload
+        loadbalance
+    }
+```
+
+`.:53 { ... }` is a **server block**: it handles every name (`.` is the root of DNS) on port 53. Each line inside
+is a **plugin**.
+
+| Plugin | What it does |
+|--------|--------------|
+| `errors` | Writes errors to the Pod's log |
+| `health` | Liveness endpoint on port 8080. `lameduck 5s` keeps answering for five seconds during shutdown |
+| `ready` | Readiness endpoint on port 8181, OK once the plugins are ready |
+| `kubernetes cluster.local in-addr.arpa ip6.arpa` | Answers names in the cluster domain and reverse lookups, from the Services and EndpointSlices it watches. **The cluster domain is written here** |
+| `pods insecure` | Answer `<ip-with-dashes>.<ns>.pod.cluster.local` for any IP without checking that such a Pod exists |
+| `fallthrough in-addr.arpa ip6.arpa` | Reverse lookups for addresses that are not in the cluster are passed on to the next plugin |
+| `ttl 30` | Clients may cache cluster answers for 30 seconds |
+| `prometheus :9153` | Metrics |
+| `forward . /etc/resolv.conf` | Every name the plugins above did not answer goes to the DNS servers in the **CoreDNS Pod's** `/etc/resolv.conf`, which the kubelet copied from the **node** |
+| `cache 30` | Keeps answers for up to 30 seconds |
+| `loop` | Stops CoreDNS if it detects that it is forwarding to itself |
+| `reload` | Re-reads the Corefile when the ConfigMap changes |
+| `loadbalance` | Shuffles the order of multiple addresses in an answer |
+
+<Diagram id="query" />
+
+### dnsPolicy: which resolv.conf a Pod gets
+
+A Pod can choose how its `/etc/resolv.conf` is built with `spec.dnsPolicy`:
+
+| `dnsPolicy` | Result |
+|-------------|--------|
+| `ClusterFirst` (the default) | Cluster DNS, as described above. Names outside the cluster are forwarded upstream |
+| `Default` | The Pod inherits the **node's** resolver settings. No cluster names. Despite the name, it is not the default |
+| `ClusterFirstWithHostNet` | For Pods with `hostNetwork: true` that still need cluster names. Without it, a host network Pod behaves as `Default` |
+| `None` | Nothing is generated. You supply everything in `spec.dnsConfig` |
+
+`spec.dnsConfig` (`nameservers`, `searches`, `options`) can also be added to the other policies to extend what
+the kubelet writes. CoreDNS itself runs with `dnsPolicy: Default`, which is exactly why its own
+`/etc/resolv.conf` is the node's and `forward` reaches the outside world.
+
+### Changing the configuration
+
+Edit the ConfigMap. Common changes:
+
+| Goal | Change in the Corefile |
+|------|------------------------|
+| Use specific upstream servers | `forward . 8.8.8.8 1.1.1.1` |
+| Send one company domain to its own DNS server | Add a second server block `corp.example:53` with its own `forward . 10.150.0.1` (example below) |
+| Add a few fixed names | A `hosts` block before `kubernetes`, holding `10.0.0.5 legacy.corp.example` and `fallthrough` |
+| See every query while debugging | Add the line `log` |
+| Turn Pod records off or make them strict | `pods disabled` or `pods verified` |
+
+The `reload` plugin notices the new ConfigMap after the kubelet has synced it into the Pods, which can take a
+minute or two. To apply it now, restart the Deployment: `kubectl -n kube-system rollout restart deployment coredns`.
+
+<Callout kind="warning" title="A syntax error takes DNS down on the next restart">
+With `reload`, a running CoreDNS that reads a broken Corefile logs the error and keeps its old configuration. A
+CoreDNS Pod that **starts** with a broken Corefile exits, and the Pods go to `CrashLoopBackOff`. Keep a copy of the
+ConfigMap before editing, and watch `kubectl -n kube-system logs -l k8s-app=kube-dns` after the change.
+</Callout>
+
+<DeepDive title="Details worth knowing">
+- **Why ndots is 5.** A name like `web.apps.svc` has two dots, fewer than five, so the suffixes are tried and it
+  resolves. The cost is that `api.github.com` is first tried as `api.github.com.default.svc.cluster.local` and two
+  more variants before the real name. A trailing dot (`api.github.com.`) marks a name as complete and skips the
+  search list.
+- **The loop on Ubuntu nodes.** With systemd-resolved, the node's `/etc/resolv.conf` contains `127.0.0.53`.
+  Copied into the CoreDNS Pod, that address means CoreDNS itself, and `loop` stops the server with
+  `Loop ... detected for zone "."`. The kubelet setting `resolvConf: /run/systemd/resolve/resolv.conf` hands Pods
+  the real upstream servers instead. kubeadm sets it automatically on such nodes.
+- **Changing the cluster domain** takes two places that must agree: the `kubernetes` line of the Corefile and
+  `clusterDomain` on every kubelet. Existing Pods keep their old search list until they are recreated.
+- **kubeadm and the ConfigMap.** `kubeadm upgrade` keeps your Corefile and migrates it to the new CoreDNS version.
+- **NodeLocal DNSCache** is an optional add-on: a small cache on every node at `169.254.20.10` that Pods ask
+  instead of the Service. On such clusters the Pods' `nameserver` is that address.
+- **Scaling.** CoreDNS is an ordinary Deployment: `kubectl -n kube-system scale deploy coredns --replicas=3`.
+</DeepDive>
+
+## Using it
+
+<Example title="Take inventory of cluster DNS">
+The questions of a typical lab, each with its command.
+
+```bash
+kubectl -n kube-system get deploy,pods,svc,cm | grep -E 'dns|NAME'
+```
+
+```text
+NAME                      READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/coredns   2/2     2            2           12d
+NAME                           READY   STATUS    RESTARTS   AGE
+pod/coredns-6f6b679f8f-4kq2n   1/1     Running   0          12d
+pod/coredns-6f6b679f8f-x9wlb   1/1     Running   0          12d
+NAME               TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)                  AGE
+service/kube-dns   ClusterIP   10.96.0.10   <none>        53/UDP,53/TCP,9153/TCP   12d
+NAME                DATA   AGE
+configmap/coredns   1      12d
+```
+
+| Question | Answer and where it is |
+|----------|------------------------|
+| Which DNS solution, how many Pods? | CoreDNS, 2 (the Deployment) |
+| Which IP do Pods use for DNS? | `10.96.0.10` (ClusterIP of `kube-dns`) |
+| Where is the configuration file inside the Pod? | `/etc/coredns/Corefile` (the `-conf` argument) |
+| How does the file get there? | ConfigMap `coredns`, mounted as a volume |
+| What is the cluster's root domain? | `cluster.local` (the `kubernetes` line of the Corefile) |
+
+Finish by checking that the Service really has the Pods behind it:
+
+```bash
+kubectl -n kube-system get endpointslices -l k8s-app=kube-dns
+```
+
+```text
+NAME             ADDRESSTYPE   PORTS        ENDPOINTS                 AGE
+kube-dns-7xv9k   IPv4          9153,53,53   10.244.0.2,10.244.0.3     12d
+```
+</Example>
+
+<Example title="Forward a company domain to its own DNS server">
+Task: "Names under `corp.example` must be resolved by the server `10.150.0.1`."
+
+```bash
+kubectl -n kube-system get cm coredns -o yaml > /root/coredns-backup.yaml
+kubectl -n kube-system edit cm coredns
+```
+
+Add a second server block after the closing brace of the first, at the same indentation:
+
+```text
+    corp.example:53 {
+        errors
+        cache 30
+        forward . 10.150.0.1
+    }
+```
+
+CoreDNS picks the block with the longest matching name, so `intranet.corp.example` goes to the new block and
+everything else to `.:53`. Apply and verify:
+
+```bash
+kubectl -n kube-system rollout restart deploy coredns
+kubectl -n kube-system rollout status deploy coredns
+kubectl -n kube-system logs -l k8s-app=kube-dns --tail=5
+kubectl run dns-test --rm -it --restart=Never --image=busybox:1.28 -- nslookup intranet.corp.example
+```
+
+```text
+deployment "coredns" successfully rolled out
+.:53
+corp.example.:53
+[INFO] plugin/reload: Running configuration SHA512 = 5f1c...
+CoreDNS-1.12.1
+linux/amd64, go1.24.1
+Server:    10.96.0.10
+Name:      intranet.corp.example
+Address 1: 10.150.3.20
+```
+
+The log lists both server blocks, which proves that the new Corefile was parsed.
+</Example>
+
+<Example title="Pods send their queries to the wrong address">
+Symptom: new Pods on `node01` cannot resolve anything, Pods on other nodes can.
+
+```bash
+kubectl run t --rm -it --restart=Never --image=busybox:1.28 \
+  --overrides='{"spec":{"nodeName":"node01"}}' -- cat /etc/resolv.conf
+kubectl -n kube-system get svc kube-dns
+```
+
+```text
+search default.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.100
+options ndots:5
+NAME       TYPE        CLUSTER-IP   ...
+kube-dns   ClusterIP   10.96.0.10   ...
+```
+
+`10.96.0.100` is not `10.96.0.10`. The kubelet of that node writes the file, so the mistake is in its
+configuration:
+
+```bash
+ssh node01
+grep -A 1 clusterDNS /var/lib/kubelet/config.yaml
+```
+
+```text
+clusterDNS:
+- 10.96.0.100
+```
+
+Correct the address, then restart the kubelet. Only Pods started afterwards get the new file, so recreate the
+affected ones:
+
+```bash
+sed -i 's/10.96.0.100/10.96.0.10/' /var/lib/kubelet/config.yaml
+systemctl restart kubelet
+exit
+kubectl rollout restart deploy webapp
+```
+</Example>
+
+<Example title="A Pod with its own DNS settings">
+Task: "Pod `resolver-test` must use only the DNS server `1.1.1.1` and the search domain `corp.example`."
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: resolver-test
+spec:
+  dnsPolicy: None            # generate nothing
+  dnsConfig:                 # use exactly this
+    nameservers:
+      - 1.1.1.1
+    searches:
+      - corp.example
+    options:
+      - name: ndots
+        value: "2"
+  containers:
+    - name: main
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+```
+
+```bash
+kubectl exec resolver-test -- cat /etc/resolv.conf
+```
+
+```text
+search corp.example
+nameserver 1.1.1.1
+options ndots:2
+```
+
+This Pod can no longer resolve `web.apps`: it does not ask CoreDNS at all.
+</Example>
+
+## Tricks
+
+<Trick title="One label finds everything">
+`-l k8s-app=kube-dns` works for the Pods, their logs and the EndpointSlices:
+`kubectl -n kube-system logs -l k8s-app=kube-dns --tail=20`.
+</Trick>
+
+<Trick title="Back up, edit, restart, read the log">
+`kubectl -n kube-system get cm coredns -o yaml > backup.yaml` first. After the edit, `rollout restart` so you see
+the result now, not in two minutes. If the Pods crash, `kubectl apply -f backup.yaml` (or `replace --force`) and
+restart again.
+</Trick>
+
+<Trick title="The Corefile answers 'what is the cluster domain'">
+`kubectl -n kube-system get cm coredns -o yaml | grep kubernetes` prints the line with the domain. A Pod's `search`
+line is the second source.
+</Trick>
+
+<Trick title="Test inside and outside">
+Look up `kubernetes.default` and an external name such as `kubernetes.io`. Only the cluster name failing points at
+the `kubernetes` plugin or its permissions. Only the external name failing points at `forward` and the upstream
+servers. Both failing points at reaching CoreDNS at all.
+</Trick>
+
+## Common mistakes
+
+- **Searching for a Service called `coredns`.** The Service is `kube-dns`. So is the label.
+- **Editing the Corefile inside the Pod.** It is a read-only mount of the ConfigMap. Edit the ConfigMap.
+- **Breaking the indentation of the ConfigMap.** The Corefile is one multi-line string. Every line needs the same
+  leading spaces as its neighbours.
+- **Expecting running Pods to pick up a kubelet DNS change.** `/etc/resolv.conf` is written when the Pod starts.
+- **Using `dnsPolicy: Default` and expecting cluster names.** `Default` means the node's DNS. The default policy
+  is `ClusterFirst`.
+- **Forgetting host network Pods.** They need `ClusterFirstWithHostNet` to resolve Services.
+- **Deleting CoreDNS Pods that are Pending on a new cluster.** They wait for the network plugin, as lesson
+  "CNI in Kubernetes" showed.
+
+## Recap
+
+- Cluster DNS is the Deployment `coredns`, the ConfigMap `coredns` (key `Corefile`) and the Service `kube-dns`,
+  in `kube-system`. Pods carry the label `k8s-app=kube-dns`.
+- The kubelet writes `clusterDNS` and the search list into each Pod's `/etc/resolv.conf` at start.
+- In the Corefile, `kubernetes cluster.local` answers cluster names and `forward . /etc/resolv.conf` sends the rest
+  to the node's DNS servers.
+- Change DNS by editing the ConfigMap, then restart the Deployment and read the logs.
+- `dnsPolicy` and `dnsConfig` change the resolver of a single Pod.
