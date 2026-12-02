@@ -22,6 +22,12 @@ export const K3S_SYSTEM_IMAGES = [
   "rancher/local-path-provisioner:v0.0.37",
 ];
 
+/**
+ * k3s ships metrics-server, and labs start without it to boot faster. A lab that lists this image in `images`
+ * gets it (kubectl top, autoscaling on CPU). The tag is the one this k3s version deploys.
+ */
+export const METRICS_SERVER_IMAGE = "rancher/mirrored-metrics-server:v0.9.0";
+
 /** "kubernetes.io=4011,helm.sh=4012" -> [["kubernetes.io", 4011], ["helm.sh", 4012]] */
 export function parseDocsPorts(raw: string | undefined): [string, number][] {
   const out: [string, number][] = [];

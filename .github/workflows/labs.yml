@@ -1,0 +1,127 @@
+name: Labs
+
+# Proves labs and practical mock exams on real clusters: unsolved a lab must not pass, every reference solution must
+# pass every check, and every wrong answer must fail the check it names. Each attempt boots a cluster of its own, so
+# a pull request tests only the labs it changed. Every lab is tested each night, on demand, and whenever the lab
+# engine itself changes; a full run is split over parallel jobs.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: labs-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Parallel jobs for a full run, and how many changed lab files one job takes on a pull request.
+  FULL_SHARDS: 8
+  FILES_PER_SHARD: 4
+  # A change to any of these can break every lab, so it triggers a full run.
+  ENGINE_PATHS: >-
+    ^(platform/apps/lab-controller/src/(provider/|grader\.ts|selftest|config\.ts)
+    |platform/lab-image/
+    |platform/packages/labs/src/
+    |platform/packages/curriculum/src/content\.ts
+    |\.github/workflows/labs\.yml)
+
+jobs:
+  plan:
+    name: Choose the labs to test
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      shards: ${{ steps.plan.outputs.shards }}
+      total: ${{ steps.plan.outputs.total }}
+      files: ${{ steps.plan.outputs.files }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          mode=full
+          lab_files='^(content/(labs|mocks)/|platform/packages/curriculum/test/fixtures/sample-content/(labs|mocks)/).*\.ya?ml$'
+          if [ "$EVENT" = pull_request ]; then
+            # The checkout is the merge of the pull request into its base: the first parent is the base.
+            git diff --name-only HEAD^1 HEAD > changed.txt
+            mode=changed
+          elif [ "$EVENT" = push ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            git diff --name-only "$BEFORE" HEAD > changed.txt
+            mode=changed
+          fi
+          total=$FULL_SHARDS
+          if [ "$mode" = changed ]; then
+            if grep -qE "$(printf '%s' "$ENGINE_PATHS" | tr -d ' \n')" changed.txt; then
+              mode=full
+            else
+              labs=$(grep -cE "$lab_files" changed.txt || true)
+              total=$(( (labs + FILES_PER_SHARD - 1) / FILES_PER_SHARD ))
+              [ "$total" -gt "$FULL_SHARDS" ] && total=$FULL_SHARDS
+              if [ "$labs" -eq 0 ]; then mode=none; total=1; fi
+            fi
+          fi
+          files=
+          if [ "$mode" = changed ]; then files=$(grep -E "$lab_files" changed.txt | tr '\n' ' '); fi
+          echo "files=$files" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "total=$total" >> "$GITHUB_OUTPUT"
+          echo "shards=$(seq -s, 1 "$total" | sed 's/.*/[&]/')" >> "$GITHUB_OUTPUT"
+          echo "Mode: $mode, $total job(s)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  shard:
+    name: Labs self-test (${{ matrix.shard }} of ${{ needs.plan.outputs.total }})
+    needs: plan
+    if: needs.plan.outputs.mode != 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build the lab tools image
+        run: docker compose build lab-tools
+      - name: Boot each lab in k3s-in-Docker, check it fails first, apply the solutions, check they pass
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+          SHARD: ${{ matrix.shard }}/${{ needs.plan.outputs.total }}
+          FILES: ${{ needs.plan.outputs.files }}
+          CHANGED: ${{ runner.temp }}/changed.txt
+        run: |
+          if [ "$MODE" = changed ]; then
+            printf '%s\n' $FILES > "$CHANGED"
+            pnpm --filter @lfct/lab-controller selftest --shard "$SHARD" --files-from "$CHANGED"
+          else
+            pnpm --filter @lfct/lab-controller selftest --shard "$SHARD"
+          fi
+
+  # One check with a fixed name, whatever the number of jobs above.
+  labs-selftest:
+    name: Labs boot, grade and pass their reference solutions
+    needs: [plan, shard]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          PLAN: ${{ needs.plan.result }}
+          SHARDS: ${{ needs.shard.result }}
+        run: |
+          echo "plan: $PLAN, self-test jobs: $SHARDS"
+          [ "$PLAN" = success ] && { [ "$SHARDS" = success ] || [ "$SHARDS" = skipped ]; }
