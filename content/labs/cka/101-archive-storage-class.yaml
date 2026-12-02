@@ -1,0 +1,289 @@
+id: cka-storage-class-archive
+title: "A storage class that keeps its volumes"
+summary: "Create a StorageClass with the right reclaim policy and binding mode, make it the cluster's only default, and let a waiting app get its volume from it."
+lessons: [cka-storage-class]
+competencies:
+  - cka/storage/implement-storage-classes-dynamic-volume
+  - cka/storage/manage-persistent-volumes-persistent-volume
+type: build
+level: 2
+minutes: 15
+# The last image is the helper the local-path provisioner starts to create a volume's directory on the node.
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+docs:
+  - title: "Kubernetes docs: Storage Classes"
+    url: https://kubernetes.io/docs/concepts/storage/storage-classes/
+  - title: "Kubernetes docs: Change the default StorageClass"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/change-default-storage-class/
+
+scenario: |
+  Last month a cleanup script at Larkspur deleted a claim, and the volume with a year of exports went with it:
+  the cluster's only storage class, `local-path`, deletes a volume together with its claim. The reports team
+  now wants a class that keeps volumes, and wants it to be what everybody gets by default. Their new
+  Deployment `exporter` in the namespace `reports` is already waiting for its storage.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: exporter
+    namespace: reports
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: exporter
+    template:
+      metadata:
+        labels:
+          app: exporter
+      spec:
+        terminationGracePeriodSeconds: 2
+        volumes:
+          - name: exports
+            persistentVolumeClaim:
+              claimName: exports
+        containers:
+          - name: exporter
+            image: busybox:1.37
+            command:
+              - sh
+              - -c
+              - |
+                echo "export of $(date -u +%F)" >> /exports/exports.log
+                exec tail -f /dev/null
+            volumeMounts:
+              - name: exports
+                mountPath: /exports
+
+# k3s creates its local-path class a moment after the API answers: the lab starts from "local-path is the default".
+setup: |
+  timeout 120 sh -c "until kubectl get storageclass local-path > /dev/null 2>&1; do sleep 1; done"
+
+tasks:
+  - id: class
+    title: Create a class that keeps volumes
+    weight: 35
+    goal: |
+      Create a StorageClass named `archive` that uses the provisioner the cluster already has,
+      `rancher.io/local-path`. Volumes of this class must stay when their claim is deleted. A volume must be
+      created only once a pod needs it, and claims of this class may be enlarged later.
+    hints:
+      - "Look at the class that exists: `kubectl get storageclass local-path -o yaml`. Which of its settings does the request change?"
+      - "A class has a provisioner and three settings that matter here: reclaimPolicy, volumeBindingMode and allowVolumeExpansion. Apart from the last one they cannot be changed later. See 'What a StorageClass looks like' in the lesson."
+      - "Write a StorageClass manifest with the same provisioner, reclaimPolicy Retain, volumeBindingMode WaitForFirstConsumer and allowVolumeExpansion true, and apply it."
+    checks:
+      - id: archive-class
+        description: The class archive uses rancher.io/local-path and creates a volume only when a pod needs it
+        failMessage: The class archive is missing, uses another provisioner, or creates volumes before a pod needs them.
+        script: |
+          [ "$(kubectl get storageclass archive -o jsonpath='{.provisioner}')" = rancher.io/local-path ]
+          [ "$(kubectl get storageclass archive -o jsonpath='{.volumeBindingMode}')" = WaitForFirstConsumer ]
+      - id: archive-keeps-and-grows
+        description: Volumes of archive stay when their claim is deleted, and its claims may be enlarged
+        failMessage: The class archive would still delete a volume with its claim, or it does not allow claims to grow.
+        script: |
+          [ "$(kubectl get storageclass archive -o jsonpath='{.reclaimPolicy}')" = Retain ]
+          [ "$(kubectl get storageclass archive -o jsonpath='{.allowVolumeExpansion}')" = true ]
+
+  - id: default
+    title: Make it the only default
+    weight: 25
+    goal: |
+      A claim that names no storage class must get `archive` from now on. `archive` must be the only default
+      class of the cluster: with two defaults, nobody can tell at a glance which one a claim will get.
+
+      Do not delete `local-path`. Teams that ask for it by name keep getting it.
+    hints:
+      - "`kubectl get storageclass` marks the default class next to its name. What makes a class the default?"
+      - "The default is an annotation on the class, storageclass.kubernetes.io/is-default-class. See 'The default class and the empty string' in the lesson."
+      - "Set the annotation to true on archive and to false on local-path, with kubectl annotate --overwrite or kubectl patch, then check kubectl get storageclass."
+    checks:
+      - id: default-is-archive
+        description: A claim that names no class gets archive
+        failMessage: A new claim without a storage class would not get the class archive.
+        script: |
+          got=$(kubectl create --dry-run=server -o jsonpath='{.spec.storageClassName}' -f - <<'YAML'
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: lfct-default-class-probe
+            namespace: default
+          spec:
+            accessModes: [ReadWriteOnce]
+            resources:
+              requests:
+                storage: 1Gi
+          YAML
+          )
+          [ "$got" = archive ]
+      - id: one-default-class
+        guard: true
+        description: The cluster has exactly one default class, and local-path still exists
+        failMessage: The cluster must have exactly one default storage class, and the class local-path must still exist.
+        script: |
+          kubectl get storageclass local-path > /dev/null
+          defaults=$(kubectl get storageclass -o jsonpath='{range .items[*]}{.metadata.annotations.storageclass\.kubernetes\.io/is-default-class}{"\n"}{end}' | grep -c '^true$' || true)
+          [ "$defaults" = 1 ]
+
+  - id: claim
+    title: Give the exporter its storage
+    weight: 40
+    goal: |
+      The Deployment `exporter` in `reports` waits for a claim named `exports`. Create that claim with a request
+      of 2Gi. It must get its volume from the class `archive`, so that the exports stay if the claim is ever
+      deleted again. The job is done when the claim is `Bound` and `exporter` is available.
+    hints:
+      - "Describe the exporter's pod: its events say what it is waiting for."
+      - "A claim's class is fixed when the claim is created: it is the class the claim names, or the class that is the default at that moment. It never changes afterwards."
+      - "Create a PersistentVolumeClaim named exports in reports with ReadWriteOnce and 2Gi, naming archive or relying on the new default. If an earlier attempt got the wrong class, delete that claim and create it again."
+    checks:
+      - id: exports-on-archive
+        description: The claim exports is Bound to a 2Gi volume of the class archive that stays when the claim is deleted
+        failMessage: The claim exports in reports is not bound, does not ask for 2Gi, or its volume does not come from the class archive.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n reports get pvc exports -o jsonpath='{.status.phase}/{.spec.storageClassName}')" = Bound/archive ]
+          case "$(kubectl -n reports get pvc exports -o jsonpath='{.spec.resources.requests.storage}')" in 2Gi | 2048Mi) ;; *) exit 1 ;; esac
+          pv=$(kubectl -n reports get pvc exports -o jsonpath='{.spec.volumeName}')
+          [ "$(kubectl get pv "$pv" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')" = Retain ]
+      - id: exporter-available
+        description: The Deployment exporter is available
+        failMessage: The Deployment exporter has no ready pod yet.
+        wait: 60s
+        script: |
+          available=$(kubectl -n reports get deployment exporter -o jsonpath='{.status.availableReplicas}')
+          [ "${available:-0}" -ge 1 ]
+
+solutions:
+  - title: A manifest for the class, annotations for the default, a claim without a class
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: archive
+      provisioner: rancher.io/local-path
+      reclaimPolicy: Retain
+      volumeBindingMode: WaitForFirstConsumer
+      allowVolumeExpansion: true
+      YAML
+      kubectl annotate storageclass local-path storageclass.kubernetes.io/is-default-class=false --overwrite
+      kubectl annotate storageclass archive storageclass.kubernetes.io/is-default-class=true --overwrite
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: exports
+        namespace: reports
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 2Gi
+      YAML
+  - title: The default set in the class manifest, a claim that names the class
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: exports
+        namespace: reports
+      spec:
+        storageClassName: archive
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 2Gi
+      ---
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: archive
+        annotations:
+          storageclass.kubernetes.io/is-default-class: "true"
+      provisioner: rancher.io/local-path
+      reclaimPolicy: Retain
+      volumeBindingMode: WaitForFirstConsumer
+      allowVolumeExpansion: true
+      YAML
+      kubectl patch storageclass local-path -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"false"}}}'
+
+wrong:
+  - title: The claim created while local-path was still the default
+    fails: exports-on-archive
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: exports
+        namespace: reports
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 2Gi
+      ---
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: archive
+        annotations:
+          storageclass.kubernetes.io/is-default-class: "true"
+      provisioner: rancher.io/local-path
+      reclaimPolicy: Retain
+      volumeBindingMode: WaitForFirstConsumer
+      allowVolumeExpansion: true
+      YAML
+      kubectl annotate storageclass local-path storageclass.kubernetes.io/is-default-class=false --overwrite
+  - title: Two default classes
+    fails: one-default-class
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: archive
+        annotations:
+          storageclass.kubernetes.io/is-default-class: "true"
+      provisioner: rancher.io/local-path
+      reclaimPolicy: Retain
+      volumeBindingMode: WaitForFirstConsumer
+      allowVolumeExpansion: true
+      YAML
+  - title: A class that leaves the reclaim policy at its default
+    fails: archive-keeps-and-grows
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: archive
+      provisioner: rancher.io/local-path
+      volumeBindingMode: WaitForFirstConsumer
+      allowVolumeExpansion: true
+      YAML
+  - title: local-path deleted to leave one default
+    fails: one-default-class
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: archive
+        annotations:
+          storageclass.kubernetes.io/is-default-class: "true"
+      provisioner: rancher.io/local-path
+      reclaimPolicy: Retain
+      volumeBindingMode: WaitForFirstConsumer
+      allowVolumeExpansion: true
+      YAML
+      kubectl delete storageclass local-path

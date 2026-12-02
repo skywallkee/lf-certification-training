@@ -1,0 +1,271 @@
+id: cka-persistent-volumes-storage-desk
+title: "A morning at the storage desk"
+summary: "Create a PersistentVolume with the right size, access mode and class, protect a volume that is in use from deletion, and make a Released volume claimable again."
+lessons: [cka-persistent-volumes]
+competencies:
+  - cka/storage/manage-persistent-volumes-persistent-volume
+  - cka/storage/configure-volume-types-access-modes
+type: build
+level: 2
+minutes: 15
+docs:
+  - title: "Kubernetes docs: Persistent Volumes"
+    url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/
+  - title: "Kubernetes docs: Change the Reclaim Policy of a PersistentVolume"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/change-pv-reclaim-policy/
+
+scenario: |
+  At Larkspur Outfitters, volumes are still made by hand: the storage desk carves directories out of the node
+  under `/srv/larkspur` and offers them in the class `manual`. This morning the desk is yours, and three tickets
+  are waiting. Teams claim the volumes themselves later, so you create no claims today.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: pv-payments-db
+  spec:
+    capacity:
+      storage: 5Gi
+    accessModes: [ReadWriteOnce]
+    persistentVolumeReclaimPolicy: Delete
+    storageClassName: manual
+    hostPath:
+      path: /srv/larkspur/payments-db
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: payments-db
+    namespace: payments
+  spec:
+    storageClassName: manual
+    volumeName: pv-payments-db
+    accessModes: [ReadWriteOnce]
+    resources:
+      requests:
+        storage: 5Gi
+  ---
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: pv-old-exports
+  spec:
+    capacity:
+      storage: 3Gi
+    accessModes: [ReadWriteOnce]
+    persistentVolumeReclaimPolicy: Retain
+    storageClassName: manual
+    hostPath:
+      path: /srv/larkspur/old-exports
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: old-exports
+    namespace: reports
+  spec:
+    storageClassName: manual
+    volumeName: pv-old-exports
+    accessModes: [ReadWriteOnce]
+    resources:
+      requests:
+        storage: 3Gi
+
+# A volume is Released only after a claim was bound to it and then deleted: do exactly that for pv-old-exports.
+setup: |
+  kubectl -n payments wait --for=jsonpath='{.status.phase}'=Bound pvc/payments-db --timeout=60s
+  kubectl -n reports wait --for=jsonpath='{.status.phase}'=Bound pvc/old-exports --timeout=60s
+  kubectl -n reports delete pvc old-exports
+  kubectl wait --for=jsonpath='{.status.phase}'=Released pv/pv-old-exports --timeout=60s
+
+tasks:
+  - id: new-volume
+    title: Offer a volume for the ledger archive
+    weight: 40
+    goal: |
+      The payments team will soon claim space for its ledger archive. Offer it as a PersistentVolume named
+      `pv-ledger-archive`: 2Gi from the node's directory `/srv/larkspur/ledger-archive`, in the class `manual`,
+      mountable read-write by a single node. Its data must stay on the node when the claim is deleted one day.
+
+      The volume is ready when it shows `Available`.
+    hints:
+      - "A PersistentVolume is a cluster object like any other: you describe the piece of storage, and it waits for a claim."
+      - "Four things in its spec decide which claims fit and what happens afterwards: capacity, access modes, storage class name and reclaim policy. See 'What it is' in the lesson."
+      - "Write a PersistentVolume manifest with a hostPath source, 2Gi, ReadWriteOnce, storageClassName manual and the Retain policy, then apply it and look at kubectl get pv."
+    checks:
+      - id: ledger-volume-offer
+        description: pv-ledger-archive offers 2Gi of /srv/larkspur/ledger-archive in the class manual, read-write for one node
+        failMessage: pv-ledger-archive is missing, or its size, access mode, class or node directory is not what the ticket asks for.
+        script: |
+          pv() { kubectl get pv pv-ledger-archive -o jsonpath="$1"; }
+          case "$(pv '{.spec.capacity.storage}')" in 2Gi | 2048Mi) ;; *) exit 1 ;; esac
+          [ "$(pv '{.spec.accessModes[*]}')" = ReadWriteOnce ]
+          [ "$(pv '{.spec.storageClassName}')" = manual ]
+          path=$(pv '{.spec.hostPath.path}')
+          [ "${path%/}" = /srv/larkspur/ledger-archive ]
+      - id: ledger-volume-kept
+        description: pv-ledger-archive is Available and keeps its data when its claim is deleted
+        failMessage: pv-ledger-archive is not Available, or it would be deleted together with its claim.
+        wait: 10s
+        script: |
+          [ "$(kubectl get pv pv-ledger-archive -o jsonpath='{.status.phase}')" = Available ]
+          [ "$(kubectl get pv pv-ledger-archive -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')" = Retain ]
+
+  - id: protect
+    title: Protect the payments database
+    weight: 30
+    goal: |
+      `pv-payments-db` holds the payments database and is in use through the claim `payments-db` in `payments`.
+      An audit found that deleting that claim would take the volume and its data with it. Make sure the volume
+      would stay instead.
+
+      The database is live: the claim must stay bound to this same volume the whole time.
+    hints:
+      - "What happens to a volume after its claim is deleted is a property of the volume, not of the claim."
+      - "The reclaim policy is one of the few fields of a PersistentVolume that can be changed while it is bound. See 'Reclaim policies' in the lesson."
+      - "Change persistentVolumeReclaimPolicy on the existing volume in place, with kubectl patch or kubectl edit. Do not delete anything."
+    checks:
+      - id: payments-volume-retained
+        description: pv-payments-db stays when its claim is deleted
+        failMessage: Deleting the claim payments-db would still delete pv-payments-db.
+        script: |
+          [ "$(kubectl get pv pv-payments-db -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')" = Retain ]
+      - id: payments-claim-intact
+        guard: true
+        description: The claim payments-db is still bound to pv-payments-db, and neither is being deleted
+        failMessage: The live database lost its storage. The claim payments-db must stay bound to pv-payments-db, and neither may be deleted.
+        script: |
+          [ "$(kubectl -n payments get pvc payments-db -o jsonpath='{.status.phase}/{.spec.volumeName}/{.metadata.deletionTimestamp}')" = Bound/pv-payments-db/ ]
+          [ "$(kubectl get pv pv-payments-db -o jsonpath='{.status.phase}/{.spec.claimRef.name}/{.metadata.deletionTimestamp}')" = Bound/payments-db/ ]
+
+  - id: release
+    title: Make the old exports volume claimable again
+    weight: 30
+    goal: |
+      `pv-old-exports` shows `Released`. The claim that used it was deleted last week, the exports are still on
+      the node, and the reports team wants to claim the volume again. A Released volume never binds to a new
+      claim. Bring `pv-old-exports` back to `Available`, with the size, class and node directory it has now.
+    hints:
+      - "Describe the volume and look at its Claim line. It still remembers the claim that is gone."
+      - "A Retain volume keeps a reference to its old claim after the claim is deleted, and stays Released until an administrator steps in. See 'Phases' in the lesson."
+      - "Either remove the claimRef from the volume's spec, or delete the PersistentVolume object and create it again with the same spec. The directory on the node is untouched either way."
+    checks:
+      - id: old-exports-available
+        description: pv-old-exports is Available again
+        failMessage: pv-old-exports is not Available. No new claim can bind it yet.
+        wait: 15s
+        script: |
+          [ "$(kubectl get pv pv-old-exports -o jsonpath='{.status.phase}')" = Available ]
+      - id: old-exports-same-volume
+        guard: true
+        description: pv-old-exports still offers 3Gi of /srv/larkspur/old-exports in the class manual
+        failMessage: pv-old-exports no longer has the size, class or node directory it had. The reports team would not find its exports.
+        script: |
+          pv() { kubectl get pv pv-old-exports -o jsonpath="$1"; }
+          case "$(pv '{.spec.capacity.storage}')" in 3Gi | 3072Mi) ;; *) exit 1 ;; esac
+          [ "$(pv '{.spec.storageClassName}')" = manual ]
+          path=$(pv '{.spec.hostPath.path}')
+          [ "${path%/}" = /srv/larkspur/old-exports ]
+
+solutions:
+  - title: A manifest and two patches
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolume
+      metadata:
+        name: pv-ledger-archive
+      spec:
+        capacity:
+          storage: 2Gi
+        accessModes:
+          - ReadWriteOnce
+        persistentVolumeReclaimPolicy: Retain
+        storageClassName: manual
+        hostPath:
+          path: /srv/larkspur/ledger-archive
+      YAML
+      kubectl patch pv pv-payments-db -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+      kubectl patch pv pv-old-exports --type=json -p '[{"op":"remove","path":"/spec/claimRef"}]'
+  - title: The Released volume deleted and created again
+    script: |
+      cat > ledger-archive.yaml <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolume
+      metadata:
+        name: pv-ledger-archive
+      spec:
+        capacity:
+          storage: 2048Mi
+        accessModes: [ReadWriteOnce]
+        storageClassName: manual
+        hostPath:
+          path: /srv/larkspur/ledger-archive
+          type: DirectoryOrCreate
+      YAML
+      kubectl create -f ledger-archive.yaml
+      kubectl patch pv pv-payments-db --type=merge -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+      kubectl delete pv pv-old-exports
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolume
+      metadata:
+        name: pv-old-exports
+      spec:
+        capacity:
+          storage: 3Gi
+        accessModes: [ReadWriteOnce]
+        persistentVolumeReclaimPolicy: Retain
+        storageClassName: manual
+        hostPath:
+          path: /srv/larkspur/old-exports
+      YAML
+
+wrong:
+  - title: The new volume without a class
+    fails: ledger-volume-offer
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolume
+      metadata:
+        name: pv-ledger-archive
+      spec:
+        capacity:
+          storage: 2Gi
+        accessModes: [ReadWriteOnce]
+        hostPath:
+          path: /srv/larkspur/ledger-archive
+      YAML
+  - title: The live volume deleted to create it again with Retain
+    fails: payments-claim-intact
+    script: |
+      kubectl delete pv pv-payments-db --wait=false
+      kubectl patch pv pv-payments-db -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+  - title: A new claim with the old name, hoping the Released volume takes it back
+    fails: old-exports-available
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: old-exports
+        namespace: reports
+      spec:
+        storageClassName: manual
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 3Gi
+      YAML

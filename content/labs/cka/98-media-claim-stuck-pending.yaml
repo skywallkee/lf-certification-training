@@ -1,0 +1,300 @@
+id: cka-persistent-volume-claims-media-pending
+title: "The media claim that never binds"
+summary: "Find out why a claim stays Pending next to a volume made for it, and get the shop's media server running on the data that volume already holds."
+lessons: [cka-persistent-volume-claims]
+competencies:
+  - cka/storage/manage-persistent-volumes-persistent-volume
+  - cka/storage/configure-volume-types-access-modes
+type: fix
+level: 2
+minutes: 15
+# The last image is the helper the local-path provisioner starts to create a volume's directory on the node.
+images: [nginx:1.29-alpine, busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+docs:
+  - title: "Kubernetes docs: Persistent Volumes, binding"
+    url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#binding
+  - title: "Kubernetes docs: Configure a Pod to Use a PersistentVolume for Storage"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-persistent-volume-storage/
+
+scenario: |
+  The shop team moved its product catalogue onto a hand-made volume, `pv-shop-media`, and wrote a claim named
+  `media` for it in the namespace `shop`. Since then the claim has been `Pending`, and the pod of the Deployment
+  `media-server`, which mounts the claim, has never started. The storefront shows no product pictures. The
+  volume itself is fine, and the catalogue is on it.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: pv-shop-media
+  spec:
+    capacity:
+      storage: 5Gi
+    accessModes: [ReadWriteOnce]
+    persistentVolumeReclaimPolicy: Retain
+    hostPath:
+      path: /srv/larkspur/shop-media
+      type: DirectoryOrCreate
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: media
+    namespace: shop
+  spec:
+    storageClassName: manual
+    accessModes: [ReadWriteOnce]
+    resources:
+      requests:
+        storage: 10Gi
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: media-server
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: media-server
+    template:
+      metadata:
+        labels:
+          app: media-server
+      spec:
+        volumes:
+          - name: media
+            persistentVolumeClaim:
+              claimName: media
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            ports:
+              - containerPort: 80
+            volumeMounts:
+              - name: media
+                mountPath: /usr/share/nginx/html
+
+# The catalogue that is "already on the volume": a short-lived pod writes it into the volume's directory on the node.
+setup: |
+  timeout 60 sh -c "until kubectl -n kube-system get serviceaccount default > /dev/null 2>&1; do sleep 1; done"
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: lfct-seed-media
+    namespace: kube-system
+  spec:
+    restartPolicy: Never
+    volumes:
+      - name: media
+        hostPath:
+          path: /srv/larkspur/shop-media
+          type: DirectoryOrCreate
+    containers:
+      - name: seed
+        image: busybox:1.37
+        command: ["sh", "-c", "echo 'Larkspur catalogue, autumn range: 148 products' > /media/catalog.txt"]
+        volumeMounts:
+          - name: media
+            mountPath: /media
+  YAML
+  kubectl -n kube-system wait --for=jsonpath='{.status.phase}'=Succeeded pod/lfct-seed-media --timeout=150s
+  kubectl -n kube-system delete pod lfct-seed-media
+
+tasks:
+  - id: bind
+    title: Get the claim bound to the catalogue volume
+    weight: 50
+    goal: |
+      The claim `media` in `shop` must be `Bound` to the existing volume `pv-shop-media`. That volume holds the
+      catalogue, so a different or new volume does not help.
+
+      Find out first why the two do not match. More than one thing may be wrong.
+    hints:
+      - "Describe the claim and read its events. Then put the claim and the volume side by side: `kubectl get pv,pvc -A`."
+      - "A claim binds only to a volume that is at least as large as the request, offers the access mode, and has the same storage class name. No class on a volume is a class name too, and a claim can ask for exactly that. See 'How binding works' in the lesson."
+      - "Almost nothing in a claim's spec can be changed once it exists, so either delete the claim and create it again so that it fits the volume, or change the volume so that it fits the claim. A claim that a pod still references is deleted only when that pod is gone."
+    checks:
+      - id: media-bound
+        description: The claim media is Bound to pv-shop-media
+        failMessage: The claim media in shop is not bound to pv-shop-media.
+        wait: 20s
+        script: |
+          [ "$(kubectl -n shop get pvc media -o jsonpath='{.status.phase}/{.spec.volumeName}')" = Bound/pv-shop-media ]
+
+  - id: serve
+    title: Bring the media server up on the catalogue
+    weight: 50
+    goal: |
+      The Deployment `media-server` in `shop` must be available and serve the catalogue that is already on the
+      volume: a request to its pod on port 80 for `/catalog.txt` returns the existing file.
+    hints:
+      - "Look at the pod's events. A pod that mounts a claim is not scheduled before that claim is bound."
+      - "The pod reads whatever volume its claim is bound to. If the claim got a fresh, empty volume, the server starts but the catalogue is not there. See 'Storage classes change the picture' in the lesson."
+      - "Once the claim media is bound to pv-shop-media, the pod starts by itself or after you delete it. Ask it for /catalog.txt, for example with wget from inside the container."
+    checks:
+      - id: media-server-available
+        description: The Deployment media-server is available
+        failMessage: The Deployment media-server has no ready pod yet.
+        wait: 90s
+        script: |
+          available=$(kubectl -n shop get deployment media-server -o jsonpath='{.status.availableReplicas}')
+          [ "${available:-0}" -ge 1 ]
+      - id: catalogue-served
+        description: media-server serves the catalogue that was already on the volume
+        failMessage: A request to the media server for /catalog.txt does not return the existing catalogue.
+        wait: 30s
+        script: |
+          sel=$(kubectl -n shop get deployment media-server -o go-template='{{range $k, $v := .spec.selector.matchLabels}}{{$k}}={{$v}},{{end}}')
+          pod=$(kubectl -n shop get pods -l "${sel%,}" --field-selector=status.phase=Running --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].metadata.name}')
+          kubectl get --raw "/api/v1/namespaces/shop/pods/$pod:80/proxy/catalog.txt" | grep -q "Larkspur catalogue, autumn range"
+
+solutions:
+  - title: The claim written again so that it fits the volume
+    script: |
+      kubectl -n shop scale deployment media-server --replicas=0
+      kubectl -n shop wait --for=delete pod -l app=media-server --timeout=60s
+      kubectl -n shop delete pvc media
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: media
+        namespace: shop
+      spec:
+        storageClassName: ""
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 5Gi
+      YAML
+      kubectl -n shop scale deployment media-server --replicas=1
+  - title: The volume created again so that it fits the claim
+    script: |
+      kubectl delete pv pv-shop-media
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolume
+      metadata:
+        name: pv-shop-media
+      spec:
+        capacity:
+          storage: 10Gi
+        accessModes: [ReadWriteOnce]
+        persistentVolumeReclaimPolicy: Retain
+        storageClassName: manual
+        hostPath:
+          path: /srv/larkspur/shop-media
+      YAML
+  - title: A smaller claim that names the volume
+    script: |
+      kubectl -n shop delete deployment media-server
+      kubectl -n shop delete pvc media
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: media
+        namespace: shop
+      spec:
+        storageClassName: ""
+        volumeName: pv-shop-media
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
+      ---
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: media-server
+        namespace: shop
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            app: media-server
+        template:
+          metadata:
+            labels:
+              app: media-server
+          spec:
+            volumes:
+              - name: media
+                persistentVolumeClaim:
+                  claimName: media
+            containers:
+              - name: web
+                image: nginx:1.29-alpine
+                ports:
+                  - containerPort: 80
+                volumeMounts:
+                  - name: media
+                    mountPath: /usr/share/nginx/html
+      YAML
+
+wrong:
+  - title: The claim written again without a class, so the default class hands out a new, empty volume
+    fails: catalogue-served
+    script: |
+      kubectl -n shop scale deployment media-server --replicas=0
+      kubectl -n shop wait --for=delete pod -l app=media-server --timeout=60s
+      kubectl -n shop delete pvc media
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: media
+        namespace: shop
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 5Gi
+      YAML
+      kubectl -n shop scale deployment media-server --replicas=1
+  - title: A second, larger volume in the class the claim asks for
+    fails: media-bound
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolume
+      metadata:
+        name: pv-shop-media-large
+      spec:
+        capacity:
+          storage: 10Gi
+        accessModes: [ReadWriteOnce]
+        storageClassName: manual
+        hostPath:
+          path: /srv/larkspur/shop-media-large
+          type: DirectoryOrCreate
+      YAML
+  - title: Only the size corrected, the class still wrong
+    fails: media-bound
+    script: |
+      kubectl -n shop scale deployment media-server --replicas=0
+      kubectl -n shop wait --for=delete pod -l app=media-server --timeout=60s
+      kubectl -n shop delete pvc media
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: media
+        namespace: shop
+      spec:
+        storageClassName: manual
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 5Gi
+      YAML
+      kubectl -n shop scale deployment media-server --replicas=1

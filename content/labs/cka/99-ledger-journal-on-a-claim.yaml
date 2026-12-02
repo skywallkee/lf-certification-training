@@ -1,0 +1,264 @@
+id: cka-using-pvcs-in-pods-ledger-journal
+title: "Keep the ledger's journal"
+summary: "Give a Deployment a claim of its own, mount it where the app writes, and prove that the data outlives the pod."
+lessons: [cka-using-pvcs-in-pods]
+competencies:
+  - cka/storage/manage-persistent-volumes-persistent-volume
+  - cka/storage/configure-volume-types-access-modes
+type: build
+level: 2
+minutes: 20
+# The last image is the helper the local-path provisioner starts to create a volume's directory on the node.
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+docs:
+  - title: "Kubernetes docs: Configure a Pod to Use a PersistentVolume for Storage"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-persistent-volume-storage/
+  - title: "Kubernetes docs: Persistent Volumes, claims as volumes"
+    url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#claims-as-volumes
+
+scenario: |
+  The payments team runs the Deployment `ledger` in the namespace `payments`. Every time the app starts, it adds
+  one line with its pod's name to `/var/lib/ledger/journal.log`. The auditors asked for the full journal and
+  got one line: the directory is part of the container, so each new pod starts with an empty journal. The team
+  wants the journal on storage that outlives the pod.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: ledger
+    template:
+      metadata:
+        labels:
+          app: ledger
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: ledger
+            image: busybox:1.37
+            command:
+              - sh
+              - -c
+              - |
+                mkdir -p /var/lib/ledger
+                echo "$(date -u +%FT%TZ) ledger started in $HOSTNAME" >> /var/lib/ledger/journal.log
+                exec tail -f /dev/null
+
+setup: |
+  kubectl -n payments rollout status deployment/ledger --timeout=150s
+
+tasks:
+  - id: claim
+    title: Ask for storage
+    weight: 25
+    goal: |
+      Create a PersistentVolumeClaim named `ledger-data` in `payments` that asks for 1Gi, mountable read-write
+      by a single node. The cluster hands out volumes on demand, so you create no PersistentVolume, and the
+      cluster's default storage class is fine.
+
+      Depending on the class, the claim may stay `Pending` until the first pod uses it. That is expected here.
+    hints:
+      - "A claim is a namespaced request: how much, and how it will be mounted. Look at `kubectl get storageclass` to see what answers such requests in this cluster."
+      - "A claim that names no class gets the default class. With the binding mode WaitForFirstConsumer, the volume is created only when a pod that uses the claim is scheduled."
+      - "Write a PersistentVolumeClaim with accessModes ReadWriteOnce and a 1Gi storage request, in the namespace payments, and apply it."
+    checks:
+      - id: claim-request
+        description: The claim ledger-data in payments asks for 1Gi, read-write by a single node
+        failMessage: The claim ledger-data is missing in payments, or it does not ask for 1Gi with the access mode for a single node.
+        script: |
+          case "$(kubectl -n payments get pvc ledger-data -o jsonpath='{.spec.resources.requests.storage}')" in 1Gi | 1024Mi) ;; *) exit 1 ;; esac
+          kubectl -n payments get pvc ledger-data -o jsonpath='{.spec.accessModes[*]}' | tr ' ' '\n' | grep -qx ReadWriteOnce
+
+  - id: mount
+    title: Put the journal on the claim
+    weight: 40
+    goal: |
+      The Deployment `ledger` must keep its directory `/var/lib/ledger` on the claim `ledger-data`. Do not
+      change what the app runs. The job is done when the claim is `Bound` and the Deployment is available.
+    hints:
+      - "Two places in the pod template are involved: one says which storage the pod uses, the other says where a container sees it."
+      - "A pod uses a claim through a volume of the type persistentVolumeClaim, and a container mounts that volume by its name. See 'The Pod manifest' in the lesson."
+      - "Add a volume with claimName ledger-data to the Deployment's pod template and mount it in the container at /var/lib/ledger, with kubectl edit, a patch or a new manifest. Then wait for the rollout."
+    checks:
+      - id: ledger-on-claim
+        description: The running ledger pod has the claim ledger-data mounted at /var/lib/ledger
+        failMessage: The ledger pod does not mount the claim ledger-data at /var/lib/ledger, or the claim is not bound, or the Deployment is not available.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n payments get pvc ledger-data -o jsonpath='{.status.phase}')" = Bound ]
+          available=$(kubectl -n payments get deployment ledger -o jsonpath='{.status.availableReplicas}')
+          [ "${available:-0}" -ge 1 ]
+          sel=$(kubectl -n payments get deployment ledger -o go-template='{{range $k, $v := .spec.selector.matchLabels}}{{$k}}={{$v}},{{end}}')
+          pod=$(kubectl -n payments get pods -l "${sel%,}" --field-selector=status.phase=Running --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].metadata.name}')
+          vol=$(kubectl -n payments get pod "$pod" -o jsonpath='{.spec.volumes[?(@.persistentVolumeClaim.claimName=="ledger-data")].name}')
+          [ -n "$vol" ]
+          kubectl -n payments get pod "$pod" -o jsonpath="{.spec.containers[*].volumeMounts[?(@.name==\"$vol\")].mountPath}" | tr ' ' '\n' | sed 's:/$::' | grep -qx /var/lib/ledger
+      - id: ledger-still-writes
+        guard: true
+        description: The ledger app still writes its start line to the journal
+        failMessage: The running ledger pod has no start line of its own in /var/lib/ledger/journal.log. The app must keep running as it did.
+        wait: 60s
+        script: |
+          sel=$(kubectl -n payments get deployment ledger -o go-template='{{range $k, $v := .spec.selector.matchLabels}}{{$k}}={{$v}},{{end}}')
+          pod=$(kubectl -n payments get pods -l "${sel%,}" --field-selector=status.phase=Running --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].metadata.name}')
+          kubectl -n payments exec "$pod" -- cat /var/lib/ledger/journal.log | grep -q "ledger started in $pod\$"
+
+  - id: survive
+    title: Prove that the journal survives the pod
+    weight: 35
+    goal: |
+      Show the auditors that it works. Once the journal is on the claim, replace the ledger pod one more time.
+      The journal the running pod sees must then hold start lines of at least two different pods, its own among
+      them.
+    hints:
+      - "A Deployment replaces a pod that goes away. What do you expect in the journal of the replacement?"
+      - "The volume belongs to the claim, not to the pod: a new pod that mounts the same claim finds what the previous pod wrote. See 'Deployments, ReplicaSets and other controllers' in the lesson."
+      - "Delete the pod, or restart the rollout, wait for the new pod and read /var/lib/ledger/journal.log in it with kubectl exec."
+    checks:
+      - id: journal-two-pods
+        description: The journal of the running pod holds start lines of at least two pods, its own among them
+        failMessage: The journal in the running ledger pod does not hold start lines of two different pods yet.
+        wait: 60s
+        script: |
+          sel=$(kubectl -n payments get deployment ledger -o go-template='{{range $k, $v := .spec.selector.matchLabels}}{{$k}}={{$v}},{{end}}')
+          pod=$(kubectl -n payments get pods -l "${sel%,}" --field-selector=status.phase=Running --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].metadata.name}')
+          journal=$(kubectl -n payments exec "$pod" -- cat /var/lib/ledger/journal.log)
+          echo "$journal" | grep -q "ledger started in $pod\$"
+          [ "$(echo "$journal" | grep 'ledger started in ' | awk '{ print $NF }' | sort -u | wc -l)" -ge 2 ]
+
+solutions:
+  - title: A claim and a new Deployment manifest, then a rollout restart
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: ledger-data
+        namespace: payments
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi
+      ---
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: ledger
+        namespace: payments
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            app: ledger
+        template:
+          metadata:
+            labels:
+              app: ledger
+          spec:
+            terminationGracePeriodSeconds: 2
+            volumes:
+              - name: data
+                persistentVolumeClaim:
+                  claimName: ledger-data
+            containers:
+              - name: ledger
+                image: busybox:1.37
+                command:
+                  - sh
+                  - -c
+                  - |
+                    mkdir -p /var/lib/ledger
+                    echo "$(date -u +%FT%TZ) ledger started in $HOSTNAME" >> /var/lib/ledger/journal.log
+                    exec tail -f /dev/null
+                volumeMounts:
+                  - name: data
+                    mountPath: /var/lib/ledger
+      YAML
+      kubectl -n payments rollout status deployment/ledger --timeout=120s
+      kubectl -n payments rollout restart deployment/ledger
+      kubectl -n payments rollout status deployment/ledger --timeout=120s
+  - title: A patch on the running Deployment, then the pod deleted
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: ledger-data
+        namespace: payments
+      spec:
+        storageClassName: local-path
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1024Mi
+      YAML
+      kubectl -n payments patch deployment ledger --type=json -p '[
+        {"op": "add", "path": "/spec/template/spec/volumes", "value": [{"name": "journal", "persistentVolumeClaim": {"claimName": "ledger-data"}}]},
+        {"op": "add", "path": "/spec/template/spec/containers/0/volumeMounts", "value": [{"name": "journal", "mountPath": "/var/lib/ledger"}]}
+      ]'
+      kubectl -n payments rollout status deployment/ledger --timeout=120s
+      kubectl -n payments delete pod -l app=ledger
+      kubectl -n payments rollout status deployment/ledger --timeout=120s
+
+wrong:
+  - title: An emptyDir at the path, which is gone with the pod
+    fails: ledger-on-claim
+    script: |
+      kubectl -n payments patch deployment ledger --type=json -p '[
+        {"op": "add", "path": "/spec/template/spec/volumes", "value": [{"name": "journal", "emptyDir": {}}]},
+        {"op": "add", "path": "/spec/template/spec/containers/0/volumeMounts", "value": [{"name": "journal", "mountPath": "/var/lib/ledger"}]}
+      ]'
+      kubectl -n payments rollout status deployment/ledger --timeout=120s
+  - title: The claim mounted at another path than the one the app writes to
+    fails: journal-two-pods
+    script: |
+      kubectl -n payments create -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: ledger-data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
+      YAML
+      kubectl -n payments patch deployment ledger --type=json -p '[
+        {"op": "add", "path": "/spec/template/spec/volumes", "value": [{"name": "journal", "persistentVolumeClaim": {"claimName": "ledger-data"}}]},
+        {"op": "add", "path": "/spec/template/spec/containers/0/volumeMounts", "value": [{"name": "journal", "mountPath": "/data"}]}
+      ]'
+      kubectl -n payments rollout status deployment/ledger --timeout=120s
+      kubectl -n payments rollout restart deployment/ledger
+      kubectl -n payments rollout status deployment/ledger --timeout=120s
+  - title: The claim mounted, but the pod never replaced
+    fails: journal-two-pods
+    script: |
+      kubectl -n payments create -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: ledger-data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
+      YAML
+      kubectl -n payments patch deployment ledger --type=json -p '[
+        {"op": "add", "path": "/spec/template/spec/volumes", "value": [{"name": "journal", "persistentVolumeClaim": {"claimName": "ledger-data"}}]},
+        {"op": "add", "path": "/spec/template/spec/containers/0/volumeMounts", "value": [{"name": "journal", "mountPath": "/var/lib/ledger"}]}
+      ]'
+      kubectl -n payments rollout status deployment/ledger --timeout=120s
