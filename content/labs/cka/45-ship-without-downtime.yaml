@@ -1,0 +1,154 @@
+id: cka-rollout-ship-without-downtime
+title: "Ship the storefront without losing a copy"
+summary: "Set the pace of a rolling update so that no ready pod is taken away early, then roll out a new version and record why."
+lessons: [cka-rolling-updates-and-rollbacks]
+competencies:
+  - cka/workloads-scheduling/application-deployments-perform-rolling-update
+type: build
+level: 2
+minutes: 15
+images: [nginx:1.28-alpine, nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Deployments"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/
+  - title: "kubectl reference: kubectl rollout"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_rollout/
+
+scenario: |
+  It is the busiest week of the year at Larkspur, and the storefront needs a new version today. With the
+  current settings a rollout takes a ready copy away before its replacement is up, and four copies are only
+  just enough for the traffic. The shop team wants the new version out without ever dropping below four.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+    annotations:
+      kubernetes.io/change-cause: "storefront 1.28, autumn catalogue"
+  spec:
+    replicas: 4
+    strategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxSurge: 0
+        maxUnavailable: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.28-alpine
+            readinessProbe:
+              httpGet:
+                path: /
+                port: 80
+              periodSeconds: 2
+
+setup: |
+  kubectl -n shop rollout status deployment/storefront --timeout=150s
+
+tasks:
+  - id: pace
+    title: Never drop below four ready copies
+    weight: 40
+    goal: |
+      Change how the Deployment `storefront` in `shop` rolls out: from now on a rollout must never take a ready
+      copy away before its replacement is ready. It may run extra copies while it rolls. The shop keeps four
+      copies.
+    hints:
+      - "Two numbers set the pace of a rolling update. Look at what they are now."
+      - "`maxUnavailable` is how many copies may be missing, `maxSurge` how many extra ones may run. See 'Setting the pace'."
+      - "Allow no missing copy and at least one extra one. A rollout needs room on one side to move at all."
+    checks:
+      - id: no-copy-lost
+        description: A rollout of storefront never takes a ready copy away early
+        failMessage: With the current strategy a rollout may still run with fewer than four ready copies, or cannot move at all.
+        script: |
+          d=$(kubectl -n shop get deployment storefront -o json)
+          [ "$(jq -r '.spec.strategy.type' <<<"$d")" = RollingUpdate ]
+          jq -e '.spec.strategy.rollingUpdate.maxUnavailable | tostring | test("^0%?$")' <<<"$d" >/dev/null
+          jq -e '.spec.strategy.rollingUpdate.maxSurge | tostring | test("^0%?$") | not' <<<"$d" >/dev/null
+      - id: four-copies
+        guard: true
+        description: storefront still asks for four copies
+        failMessage: The Deployment no longer asks for four copies.
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.spec.replicas}')" = 4 ]
+
+  - id: ship
+    title: Roll out the new version
+    weight: 60
+    goal: |
+      Roll `storefront` out on the image `nginx:1.29-alpine`. The job is done when all four copies run the new
+      version and are ready. Record the reason too: `kubectl rollout history` must show the change cause
+      `storefront 1.29, winter sale` for the new revision.
+    hints:
+      - "Changing the image in the pod template starts a rollout by itself."
+      - "The CHANGE-CAUSE column is read from an annotation on the Deployment. See 'Where CHANGE-CAUSE comes from'."
+      - "Set the new image, follow the rollout until it completes, then annotate the Deployment with the change cause."
+    checks:
+      - id: new-version
+        description: All four copies of storefront run nginx:1.29-alpine and are ready
+        failMessage: Not all four copies run nginx:1.29-alpine and are ready yet. Look at the rollout.
+        wait: 90s
+        script: |
+          d=$(kubectl -n shop get deployment storefront -o json)
+          [ "$(jq -r '.spec.template.spec.containers[0].image' <<<"$d")" = nginx:1.29-alpine ]
+          [ "$(jq -r '.status.observedGeneration' <<<"$d")" = "$(jq -r '.metadata.generation' <<<"$d")" ]
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = 4 ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" = 4 ]
+          [ "$(jq -r '.status.replicas' <<<"$d")" = 4 ]
+      - id: change-cause
+        description: The newest revision carries the change cause "storefront 1.29, winter sale"
+        failMessage: The newest revision in the rollout history does not show the change cause that was asked for.
+        wait: 20s
+        script: |
+          kubectl -n shop rollout history deployment/storefront | awk 'NF' | tail -1 | grep -q 'storefront 1.29, winter sale$'
+          kubectl -n shop rollout history deployment/storefront | grep -q 'storefront 1.28, autumn catalogue$'
+
+solutions:
+  - title: With kubectl commands
+    script: |
+      kubectl -n shop patch deployment storefront -p '{"spec":{"strategy":{"rollingUpdate":{"maxUnavailable":0,"maxSurge":1}}}}'
+      kubectl -n shop set image deployment/storefront web=nginx:1.29-alpine
+      kubectl -n shop annotate deployment storefront kubernetes.io/change-cause="storefront 1.29, winter sale" --overwrite
+      kubectl -n shop rollout status deployment/storefront --timeout=120s
+  - title: By editing the manifest and applying it
+    script: |
+      kubectl -n shop get deployment storefront -o json \
+        | jq 'del(.status, .metadata.resourceVersion, .metadata.uid, .metadata.generation, .metadata.creationTimestamp)
+              | .spec.strategy.rollingUpdate = { maxUnavailable: "0%", maxSurge: "50%" }
+              | .spec.template.spec.containers[0].image = "nginx:1.29-alpine"
+              | .metadata.annotations["kubernetes.io/change-cause"] = "storefront 1.29, winter sale"' > storefront.json
+      kubectl apply -f storefront.json
+      kubectl -n shop rollout status deployment/storefront --timeout=120s
+
+wrong:
+  - title: The new image with the old pace
+    fails: no-copy-lost
+    script: |
+      kubectl -n shop set image deployment/storefront web=nginx:1.29-alpine
+      kubectl -n shop annotate deployment storefront kubernetes.io/change-cause="storefront 1.29, winter sale" --overwrite
+  - title: Recreate, which stops every copy first
+    fails: no-copy-lost
+    script: |
+      kubectl -n shop patch deployment storefront --type=json -p '[{"op":"replace","path":"/spec/strategy","value":{"type":"Recreate"}}]'
+      kubectl -n shop set image deployment/storefront web=nginx:1.29-alpine
+  - title: The new version without a change cause
+    fails: change-cause
+    script: |
+      kubectl -n shop patch deployment storefront -p '{"spec":{"strategy":{"rollingUpdate":{"maxUnavailable":0,"maxSurge":1}}}}'
+      kubectl -n shop set image deployment/storefront web=nginx:1.29-alpine

@@ -1,0 +1,208 @@
+id: cka-logs-the-order-that-never-ships
+title: "The order that never ships"
+summary: "Use kubectl logs on a multi-container pod, a crashed container and a set of replicas to find what fails and why."
+lessons: [cka-managing-application-logs]
+competencies:
+  - cka/troubleshooting/manage-evaluate-container-output-streams
+type: investigate
+level: 2
+minutes: 12
+images: [busybox:1.37]
+docs:
+  - title: "kubectl reference: kubectl logs"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_logs/
+  - title: "Kubernetes docs: Determine the reason for Pod failure"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/determine-reason-pod-failure/
+
+scenario: |
+  Orders at Larkspur pass through the pod `order-pipeline-0` in the namespace `shop`: three containers that take an
+  order in, price it and notify the customer. Since last night no confirmation email has gone out. On top of
+  that, the search team says one of its three replicas answers with errors. Nobody has looked at a log yet.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata:
+    name: order-pipeline
+    namespace: shop
+  spec:
+    serviceName: order-pipeline
+    replicas: 1
+    selector:
+      matchLabels:
+        app: order-pipeline
+    template:
+      metadata:
+        labels:
+          app: order-pipeline
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: intake
+            image: busybox:1.37
+            command:
+              - sh
+              - -c
+              - |
+                n=1000
+                while true; do
+                  n=$((n + 1))
+                  echo "INFO order $n received"
+                  [ $((n % 7)) -eq 0 ] && echo "WARN order $n has no phone number"
+                  sleep 3
+                done
+          - name: pricing
+            image: busybox:1.37
+            command:
+              - sh
+              - -c
+              - |
+                echo "INFO pricing engine starting"
+                echo "INFO loaded price list /etc/prices/us-east.csv"
+                sleep 2
+                echo "FATAL cannot load price list /etc/prices/eu-west.csv: no such file"
+                exit 1
+          - name: notify
+            image: busybox:1.37
+            command:
+              - sh
+              - -c
+              - |
+                echo "INFO mail relay connected"
+                while true; do
+                  echo "WARN nothing to send, pricing has not confirmed any order"
+                  sleep 5
+                done
+  ---
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata:
+    name: search
+    namespace: shop
+  spec:
+    serviceName: search
+    replicas: 3
+    podManagementPolicy: Parallel
+    selector:
+      matchLabels:
+        app: search
+    template:
+      metadata:
+        labels:
+          app: search
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: search
+            image: busybox:1.37
+            command:
+              - sh
+              - -c
+              - |
+                echo "INFO index loaded on $(hostname)"
+                while true; do
+                  if [ "$(hostname)" = search-1 ]; then
+                    echo "ERROR query failed: shard 4 is corrupt"
+                  else
+                    echo "INFO query served"
+                  fi
+                  sleep 4
+                done
+
+# The clock starts once pricing has crashed at least once, so that there is a previous run to read.
+setup: |
+  kubectl -n shop rollout status statefulset/search --timeout=120s
+  timeout 150 sh -c '
+    until [ "$(kubectl -n shop get pod order-pipeline-0 -o jsonpath="{.status.containerStatuses[?(@.name==\"pricing\")].restartCount}" 2>/dev/null)" -ge 1 ] 2>/dev/null; do sleep 2; done'
+
+tasks:
+  - id: container
+    title: Find the container that fails
+    weight: 30
+    goal: |
+      One of the three containers of the pod `order-pipeline-0` in `shop` keeps crashing. Save its name to
+      `/opt/answers/failing-container.txt`.
+    hints:
+      - "The pod's status line already tells you that not every container is ready. Which one?"
+      - "A pod reports a state and a restart count per container. `kubectl describe pod` lists them."
+      - "Look for the container whose restart count keeps growing and write its name to the file."
+    checks:
+      - id: failing-container
+        description: /opt/answers/failing-container.txt names the crashing container
+        failMessage: The file is missing, or it does not name the container that keeps crashing.
+        runIn: workstation
+        script: |
+          [ "$(tr -d '[:space:]' < /opt/answers/failing-container.txt)" = pricing ]
+
+  - id: error
+    title: Find out why it fails
+    weight: 40
+    goal: |
+      Just before it dies, the failing container logs one line that starts with `FATAL`. Save that line, and
+      only that line, to `/opt/answers/error.txt`.
+    hints:
+      - "The container that is running now may not have reached its error yet. The one before it did."
+      - "`kubectl logs` reads one container at a time, and can read the previous run of a restarted container. See 'The flags worth knowing'."
+      - "Read the previous run of the failing container, filter for the line that starts with FATAL, and write it to the file."
+    checks:
+      - id: error-line
+        description: /opt/answers/error.txt holds the FATAL line of the failing container
+        failMessage: The file is missing, holds more than one line, or does not hold the FATAL line of the failing container.
+        runIn: workstation
+        script: |
+          [ "$(grep -c . /opt/answers/error.txt)" = 1 ]
+          grep -q '^FATAL cannot load price list /etc/prices/eu-west.csv: no such file[[:space:]]*$' /opt/answers/error.txt
+
+  - id: replica
+    title: Find the replica that answers with errors
+    weight: 30
+    goal: |
+      The StatefulSet `search` in `shop` runs three pods. Exactly one of them logs lines that start with `ERROR`.
+      Save the name of that pod to `/opt/answers/bad-replica.txt`.
+    hints:
+      - "You do not have to open three logs one after the other."
+      - "`kubectl logs` accepts a label selector, and can prefix every line with the pod it came from."
+      - "Read the logs of all pods with the label app=search with a prefix, filter for ERROR, and write the pod name to the file."
+    checks:
+      - id: bad-replica
+        description: /opt/answers/bad-replica.txt names the search pod that logs errors
+        failMessage: The file is missing, or it does not name the one search pod that logs ERROR lines.
+        runIn: workstation
+        script: |
+          [ "$(tr -d '[:space:]' < /opt/answers/bad-replica.txt)" = search-1 ]
+
+solutions:
+  - title: Restart counts, the previous run and a label selector
+    script: |
+      kubectl -n shop get pod order-pipeline-0 \
+        -o jsonpath='{range .status.containerStatuses[?(@.restartCount>0)]}{.name}{"\n"}{end}' > /opt/answers/failing-container.txt
+      kubectl -n shop logs order-pipeline-0 -c "$(cat /opt/answers/failing-container.txt)" --previous | grep '^FATAL' > /opt/answers/error.txt
+      kubectl -n shop logs -l app=search --prefix --tail=20 | grep ERROR | head -1 | sed -E 's|^\[pod/([^/]+)/.*|\1|' > /opt/answers/bad-replica.txt
+  - title: All containers at once, then pod by pod
+    script: |
+      kubectl -n shop logs order-pipeline-0 --all-containers --prefix --tail=-1 > all.log
+      kubectl -n shop get pod order-pipeline-0 -o json \
+        | jq -r '.status.containerStatuses | max_by(.restartCount) | .name' > /opt/answers/failing-container.txt
+      kubectl -n shop logs order-pipeline-0 -c pricing --previous --tail=1 > /opt/answers/error.txt
+      for pod in search-0 search-1 search-2; do
+        if kubectl -n shop logs "$pod" --tail=5 | grep -q '^ERROR'; then echo "$pod" > /opt/answers/bad-replica.txt; fi
+      done
+
+wrong:
+  - title: The container that only complains about the failure
+    fails: failing-container
+    script: |
+      echo notify > /opt/answers/failing-container.txt
+  - title: The whole log instead of the one line
+    fails: error-line
+    script: |
+      kubectl -n shop logs order-pipeline-0 -c pricing --previous > /opt/answers/error.txt
+  - title: The first replica, without reading its log
+    fails: bad-replica
+    script: |
+      echo search-0 > /opt/answers/bad-replica.txt

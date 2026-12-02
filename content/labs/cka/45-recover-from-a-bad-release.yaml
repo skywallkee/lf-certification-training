@@ -1,0 +1,141 @@
+id: cka-rollout-recover-from-a-bad-release
+title: "Recover from a bad release"
+summary: "Read a stuck rollout and its history, find what went wrong, and get the app back on the last version that worked."
+lessons: [cka-rolling-updates-and-rollbacks]
+competencies:
+  - cka/workloads-scheduling/application-deployments-perform-rolling-update
+type: fix
+level: 2
+minutes: 12
+images: [nginx:1.28-alpine, nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Deployments, rolling back"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-back-a-deployment
+  - title: "kubectl reference: kubectl rollout"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_rollout/
+
+scenario: |
+  The payments team released a new version of `checkout` ten minutes ago and went to lunch. The release never
+  finished: customers can still pay, but only because the old copies are holding on. The team's chat shows
+  three releases this week. You are asked to get `checkout` back to a healthy state and to say what went wrong.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: checkout
+    namespace: payments
+    annotations:
+      kubernetes.io/change-cause: "monday: first release"
+  spec:
+    replicas: 3
+    selector:
+      matchLabels:
+        app: checkout
+    template:
+      metadata:
+        labels:
+          app: checkout
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.28-alpine
+
+# Two more releases: a good one, then one with a typo in its image tag, which gets stuck.
+setup: |
+  kubectl -n payments rollout status deployment/checkout --timeout=150s
+  kubectl -n payments set image deployment/checkout web=nginx:1.29-alpine
+  kubectl -n payments annotate deployment checkout kubernetes.io/change-cause="wednesday: faster card checks" --overwrite
+  kubectl -n payments rollout status deployment/checkout --timeout=150s
+  kubectl -n payments set image deployment/checkout web=nginx:1.29-alpnie
+  kubectl -n payments annotate deployment checkout kubernetes.io/change-cause="friday: gift cards" --overwrite
+  timeout 60 sh -c 'until kubectl -n payments get pods -l app=checkout --no-headers | grep -Eq "ErrImagePull|ImagePullBackOff|ContainerCreating|Pending"; do sleep 1; done'
+
+tasks:
+  - id: recover
+    title: Get checkout healthy again
+    weight: 60
+    goal: |
+      The Deployment `checkout` in `payments` is stuck in the middle of a rollout. Bring it back to the last
+      version that worked: all three copies ready, on that version, with no stuck pod left behind.
+    hints:
+      - "The Deployment remembers its earlier versions. Which one was the last that worked?"
+      - "`kubectl rollout history` lists the revisions, and `--revision=N` shows the pod template of one. See 'Rolling back'."
+      - "Compare the revisions, then return to the one before the broken release and follow the rollout until it completes."
+    checks:
+      - id: healthy
+        description: All three copies of checkout are ready on the last version that worked
+        failMessage: checkout is not yet back on the last version that worked with three ready copies.
+        wait: 90s
+        script: |
+          d=$(kubectl -n payments get deployment checkout -o json)
+          [ "$(jq -r '.spec.template.spec.containers[0].image' <<<"$d")" = nginx:1.29-alpine ]
+          [ "$(jq -r '.status.observedGeneration' <<<"$d")" = "$(jq -r '.metadata.generation' <<<"$d")" ]
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = 3 ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" = 3 ]
+      - id: nothing-stuck
+        description: No pod of checkout is stuck
+        failMessage: A pod of checkout is still waiting for an image it will never get.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n payments get pods -l app=checkout --no-headers | grep -vc ' Running ')" = 0 ]
+          [ "$(kubectl -n payments get deployment checkout -o jsonpath='{.status.replicas}')" = 3 ]
+      - id: three-copies
+        guard: true
+        description: checkout still asks for three copies
+        failMessage: The Deployment no longer asks for three copies.
+        script: |
+          [ "$(kubectl -n payments get deployment checkout -o jsonpath='{.spec.replicas}')" = 3 ]
+
+  - id: cause
+    title: Say what went wrong
+    weight: 40
+    goal: |
+      Find the image that the broken release asked for and save it, exactly as it was written in the release,
+      to `/opt/answers/bad-image.txt`.
+    hints:
+      - "A pod that cannot start says why in its events."
+      - "The broken pod template is still in the rollout history after you rolled back, as a revision of its own."
+      - "Show the revision of the broken release and write its image to the file."
+    checks:
+      - id: bad-image
+        description: /opt/answers/bad-image.txt holds the image of the broken release
+        failMessage: The file is missing, or it does not hold the image that the broken release asked for.
+        runIn: workstation
+        script: |
+          [ "$(tr -d '[:space:]' < /opt/answers/bad-image.txt)" = nginx:1.29-alpnie ]
+
+solutions:
+  - title: Undo the last rollout
+    script: |
+      kubectl -n payments get deployment checkout -o jsonpath='{.spec.template.spec.containers[0].image}' > /opt/answers/bad-image.txt
+      kubectl -n payments rollout undo deployment/checkout
+      kubectl -n payments rollout status deployment/checkout --timeout=120s
+  - title: Read the history, then set the image that worked
+    script: |
+      kubectl -n payments rollout history deployment/checkout --revision=3 | awk '$1 == "Image:" { print $2 }' > /opt/answers/bad-image.txt
+      good=$(kubectl -n payments rollout history deployment/checkout --revision=2 | awk '$1 == "Image:" { print $2 }')
+      kubectl -n payments set image deployment/checkout web="$good"
+      kubectl -n payments rollout status deployment/checkout --timeout=120s
+
+wrong:
+  - title: Back to the first release instead of the last one that worked
+    fails: healthy
+    script: |
+      kubectl -n payments rollout undo deployment/checkout --to-revision=1
+      kubectl -n payments rollout status deployment/checkout --timeout=120s
+  - title: Deleting the stuck pod, which comes straight back
+    fails: nothing-stuck
+    script: |
+      kubectl -n payments delete pod -l app=checkout --field-selector=status.phase=Pending --wait=false
+  - title: The image that works instead of the one that broke
+    fails: bad-image
+    script: |
+      kubectl -n payments rollout undo deployment/checkout
+      kubectl -n payments get deployment checkout -o jsonpath='{.spec.template.spec.containers[0].image}' > /opt/answers/bad-image.txt
