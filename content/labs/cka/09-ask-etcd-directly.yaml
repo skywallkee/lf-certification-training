@@ -1,0 +1,180 @@
+id: cka-etcdctl-ask-etcd-directly
+title: "Ask etcd directly"
+summary: "Talk to the cluster's etcd with etcdctl: identify the member, find the key behind an object, read what etcd really stores for a Secret, and ask the server about itself."
+lessons: [cka-etcd-commands, cka-etcd-in-kubernetes, cka-persistent-key-value-store]
+competencies:
+  - cka/cluster-architecture-installation-configuration/implement-configure-highly-available-control
+  - cka/troubleshooting/troubleshoot-cluster-components
+type: investigate
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+docs:
+  - title: "Kubernetes docs: Operating etcd clusters for Kubernetes"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/
+  - title: "Kubernetes docs: Verifying that data is encrypted (reading a Secret from etcd)"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/#verifying-that-data-is-encrypted
+  - title: "etcd docs: Interacting with etcd"
+    url: https://etcd.io/docs/v3.6/dev-guide/interacting_v3/
+
+scenario: |
+  Larkspur Outfitters is preparing a security review, and the reviewer does not want answers from the API
+  server: she wants them from the database behind it. The cluster was built with kubeadm, so etcd runs as a
+  static pod on `controlplane` and accepts only clients with a certificate. `etcdctl` is
+  installed on the node (`ssh controlplane`, then `sudo -i`). The etcd manifest in
+  `/etc/kubernetes/manifests` names the endpoint and the certificate files.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: feature-flags
+    namespace: shop
+  data:
+    autumn-sale: "on"
+
+# The card key is made at lab start.
+setup: |
+  kubectl -n payments create secret generic card-key --from-literal=key="LARK-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+
+tasks:
+  - id: member
+    title: Who is etcd?
+    weight: 20
+    goal: |
+      Connect to etcd and save the **ID of its only member**, as `etcdctl` prints it (16 hexadecimal
+      characters), to `/opt/answers/etcd-member.txt` on your workstation.
+    hints:
+      - "Without certificates etcd refuses the connection, and without an endpoint etcdctl tries plain http on localhost. Four flags are needed on every command."
+      - "`--endpoints`, `--cacert`, `--cert` and `--key`. The etcd manifest shows the matching server flags: `--listen-client-urls`, `--trusted-ca-file`, `--cert-file` and `--key-file`."
+      - "`etcdctl member list` prints one line per member, and the ID is its first field. Setting `ETCDCTL_ENDPOINTS`, `ETCDCTL_CACERT`, `ETCDCTL_CERT` and `ETCDCTL_KEY` once saves typing the flags again."
+    checks:
+      - id: member-id
+        description: /opt/answers/etcd-member.txt holds the ID of the etcd member
+        failMessage: The file is missing, or it does not hold the member ID that etcdctl member list prints for this cluster.
+        runIn: workstation
+        script: |
+          want=$(ssh controlplane "etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key member list" | cut -d, -f1)
+          [ "${#want}" -ge 15 ]
+          [ "$(tr -d '[:space:]' < /opt/answers/etcd-member.txt)" = "$want" ]
+
+  - id: key
+    title: The key behind a ConfigMap
+    weight: 20
+    goal: |
+      Under which key does etcd store the ConfigMap `feature-flags` of the namespace `shop`? Save the full
+      key to `/opt/answers/flags-key.txt`.
+    hints:
+      - "Kubernetes keeps every object under one common prefix, followed by the kind of resource, the namespace and the name."
+      - "`etcdctl get PREFIX --prefix --keys-only` lists keys without their values. The prefix of everything is `/registry`."
+      - "Narrow it down: `etcdctl get /registry --prefix --keys-only | grep feature-flags`."
+    checks:
+      - id: flags-key
+        description: /opt/answers/flags-key.txt holds the etcd key of the ConfigMap
+        failMessage: The file is missing, or it does not hold the key under which etcd stores the ConfigMap feature-flags of shop.
+        runIn: workstation
+        script: |
+          [ "$(tr -d '[:space:]' < /opt/answers/flags-key.txt)" = /registry/configmaps/shop/feature-flags ]
+
+  - id: secret
+    title: What etcd really stores for a Secret
+    weight: 30
+    goal: |
+      The reviewer asks whether Secrets are encrypted in the database. Show her: save **the value etcd holds**
+      for the Secret `card-key` of the namespace `payments`, exactly as etcd returns it, to
+      `/opt/answers/card-key.etcd` on your workstation. Output from `kubectl` is not what she asked for.
+    hints:
+      - "The API server shows a Secret's data as base64. What it writes to etcd is the object in its storage encoding, and unless encryption at rest is configured, the data is in there in the clear."
+      - "The key follows the same pattern as the ConfigMap's. `etcdctl get KEY` prints the key and the value, and `--print-value-only` only the value."
+      - "The value is binary, so redirect it into a file instead of copying it from the screen. Through ssh: `ssh controlplane \"sudo etcdctl ... get KEY --print-value-only\" > /opt/answers/card-key.etcd`. `strings` or `hexdump -C` shows the card key inside."
+    checks:
+      - id: secret-raw
+        description: /opt/answers/card-key.etcd is the stored object, with the card key readable in it
+        failMessage: The file is missing, or it is not the value that etcd holds for the Secret. The stored object starts with the marker k8s and contains the card key in the clear.
+        runIn: workstation
+        script: |
+          f=/opt/answers/card-key.etcd
+          plain=$(kubectl -n payments get secret card-key -o jsonpath='{.data.key}' | base64 -d)
+          [ -n "$plain" ]
+          [ "$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')" = 6b387300 ]
+          grep -qaF "$plain" "$f"
+
+  - id: status
+    title: The server behind the endpoint
+    weight: 30
+    goal: |
+      For the review's inventory, ask the endpoint about itself and save two facts to your workstation: the
+      **etcd version** the server runs to `/opt/answers/etcd-version.txt` (three numbers, such as 3.5.0), and
+      whether this member is the **leader**, as `true` or `false`, to `/opt/answers/etcd-leader.txt`.
+    hints:
+      - "The version of the `etcdctl` binary is not the version of the server. Ask the server."
+      - "`etcdctl endpoint status` reports the server's version, database size, leader and Raft numbers for each endpoint. `endpoint health` only says whether it answers."
+      - "Add `-w table` to get column headers: VERSION and IS LEADER are two of them. `-w json` has the same facts for `jq`."
+    checks:
+      - id: etcd-version
+        description: /opt/answers/etcd-version.txt holds the version of the etcd server
+        failMessage: The file is missing, or its version is not the one the etcd server reports in endpoint status.
+        runIn: workstation
+        script: |
+          want=$(ssh controlplane "etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key endpoint status -w json" | jq -r '.[0].Status.version')
+          [ -n "$want" ]
+          [ "$(tr -d '[:space:]' < /opt/answers/etcd-version.txt | sed 's/^v//')" = "$want" ]
+      - id: etcd-leader
+        description: /opt/answers/etcd-leader.txt says that this member is the leader
+        failMessage: The file is missing, or it does not say true or false as endpoint status reports it for this member.
+        runIn: workstation
+        script: |
+          [ "$(tr -d '[:space:]' < /opt/answers/etcd-leader.txt | tr 'A-Z' 'a-z')" = true ]
+
+solutions:
+  - title: etcdctl with the four flags on the node, jq for the status
+    script: |
+      E="sudo etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key"
+      ssh controlplane "$E member list" | cut -d, -f1 > /opt/answers/etcd-member.txt
+      ssh controlplane "$E get /registry --prefix --keys-only" | grep '/feature-flags$' > /opt/answers/flags-key.txt
+      ssh controlplane "$E get /registry/secrets/payments/card-key --print-value-only" > /opt/answers/card-key.etcd
+      ssh controlplane "$E endpoint status -w json" | jq -r '.[0].Status.version' > /opt/answers/etcd-version.txt
+      ssh controlplane "$E endpoint status -w json" | jq -r '.[0].Status.leader == .[0].Status.header.member_id' > /opt/answers/etcd-leader.txt
+  - title: Environment variables instead of flags, another client certificate, and the table output
+    script: |
+      cat > etcd.env <<'ENV'
+      export ETCDCTL_ENDPOINTS=https://127.0.0.1:2379
+      export ETCDCTL_CACERT=/etc/kubernetes/pki/etcd/ca.crt
+      export ETCDCTL_CERT=/etc/kubernetes/pki/etcd/healthcheck-client.crt
+      export ETCDCTL_KEY=/etc/kubernetes/pki/etcd/healthcheck-client.key
+      ENV
+      scp -q etcd.env controlplane:etcd.env
+      ssh controlplane "sudo sh -c '. ./etcd.env && etcdctl member list -w json'" | jq -r '.members[0].ID' | xargs printf '%x\n' > /opt/answers/etcd-member.txt
+      echo /registry/configmaps/shop/feature-flags > /opt/answers/flags-key.txt
+      ssh controlplane "sudo sh -c '. ./etcd.env && etcdctl get /registry/secrets/payments/card-key --print-value-only'" > /opt/answers/card-key.etcd
+      ssh controlplane "sudo sh -c '. ./etcd.env && etcdctl endpoint status -w table'" > status.txt
+      column() { awk -F'|' -v want="$1" 'NR==2 { for (i = 1; i <= NF; i++) { h = $i; gsub(/^ +| +$/, "", h); if (h == want) c = i } } NR==4 { gsub(/ /, "", $c); print $c }' status.txt; }
+      column VERSION > /opt/answers/etcd-version.txt
+      column "IS LEADER" > /opt/answers/etcd-leader.txt
+
+wrong:
+  - title: The key guessed with the singular resource name
+    fails: flags-key
+    script: |
+      echo /registry/configmap/shop/feature-flags > /opt/answers/flags-key.txt
+  - title: The Secret as kubectl prints it, in base64
+    fails: secret-raw
+    script: |
+      kubectl -n payments get secret card-key -o yaml > /opt/answers/card-key.etcd
+  - title: The client asked for its own version instead of the server
+    fails: etcd-version
+    script: |
+      ssh controlplane "etcdctl version" | head -n 1 > /opt/answers/etcd-version.txt
