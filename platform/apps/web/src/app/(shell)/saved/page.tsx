@@ -10,6 +10,8 @@ import { getDb } from "@/db";
 import { bookmark, note } from "@/db/schema";
 import { formatShort } from "@/lib/dates";
 import { competencyPath, getCatalog, lessonPath } from "@/server/catalog";
+import { noteHref, noteWhere } from "@/lib/lesson-notes";
+import { getAllLessonNotes } from "@/server/lesson-notes";
 import { requireUser } from "@/server/session";
 
 export const metadata: Metadata = { title: "Saved" };
@@ -18,9 +20,11 @@ export default async function SavedPage() {
   const user = await requireUser("/saved");
   const db = getDb();
   const catalog = await getCatalog();
-  const [marks, notes] = await Promise.all([
+  // Lesson notes live in their own table (many per lesson, each with a link to its place); `note` holds question notes.
+  const [marks, notes, lessonNotes] = await Promise.all([
     db.select().from(bookmark).where(eq(bookmark.userId, user.id)).orderBy(desc(bookmark.createdAt)),
     db.select().from(note).where(eq(note.userId, user.id)).orderBy(desc(note.updatedAt)),
+    getAllLessonNotes(user.id),
   ]);
   const qIds = [...marks, ...notes].filter((x) => x.targetType === "question").map((x) => x.targetId);
   const qs = qIds.length ? await db.select({ id: question.id, stem: question.stem, refs: question.competencyRefs }).from(question).where(inArray(question.id, qIds)) : [];
@@ -33,13 +37,24 @@ export default async function SavedPage() {
     const q = qById.get(id);
     return q ? { title: q.stem.replace(/```[\s\S]*?```/g, "").replace(/[`*]/g, "").slice(0, 120), href: competencyPath(q.refs[0]!), kind: "Question" } : null;
   };
-  // One sticky note per saved note, newest change first, each opening the note where it was written.
-  const cards = notes.flatMap((n) => {
-    const d = describe(n.targetType, n.targetId);
-    if (!d) return [];
-    const href = n.targetType === "lesson" ? `${d.href}#note-lesson-${n.targetId}` : d.href;
-    return [{ key: `${n.targetType}-${n.targetId}`, title: d.title, context: d.kind, body: n.body.trim(), href, when: formatShort(n.updatedAt.toISOString().slice(0, 10)) }];
-  });
+  // One sticky note per saved note, newest change first, each opening the note where it was written: a lesson note
+  // at its own place in the lesson (#note-<id>), a question note on the question's topic page.
+  const day = (iso: string) => formatShort(iso.slice(0, 10));
+  const cards = [
+    ...lessonNotes.flatMap((n) => {
+      const l = catalog.lessonsById.get(n.lessonId);
+      if (!l) return [];
+      return [{ key: n.id, title: l.title, context: `${l.certCode} lesson · ${noteWhere(n)}`, body: n.body.trim(), href: noteHref(lessonPath(l), n.id), at: n.updatedAt }];
+    }),
+    ...notes.flatMap((n) => {
+      const d = describe(n.targetType, n.targetId);
+      if (!d) return [];
+      const at = n.updatedAt.toISOString();
+      return [{ key: `${n.targetType}-${n.targetId}`, title: d.title, context: d.kind, body: n.body.trim(), href: d.href, at }];
+    }),
+  ]
+    .sort((a, b) => b.at.localeCompare(a.at))
+    .map((c) => ({ ...c, when: day(c.at) }));
   return (
     <>
       <PageHeader title="Saved" lead="Lessons and questions you saved, and your private notes." />
@@ -76,7 +91,7 @@ export default async function SavedPage() {
         <Card aria-labelledby="notes">
           <CardTitle id="notes">Notes</CardTitle>
           {cards.length === 0 ? (
-            <p className="mt-2 text-[15px] text-muted-foreground">No notes yet. Notes you write in a lesson show up here.</p>
+            <p className="mt-2 text-[15px] text-muted-foreground">No notes yet. Notes you take on a lesson show up here.</p>
           ) : (
             <>
               <p className="mt-1 text-[13px] text-muted-foreground">Open a note to read or change it in its lesson.</p>

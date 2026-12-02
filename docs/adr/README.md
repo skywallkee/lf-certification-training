@@ -32,3 +32,4 @@ in the code. To change a decision, add a new record that supersedes the old one.
 | [0027](0027-monitoring-with-gatus.md) | Monitoring with Gatus and a small server-check agent, alerts by email or ntfy | Accepted |
 | [0028](0028-lessons-name-their-own-section.md) | Lessons name their own course section in front matter; sections.yaml lists sections only | Accepted |
 | [0029](0029-study-calendar.md) | Day-by-day study calendar from the content left, study time per day, and how achievable an exam date is | Accepted |
+| [0030](0030-lesson-notes-panel-and-clearer-progress.md) | Lesson notes pinned to the text or the video, Save on the floating bar, a clearer Progress page | Accepted |

@@ -400,7 +400,6 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
           See the source
         </a>
       </p>
-
     </>
   );
 }

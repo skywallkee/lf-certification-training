@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { ArrowUp, CheckCircle2, ChevronLeft, ChevronRight } from "lucide-react";
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { LessonBarTools } from "@/components/lesson-notes";
 import { completionPct, isFinished, readingFrom, watchedPct, type ActivityPatch, type LessonActivity } from "@/lib/lesson-progress";
 import { cn } from "@/lib/utils";
 
@@ -278,7 +279,7 @@ export function LessonProgressBar({
               {p.done ? <CheckCircle2 aria-hidden="true" className="size-4 shrink-0 text-success" /> : null}
               <span className="truncate">{status}</span>
             </span>
-            <span className="hidden shrink-0 text-muted-foreground sm:inline">{detail}</span>
+            <span className="hidden shrink-0 text-muted-foreground 2xl:inline">{detail}</span>
           </div>
           <div
             role="progressbar"
@@ -297,8 +298,9 @@ export function LessonProgressBar({
               style={{ width: `${pct}%` }}
             />
           </div>
-          <span className="text-[11px] text-muted-foreground sm:hidden">{detail}</span>
+          <span className="truncate text-[11px] leading-tight text-muted-foreground 2xl:hidden">{detail}</span>
         </div>
+        <LessonBarTools />
         {next ? (
           <Link
             href={next.href}
