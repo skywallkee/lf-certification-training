@@ -225,6 +225,12 @@ A lesson lab is short (10 to 20 minutes, 2 to 4 goals) and tied to its lesson. I
 results instead of steps, and is graded on what the cluster does, so every valid solution passes.
 [`labs/cka/81-ci-bot-rollouts.yaml`](labs/cka/81-ci-bot-rollouts.yaml) is a good one to copy from.
 
+A course section can end with a **capstone**: one bigger lab (level 3, 30 to 40 minutes, four to six goals) that
+mixes the section's lessons in one scenario, closer to an exam task. It uses the same format and needs no extra
+field. These conventions make it sit at the end of its section and easy to spot: the file is named after the section's last lesson
+(`labs/cka/60-capstone-release-day-for-the-checkout.yaml`), the id is `<cert>-capstone-<section key>`, the title
+starts with "Capstone: ", and `lessons` names the section's last lesson first, then the lessons it draws on most.
+
 ```yaml
 id: cka-rbac-ci-bot-rollouts       # unique, lowercase
 title: "Let the CI bot roll out the shop"

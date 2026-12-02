@@ -1,0 +1,902 @@
+id: cka-capstone-security
+title: "Capstone: Before the auditor arrives"
+summary: "Section capstone. Prepare a namespace for an audit: a short-lived login for the auditor, read-only access for her group, an identity of its own for one app, a hardened container, and network policies that close the namespace."
+lessons:
+  - cka-operator-framework
+  - cka-certificates-api
+  - cka-cluster-roles
+  - cka-service-accounts
+  - cka-network-policy
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+  - cka/servicing-networking/define-enforce-network-policies
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+type: build
+level: 3
+minutes: 40
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Certificates and Certificate Signing Requests"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/certificate-signing-requests/
+  - title: "Kubernetes docs: Organizing Cluster Access Using kubeconfig Files"
+    url: https://kubernetes.io/docs/concepts/configuration/organize-cluster-access-kubeconfig/
+  - title: "Kubernetes docs: Using RBAC Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+  - title: "Kubernetes docs: Configure Service Accounts for Pods"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/
+  - title: "Kubernetes docs: Configure a Security Context for a Pod or Container"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/
+  - title: "Kubernetes docs: Network Policies"
+    url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+
+scenario: |
+  On Monday an outside auditor, Ines, starts a one-week review of how Larkspur Outfitters handles card
+  payments. She needs to look around the cluster without being able to change it, and the namespace
+  `payments` has to be in the state the security policy describes before she does.
+
+  `payments` runs four apps: `checkout` (port 80), `card-vault` (port 8443), `refunds` (port 80) and
+  `invoice-mailer`, which listens on nothing and writes a line to `/outbox/sent.log` every two seconds. The
+  `storefront` in the namespace `shop` calls `checkout`, and `checkout` calls `card-vault`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: web-conf
+    namespace: payments
+  data:
+    checkout.conf: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "checkout: ready\n";
+        }
+      }
+    card-vault.conf: |
+      server {
+        listen 8443;
+        location / {
+          default_type text/plain;
+          return 200 "card-vault: sealed\n";
+        }
+      }
+    refunds.conf: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "refunds: 2 waiting\n";
+        }
+      }
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: mail-templates
+    namespace: payments
+  data:
+    invoice.txt: "Thank you for your order at Larkspur Outfitters."
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: checkout
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: checkout
+    template:
+      metadata:
+        labels:
+          app: checkout
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - name: conf
+                mountPath: /etc/nginx/conf.d
+        volumes:
+          - name: conf
+            configMap:
+              name: web-conf
+              items:
+                - key: checkout.conf
+                  path: default.conf
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: checkout
+    namespace: payments
+  spec:
+    selector:
+      app: checkout
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: card-vault
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: card-vault
+    template:
+      metadata:
+        labels:
+          app: card-vault
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - name: conf
+                mountPath: /etc/nginx/conf.d
+        volumes:
+          - name: conf
+            configMap:
+              name: web-conf
+              items:
+                - key: card-vault.conf
+                  path: default.conf
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: card-vault
+    namespace: payments
+  spec:
+    selector:
+      app: card-vault
+    ports:
+      - port: 8443
+        targetPort: 8443
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: refunds
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: refunds
+    template:
+      metadata:
+        labels:
+          app: refunds
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - name: conf
+                mountPath: /etc/nginx/conf.d
+        volumes:
+          - name: conf
+            configMap:
+              name: web-conf
+              items:
+                - key: refunds.conf
+                  path: default.conf
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: refunds
+    namespace: payments
+  spec:
+    selector:
+      app: refunds
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: invoice-mailer
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: invoice-mailer
+    template:
+      metadata:
+        labels:
+          app: invoice-mailer
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: mailer
+            image: busybox:1.37
+            command: ["sh", "-c", "while true; do echo \"$(date) invoice sent\" >> /outbox/sent.log; sleep 2; done"]
+            volumeMounts:
+              - name: outbox
+                mountPath: /outbox
+        volumes:
+          - name: outbox
+            emptyDir: {}
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata:
+    name: quick-fix-march
+    namespace: payments
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: ClusterRole
+    name: edit
+  subjects:
+    - kind: ServiceAccount
+      name: default
+      namespace: payments
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: exporter
+    namespace: reports
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: exporter
+    template:
+      metadata:
+        labels:
+          app: exporter
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+
+# The built-in roles are filled in a few seconds after the cluster starts: wait until the old binding really works.
+setup: |
+  kubectl -n payments wait --for=condition=Available deployment --all --timeout=150s
+  kubectl -n shop wait --for=condition=Available deployment --all --timeout=150s
+  kubectl -n reports wait --for=condition=Available deployment --all --timeout=150s
+  timeout 60 sh -c 'until [ "$(kubectl auth can-i delete pods -n payments --as=system:serviceaccount:payments:default)" = yes ]; do sleep 1; done'
+
+tasks:
+  - id: login
+    title: A login that ends with the audit
+    weight: 25
+    goal: |
+      Ines has no account. Create a kubeconfig file at `/opt/answers/ines.kubeconfig` on your workstation that
+      logs in to this cluster as the user `ines`, a member of the group `auditors`, with a client certificate
+      issued by the cluster.
+
+      The audit takes a week: her certificate must stop being valid at most 7 days after it was issued. The
+      file must work on its own with `kubectl --kubeconfig /opt/answers/ines.kubeconfig`.
+    hints:
+      - "The cluster can sign a certificate for you. In a client certificate, which field becomes the user name, and which the groups?"
+      - "A CertificateSigningRequest object carries the request, a signer name, the usages and an optional lifetime in seconds. Somebody has to approve it. See 'The life of a CSR object' and 'Lifetime' in the Certificates API lesson."
+      - "Make a key and a request with CN=ines and O=auditors, send it as a CSR for the signer kubernetes.io/kube-apiserver-client with a seven-day lifetime, approve it, and build the kubeconfig from the certificate, the key and the cluster entry of your own kubeconfig."
+    checks:
+      - id: logs-in-as-ines
+        description: With ines.kubeconfig the API server sees the user ines in the group auditors
+        failMessage: With this file kubectl does not reach the cluster as the user ines in the group auditors. Run `kubectl --kubeconfig /opt/answers/ines.kubeconfig auth whoami` and read the answer.
+        runIn: workstation
+        script: |
+          who=$(kubectl --kubeconfig /opt/answers/ines.kubeconfig auth whoami -o json)
+          [ "$(jq -r '.status.userInfo.username' <<<"$who")" = ines ]
+          jq -e '.status.userInfo.groups | index("auditors") != null' <<<"$who" >/dev/null
+      - id: ends-with-the-audit
+        description: Her certificate expires within 7 days
+        failMessage: The certificate in the file is missing or stays valid for longer than 7 days.
+        runIn: workstation
+        script: |
+          crt=$(kubectl --kubeconfig /opt/answers/ines.kubeconfig config view --raw --minify --flatten -o jsonpath='{.users[0].user.client-certificate-data}' | base64 -d)
+          [ -n "$crt" ]
+          openssl x509 -noout -subject <<<"$crt" | grep -q 'CN *= *ines'
+          if openssl x509 -noout -checkend 608400 <<<"$crt" >/dev/null; then exit 1; fi
+      - id: no-admin-group
+        guard: true
+        description: The file does not log in as a cluster administrator
+        failMessage: The file logs in with administrator rights. An auditor must not be able to change the cluster.
+        runIn: workstation
+        script: |
+          [ -s /opt/answers/ines.kubeconfig ] || exit 0
+          [ "$(kubectl --kubeconfig /opt/answers/ines.kubeconfig auth can-i delete nodes 2>/dev/null || true)" != yes ]
+
+  - id: read-only
+    title: Let the auditors look, and only look
+    weight: 20
+    goal: |
+      Everyone in the group `auditors` must be able to read (get, list, watch) Pods, Deployments, Services,
+      ConfigMaps and NetworkPolicies in the namespace `payments`, and to list Nodes, Namespaces and
+      PersistentVolumes.
+
+      That is all. They must not read Secrets anywhere, change anything anywhere, or read the workloads of
+      any other namespace. You can test with `kubectl auth can-i ... --as=anyone --as-group=auditors`.
+    hints:
+      - "Some of these resources live in a namespace and some do not. That decides which kind of role and binding each part needs."
+      - "A ClusterRole bound with a RoleBinding applies in that one namespace only. See 'The binding decides where the rules apply' in the ClusterRoles lesson."
+      - "Grant the namespaced reads with a RoleBinding in payments and the three cluster-wide lists with a ClusterRole and a ClusterRoleBinding, both to the group. Check what a ready-made role contains before you bind it."
+    checks:
+      - id: reads-payments
+        description: Auditors can read the workloads, configuration and policies of payments
+        failMessage: A member of the group auditors cannot yet get, list and watch Pods, Deployments, Services, ConfigMaps and NetworkPolicies in payments.
+        script: |
+          for resource in pods deployments.apps services configmaps networkpolicies.networking.k8s.io; do
+            for verb in get list watch; do
+              [ "$(kubectl auth can-i "$verb" "$resource" -n payments --as=audit-probe --as-group=auditors)" = yes ]
+            done
+          done
+      - id: lists-cluster
+        description: Auditors can list Nodes, Namespaces and PersistentVolumes
+        failMessage: A member of the group auditors cannot yet list Nodes, Namespaces and PersistentVolumes.
+        script: |
+          for resource in nodes namespaces persistentvolumes; do
+            [ "$(kubectl auth can-i list "$resource" --as=audit-probe --as-group=auditors)" = yes ]
+          done
+      - id: no-secrets
+        guard: true
+        description: Auditors cannot read Secrets
+        failMessage: A member of the group auditors can read Secrets.
+        script: |
+          [ "$(kubectl auth can-i get secrets -n payments --as=audit-probe --as-group=auditors)" = no ]
+          [ "$(kubectl auth can-i list secrets --all-namespaces --as=audit-probe --as-group=auditors)" = no ]
+      - id: no-changes
+        guard: true
+        description: Auditors cannot change anything
+        failMessage: A member of the group auditors can change objects in the cluster.
+        script: |
+          [ "$(kubectl auth can-i delete pods -n payments --as=audit-probe --as-group=auditors)" = no ]
+          [ "$(kubectl auth can-i patch deployments.apps -n payments --as=audit-probe --as-group=auditors)" = no ]
+          [ "$(kubectl auth can-i create networkpolicies.networking.k8s.io -n payments --as=audit-probe --as-group=auditors)" = no ]
+          [ "$(kubectl auth can-i delete nodes --as=audit-probe --as-group=auditors)" = no ]
+      - id: payments-only
+        guard: true
+        description: Auditors cannot read the workloads of other namespaces
+        failMessage: A member of the group auditors can read Pods or ConfigMaps outside payments.
+        script: |
+          [ "$(kubectl auth can-i list pods -n shop --as=audit-probe --as-group=auditors)" = no ]
+          [ "$(kubectl auth can-i get configmaps -n kube-system --as=audit-probe --as-group=auditors)" = no ]
+
+  - id: identity
+    title: Give the mailer an identity of its own
+    weight: 20
+    goal: |
+      `invoice-mailer` runs under the `default` service account of `payments`, and somebody once gave that
+      account far too much. The mailer only needs to read ConfigMaps in `payments` (get and list).
+
+      Run the Deployment `invoice-mailer` under a service account of its own that can do exactly that and
+      nothing else. Then make sure the `default` service account of `payments` can no longer read Secrets or
+      change anything: other Pods still use it.
+    hints:
+      - "`kubectl auth can-i --list --as=system:serviceaccount:payments:default -n payments` shows what an account may do. Then find out which binding gives it that."
+      - "A Pod runs under the account named in its `serviceAccountName`, and an account can do only what bindings give it. See 'Authenticated is not the same as allowed' in the Service Accounts lesson."
+      - "Create a service account, a Role for get and list on ConfigMaps and a RoleBinding between them, point the Deployment at the account, and remove the binding that gives the default account the edit role."
+    checks:
+      - id: own-account
+        description: invoice-mailer runs under its own service account, which can read ConfigMaps
+        failMessage: The Pods of invoice-mailer do not yet run under a service account of their own that can get and list ConfigMaps in payments.
+        wait: 45s
+        script: |
+          d=$(kubectl -n payments get deployment invoice-mailer -o json)
+          sa=$(jq -r '.spec.template.spec.serviceAccountName // "default"' <<<"$d")
+          [ "$sa" != default ]
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = "$(jq -r '.status.replicas' <<<"$d")" ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" -ge 1 ]
+          [ "$(kubectl auth can-i get configmaps -n payments --as="system:serviceaccount:payments:$sa")" = yes ]
+          [ "$(kubectl auth can-i list configmaps -n payments --as="system:serviceaccount:payments:$sa")" = yes ]
+      - id: nothing-else
+        description: The mailer's account can do nothing but read ConfigMaps
+        failMessage: The service account of invoice-mailer is still the default one, or it can do more than read ConfigMaps in payments.
+        script: |
+          sa=$(kubectl -n payments get deployment invoice-mailer -o jsonpath='{.spec.template.spec.serviceAccountName}')
+          [ -n "$sa" ]
+          [ "$sa" != default ]
+          as="system:serviceaccount:payments:$sa"
+          [ "$(kubectl auth can-i get secrets -n payments --as="$as")" = no ]
+          [ "$(kubectl auth can-i update configmaps -n payments --as="$as")" = no ]
+          [ "$(kubectl auth can-i delete pods -n payments --as="$as")" = no ]
+          [ "$(kubectl auth can-i list pods -n payments --as="$as")" = no ]
+          [ "$(kubectl auth can-i get configmaps -n shop --as="$as")" = no ]
+      - id: default-harmless
+        description: The default service account of payments can no longer read Secrets or change anything
+        failMessage: The default service account of payments can still read Secrets or change objects.
+        script: |
+          as=system:serviceaccount:payments:default
+          [ "$(kubectl auth can-i get secrets -n payments --as="$as")" = no ]
+          [ "$(kubectl auth can-i delete pods -n payments --as="$as")" = no ]
+          [ "$(kubectl auth can-i patch deployments.apps -n payments --as="$as")" = no ]
+          [ "$(kubectl auth can-i create configmaps -n payments --as="$as")" = no ]
+
+  - id: harden
+    title: Take the mailer's privileges away
+    weight: 15
+    goal: |
+      The container of `invoice-mailer` runs as root with every default capability. Make it run as a user
+      that is not root, with no Linux capabilities at all, and unable to gain new privileges. It must keep
+      writing to `/outbox/sent.log`.
+    hints:
+      - "`kubectl -n payments exec deploy/invoice-mailer -- id` shows who the process is. The settings for this live in one field of the Pod and the container."
+      - "`runAsUser`, `capabilities` and `allowPrivilegeEscalation` belong to the securityContext. Some of them exist only at the container level. See 'Two levels: the Pod and the container' in the Security Contexts lesson."
+      - "Give the container a securityContext with a non-zero user id, all capabilities dropped and privilege escalation off, then look at `/proc/1/status` inside the new Pod."
+    checks:
+      - id: not-root
+        description: The mailer's process is not root
+        failMessage: The process in the new Pods of invoice-mailer still runs as root, or the Pods are not ready.
+        wait: 30s
+        script: |
+          d=$(kubectl -n payments get deployment invoice-mailer -o json)
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = "$(jq -r '.status.replicas' <<<"$d")" ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" -ge 1 ]
+          [ "$(kubectl -n payments exec deploy/invoice-mailer -- id -u)" != 0 ]
+      - id: no-privileges
+        description: The mailer has no capabilities and cannot gain privileges
+        failMessage: The mailer's process still has capabilities in its bounding set, or it may still gain new privileges.
+        wait: 10s
+        script: |
+          status=$(kubectl -n payments exec deploy/invoice-mailer -- cat /proc/1/status)
+          grep -Eq '^CapBnd:[[:space:]]+0+$' <<<"$status"
+          grep -Eq '^NoNewPrivs:[[:space:]]+1$' <<<"$status"
+      - id: still-mailing
+        guard: true
+        description: The mailer still writes to its outbox
+        failMessage: invoice-mailer no longer writes to /outbox/sent.log.
+        wait: 15s
+        script: |
+          kubectl -n payments exec deploy/invoice-mailer -- sh -c 'a=$(wc -l < /outbox/sent.log); sleep 5; b=$(wc -l < /outbox/sent.log); [ "$b" -gt "$a" ]'
+
+  - id: network
+    title: Close the namespace
+    weight: 20
+    goal: |
+      The policy for card data: no Pod in `payments` accepts a connection unless a rule allows it, and that
+      must also hold for Pods deployed there later. Two paths stay open:
+
+      - Pods labelled `app=storefront` in the namespace `shop` reach `checkout` on TCP port 80.
+      - Pods labelled `app=checkout` in `payments` reach `card-vault` on TCP port 8443.
+
+      Outgoing connections from `payments` are not restricted. Test from inside a Pod, for example
+      `kubectl -n shop exec deploy/storefront -- wget -qO- -T 3 http://checkout.payments`.
+    hints:
+      - "Start from the Pods that must be protected: all of them. Then list who may still come in, one row per path."
+      - "A policy with an empty podSelector selects every Pod of its namespace, and a Pod selected for ingress refuses what no rule allows. See 'Isolation: the rule that explains everything' in the Network Policy lesson."
+      - "Write a default-deny policy for ingress in payments, one policy for checkout that allows the storefront Pods of shop (a namespaceSelector and a podSelector in the same entry), and one for card-vault that allows the checkout Pods."
+    checks:
+      - id: storefront-reaches-checkout
+        description: The storefront in shop reaches checkout on port 80
+        failMessage: The storefront in shop cannot reach checkout on port 80.
+        wait: 20s
+        script: |
+          kubectl -n shop exec deploy/storefront -- wget -q -T 3 -O - http://checkout.payments | grep -q '^checkout:'
+      - id: checkout-reaches-vault
+        description: checkout reaches card-vault on port 8443
+        failMessage: checkout cannot reach card-vault on port 8443.
+        wait: 10s
+        script: |
+          kubectl -n payments exec deploy/checkout -- wget -q -T 3 -O - http://card-vault:8443 | grep -q '^card-vault:'
+      - id: vault-closed
+        description: Nobody but checkout reaches card-vault
+        failMessage: A Pod other than checkout can still connect to card-vault, or a test client is no longer running.
+        wait: 10s
+        script: |
+          kubectl -n payments exec deploy/invoice-mailer -- true
+          kubectl -n shop exec deploy/storefront -- true
+          if kubectl -n payments exec deploy/invoice-mailer -- wget -q -T 3 -O /dev/null http://card-vault:8443; then exit 1; fi
+          if kubectl -n shop exec deploy/storefront -- wget -q -T 3 -O /dev/null http://card-vault.payments:8443; then exit 1; fi
+      - id: checkout-closed
+        description: Only the storefront reaches checkout
+        failMessage: A Pod other than the storefront can still connect to checkout, or a test client is no longer running.
+        wait: 10s
+        script: |
+          kubectl -n reports exec deploy/exporter -- true
+          kubectl -n payments exec deploy/refunds -- true
+          if kubectl -n reports exec deploy/exporter -- wget -q -T 3 -O /dev/null http://checkout.payments; then exit 1; fi
+          if kubectl -n payments exec deploy/refunds -- wget -q -T 3 -O /dev/null http://checkout; then exit 1; fi
+      - id: rest-closed
+        description: A Pod that no rule mentions accepts no connection
+        failMessage: refunds, which no rule mentions, still accepts connections. The namespace is not closed by default.
+        wait: 10s
+        script: |
+          kubectl -n shop exec deploy/storefront -- true
+          kubectl -n payments exec deploy/checkout -- true
+          if kubectl -n shop exec deploy/storefront -- wget -q -T 3 -O /dev/null http://refunds.payments; then exit 1; fi
+          if kubectl -n payments exec deploy/checkout -- wget -q -T 3 -O /dev/null http://refunds; then exit 1; fi
+
+solutions:
+  - title: openssl and kubectl commands, with roles written for the job
+    script: |
+      work=$(mktemp -d)
+      openssl genrsa -out "$work/ines.key" 2048
+      openssl req -new -key "$work/ines.key" -subj "/CN=ines/O=auditors" -out "$work/ines.csr"
+      kubectl apply -f - <<YAML
+      apiVersion: certificates.k8s.io/v1
+      kind: CertificateSigningRequest
+      metadata:
+        name: ines
+      spec:
+        request: $(base64 -w 0 < "$work/ines.csr")
+        signerName: kubernetes.io/kube-apiserver-client
+        expirationSeconds: 604800
+        usages:
+          - client auth
+      YAML
+      kubectl certificate approve ines
+      timeout 60 sh -c "until kubectl get csr ines -o jsonpath='{.status.certificate}' | grep -q .; do sleep 1; done"
+      kubectl get csr ines -o jsonpath='{.status.certificate}' | base64 -d > "$work/ines.crt"
+      kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > "$work/ca.crt"
+      server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+      f=/opt/answers/ines.kubeconfig
+      kubectl config set-cluster larkspur --server="$server" --certificate-authority="$work/ca.crt" --embed-certs=true --kubeconfig="$f"
+      kubectl config set-credentials ines --client-certificate="$work/ines.crt" --client-key="$work/ines.key" --embed-certs=true --kubeconfig="$f"
+      kubectl config set-context ines@larkspur --cluster=larkspur --user=ines --namespace=payments --kubeconfig="$f"
+      kubectl config use-context ines@larkspur --kubeconfig="$f"
+
+      kubectl -n payments create role audit-read --verb=get,list,watch \
+        --resource=pods,services,configmaps,deployments.apps,networkpolicies.networking.k8s.io
+      kubectl -n payments create rolebinding audit-read --role=audit-read --group=auditors
+      kubectl create clusterrole audit-cluster-lists --verb=list --resource=nodes,namespaces,persistentvolumes
+      kubectl create clusterrolebinding audit-cluster-lists --clusterrole=audit-cluster-lists --group=auditors
+
+      kubectl -n payments create serviceaccount invoice-mailer
+      kubectl -n payments create role read-configmaps --verb=get,list --resource=configmaps
+      kubectl -n payments create rolebinding mailer-reads-configmaps --role=read-configmaps --serviceaccount=payments:invoice-mailer
+      kubectl -n payments delete rolebinding quick-fix-march
+      kubectl -n payments patch deployment invoice-mailer --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/serviceAccountName","value":"invoice-mailer"},
+        {"op":"add","path":"/spec/template/spec/containers/0/securityContext","value":{
+          "runAsUser":10001,"runAsNonRoot":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]'
+      kubectl -n payments rollout status deployment/invoice-mailer --timeout=120s
+
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: default-deny-ingress
+        namespace: payments
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress]
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: checkout-from-storefront
+        namespace: payments
+      spec:
+        podSelector:
+          matchLabels:
+            app: checkout
+        policyTypes: [Ingress]
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: shop
+                podSelector:
+                  matchLabels:
+                    app: storefront
+            ports:
+              - protocol: TCP
+                port: 80
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: vault-from-checkout
+        namespace: payments
+      spec:
+        podSelector:
+          matchLabels:
+            app: card-vault
+        policyTypes: [Ingress]
+        ingress:
+          - from:
+              - podSelector:
+                  matchLabels:
+                    app: checkout
+            ports:
+              - protocol: TCP
+                port: 8443
+      YAML
+  - title: An elliptic curve key, the built-in view role in one namespace, and manifests
+    script: |
+      work=$(mktemp -d)
+      openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$work/ines.key" -out "$work/ines.csr" -subj "/O=auditors/CN=ines"
+      kubectl create -f - <<YAML
+      apiVersion: certificates.k8s.io/v1
+      kind: CertificateSigningRequest
+      metadata:
+        name: audit-ines-one-week
+      spec:
+        request: $(cat "$work/ines.csr" | base64 | tr -d '\n')
+        signerName: kubernetes.io/kube-apiserver-client
+        expirationSeconds: 432000
+        usages: ["client auth"]
+      YAML
+      kubectl certificate approve audit-ines-one-week
+      timeout 60 sh -c "until kubectl get csr audit-ines-one-week -o jsonpath='{.status.certificate}' | grep -q .; do sleep 1; done"
+      crt=$(kubectl get csr audit-ines-one-week -o jsonpath='{.status.certificate}')
+      key=$(base64 -w 0 < "$work/ines.key")
+      ca=$(kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')
+      server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+      cat > /opt/answers/ines.kubeconfig <<YAML
+      apiVersion: v1
+      kind: Config
+      current-context: audit
+      clusters:
+        - name: larkspur
+          cluster:
+            server: $server
+            certificate-authority-data: $ca
+      users:
+        - name: ines
+          user:
+            client-certificate-data: $crt
+            client-key-data: $key
+      contexts:
+        - name: audit
+          context:
+            cluster: larkspur
+            user: ines
+            namespace: payments
+      YAML
+
+      kubectl apply -f - <<'YAML'
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: auditors-view
+        namespace: payments
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: view
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: Group
+          name: auditors
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: cluster-inventory
+      rules:
+        - apiGroups: [""]
+          resources: [nodes, namespaces, persistentvolumes]
+          verbs: [get, list, watch]
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: auditors-cluster-inventory
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: cluster-inventory
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: Group
+          name: auditors
+      ---
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: mailer
+        namespace: payments
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata:
+        name: mailer
+        namespace: payments
+      rules:
+        - apiGroups: [""]
+          resources: [configmaps]
+          verbs: [get, list]
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: mailer
+        namespace: payments
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: Role
+        name: mailer
+      subjects:
+        - kind: ServiceAccount
+          name: mailer
+          namespace: payments
+      YAML
+      kubectl -n payments delete rolebinding quick-fix-march
+      kubectl -n payments patch deployment invoice-mailer -p '{"spec":{"template":{"spec":{
+        "serviceAccountName":"mailer",
+        "securityContext":{"runAsUser":65534,"runAsGroup":65534},
+        "containers":[{"name":"mailer","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}}}'
+      kubectl -n payments rollout status deployment/invoice-mailer --timeout=120s
+
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: closed-by-default
+        namespace: payments
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress]
+        ingress: []
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: open-paths
+        namespace: payments
+      spec:
+        podSelector:
+          matchExpressions:
+            - { key: app, operator: In, values: [checkout] }
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchExpressions:
+                    - { key: kubernetes.io/metadata.name, operator: In, values: [shop] }
+                podSelector:
+                  matchLabels:
+                    app: storefront
+            ports:
+              - port: 80
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: vault
+        namespace: payments
+      spec:
+        podSelector:
+          matchLabels:
+            app: card-vault
+        ingress:
+          - from:
+              - podSelector:
+                  matchLabels:
+                    app: checkout
+            ports:
+              - port: 8443
+      YAML
+
+wrong:
+  - title: A certificate with the lifetime the cluster picks
+    fails: ends-with-the-audit
+    script: |
+      work=$(mktemp -d)
+      openssl genrsa -out "$work/ines.key" 2048
+      openssl req -new -key "$work/ines.key" -subj "/CN=ines/O=auditors" -out "$work/ines.csr"
+      kubectl apply -f - <<YAML
+      apiVersion: certificates.k8s.io/v1
+      kind: CertificateSigningRequest
+      metadata:
+        name: ines
+      spec:
+        request: $(base64 -w 0 < "$work/ines.csr")
+        signerName: kubernetes.io/kube-apiserver-client
+        usages:
+          - client auth
+      YAML
+      kubectl certificate approve ines
+      timeout 60 sh -c "until kubectl get csr ines -o jsonpath='{.status.certificate}' | grep -q .; do sleep 1; done"
+      kubectl get csr ines -o jsonpath='{.status.certificate}' | base64 -d > "$work/ines.crt"
+      kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > "$work/ca.crt"
+      server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+      f=/opt/answers/ines.kubeconfig
+      kubectl config set-cluster larkspur --server="$server" --certificate-authority="$work/ca.crt" --embed-certs=true --kubeconfig="$f"
+      kubectl config set-credentials ines --client-certificate="$work/ines.crt" --client-key="$work/ines.key" --embed-certs=true --kubeconfig="$f"
+      kubectl config set-context ines@larkspur --cluster=larkspur --user=ines --kubeconfig="$f"
+      kubectl config use-context ines@larkspur --kubeconfig="$f"
+  - title: The view role bound for the whole cluster
+    fails: payments-only
+    script: |
+      kubectl create clusterrolebinding auditors-view --clusterrole=view --group=auditors
+      kubectl create clusterrole audit-cluster-lists --verb=list --resource=nodes,namespaces,persistentvolumes
+      kubectl create clusterrolebinding audit-cluster-lists --clusterrole=audit-cluster-lists --group=auditors
+  - title: A role that reads every resource in payments, Secrets included
+    fails: no-secrets
+    script: |
+      kubectl -n payments create role audit-read-all --verb=get,list,watch --resource='*.*'
+      kubectl -n payments create rolebinding audit-read-all --role=audit-read-all --group=auditors
+  - title: A new service account for the mailer, with the edit role again
+    fails: nothing-else
+    script: |
+      kubectl -n payments create serviceaccount invoice-mailer
+      kubectl -n payments create rolebinding mailer-edit --clusterrole=edit --serviceaccount=payments:invoice-mailer
+      kubectl -n payments set serviceaccount deployment invoice-mailer invoice-mailer
+      kubectl -n payments delete rolebinding quick-fix-march
+      kubectl -n payments rollout status deployment/invoice-mailer --timeout=120s
+  - title: Another user id, with the capabilities left in place
+    fails: no-privileges
+    script: |
+      kubectl -n payments patch deployment invoice-mailer --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/containers/0/securityContext","value":{"runAsUser":10001}}]'
+      kubectl -n payments rollout status deployment/invoice-mailer --timeout=120s
+  - title: Policies for checkout and the vault, without closing the rest
+    fails: rest-closed
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: checkout-from-storefront
+        namespace: payments
+      spec:
+        podSelector:
+          matchLabels:
+            app: checkout
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: shop
+                podSelector:
+                  matchLabels:
+                    app: storefront
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: vault-from-checkout
+        namespace: payments
+      spec:
+        podSelector:
+          matchLabels:
+            app: card-vault
+        ingress:
+          - from:
+              - podSelector:
+                  matchLabels:
+                    app: checkout
+      YAML
