@@ -1,0 +1,150 @@
+id: cka-tls-key-and-signing-request
+title: "A key, a signing request and a certificate to read"
+summary: "Prepare a private key and a certificate signing request for the storefront, then read the facts out of a certificate somebody else issued."
+lessons: [cka-tls-basics]
+competencies:
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+  - cka/troubleshooting/troubleshoot-cluster-components
+type: build
+level: 1
+minutes: 15
+docs:
+  - title: "Kubernetes docs: Generate Certificates Manually"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/certificates/
+
+scenario: |
+  Larkspur's storefront is moving to HTTPS inside the cluster. The security team runs the company's
+  certificate authority and will sign a certificate for the storefront, but they never create private keys for
+  other teams: you bring a key and a signing request, they bring the signature. While you are at it, they ask
+  you to look at the certificate of the old payment gateway, because nobody remembers who issued it.
+
+# The gateway certificate is made fresh for every session: a small CA, and a server certificate whose subject is
+# not the name of its issuer. It is published as a ConfigMap, because a certificate is public.
+setup: |
+  d=$(mktemp -d) && cd "$d"
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 3650 \
+    -subj "/O=Harbourline Payments/CN=Harbourline Issuing CA 3" 2>/dev/null
+  openssl req -newkey rsa:2048 -nodes -keyout gw.key -out gw.csr \
+    -subj "/O=Larkspur Outfitters/CN=gateway.payments.svc" 2>/dev/null
+  printf 'subjectAltName=DNS:gateway.payments.svc,DNS:gateway.payments.svc.cluster.local,DNS:pay.larkspur.example\n' > ext.cnf
+  openssl x509 -req -in gw.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 -extfile ext.cnf -out gw.crt 2>/dev/null
+  kubectl create namespace shop
+  kubectl create namespace payments
+  kubectl -n payments create configmap gateway-cert --from-file=tls.crt=gw.crt
+  cd / && rm -rf "$d"
+
+tasks:
+  - id: request
+    title: Prepare the storefront's key and signing request
+    weight: 60
+    goal: |
+      Create a private key for the storefront and a certificate signing request made with that key. The request
+      must ask for the common name `storefront.shop.svc` and the organisation `Larkspur Outfitters`.
+
+      Save the key as `/opt/answers/storefront.key` and the request as `/opt/answers/storefront.csr`, both in
+      PEM format. The key must not be protected by a passphrase, and an RSA key must have at least 2048 bits.
+    hints:
+      - "Two files, made in order: the request is built from the key, so the key comes first."
+      - "The names a request asks for are its subject. See 'Getting a certificate signed' in the lesson."
+      - "Use openssl: one command makes the key, a second makes the request from it with the subject you need. Read the request back with `openssl req -noout -text` before you move on."
+    checks:
+      - id: key-usable
+        description: storefront.key is a usable private key without a passphrase
+        failMessage: The key file is missing, is not a PEM private key, asks for a passphrase, or is an RSA key under 2048 bits.
+        runIn: workstation
+        script: |
+          openssl pkey -in /opt/answers/storefront.key -passin pass: -noout
+          if openssl rsa -in /opt/answers/storefront.key -passin pass: -noout 2>/dev/null; then
+            bits=$(openssl rsa -in /opt/answers/storefront.key -passin pass: -noout -text | sed -n 's/.*(\([0-9]*\) bit.*/\1/p' | head -n1)
+            [ "$bits" -ge 2048 ]
+          fi
+      - id: request-valid
+        description: storefront.csr is a signing request with a valid signature
+        failMessage: The request file is missing or is not a valid PEM certificate signing request.
+        runIn: workstation
+        script: |
+          openssl req -in /opt/answers/storefront.csr -noout -verify
+      - id: request-subject
+        description: The request asks for the common name and the organisation of the storefront
+        failMessage: The subject of the request does not carry the common name and the organisation the goal names.
+        runIn: workstation
+        script: |
+          subject=$(openssl req -in /opt/answers/storefront.csr -noout -subject -nameopt RFC2253)
+          echo "$subject" | tr ',' '\n' | sed 's/^subject=//' | grep -qx 'CN=storefront.shop.svc'
+          echo "$subject" | tr ',' '\n' | sed 's/^subject=//' | grep -qx 'O=Larkspur Outfitters'
+      - id: request-from-key
+        description: The request was made with storefront.key
+        failMessage: The request carries the public key of some other private key, so a certificate for it would not fit storefront.key.
+        runIn: workstation
+        script: |
+          a=$(openssl pkey -in /opt/answers/storefront.key -passin pass: -pubout | sha256sum)
+          b=$(openssl req -in /opt/answers/storefront.csr -noout -pubkey | sha256sum)
+          [ "$a" = "$b" ]
+
+  - id: read
+    title: Read the old gateway certificate
+    weight: 40
+    goal: |
+      The certificate of the old payment gateway is stored under the key `tls.crt` in the ConfigMap
+      `gateway-cert` in the namespace `payments`. Find out two things about it:
+
+      - Which certificate authority issued it? Save the common name of the issuer, on one line, to
+        `/opt/answers/issuer.txt`.
+      - Which DNS names is it valid for? Save them to `/opt/answers/names.txt`, one name per line, in any order.
+    hints:
+      - "A certificate is text only on the outside. Get it out of the cluster into a file first, then let a tool decode it."
+      - "A certificate names two parties: who it belongs to and who signed it. The names a server certificate is valid for are a separate list. See 'Certificates: a public key with a name on it' in the lesson."
+      - "Decode it with `openssl x509 -noout -text`, or ask only for the issuer and for the subject alternative names. Write just the values to the two files."
+    checks:
+      - id: issuer
+        description: issuer.txt holds the common name of the issuing certificate authority
+        failMessage: issuer.txt is missing or does not hold the common name of the authority that signed the certificate.
+        runIn: workstation
+        script: |
+          got=$(tr -d '\r' < /opt/answers/issuer.txt | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$')
+          [ "$got" = "Harbourline Issuing CA 3" ]
+      - id: names
+        description: names.txt lists exactly the DNS names the certificate is valid for
+        failMessage: names.txt is missing, misses a name the certificate is valid for, or lists something that is not one of its DNS names.
+        runIn: workstation
+        script: |
+          got=$(tr -d '\r' < /opt/answers/names.txt | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | sort | tr '\n' ' ')
+          [ "$got" = "gateway.payments.svc gateway.payments.svc.cluster.local pay.larkspur.example " ]
+
+solutions:
+  - title: An RSA key, then the request, then two targeted openssl queries
+    script: |
+      cd /opt/answers
+      openssl genrsa -out storefront.key 2048
+      openssl req -new -key storefront.key -subj "/CN=storefront.shop.svc/O=Larkspur Outfitters" -out storefront.csr
+      kubectl -n payments get configmap gateway-cert -o jsonpath='{.data.tls\.crt}' > /tmp/gateway.crt
+      openssl x509 -in /tmp/gateway.crt -noout -issuer -nameopt multiline | sed -n 's/^ *commonName *= //p' > issuer.txt
+      openssl x509 -in /tmp/gateway.crt -noout -ext subjectAltName | tr ',' '\n' | sed -n 's/^ *DNS://p' > names.txt
+  - title: Key and request in one command, with an elliptic curve key
+    script: |
+      cd /opt/answers
+      openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -keyout storefront.key -out storefront.csr -subj "/O=Larkspur Outfitters/CN=storefront.shop.svc"
+      kubectl -n payments get configmap gateway-cert -o json | jq -r '.data["tls.crt"]' > /tmp/gateway.crt
+      openssl x509 -in /tmp/gateway.crt -noout -text > /tmp/gateway.txt
+      grep 'Issuer:' /tmp/gateway.txt | sed 's/.*CN *= *//' > issuer.txt
+      grep -A1 'Subject Alternative Name' /tmp/gateway.txt | tail -n1 | tr ',' '\n' | sed 's/^ *DNS://' > names.txt
+
+wrong:
+  - title: A request made with a different key than the one saved
+    fails: request-from-key
+    script: |
+      cd /opt/answers
+      openssl genrsa -out storefront.key 2048
+      openssl req -new -newkey rsa:2048 -nodes -keyout /tmp/other.key -subj "/CN=storefront.shop.svc/O=Larkspur Outfitters" -out storefront.csr
+  - title: The owner of the certificate written down as its issuer
+    fails: issuer
+    script: |
+      kubectl -n payments get configmap gateway-cert -o jsonpath='{.data.tls\.crt}' > /tmp/gateway.crt
+      openssl x509 -in /tmp/gateway.crt -noout -subject | sed 's/.*CN *= *//' > /opt/answers/issuer.txt
+  - title: A key protected by a passphrase
+    fails: key-usable
+    script: |
+      cd /opt/answers
+      openssl genrsa -aes256 -passout pass:trailhead -out storefront.key 2048
+      openssl req -new -key storefront.key -passin pass:trailhead -subj "/CN=storefront.shop.svc/O=Larkspur Outfitters" -out storefront.csr
