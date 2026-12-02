@@ -55,12 +55,10 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
   // Course length: the sum of each lesson's estimated `minutes` (see lib/duration.ts), rounded to a readable figure.
   const courseMinutes = outline.reduce((n, sec) => n + sec.lessons.reduce((m, x) => m + x.lesson.minutes, 0), 0);
   const completion = user ? await getLessonCompletion(user.id) : new Map<string, never>();
-  const [labCount, mockCount] = user
-    ? await Promise.all([
-        listLabs().then((ls) => ls.filter((l) => l.certCode === cert.code).length),
-        Promise.all([listMocks(), listQuizMocks()]).then(([a, b]) => [...a, ...b].filter((m) => m.certCode === cert.code).length),
-      ])
-    : [0, 0];
+  const [labCount, mockCount] = await Promise.all([
+    listLabs().then((ls) => ls.filter((l) => l.certCode === cert.code).length),
+    Promise.all([listMocks(), listQuizMocks()]).then(([a, b]) => [...a, ...b].filter((m) => m.certCode === cert.code).length),
+  ]);
   // For the booking form: how achievable an exam date is, from the work left and the learner's study time.
   const check = user
     ? await Promise.all([getStudyTime(user.id, today), getWorkMinutes(user.id, catalog, [cert.code], today)]).then(([time, minutes]) => ({ today, time, minutes }))
@@ -279,23 +277,50 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
         <div className="flex flex-col gap-4">
           <Card id="practise" aria-labelledby="practise-title" className="flex scroll-mt-20 flex-col gap-3">
             <CardTitle id="practise-title">Practise {cert.code}</CardTitle>
-            <ul className="flex flex-col gap-1">
+            <ul className="flex flex-col gap-2">
+              {/* Labs and mock exams are always listed: greyed out, and not a link, while the cert has none. */}
               {[
-                { href: user ? `/practice?cert=${cert.code}` : `/sign-in?next=/certs/${lower}`, Icon: ListChecks, label: "Practice quiz", hint: "Short quiz across every domain" },
-                ...(labCount > 0 ? [{ href: `/labs#cert-${cert.code}`, Icon: FlaskConical, label: `Labs (${labCount})`, hint: "Hands-on tasks on a real cluster" }] : []),
-                ...(mockCount > 0 ? [{ href: `/mocks#cert-${cert.code}`, Icon: Timer, label: `Mock exams (${mockCount})`, hint: "Timed, like the real exam" }] : []),
-              ].map(({ href, Icon, label, hint }) => (
-                <li key={label}>
-                  <Link href={href} className="flex items-center gap-3 rounded-md px-2 py-2 text-foreground no-underline hover:bg-muted hover:text-foreground">
-                    <Icon aria-hidden="true" className="size-5 shrink-0 text-primary" />
+                { href: user ? `/practice?cert=${cert.code}` : `/sign-in?next=/certs/${lower}`, Icon: ListChecks, label: "Practice quiz", hint: "Short quiz across every domain", off: false },
+                {
+                  href: `/labs#cert-${cert.code}`,
+                  Icon: FlaskConical,
+                  label: labCount > 0 ? `Labs (${labCount})` : "Labs",
+                  hint: labCount > 0 ? "Hands-on tasks on a real cluster" : `No labs for ${cert.code} yet`,
+                  off: labCount === 0,
+                },
+                {
+                  href: `/mocks#cert-${cert.code}`,
+                  Icon: Timer,
+                  label: mockCount > 0 ? `Mock exams (${mockCount})` : "Mock exams",
+                  hint: mockCount > 0 ? "Timed, like the real exam" : `No mock exams for ${cert.code} yet`,
+                  off: mockCount === 0,
+                },
+              ].map(({ href, Icon, label, hint, off }) => {
+                const body = (
+                  <>
+                    <Icon aria-hidden="true" className={cn("size-5 shrink-0", off ? "text-muted-foreground" : "text-primary")} />
                     <span className="flex flex-1 flex-col">
                       <span className="font-medium">{label}</span>
                       <span className="text-[13px] text-muted-foreground">{hint}</span>
                     </span>
-                    <ChevronRight aria-hidden="true" className="size-4 text-muted-foreground" />
-                  </Link>
-                </li>
-              ))}
+                    {off ? null : <ChevronRight aria-hidden="true" className="size-4 text-muted-foreground" />}
+                  </>
+                );
+                const row = "flex min-h-14 items-center gap-3 rounded-md border px-3 py-2";
+                return (
+                  <li key={label}>
+                    {off ? (
+                      <span role="link" aria-disabled="true" className={cn(row, "cursor-not-allowed border-dashed bg-muted/50 text-muted-foreground")}>
+                        {body}
+                      </span>
+                    ) : (
+                      <Link href={href} className={cn(row, "bg-card text-foreground no-underline hover:border-primary hover:bg-muted hover:text-foreground")}>
+                        {body}
+                      </Link>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           </Card>
           {user ? (

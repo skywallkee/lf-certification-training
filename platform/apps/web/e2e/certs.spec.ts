@@ -77,3 +77,23 @@ test("a visitor can start the course from the cert page", async ({ page }) => {
   await expect(page.getByRole("link", { name: /^Start the course\s*Lesson 1 · / })).toBeVisible();
   await expect(page.getByRole("link", { name: "Sign in to practise" })).toBeVisible();
 });
+
+test("the Practise card always lists labs and mock exams, greyed out when a cert has none", async ({ page }) => {
+  await signIn(page, "mid@example.com");
+  await page.goto("/certs/cka");
+  const cka = page.getByRole("region", { name: "Practise CKA" });
+  await expect(cka.getByRole("link", { name: /^Practice quiz/ })).toBeVisible();
+  await expect(cka.getByRole("link", { name: /^Labs \(\d+\)/ })).toHaveAttribute("href", "/labs#cert-CKA");
+  await expect(cka.getByRole("link", { name: /^Mock exams \(\d+\)/ })).toHaveAttribute("href", "/mocks#cert-CKA");
+
+  // A cert with no labs or mock exams: both are shown, disabled, and lead nowhere.
+  const code = "LFCS";
+  await page.goto(`/certs/${code.toLowerCase()}`);
+  const card = page.getByRole("region", { name: `Practise ${code}` });
+  const labs = card.getByRole("link", { name: /^Labs/ });
+  await expect(labs).toHaveAttribute("aria-disabled", "true");
+  await expect(labs).not.toHaveAttribute("href");
+  await expect(labs).toContainText(`No labs for ${code} yet`);
+  await expect(card.getByRole("link", { name: /^Mock exams/ })).toHaveAttribute("aria-disabled", "true");
+  await expectAccessible(page, `/certs/${code.toLowerCase()} with disabled practice entries`);
+});
