@@ -142,6 +142,19 @@ describe("study calendar", () => {
     expect(cal.finishOn! < base.finishOn!).toBe(true);
   });
 
+  it("lets the line move up when the item next in line is moved away", () => {
+    // A day of an hour holds 50 minutes of new work: lesson a (40) fits, and b (40) waits for tomorrow.
+    const items: WorkItem[] = [40, 40, 10, 40].map((minutes, i) => ({ key: `lesson:${"abcd"[i]}`, kind: "lesson", label: "abcd"[i]!, minutes }));
+    const today = (pins: Record<string, string>) =>
+      buildCalendar({ today: "2026-11-25", examOn: "2026-12-09", items, time: HOUR, pins }).days[0]!.items.map((i) => i.key);
+    expect(today({})).toEqual(["lesson:a"]);
+    // Moving c, which is behind b, adds just c.
+    expect(today({ "lesson:c": "2026-11-25" })).toEqual(["lesson:c", "lesson:a"]);
+    // Moving b, the next in line, also lets the short c behind it into the time today has left. Nothing is pushed
+    // out; the plan ends sooner.
+    expect(today({ "lesson:b": "2026-11-25" })).toEqual(["lesson:b", "lesson:a", "lesson:c"]);
+  });
+
   it("keeps moved items on their day when the day's time changes, even to a day off", () => {
     const pins = { "lesson:l7": "2026-11-26" };
     const short: StudyTime = { usual: HOUR.usual, days: { "2026-11-26": 15 } };

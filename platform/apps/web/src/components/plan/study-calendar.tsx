@@ -214,7 +214,7 @@ export function PlanCalendar({ cert, today, examOn, days, stretched }: { cert: s
           if (!d) {
             return (
               <div key={date} className="min-h-14 rounded-md p-1 text-xs text-muted-foreground sm:min-h-[104px]">
-                <span className="grid size-6 place-items-center opacity-60">{number}</span>
+                <span className="grid size-6 place-items-center">{number}</span>
               </div>
             );
           }

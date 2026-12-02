@@ -58,6 +58,9 @@ test("a learner sees a weekly plan to their booked exam and adds a target date f
 
 test("a learner sets study time, takes a day off and moves an item on the calendar", async ({ page }) => {
   const id = await midId();
+  // A retry starts from the seeded plan too, whatever a failed run left behind.
+  await query("delete from study_pin where user_id = $1", [id]);
+  await query("delete from study_day where user_id = $1", [id]);
   await signIn(page, "mid@example.com");
   await page.goto("/plan");
   const cka = page.getByRole("region", { name: /^CKA/ });
@@ -79,11 +82,21 @@ test("a learner sets study time, takes a day off and moves an item on the calend
   const [prefs] = await query<{ m: number[]; h: number }>("select study_minutes m, hours_per_week h from profile where user_id = $1", [id]);
   expect(prefs).toEqual({ m: [60, 60, 60, 60, 60, 0, 0], h: 5 });
 
-  // A day off: the first study day after today that still has items.
-  const cells = cka.locator("[data-day]");
-  const days = await cells.evaluateAll((els) => els.map((e) => ({ day: e.getAttribute("data-day")!, items: [...e.querySelectorAll("[data-item]")].map((i) => i.getAttribute("data-item")!) })));
-  const busy = days.filter((d) => d.items.length > 0);
-  expect(busy.length).toBeGreaterThan(4);
+  // The calendar shows one month, and each cell its first items in plan order. Near the end of a month too few
+  // study days are left in it, so the test moves on to the next month (the exam is 55 days out).
+  const busyDays = () =>
+    cka
+      .locator("[data-day]")
+      .evaluateAll((els) => els.map((e) => ({ day: e.getAttribute("data-day")!, items: [...e.querySelectorAll("[data-item]")].map((i) => i.getAttribute("data-item")!) })))
+      .then((days) => days.filter((d) => d.items.length > 0));
+  let busy = await busyDays();
+  if (busy.length < 6) {
+    await cka.getByRole("button", { name: "Next month" }).click();
+    busy = await busyDays();
+  }
+  expect(busy.length).toBeGreaterThan(5);
+
+  // A day off: the second study day shown that has items.
   const [, off, from, to] = busy as [unknown, (typeof busy)[number], (typeof busy)[number], (typeof busy)[number]];
   await cka.locator(`[data-day="${off.day}"]`).click({ position: { x: 12, y: 12 } });
   await cka.getByRole("button", { name: "Take this day off" }).click();
@@ -100,10 +113,13 @@ test("a learner sets study time, takes a day off and moves an item on the calend
 
   // More than the day would take on its own: a second item pulled in stays next to the first, and nothing the
   // day held is pushed out. The items stay when the day's time changes, too.
+  // The item pulled in is the second in line after the day. Not the first: the day stops filling at the item next
+  // in line, so moving that one away lets the item behind it move up into the day when it is short enough, which
+  // is the plan ending sooner rather than an item pushed out, and would make the day's count depend on the content.
   const held = await cka.locator(`[data-day="${to.day}"]`).click({ position: { x: 12, y: 12 } }).then(() => cka.getByRole("button", { name: /^Move / }).count());
-  const far = busy[4]!;
-  const extra = await cka.locator(`[data-day="${far.day}"] [data-item]`).first().getAttribute("data-item");
-  await cka.locator(`[data-day="${far.day}"] [data-item]`).first().dragTo(cka.locator(`[data-day="${to.day}"]`));
+  const inLine = (await busyDays()).filter((d) => d.day > to.day).flatMap((d) => d.items.map((item) => ({ day: d.day, item })));
+  const { day: farDay, item: extra } = inLine[1]!;
+  await cka.locator(`[data-day="${farDay}"] [data-item="${extra}"]`).dragTo(cka.locator(`[data-day="${to.day}"]`));
   await expect(cka.getByRole("button", { name: /^Move / })).toHaveCount(held + 1);
   await cka.getByLabel("Study time on this day").selectOption("15");
   await expect(cka.getByText(/^Study time for .* saved\.$/)).toBeVisible();
