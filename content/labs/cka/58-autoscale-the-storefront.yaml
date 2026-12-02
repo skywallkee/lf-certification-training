@@ -1,0 +1,157 @@
+id: cka-hpa-autoscale-the-storefront
+title: "Autoscale the storefront on CPU"
+summary: "Create a HorizontalPodAutoscaler for a Deployment, and give it what it needs to read a CPU percentage at all."
+lessons: [cka-horizontal-pod-autoscaler, cka-autoscaling]
+competencies:
+  - cka/workloads-scheduling/configure-workload-autoscaling
+type: build
+level: 2
+minutes: 15
+# The metrics-server image switches metrics-server on for this lab's cluster.
+images: [nginx:1.29-alpine, rancher/mirrored-metrics-server:v0.9.0]
+docs:
+  - title: "Kubernetes docs: Horizontal Pod Autoscaling"
+    url: https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/
+  - title: "Kubernetes docs: HorizontalPodAutoscaler Walkthrough"
+    url: https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale-walkthrough/
+
+scenario: |
+  The winter sale starts on Friday, and last year the storefront fell over at nine in the morning because
+  somebody had to scale it by hand. This year the shop team wants the cluster to add copies when CPU usage
+  climbs and to remove them at night. Metrics Server is installed. The storefront runs as a single copy.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl -n shop rollout status deployment/storefront --timeout=150s
+  timeout 170 sh -c 'until kubectl -n shop top pod --no-headers 2>/dev/null | grep -q "^storefront-"; do sleep 3; done'
+
+tasks:
+  - id: autoscaler
+    title: Create the autoscaler
+    weight: 50
+    goal: |
+      Autoscale the Deployment `storefront` in `shop` on CPU: never fewer than 2 copies, never more than 6, and
+      aim for an average CPU utilization of 60 percent.
+    hints:
+      - "Autoscaling is an object of its own that points at the Deployment."
+      - "A HorizontalPodAutoscaler has a target, a minimum, a maximum and a metric. `kubectl autoscale` writes one."
+      - "Create the autoscaler for the Deployment with the three numbers, then read it back with `kubectl get hpa`."
+    checks:
+      - id: hpa-spec
+        description: An autoscaler scales storefront between 2 and 6 copies for 60 percent CPU
+        failMessage: No HorizontalPodAutoscaler in shop scales the Deployment storefront between 2 and 6 copies with a CPU utilization target of 60 percent.
+        script: |
+          kubectl -n shop get horizontalpodautoscalers.autoscaling -o json | jq -e '
+            [.items[] | select(.spec.scaleTargetRef.kind == "Deployment" and .spec.scaleTargetRef.name == "storefront")
+             | select(.spec.minReplicas == 2 and .spec.maxReplicas == 6)
+             | select([.spec.metrics[]? | select(.type == "Resource" and .resource.name == "cpu"
+                 and .resource.target.type == "Utilization" and .resource.target.averageUtilization == 60)] | length == 1)]
+            | length == 1' >/dev/null
+      - id: one-autoscaler
+        guard: true
+        description: At most one autoscaler points at storefront
+        failMessage: More than one HorizontalPodAutoscaler points at storefront. They would fight each other.
+        script: |
+          [ "$(kubectl -n shop get horizontalpodautoscalers.autoscaling -o json | jq '[.items[] | select(.spec.scaleTargetRef.name == "storefront")] | length')" -le 1 ]
+
+  - id: working
+    title: Make sure it can measure
+    weight: 50
+    goal: |
+      An autoscaler that shows `<unknown>` where the CPU percentage should be will never scale up. Make sure
+      yours reads a real percentage for `storefront`, and that it has brought the Deployment up to its
+      minimum. A percentage is a share of something: look at what the pods of `storefront` say they need.
+    hints:
+      - "`kubectl describe hpa` says in its conditions and events why it cannot compute a value."
+      - "CPU utilization is usage divided by the container's CPU request. See 'The formula' in the lesson."
+      - "Give the container of storefront a CPU request, wait for the new pods and their first metrics, and read the autoscaler again."
+    checks:
+      - id: hpa-reads-cpu
+        description: The autoscaler reads a CPU percentage for storefront
+        failMessage: The autoscaler still cannot compute a CPU percentage for storefront. Metrics for new pods take up to a minute.
+        wait: 120s
+        script: |
+          kubectl -n shop get horizontalpodautoscalers.autoscaling -o json | jq -e '
+            [.items[] | select(.spec.scaleTargetRef.name == "storefront")
+             | select([.status.conditions[]? | select(.type == "ScalingActive" and .status == "True")] | length == 1)
+             | select([.status.currentMetrics[]? | select(.resource.name == "cpu" and .resource.current.averageUtilization != null)] | length == 1)]
+            | length == 1' >/dev/null
+      - id: at-minimum
+        description: The autoscaler keeps at least two ready copies of storefront
+        failMessage: storefront does not have two ready copies yet.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.readyReplicas}')" -ge 2 ]
+          [ "$(kubectl -n shop get horizontalpodautoscalers.autoscaling -o json | jq '[.items[] | select(.spec.scaleTargetRef.name == "storefront") | .status.currentReplicas][0]')" -ge 2 ]
+
+solutions:
+  - title: With kubectl commands
+    script: |
+      kubectl -n shop set resources deployment storefront --requests=cpu=100m
+      kubectl -n shop autoscale deployment storefront --min=2 --max=6 --cpu-percent=60
+  - title: With a manifest
+    script: |
+      kubectl -n shop patch deployment storefront --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/containers/0/resources","value":{"requests":{"cpu":"50m"},"limits":{"cpu":"200m"}}}]'
+      kubectl apply -f - <<'YAML'
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: storefront-cpu
+        namespace: shop
+      spec:
+        scaleTargetRef:
+          apiVersion: apps/v1
+          kind: Deployment
+          name: storefront
+        minReplicas: 2
+        maxReplicas: 6
+        metrics:
+          - type: Resource
+            resource:
+              name: cpu
+              target:
+                type: Utilization
+                averageUtilization: 60
+      YAML
+
+wrong:
+  - title: The autoscaler alone, on pods without a CPU request
+    fails: hpa-reads-cpu
+    script: |
+      kubectl -n shop autoscale deployment storefront --min=2 --max=6 --cpu-percent=60
+  - title: Scaled by hand to two copies, with no autoscaler
+    fails: hpa-spec
+    script: |
+      kubectl -n shop set resources deployment storefront --requests=cpu=100m
+      kubectl -n shop scale deployment storefront --replicas=2
+  - title: An autoscaler with the wrong bounds
+    fails: hpa-spec
+    script: |
+      kubectl -n shop set resources deployment storefront --requests=cpu=100m
+      kubectl -n shop autoscale deployment storefront --min=1 --max=6 --cpu-percent=60

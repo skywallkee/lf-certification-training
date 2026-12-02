@@ -1,0 +1,188 @@
+id: cka-probes-restart-the-hung-app
+title: "Restart the app that hangs"
+summary: "Add a liveness probe so that a hung copy is restarted by itself, and a readiness probe so that a warming-up copy gets no traffic."
+lessons: [cka-self-healing-applications]
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: build
+level: 2
+minutes: 15
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Liveness, Readiness, and Startup Probes"
+    url: https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/
+  - title: "Kubernetes docs: Configure Liveness, Readiness and Startup Probes"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/
+
+scenario: |
+  Larkspur's `catalog` app has two habits that page the shop team at night. After a start it needs about
+  ten seconds to warm up, and customers who arrive in that time get errors. Worse, a fresh copy hangs about
+  twenty seconds after it starts: the process stays up and still accepts connections, but `/healthz` stops
+  answering with success. Somebody then restarts the container by hand, and after that restart the copy runs
+  fine. The team wants the cluster to do both jobs.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    selector:
+      app: catalog
+    ports:
+      - port: 80
+        targetPort: 8080
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    replicas: 2
+    strategy:
+      rollingUpdate:
+        maxSurge: 2
+        maxUnavailable: 0
+    selector:
+      matchLabels:
+        app: catalog
+    template:
+      metadata:
+        labels:
+          app: catalog
+      spec:
+        terminationGracePeriodSeconds: 1
+        volumes:
+          - name: state
+            emptyDir: {}
+        containers:
+          - name: catalog
+            image: busybox:1.37
+            ports:
+              - containerPort: 8080
+            volumeMounts:
+              - name: state
+                mountPath: /var/lib/catalog
+            command:
+              - sh
+              - -c
+              - |
+                mkdir -p /www
+                echo "catalog: 214 products" > /www/index.html
+                echo "warming up the product cache"
+                sleep 10
+                echo ok > /www/healthz
+                httpd -p 8080 -h /www
+                echo "serving on port 8080"
+                if [ ! -f /var/lib/catalog/hung-once ]; then
+                  sleep 20
+                  touch /var/lib/catalog/hung-once
+                  rm /www/healthz
+                  echo "worker pool deadlocked, /healthz no longer answers 200"
+                fi
+                exec sleep infinity
+
+setup: |
+  kubectl -n shop rollout status deployment/catalog --timeout=150s
+
+tasks:
+  - id: liveness
+    title: Let the cluster restart a hung copy
+    weight: 55
+    goal: |
+      A hung copy of `catalog` in `shop` answers `GET /healthz` on port 8080 with an error while it still
+      accepts connections. Change the Deployment so that the kubelet notices this and restarts the container
+      by itself. The job is done when both copies have hung, have been restarted without your help, and are
+      ready again. A copy hangs about half a minute after its pod starts, so give it a minute or two.
+    hints:
+      - "The kubelet restarts a container that exits. This one does not exit. What tells the kubelet that a running container is broken?"
+      - "A liveness probe is a test the kubelet repeats; after enough failures it restarts the container. See the lesson's section on probes."
+      - "Add an HTTP liveness probe on /healthz, port 8080. A test that only opens the port would still pass on a hung copy."
+    checks:
+      - id: healed
+        description: Both copies of catalog hung, were restarted by the kubelet and are ready again
+        failMessage: Not every copy of catalog has been restarted after its hang and is ready again. A copy hangs about half a minute after its pod starts.
+        wait: 120s
+        script: |
+          d=$(kubectl -n shop get deployment catalog -o json)
+          [ "$(jq -r '.status.observedGeneration' <<<"$d")" = "$(jq -r '.metadata.generation' <<<"$d")" ]
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = 2 ]
+          [ "$(jq -r '.status.replicas' <<<"$d")" = 2 ]
+          kubectl -n shop get pods -l app=catalog -o json | jq -e '
+            [.items[] | select(.metadata.deletionTimestamp == null) | .status.containerStatuses[]? | select(.name == "catalog")] as $c
+            | ($c | length) == 2 and ($c | all(.restartCount >= 1 and .ready and .lastState.terminated != null))' >/dev/null
+          for pod in $(kubectl -n shop get pods -l app=catalog -o name); do
+            kubectl -n shop exec "$pod" -- wget -q -T 3 -O /dev/null http://127.0.0.1:8080/healthz
+          done
+      - id: catalog-image
+        guard: true
+        description: catalog still runs busybox:1.37 with two copies
+        failMessage: catalog runs another image or another number of copies now. Only the probes were asked for.
+        script: |
+          [ "$(kubectl -n shop get deployment catalog -o jsonpath='{.spec.template.spec.containers[?(@.name=="catalog")].image}')" = busybox:1.37 ]
+          [ "$(kubectl -n shop get deployment catalog -o jsonpath='{.spec.replicas}')" = 2 ]
+
+  - id: readiness
+    title: Keep traffic away from a copy that is not ready
+    weight: 45
+    goal: |
+      The Service `catalog` must send requests only to copies that answer `GET /` on port 8080. A copy that is
+      still warming up, or that stopped answering, must drop out of the Service until it answers again,
+      without being restarted for that reason alone.
+    hints:
+      - "Without any test, a container counts as ready the moment it starts."
+      - "A readiness probe decides whether a pod is among the endpoints of its Services. It never restarts anything. See the lesson's comparison of the probes."
+      - "Add an HTTP readiness probe on /, port 8080, next to the liveness probe."
+    checks:
+      - id: readiness-probe
+        description: catalog tells the kubelet when it is ready to take requests on port 8080
+        failMessage: The container catalog has no readiness test that asks for / on port 8080.
+        script: |
+          kubectl -n shop get deployment catalog -o json | jq -e '
+            .spec.template.spec.containers[] | select(.name == "catalog") | .readinessProbe
+            | (.httpGet != null and (.httpGet.port | tostring | test("^8080$")) and (.httpGet.path // "/") == "/")' >/dev/null
+      - id: endpoints-ready
+        description: Both copies are behind the Service catalog and answer
+        failMessage: The Service catalog does not have two ready copies behind it.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n shop get deployment catalog -o jsonpath='{.status.readyReplicas}')" = 2 ]
+          [ "$(kubectl -n shop get endpointslices -l kubernetes.io/service-name=catalog -o json | jq '[.items[].endpoints[]? | select(.conditions.ready)] | length')" = 2 ]
+
+solutions:
+  - title: Two HTTP probes with their defaults
+    script: |
+      kubectl -n shop patch deployment catalog --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/containers/0/livenessProbe","value":{"httpGet":{"path":"/healthz","port":8080}}},
+        {"op":"add","path":"/spec/template/spec/containers/0/readinessProbe","value":{"httpGet":{"path":"/","port":8080}}}]'
+  - title: Faster probes, with a startup probe that covers the warm-up
+    script: |
+      kubectl -n shop patch deployment catalog --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/containers/0/startupProbe","value":{"httpGet":{"path":"/healthz","port":8080},"periodSeconds":2,"failureThreshold":30}},
+        {"op":"add","path":"/spec/template/spec/containers/0/livenessProbe","value":{"httpGet":{"path":"/healthz","port":8080},"periodSeconds":5,"failureThreshold":2}},
+        {"op":"add","path":"/spec/template/spec/containers/0/readinessProbe","value":{"httpGet":{"path":"/","port":8080},"periodSeconds":3}}]'
+
+wrong:
+  - title: A liveness probe that only opens the port, which a hung copy still accepts
+    fails: healed
+    script: |
+      kubectl -n shop patch deployment catalog --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/containers/0/livenessProbe","value":{"tcpSocket":{"port":8080}}},
+        {"op":"add","path":"/spec/template/spec/containers/0/readinessProbe","value":{"httpGet":{"path":"/","port":8080}}}]'
+  - title: Only a readiness probe on /healthz, so a hung copy leaves the Service but is never restarted
+    fails: healed
+    script: |
+      kubectl -n shop patch deployment catalog --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/containers/0/readinessProbe","value":{"httpGet":{"path":"/healthz","port":8080}}}]'
+  - title: Only a liveness probe
+    fails: readiness-probe
+    script: |
+      kubectl -n shop patch deployment catalog --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/containers/0/livenessProbe","value":{"httpGet":{"path":"/healthz","port":8080}}}]'
