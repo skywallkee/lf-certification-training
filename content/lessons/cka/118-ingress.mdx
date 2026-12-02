@@ -1,0 +1,609 @@
+---
+id: cka-ingress
+section: networking
+title: "Ingress: one entry point for many HTTP applications"
+summary: "Why a Service per application stops scaling for web traffic, what an Ingress and an Ingress controller are, how host and path rules pick a Service, how pathType, the default backend, IngressClass and TLS work, and how to write an Ingress in one kubectl command."
+minutes: 20
+competencies:
+  - cka/servicing-networking/ingress-controllers-ingress-resources
+  - cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+docs:
+  - title: "Kubernetes docs: Ingress"
+    url: https://kubernetes.io/docs/concepts/services-networking/ingress/
+  - title: "Kubernetes docs: Ingress Controllers"
+    url: https://kubernetes.io/docs/concepts/services-networking/ingress-controllers/
+  - title: "Kubernetes API reference: Ingress"
+    url: https://kubernetes.io/docs/reference/kubernetes-api/networking/ingress-v1/
+  - title: "kubectl reference: kubectl create ingress"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_create/kubectl_create_ingress/
+  - title: "Kubernetes docs: TLS Secrets"
+    url: https://kubernetes.io/docs/concepts/configuration/secret/#tls-secrets
+mock: false
+diagrams:
+  without-ingress:
+    title: "Without Ingress: one load balancer per application"
+    caption: "Every Service of type LoadBalancer gets its own cloud load balancer and public address. Nothing in this picture can look at a URL."
+    nodes:
+      - { id: user, label: "Clients", sub: "on the internet", icon: internet, col: 0, row: 1 }
+      - { id: lb1, label: "Load balancer 1", sub: "203.0.113.10", icon: gateway, col: 1, row: 0, tone: warning }
+      - { id: lb2, label: "Load balancer 2", sub: "203.0.113.11", icon: gateway, col: 1, row: 1, tone: warning }
+      - { id: lb3, label: "Load balancer 3", sub: "203.0.113.12", icon: gateway, col: 1, row: 2, tone: warning }
+      - { id: shop, label: "Service shop", sub: "type LoadBalancer", icon: service, col: 2, row: 0 }
+      - { id: video, label: "Service video", sub: "type LoadBalancer", icon: service, col: 2, row: 1 }
+      - { id: blog, label: "Service blog", sub: "type LoadBalancer", icon: service, col: 2, row: 2 }
+    edges:
+      - { from: user, to: lb1 }
+      - { from: user, to: lb2 }
+      - { from: user, to: lb3 }
+      - { from: lb1, to: shop }
+      - { from: lb2, to: video }
+      - { from: lb3, to: blog }
+  with-ingress:
+    title: "With Ingress: one entry point, routed by host and path"
+    caption: "One address receives all web traffic. The Ingress controller reads the Host header and the path of each request and forwards it to the right Service. The Services can be plain ClusterIP."
+    nodes:
+      - { id: user, label: "Clients", sub: "on the internet", icon: internet, col: 0, row: 1 }
+      - { id: entry, label: "One address", sub: "203.0.113.10", icon: gateway, col: 1, row: 1, tone: warning }
+      - { id: ctrl, label: "Ingress controller", sub: "reverse proxy Pod", icon: ingress, col: 2, row: 1, tone: primary }
+      - { id: shop, label: "Service shop", sub: "shop.example.com", icon: service, col: 3, row: 0 }
+      - { id: video, label: "Service video", sub: "example.com/video", icon: service, col: 3, row: 1 }
+      - { id: blog, label: "Service blog", sub: "example.com/blog", icon: service, col: 3, row: 2 }
+    edges:
+      - { from: user, to: entry }
+      - { from: entry, to: ctrl }
+      - { from: ctrl, to: shop, label: "host" }
+      - { from: ctrl, to: video, label: "path" }
+      - { from: ctrl, to: blog, label: "path" }
+    groups:
+      - { id: cluster, label: "Your cluster", nodes: [ctrl, shop, video, blog] }
+  two-parts:
+    title: "Two parts: the rules and the thing that obeys them"
+    caption: "An Ingress is only data in the API server. Nothing happens until an Ingress controller that owns its class reads it and configures its proxy."
+    nodes:
+      - { id: you, label: "You", sub: "kubectl apply", icon: user, col: 0, row: 0 }
+      - { id: ing, label: "Ingress", sub: "rules: host, path", icon: file, col: 1, row: 0 }
+      - { id: class, label: "IngressClass", sub: "names a controller", icon: config, col: 1, row: 1 }
+      - { id: ctrl, label: "Ingress controller", sub: "watches the API", icon: ingress, col: 2, row: 0, tone: primary }
+      - { id: proxy, label: "Proxy config", sub: "servers, locations", icon: process, col: 2, row: 1, tone: success }
+    edges:
+      - { from: you, to: ing, label: "apply" }
+      - { from: ing, to: class, label: "ingressClassName" }
+      - { from: ing, to: ctrl, label: "watch", dashed: true }
+      - { from: ctrl, to: proxy, label: "writes and reloads" }
+  rule-matching:
+    title: "How one request finds its Service"
+    caption: "The host is matched first, then the path. The longest matching path wins. A request that matches nothing goes to the default backend, or gets a 404 from the controller."
+    nodes:
+      - { id: req, label: "Request", sub: "Host + path", icon: internet, col: 0, row: 1 }
+      - { id: host, label: "1. Match the host", sub: "exact or wildcard", icon: ingress, col: 1, row: 1, tone: primary }
+      - { id: path, label: "2. Match the path", sub: "longest wins", icon: ingress, col: 2, row: 1, tone: primary }
+      - { id: svc, label: "Service", sub: "name and port", icon: service, col: 3, row: 0, tone: success }
+      - { id: default, label: "Default backend", sub: "or a 404", icon: service, col: 3, row: 2, tone: muted }
+    edges:
+      - { from: req, to: host }
+      - { from: host, to: path }
+      - { from: path, to: svc, label: "match" }
+      - { from: path, to: default, label: "no match", dashed: true }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Ingress"
+      narration: >-
+        Services give your Pods a stable address. But once you run several web applications, one Service per
+        application is not enough. This lesson shows what Ingress adds, and how to write one quickly.
+      visual:
+        kind: title
+        heading: "Ingress"
+        subheading: "One entry point for many HTTP applications"
+    - id: problem
+      title: "The problem"
+      narration: >-
+        Here are three applications, each behind a Service of type LoadBalancer. Each Service gets its own cloud
+        load balancer. That is three public addresses and three bills. And none of them can look inside a request,
+        so none can route by URL.
+      visual:
+        kind: diagram
+        diagram: without-ingress
+        steps:
+          - [shop, video, blog]
+          - [lb1, lb2, lb3, lb1-shop, lb2-video, lb3-blog]
+          - [user, user-lb1, user-lb2, user-lb3]
+          - [lb1, lb2, lb3]
+    - id: solution
+      title: "One entry point"
+      narration: >-
+        With Ingress there is one address for everything. Behind it runs an Ingress controller, which is a reverse
+        proxy in a Pod. It reads the host name of each request and sends the shop traffic to the shop Service. It
+        reads the path too, so video and blog can share one host name. The Services behind it only need a cluster
+        IP.
+      visual:
+        kind: diagram
+        diagram: with-ingress
+        steps:
+          - [user, entry, user-entry]
+          - [ctrl, entry-ctrl, cluster]
+          - [shop, ctrl-shop]
+          - [video, blog, ctrl-video, ctrl-blog]
+          - [shop, video, blog]
+    - id: two-parts
+      title: "Rules and controller"
+      narration: >-
+        Ingress has two parts, and you need both. The Ingress object holds the rules, and it is only data. Its class
+        name points to an Ingress class, which names a controller. That controller watches the API and turns the
+        rules into proxy configuration. A cluster without a controller accepts your Ingress and does nothing with
+        it.
+      visual:
+        kind: diagram
+        diagram: two-parts
+        steps:
+          - [ing, ctrl]
+          - [you, ing, you-ing]
+          - [class, ing-class]
+          - [ctrl, ing-ctrl, proxy, ctrl-proxy]
+          - [ing]
+    - id: manifest
+      title: "Reading an Ingress"
+      narration: >-
+        This is a complete Ingress. The class name picks the controller. Each rule has a host. Under it is a list of
+        paths, and every path has a type and a backend. The backend is a Service name and a port, in the same
+        namespace as the Ingress.
+      visual:
+        kind: code
+        heading: "An Ingress with one host and two paths"
+        lang: yaml
+        code: |
+          apiVersion: networking.k8s.io/v1
+          kind: Ingress
+          metadata:
+            name: site
+          spec:
+            ingressClassName: nginx
+            rules:
+              - host: example.com
+                http:
+                  paths:
+                    - path: /video
+                      pathType: Prefix
+                      backend:
+                        service:
+                          name: video
+                          port:
+                            number: 80
+                    - path: /blog
+                      pathType: Prefix
+                      backend:
+                        service:
+                          name: blog
+                          port:
+                            number: 80
+        steps: ["1-24", "6", "7-8", "9-24", "13-17"]
+    - id: matching
+      title: "How a request is matched"
+      narration: >-
+        Follow one request. The controller first matches the host name. Then it matches the path, and the longest
+        matching path wins. A match sends the request to that Service. No match sends it to the default backend, or
+        returns a 404.
+      visual:
+        kind: diagram
+        diagram: rule-matching
+        steps:
+          - [req]
+          - [host, req-host]
+          - [path, host-path]
+          - [svc, path-svc]
+          - [default, path-default]
+    - id: imperative
+      title: "One command"
+      narration: >-
+        You do not have to type that YAML. The create ingress command builds it from a rule written as host, path,
+        equals, Service and port. A star at the end of the path makes it a prefix. Then check the result with
+        describe, which shows each rule and the Pod addresses behind it.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl create ingress site --class=nginx --rule=\"example.com/video*=video:80\" --rule=\"example.com/blog*=blog:80\""
+            out: "ingress.networking.k8s.io/site created"
+          - cmd: "kubectl get ingress site"
+            out: "NAME   CLASS   HOSTS         ADDRESS        PORTS   AGE\nsite   nginx   example.com   203.0.113.10   80      20s"
+          - cmd: "kubectl describe ingress site"
+            out: "  example.com\n     /video   video:80 (10.244.1.7:8080,10.244.2.4:8080)\n     /blog    blog:80 (10.244.1.9:8080)"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Ingress routes HTTP and HTTPS by host and path. It needs a controller, chosen by the class name. Backends
+        are Services in the same namespace. Path type is required, and prefix matches whole path segments. Write it
+        with create ingress, then try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "HTTP and HTTPS routing by host and path"
+          - "No controller, no routing: check the class"
+          - "Backends: Services in the Ingress's namespace"
+          - "pathType is required: Prefix, Exact"
+          - "kubectl create ingress --rule=host/path=svc:port"
+---
+
+## Why it exists
+
+A Service of type NodePort or LoadBalancer exposes **one** application on **one** port. That works for a single
+application. With ten web applications it becomes ten cloud load balancers, ten public addresses and ten DNS
+records, or ten odd node ports such as `:31080` that no user should have to type.
+
+There is a second limit. A Service works at the connection level: it forwards TCP or UDP to a Pod and never looks
+inside. It cannot send `/video` to one application and `/blog` to another, cannot tell `shop.example.com` from
+`example.com`, and cannot terminate HTTPS.
+
+<Diagram id="without-ingress" />
+
+**Ingress** solves both. It puts one HTTP entry point in front of the cluster and routes each request, by host name
+and path, to the right Service.
+
+<KeyIdea>
+An Ingress is a set of **HTTP routing rules**: "requests for this host and path go to that Service". The rules do
+nothing by themselves. An **Ingress controller**, a reverse proxy running in the cluster, reads them and does the
+routing.
+</KeyIdea>
+
+<Diagram id="with-ingress" />
+
+## What it is
+
+Two things with similar names, and you need both:
+
+| Part | What it is | Who provides it |
+|------|------------|-----------------|
+| **Ingress** | A namespaced API object (`networking.k8s.io/v1`) with routing rules | You, per application |
+| **Ingress controller** | A program that watches Ingress objects and configures a proxy (NGINX, HAProxy, Traefik, Envoy, a cloud load balancer) | The cluster administrator, once per cluster |
+| **IngressClass** | A small cluster-wide object that gives a controller a name, so an Ingress can choose it | Installed with the controller |
+
+<Diagram id="two-parts" />
+
+Kubernetes ships with controllers for Deployments, Jobs and nodes inside `kube-controller-manager`. It does **not**
+ship with an Ingress controller. A fresh kubeadm cluster stores your Ingress and nothing happens. Lesson 120 looks
+at how a controller is deployed and how traffic reaches it; this lesson is about the Ingress object itself.
+
+### The fields of an Ingress
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: site
+  namespace: web
+spec:
+  ingressClassName: nginx            # which controller handles this Ingress
+  defaultBackend:                    # optional: where unmatched requests go
+    service:
+      name: fallback
+      port:
+        number: 80
+  tls:                               # optional: HTTPS
+    - hosts: [example.com]
+      secretName: example-tls
+  rules:
+    - host: example.com              # optional: without it the rule matches every host
+      http:
+        paths:
+          - path: /video
+            pathType: Prefix         # required
+            backend:
+              service:
+                name: video          # a Service in the same namespace
+                port:
+                  number: 80         # or name: http
+```
+
+| Field | Meaning |
+|-------|---------|
+| `spec.ingressClassName` | The name of an IngressClass. Decides which controller acts on this Ingress |
+| `spec.rules[].host` | The host name to match against the request's `Host` header. Leave it out to match all hosts |
+| `spec.rules[].http.paths[]` | The paths under that host, each with a `pathType` and a `backend` |
+| `backend.service.name` and `port` | The Service and its port (`number` or `name`, not both). Always in the Ingress's own namespace |
+| `spec.defaultBackend` | The Service for requests that match no rule |
+| `spec.tls[]` | Host names and the Secret that holds their certificate |
+
+## How it works
+
+### Matching: host first, then path
+
+<Diagram id="rule-matching" />
+
+1. The controller compares the request's `Host` header with the `host` of every rule. A rule without `host`
+   matches any host.
+2. Among the rules for that host, it compares the URL path with each `path`, using that path's `pathType`.
+3. If several paths match, the **longest** one wins. If two are equally long, `Exact` beats `Prefix`.
+4. If nothing matches, the request goes to `spec.defaultBackend`. When that is not set, the controller answers
+   itself, usually with a 404.
+
+### Path types
+
+`pathType` is required on every path. There are three values:
+
+| pathType | Matches | Example: path `/video` |
+|----------|---------|------------------------|
+| `Prefix` | The path, element by element, split at `/` | `/video`, `/video/`, `/video/42` match. `/videos` does **not** |
+| `Exact` | Exactly this path, case sensitive | Only `/video`. Not `/video/` |
+| `ImplementationSpecific` | Whatever the controller decides | Used for regular expressions, see the next lesson |
+
+The detail that surprises people is that `Prefix` is not a string prefix. It compares whole path **segments**:
+`/video` matches `/video/42` but not `/videos`, because `videos` is a different segment. `Prefix` with path `/`
+matches everything, which makes it the usual catch-all.
+
+### Hosts and wildcards
+
+| `host` | Request host | Match? |
+|--------|--------------|--------|
+| `shop.example.com` | `shop.example.com` | Yes |
+| `*.example.com` | `shop.example.com` | Yes |
+| `*.example.com` | `example.com` | No: the wildcard needs one label |
+| `*.example.com` | `a.shop.example.com` | No: the wildcard covers exactly one label |
+| (none) | anything | Yes |
+
+A host is a DNS name, never an IP address, and it carries no port.
+
+### IngressClass: which controller owns this Ingress
+
+A cluster may run several controllers, for example one for public traffic and one for internal traffic. Each has an
+IngressClass:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: nginx
+  annotations:
+    ingressclass.kubernetes.io/is-default-class: "true"   # optional
+spec:
+  controller: k8s.io/ingress-nginx      # the controller that implements this class
+```
+
+An Ingress chooses one with `spec.ingressClassName`. If you leave the field out and exactly one IngressClass is
+marked as default, the API server fills it in for you. If no class is the default, an Ingress without a class is
+usually ignored by every controller: it exists, it has no address, and nothing routes.
+
+<Callout kind="warning" title="The old annotation">
+Before `ingressClassName` existed, the class was set with the annotation `kubernetes.io/ingress.class: nginx`. You
+will still meet it in old manifests and blog posts. It is deprecated: use the `spec.ingressClassName` field.
+</Callout>
+
+### TLS
+
+The controller can terminate HTTPS. The certificate and key live in a Secret of type `kubernetes.io/tls`, in the
+same namespace as the Ingress:
+
+```bash
+kubectl -n web create secret tls example-tls --cert=tls.crt --key=tls.key
+```
+
+```yaml
+spec:
+  tls:
+    - hosts:
+        - example.com               # must match a host in the rules and a name in the certificate
+      secretName: example-tls
+  rules:
+    - host: example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  number: 80
+```
+
+The client speaks HTTPS to the controller; the controller speaks plain HTTP to the Pods, unless you configure it
+otherwise. An Ingress only describes ports 80 and 443. To expose a database, a message broker or anything else
+that is not HTTP, use a Service of type NodePort or LoadBalancer.
+
+<DeepDive title="Ingress today: frozen, still everywhere, and what replaces it">
+- **The Ingress API is frozen.** It is generally available and will stay in Kubernetes, but it gets no new
+  features. The Kubernetes project recommends the **Gateway API** for new work; lessons 121 and 122 cover it. Both
+  are in the CKA curriculum, so learn both.
+- **Why it was frozen.** Ingress only knows hosts, paths and TLS. Everything else, such as rewrites, redirects,
+  timeouts, header changes or traffic splitting, had to go into controller-specific **annotations**, which differ
+  from controller to controller. The next lesson shows that mechanism.
+- **Controllers come and go.** The widely used community controller `ingress-nginx` was retired in March 2026 and
+  receives no further releases. Existing installations keep working, and practice environments still use it, but
+  new clusters should pick a maintained controller or the Gateway API. The Ingress object you write is the same
+  with any controller; only the class name and the annotations change.
+- **Several Ingresses for one host.** Different teams may each create an Ingress for `example.com` with different
+  paths. Most controllers merge them into one virtual host. What happens when two of them claim the same path is
+  up to the controller, so avoid it.
+- **Resource backends.** Instead of `service`, a backend can be a `resource` reference to another object in the
+  namespace, such as a storage bucket. It is rare and controller specific.
+</DeepDive>
+
+## Types of Ingress
+
+| Shape | Looks like | Use it when |
+|-------|------------|-------------|
+| **Single Service** | Only `defaultBackend`, no rules | One application behind the entry point |
+| **Simple fanout** | One host, several paths | `example.com/video` and `example.com/blog` are different applications |
+| **Name-based virtual hosting** | Several hosts, each with path `/` | `shop.example.com` and `blog.example.com` are different applications |
+| **TLS** | Any of the above plus `spec.tls` | The site must be served over HTTPS |
+
+They combine freely: several hosts, each with several paths, some with TLS.
+
+<Callout kind="warning" title="Fanout and the application's own paths">
+With the rule `/video` the Pod receives the request with the path `/video/...` unchanged. An application that
+serves its pages at `/` answers 404. Either the application must know about its prefix, or the controller must
+rewrite the path. That is the subject of the next lesson.
+</Callout>
+
+## Using it
+
+<Example title="Fanout: two applications under one host">
+Services `video` and `blog` exist in namespace `web`, both on port 80. Route `example.com/video` and
+`example.com/blog` to them.
+
+```bash
+kubectl -n web create ingress site --class=nginx \
+  --rule="example.com/video*=video:80" \
+  --rule="example.com/blog*=blog:80"
+```
+
+The rule format is `host/path=service:port`. A path that ends in `*` becomes `pathType: Prefix` (without the star
+in the path); any other path becomes `Exact`. Check what was created:
+
+```bash
+kubectl -n web describe ingress site
+```
+
+```text
+Name:             site
+Namespace:        web
+Address:          203.0.113.10
+Ingress Class:    nginx
+Default backend:  <default>
+Rules:
+  Host         Path  Backends
+  ----         ----  --------
+  example.com
+               /video   video:80 (10.244.1.7:8080,10.244.2.4:8080)
+               /blog    blog:80 (10.244.1.9:8080)
+```
+
+The addresses in brackets are the Pods behind each Service. If they are there, the Service name, the port and the
+Service's selector are all correct.
+</Example>
+
+<Example title="Virtual hosts, with a catch-all">
+`shop.example.com` goes to Service `shop` on port 8080, `blog.example.com` to Service `blog` on port 80, and
+anything else to Service `landing`.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: hosts
+  namespace: web
+spec:
+  ingressClassName: nginx
+  defaultBackend:
+    service:
+      name: landing
+      port:
+        number: 80
+  rules:
+    - host: shop.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: shop
+                port:
+                  number: 8080
+    - host: blog.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: blog
+                port:
+                  number: 80
+```
+
+The same thing in one command:
+
+```bash
+kubectl -n web create ingress hosts --class=nginx \
+  --default-backend=landing:80 \
+  --rule="shop.example.com/*=shop:8080" \
+  --rule="blog.example.com/*=blog:80"
+```
+</Example>
+
+<Example title="Add HTTPS to a host">
+Create the Secret, then name it in the rule with `,tls=`:
+
+```bash
+kubectl -n web create secret tls shop-tls --cert=shop.crt --key=shop.key
+kubectl -n web create ingress shop --class=nginx \
+  --rule="shop.example.com/*=shop:8080,tls=shop-tls"
+kubectl -n web get ingress shop
+```
+
+```text
+NAME   CLASS   HOSTS              ADDRESS        PORTS     AGE
+shop   nginx   shop.example.com   203.0.113.10   80, 443   12s
+```
+
+`443` in the PORTS column tells you the Ingress has a `tls` section.
+</Example>
+
+<Example title="Test an Ingress without DNS">
+The host name in the rule rarely resolves in a lab. Send the request to the controller's address and set the
+`Host` header yourself:
+
+```bash
+curl -H "Host: example.com" http://203.0.113.10/video
+# for HTTPS, let curl map the name to the address so that TLS uses the right host name
+curl -k --resolve shop.example.com:443:203.0.113.10 https://shop.example.com/
+```
+
+Without the right `Host` header no rule with a host matches, and you get the controller's 404 even though the
+Ingress is correct.
+</Example>
+
+## Tricks
+
+<Trick title="Generate, then edit">
+`kubectl create ingress NAME --class=... --rule=... --dry-run=client -o yaml > ing.yaml` writes a valid manifest
+with the nesting already right. The `backend.service.port.number` block is five levels deep, and typing it by hand
+is where most YAML errors come from. `kubectl create ingress -h` prints a dozen examples of the rule syntax.
+</Trick>
+
+<Trick title="Find the class before you write">
+`kubectl get ingressclass` lists the classes and shows which one is the default. Use the name exactly as listed.
+If the task does not name a class and one is marked default, you may leave the field out.
+</Trick>
+
+<Trick title="Read the backends in describe">
+`kubectl describe ingress` resolves each backend to Pod addresses. An error in that column, or `<none>`, points to
+the cause: the Service does not exist in this namespace, the port is wrong, or the Service selects no ready Pods.
+</Trick>
+
+<Trick title="Quote the rule">
+The rule contains `*` and `=`. Without quotes the shell may expand the star into file names. Always write
+`--rule="host/path*=svc:port"`.
+</Trick>
+
+<Trick title="Use explain for the nesting">
+`kubectl explain ingress.spec.rules.http.paths.backend.service` shows the field names at any depth, and
+`kubectl explain ingress --recursive | less` shows the whole tree at once.
+</Trick>
+
+## Common mistakes
+
+- **No Ingress controller, or the wrong class.** The Ingress is created, `ADDRESS` stays empty and nothing answers.
+  Check `kubectl get ingressclass` and `spec.ingressClassName`.
+- **Backend Service in another namespace.** An Ingress can only name Services in its own namespace. Create the
+  Ingress where the Service lives.
+- **Using the Pod port.** `port.number` is the **Service's** port, not the container port or `targetPort`.
+- **Leaving out `pathType`.** The API server rejects the Ingress: the field is required.
+- **Expecting `/video` to match `/videos`.** `Prefix` compares whole segments.
+- **Forgetting the star in `kubectl create ingress`.** `--rule="example.com/video=video:80"` creates an `Exact`
+  path, so `/video/42` does not match.
+- **Testing by IP address without a Host header.** Rules with a host only match that host.
+- **TLS Secret in the wrong namespace or of the wrong type.** It must be `kubernetes.io/tls`, with `tls.crt` and
+  `tls.key`, next to the Ingress.
+- **Using Ingress for non-HTTP traffic.** It only covers HTTP and HTTPS.
+
+## Recap
+
+- An Ingress is a list of HTTP routing rules; an Ingress controller is the proxy that obeys them. You need both.
+- `ingressClassName` picks the controller. Rules match the host first, then the longest path.
+- `pathType` is required: `Prefix` matches by path segment, `Exact` matches one path only.
+- Backends are Services, by name and Service port, in the Ingress's own namespace. ClusterIP is enough.
+- `kubectl create ingress NAME --class=C --rule="host/path*=svc:port[,tls=secret]"` writes it for you;
+  `kubectl describe ingress` proves it.

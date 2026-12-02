@@ -1,0 +1,740 @@
+---
+id: cka-practical-guide-to-gateway-api
+section: networking
+title: "A practical guide to Gateway API: from an empty cluster to routed, rewritten and split traffic"
+summary: "A hands-on walk through the Gateway API: check what is installed, create a Gateway, attach HTTPRoutes by host and path, add HTTPS with a redirect, rewrite a path prefix, split traffic by weight, convert an Ingress, and read the status conditions when something does not work."
+minutes: 22
+competencies:
+  - cka/servicing-networking/gateway-api-manage-ingress-traffic
+  - cka/troubleshooting/troubleshoot-services-networking
+docs:
+  - title: "Kubernetes docs: Gateway API"
+    url: https://kubernetes.io/docs/concepts/services-networking/gateway/
+  - title: "Gateway API docs: Getting started"
+    url: https://gateway-api.sigs.k8s.io/guides/getting-started/introduction/
+  - title: "Gateway API docs: HTTP routing"
+    url: https://gateway-api.sigs.k8s.io/guides/user-guides/http-routing/
+  - title: "Gateway API docs: HTTP redirects and rewrites"
+    url: https://gateway-api.sigs.k8s.io/guides/user-guides/http-redirect-rewrite/
+  - title: "Gateway API docs: HTTP traffic splitting"
+    url: https://gateway-api.sigs.k8s.io/guides/user-guides/traffic-splitting/
+  - title: "Gateway API docs: TLS configuration"
+    url: https://gateway-api.sigs.k8s.io/guides/user-guides/tls/
+  - title: "Gateway API docs: Migrating from Ingress"
+    url: https://gateway-api.sigs.k8s.io/guides/getting-started/migrating-from-ingress/
+mock: false
+diagrams:
+  build-order:
+    title: "The order in which the pieces must exist"
+    caption: "Each step depends on the one before it. In the exam the first three are normally done for you: check them, then start at step four or five."
+    nodes:
+      - { id: crds, label: "1. CRDs", sub: "the API types", icon: file, col: 0, row: 0 }
+      - { id: ctrl, label: "2. Controller", sub: "running Pods", icon: process, col: 1, row: 0 }
+      - { id: gc, label: "3. GatewayClass", sub: "Accepted", icon: config, col: 2, row: 0 }
+      - { id: gw, label: "4. Gateway", sub: "Programmed", icon: gateway, col: 2, row: 1, tone: primary }
+      - { id: route, label: "5. HTTPRoute", sub: "Accepted", icon: file, col: 1, row: 1, tone: primary }
+      - { id: test, label: "6. Test", sub: "curl with Host", icon: internet, col: 0, row: 1, tone: success }
+    edges:
+      - { from: crds, to: ctrl }
+      - { from: ctrl, to: gc }
+      - { from: gc, to: gw }
+      - { from: gw, to: route }
+      - { from: route, to: test }
+  lab:
+    title: "What this lesson builds"
+    caption: "One Gateway with two listeners in namespace infra, and routes in namespace shop that send traffic to three Services."
+    nodes:
+      - { id: client, label: "Client", sub: "shop.example.com", icon: internet, col: 0, row: 1 }
+      - { id: http, label: "Listener http", sub: "port 80", icon: gateway, col: 1, row: 0 }
+      - { id: https, label: "Listener https", sub: "port 443, TLS", icon: gateway, col: 1, row: 2, tone: primary }
+      - { id: redirect, label: "Route redirect", sub: "301 to https", icon: file, col: 2, row: 0, tone: warning }
+      - { id: route, label: "Route shop", sub: "/ and /cart", icon: file, col: 2, row: 2, tone: success }
+      - { id: web, label: "Service web", sub: "port 80", icon: service, col: 3, row: 1 }
+      - { id: cart1, label: "Service cart-v1", sub: "weight 90", icon: service, col: 3, row: 2 }
+      - { id: cart2, label: "Service cart-v2", sub: "weight 10", icon: service, col: 3, row: 3, tone: warning }
+    edges:
+      - { from: client, to: http }
+      - { from: client, to: https }
+      - { from: http, to: redirect }
+      - { from: redirect, to: https, label: "come back on 443", dashed: true }
+      - { from: https, to: route }
+      - { from: route, to: web, label: "/" }
+      - { from: route, to: cart1, label: "/cart" }
+      - { from: route, to: cart2, label: "/cart", dashed: true }
+    groups:
+      - { id: gw, label: "Gateway web (infra)", nodes: [http, https] }
+  rewrite:
+    title: "URLRewrite with ReplacePrefixMatch"
+    caption: "The matched prefix is swapped for the replacement and the rest of the path is kept. No regular expression is involved."
+    nodes:
+      - { id: req, label: "Request", sub: "/cart/items/7", icon: internet, col: 0, row: 0 }
+      - { id: match, label: "Match PathPrefix", sub: "/cart", icon: file, col: 1, row: 0, tone: primary }
+      - { id: filter, label: "ReplacePrefixMatch", sub: "replace with /", icon: process, col: 2, row: 0, tone: primary }
+      - { id: pod, label: "Pod receives", sub: "/items/7", icon: pod, col: 2, row: 1, tone: success }
+    edges:
+      - { from: req, to: match }
+      - { from: match, to: filter }
+      - { from: filter, to: pod, label: "forwards" }
+  debug:
+    title: "Troubleshooting: read the status in this order"
+    caption: "Each object reports whether its own part worked. The first False is the problem, and its reason names the cause."
+    nodes:
+      - { id: gc, label: "GatewayClass", sub: "Accepted?", icon: config, col: 0, row: 0 }
+      - { id: gw, label: "Gateway", sub: "Programmed?", icon: gateway, col: 1, row: 0 }
+      - { id: acc, label: "HTTPRoute", sub: "Accepted?", icon: file, col: 2, row: 0 }
+      - { id: refs, label: "HTTPRoute", sub: "ResolvedRefs?", icon: file, col: 2, row: 1 }
+      - { id: eps, label: "Service", sub: "has endpoints?", icon: service, col: 1, row: 1 }
+      - { id: ok, label: "Request works", sub: "curl answers", icon: internet, col: 0, row: 1, tone: success }
+    edges:
+      - { from: gc, to: gw }
+      - { from: gw, to: acc }
+      - { from: acc, to: refs }
+      - { from: refs, to: eps }
+      - { from: eps, to: ok }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "A practical guide to Gateway API"
+      narration: >-
+        The last lesson explained the objects of the Gateway API. In this one we use them. We will build a working
+        setup step by step, and then break it to see how the status reports the problem.
+      visual:
+        kind: title
+        heading: "A practical guide to Gateway API"
+        subheading: "Route, redirect, rewrite and split traffic"
+    - id: order
+      title: "The order of things"
+      narration: >-
+        Six things must exist, in this order. First the custom resource definitions, which add the API types. Then
+        a controller. Then a Gateway class that the controller has accepted. On top of that you create a Gateway,
+        then a route, and then you test.
+      visual:
+        kind: diagram
+        diagram: build-order
+        steps:
+          - [crds, ctrl, gc, gw, route, test]
+          - [crds]
+          - [ctrl, crds-ctrl]
+          - [gc, ctrl-gc]
+          - [gw, gc-gw, route, gw-route, test, route-test]
+    - id: check
+      title: "Check before you write"
+      narration: >-
+        Start by looking. The API resources command shows whether the types are installed. The Gateway class list
+        gives you the class name to use. And the Gateway list shows whether an entry point already exists.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl api-resources --api-group=gateway.networking.k8s.io -o name"
+            out: "gatewayclasses.gateway.networking.k8s.io\ngateways.gateway.networking.k8s.io\nhttproutes.gateway.networking.k8s.io"
+          - cmd: "kubectl get gatewayclass"
+            out: "NAME    CONTROLLER                                   ACCEPTED   AGE\nnginx   gateway.nginx.org/nginx-gateway-controller   True       9d"
+          - cmd: "kubectl get gateway -A"
+            out: "No resources found"
+    - id: plan
+      title: "What we build"
+      narration: >-
+        Here is the plan. One Gateway with two listeners, for HTTP and HTTPS. A small route on the HTTP listener
+        that redirects everyone to HTTPS. And the real route on the HTTPS listener. It sends the root path to the
+        web Service. And it sends the cart path to two versions of the cart.
+      visual:
+        kind: diagram
+        diagram: lab
+        steps:
+          - [client]
+          - [gw, http, https, client-http, client-https]
+          - [redirect, http-redirect, redirect-https]
+          - [route, https-route]
+          - [web, route-web]
+          - [cart1, cart2, route-cart1, route-cart2]
+    - id: route
+      title: "The route"
+      narration: >-
+        This is the main route. It attaches to the HTTPS listener by its section name. The first rule matches the
+        cart prefix. Its filter replaces that prefix with a slash, so the cart application gets the path it
+        expects. Its two backends carry weights of ninety and ten. The second rule has no matches, so it catches
+        everything else.
+      visual:
+        kind: code
+        heading: "Rewrite and split in one rule"
+        lang: yaml
+        code: |
+          spec:
+            parentRefs:
+              - name: web
+                namespace: infra
+                sectionName: https
+            hostnames: ["shop.example.com"]
+            rules:
+              - matches:
+                  - path: { type: PathPrefix, value: /cart }
+                filters:
+                  - type: URLRewrite
+                    urlRewrite:
+                      path:
+                        type: ReplacePrefixMatch
+                        replacePrefixMatch: /
+                backendRefs:
+                  - { name: cart-v1, port: 8080, weight: 90 }
+                  - { name: cart-v2, port: 8080, weight: 10 }
+              - backendRefs:
+                  - { name: web, port: 80 }
+        steps: ["1-20", "2-5", "8-9", "10-15", "16-18", "19-20"]
+    - id: rewrite
+      title: "How the rewrite works"
+      narration: >-
+        Look closer at the rewrite. A request arrives for cart, items, seven. The rule matches the cart prefix. The
+        filter swaps that prefix for a slash and keeps the rest. So the Pod receives items, seven.
+      visual:
+        kind: diagram
+        diagram: rewrite
+        steps:
+          - [req]
+          - [match, req-match]
+          - [filter, match-filter]
+          - [pod, filter-pod]
+    - id: debug
+      title: "When it does not work"
+      narration: >-
+        When a request fails, read the status in this order. Is the Gateway class accepted? Is the Gateway
+        programmed, with an address? Is the route accepted by its parent? Are its references resolved? And does the
+        Service have endpoints? The first no is your problem, and its reason tells you why.
+      visual:
+        kind: diagram
+        diagram: debug
+        steps:
+          - [gc, gw, acc, refs, eps, ok]
+          - [gc]
+          - [gw, gc-gw]
+          - [acc, gw-acc]
+          - [refs, acc-refs]
+          - [eps, refs-eps]
+          - [ok, eps-ok]
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Check what is installed before you write. Create the Gateway, then the route, and attach it with parent
+        refs. A redirect rule has a filter and no backends. A rewrite keeps the rest of the path. Weights split
+        traffic. And the status always tells you what went wrong, so now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "api-resources, gatewayclass, gateway: look first"
+          - "Gateway first, then HTTPRoute with parentRefs"
+          - "RequestRedirect: a filter, no backendRefs"
+          - "URLRewrite ReplacePrefixMatch keeps the rest"
+          - "weight on backendRefs splits traffic"
+          - "describe: the first False names the problem"
+---
+
+## What this lesson does
+
+Lesson 121 explained the Gateway API objects. This lesson is the workshop: every section is a task you can type
+into a cluster, in the order you would meet them. The scenario is the same throughout.
+
+- Namespace `shop` holds three Services: `web` on port 80, and `cart-v1` and `cart-v2` on port 8080.
+- The platform namespace `infra` will hold the Gateway.
+- The site is `shop.example.com`.
+
+<KeyIdea>
+Work in the order the objects depend on each other: **check** the CRDs and the GatewayClass, create the
+**Gateway**, attach the **HTTPRoute**, read the **status**, then test. Most failed Gateway tasks are a route
+written before anyone checked what it should attach to.
+</KeyIdea>
+
+<Diagram id="build-order" />
+
+<Diagram id="lab" />
+
+## Step 1: check what the cluster has
+
+```bash
+kubectl api-resources --api-group=gateway.networking.k8s.io
+kubectl get gatewayclass
+kubectl get gateway -A
+```
+
+```text
+NAME               SHORTNAMES   APIVERSION                       NAMESPACED   KIND
+gatewayclasses     gc           gateway.networking.k8s.io/v1     false        GatewayClass
+gateways           gtw          gateway.networking.k8s.io/v1     true         Gateway
+httproutes                      gateway.networking.k8s.io/v1     true         HTTPRoute
+
+NAME    CONTROLLER                                   ACCEPTED   AGE
+nginx   gateway.nginx.org/nginx-gateway-controller   True       9d
+
+No resources found
+```
+
+Three facts: the types exist, the class to use is called `nginx`, and there is no Gateway yet. Write down the
+class name; everything else in this lesson works with any controller.
+
+<DeepDive title="If the first command prints nothing: installing the API and a controller">
+The Gateway API is not part of a Kubernetes release. On your own cluster you install it in two steps.
+
+**The CRDs**, from the project's release page. The standard channel holds the stable resources:
+
+```bash
+kubectl apply --server-side -f \
+  https://github.com/kubernetes-sigs/gateway-api/releases/download/<version>/standard-install.yaml
+```
+
+Take the version your controller's documentation asks for. `--server-side` is used because the CRDs are too large
+for the annotation that a normal `kubectl apply` writes.
+
+**A controller**, with its own manifest or Helm chart, for example NGINX Gateway Fabric, Envoy Gateway, Cilium,
+Istio or Traefik. The installation creates the controller's Deployment and, with most controllers, the
+GatewayClass. Afterwards `kubectl get gatewayclass` must show `ACCEPTED True`.
+
+In the exam you are not expected to choose and install a controller from memory. Either it is there already, or
+the task gives you the manifest or chart to apply.
+</DeepDive>
+
+## Step 2: create the Gateway
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: web
+  namespace: infra
+spec:
+  gatewayClassName: nginx
+  listeners:
+    - name: http
+      port: 80
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: All
+```
+
+```bash
+kubectl apply -f gateway.yaml
+kubectl -n infra get gateway web
+```
+
+```text
+NAME   CLASS   ADDRESS        PROGRAMMED   AGE
+web    nginx   10.106.31.80   True         25s
+```
+
+`PROGRAMMED True` and an address: the controller has built the data plane for this Gateway. Many controllers do
+that by creating a Deployment and a Service next to the Gateway:
+
+```bash
+kubectl -n infra get deploy,svc
+```
+
+```text
+NAME                        READY   UP-TO-DATE   AVAILABLE
+deployment.apps/web-nginx   1/1     1            1
+
+NAME                TYPE       CLUSTER-IP     EXTERNAL-IP   PORT(S)
+service/web-nginx   NodePort   10.106.31.80   <none>        80:31437/TCP
+```
+
+The names and the Service type depend on the controller. What matters is how to reach it: here, port 31437 on any
+node, or the cluster IP on port 80 from inside the cluster. On a cloud cluster the Service is usually of type
+LoadBalancer and the Gateway's `ADDRESS` is the public address.
+
+## Step 3: route by host and path
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+  namespace: shop
+spec:
+  parentRefs:
+    - name: web
+      namespace: infra
+  hostnames:
+    - shop.example.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /cart
+      backendRefs:
+        - name: cart-v1
+          port: 8080
+    - backendRefs:                 # no matches: everything else
+        - name: web
+          port: 80
+```
+
+```bash
+kubectl apply -f route.yaml
+kubectl -n shop get httproute
+kubectl -n shop describe httproute shop
+```
+
+```text
+NAME   HOSTNAMES              AGE
+shop   ["shop.example.com"]   8s
+
+Status:
+  Parents:
+    Conditions:
+      Reason:   Accepted
+      Status:   True
+      Type:     Accepted
+      Reason:   ResolvedRefs
+      Status:   True
+      Type:     ResolvedRefs
+    Controller Name:  gateway.nginx.org/nginx-gateway-controller
+    Parent Ref:
+      Name:       web
+      Namespace:  infra
+```
+
+Both conditions are `True`. Now test, with the `Host` header, exactly as with an Ingress:
+
+```bash
+curl -s -H "Host: shop.example.com" http://node01:31437/            # answered by web
+curl -s -H "Host: shop.example.com" http://node01:31437/cart        # answered by cart-v1
+curl -s -o /dev/null -w '%{http_code}\n' http://node01:31437/       # 404: no route for this host
+```
+
+`/cart` is more specific than the catch-all rule, so it wins regardless of the order in which the rules are
+written.
+
+## Step 4: add HTTPS and redirect HTTP to it
+
+Create the certificate Secret in the **Gateway's** namespace and add a second listener:
+
+```bash
+kubectl -n infra create secret tls shop-tls --cert=shop.crt --key=shop.key
+```
+
+```yaml
+  listeners:
+    - name: http
+      port: 80
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: All
+    - name: https
+      port: 443
+      protocol: HTTPS
+      hostname: shop.example.com
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: shop-tls
+      allowedRoutes:
+        namespaces:
+          from: All
+```
+
+Now two routes. The first attaches only to the `http` listener and does nothing but redirect:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop-redirect
+  namespace: shop
+spec:
+  parentRefs:
+    - name: web
+      namespace: infra
+      sectionName: http            # only the listener named http
+  hostnames:
+    - shop.example.com
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
+```
+
+A redirect rule has **no `backendRefs`**: the gateway answers by itself. The second route is the one from step 3,
+now pinned to the `https` listener by adding `sectionName: https` to its `parentRefs`.
+
+```bash
+curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' -H "Host: shop.example.com" http://node01:31437/cart
+```
+
+```text
+301 https://shop.example.com/cart
+```
+
+<Callout kind="warning" title="Why the two routes use sectionName">
+Without `sectionName` a route attaches to **every** listener of the Gateway that allows it. The redirect route
+would then also attach to the `https` listener and redirect HTTPS requests to themselves, forever. Pin a redirect
+route to the plain HTTP listener.
+</Callout>
+
+## Step 5: rewrite a path prefix
+
+The cart application serves its pages at `/`, not at `/cart`. In lesson 119 this needed an annotation, a regular
+expression and capture groups. Here it is a filter:
+
+```yaml
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /cart
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /
+      backendRefs:
+        - name: cart-v1
+          port: 8080
+```
+
+<Diagram id="rewrite" />
+
+| Client asks for | Pod receives |
+|-----------------|--------------|
+| `/cart` | `/` |
+| `/cart/` | `/` |
+| `/cart/items/7` | `/items/7` |
+| `/cartoon` | not matched by this rule |
+
+`urlRewrite.path` has two types:
+
+| `type` | Field | Effect |
+|--------|-------|--------|
+| `ReplacePrefixMatch` | `replacePrefixMatch` | Replaces the matched prefix, keeps the rest. Needs a `PathPrefix` match in the same rule |
+| `ReplaceFullPath` | `replaceFullPath` | Replaces the whole path with a fixed one |
+
+`urlRewrite.hostname` rewrites the `Host` header in the same way. A rule may have a `URLRewrite` or a
+`RequestRedirect` filter, not both.
+
+## Step 6: split traffic between two versions
+
+```yaml
+      backendRefs:
+        - name: cart-v1
+          port: 8080
+          weight: 90
+        - name: cart-v2
+          port: 8080
+          weight: 10
+```
+
+Weights are proportions, not percentages: 90 and 10 behave like 9 and 1. A backend without `weight` has weight 1,
+and weight 0 sends it nothing, which is a tidy way to keep a version listed while it gets no traffic.
+
+```bash
+for i in $(seq 1 20); do curl -s -H "Host: shop.example.com" http://node01:31437/cart; done | sort | uniq -c
+```
+
+```text
+     18 cart v1
+      2 cart v2
+```
+
+To move the release forward, change the weights to 50 and 50, then 0 and 100. To send only testers to the new
+version instead, add a second rule with a header match in front of the weighted one:
+
+```yaml
+    - matches:
+        - path: { type: PathPrefix, value: /cart }
+          headers:
+            - name: x-canary
+              value: "true"
+      backendRefs:
+        - name: cart-v2
+          port: 8080
+```
+
+A rule that also matches a header is more specific than one that only matches the path, so requests carrying
+`x-canary: true` take it.
+
+## Step 7: convert an Ingress
+
+A typical exam-style task: "an Ingress `site` exists; create the equivalent Gateway API configuration".
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: site
+  namespace: shop
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [shop.example.com]
+      secretName: shop-tls
+  rules:
+    - host: shop.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  number: 80
+```
+
+Move each part to its new home:
+
+| From the Ingress | Goes to |
+|------------------|---------|
+| `ingressClassName: nginx` | Gateway `gatewayClassName` (use a class from `kubectl get gatewayclass`; the names need not be equal) |
+| `tls.hosts`, `tls.secretName` | Gateway listener: `protocol: HTTPS`, `hostname`, `tls.certificateRefs` |
+| `rules[].host` | HTTPRoute `hostnames` |
+| `path`, `pathType: Prefix` | `matches[].path` with `type: PathPrefix` |
+| `backend.service.name`, `port.number` | `backendRefs[].name`, `port` |
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: site
+  namespace: shop
+spec:
+  gatewayClassName: nginx
+  listeners:
+    - name: https
+      port: 443
+      protocol: HTTPS
+      hostname: shop.example.com
+      tls:
+        certificateRefs:
+          - name: shop-tls
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: site
+  namespace: shop
+spec:
+  parentRefs:
+    - name: site
+  hostnames:
+    - shop.example.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: web
+          port: 80
+```
+
+Everything is in one namespace here, so `allowedRoutes` can stay at its default (`Same`), the Secret needs no
+ReferenceGrant, and `parentRefs` needs no namespace. Verify both objects, test, and only then delete the Ingress
+if the task asks for it.
+
+## When it does not work
+
+<Diagram id="debug" />
+
+| What you see | Where | Cause and fix |
+|--------------|-------|---------------|
+| `no matches for kind "Gateway"` on apply | kubectl | CRDs not installed, or a wrong `apiVersion` |
+| GatewayClass `ACCEPTED` is not `True` | `get gatewayclass` | No controller for this class is running |
+| Gateway `PROGRAMMED` is `False` or empty | `get gateway` | Wrong `gatewayClassName`, a port the controller cannot open, or a missing TLS Secret (listener reason `InvalidCertificateRef`) |
+| Route `Accepted: False`, `NotAllowedByListeners` | `describe httproute` | The listener's `allowedRoutes` does not cover the route's namespace |
+| Route `Accepted: False`, `NoMatchingListenerHostname` | `describe httproute` | Route `hostnames` and listener `hostname` do not overlap |
+| Route `Accepted: False`, `NoMatchingParent` | `describe httproute` | `sectionName` or `port` in `parentRefs` names no listener |
+| Route status has no parents at all | `describe httproute` | `parentRefs` names a Gateway that does not exist: wrong name or missing `namespace` |
+| Route `ResolvedRefs: False`, `BackendNotFound` | `describe httproute` | Service name wrong, or in another namespace |
+| Route `ResolvedRefs: False`, `RefNotPermitted` | `describe httproute` | Cross-namespace backend without a ReferenceGrant |
+| All conditions `True`, gateway answers 404 | curl | Missing or wrong `Host` header, or no rule matches the path |
+| All conditions `True`, gateway answers 500 or 503 | curl | The Service has no ready endpoints or the wrong port |
+
+<Example title="A route in the wrong namespace of mind">
+```bash
+kubectl -n shop describe httproute shop | grep -A6 Conditions
+```
+
+```text
+    Conditions:
+      Message:  Backend ref to Service payments/pay not permitted by any ReferenceGrant
+      Reason:   RefNotPermitted
+      Status:   False
+      Type:     ResolvedRefs
+```
+
+The route in `shop` points at Service `pay` in namespace `payments`. The owner of `payments` has to allow that,
+with a ReferenceGrant created **in `payments`**:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: ReferenceGrant
+metadata:
+  name: allow-shop-routes
+  namespace: payments              # the namespace of the target
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      namespace: shop              # who may refer in
+  to:
+    - group: ""                    # the core API group
+      kind: Service
+```
+
+On clusters with an older Gateway API release, ReferenceGrant is `v1beta1`. `kubectl api-resources` shows which
+version your cluster serves.
+</Example>
+
+## Tricks
+
+<Trick title="Keep one skeleton and reuse it">
+There is no generator, so keep a route skeleton in a file as soon as the first one works, and copy it for the
+next task: `kubectl -n shop get httproute shop -o yaml > route2.yaml`, then delete `status`, `resourceVersion`,
+`uid` and `creationTimestamp`, and change the name. It is faster than starting from the documentation each time.
+</Trick>
+
+<Trick title="One line for the whole status">
+`kubectl get gateway,httproute -A` shows `PROGRAMMED` for every Gateway and lists every route.
+`kubectl describe httproute NAME | grep -B1 -A4 Reason` jumps to the conditions without the rest.
+</Trick>
+
+<Trick title="Let explain spell the filters">
+`kubectl explain httproute.spec.rules.filters.urlRewrite.path` prints the exact field names and the allowed
+`type` values. `ReplacePrefixMatch` and `replacePrefixMatch` differ only in their first letter; copying them from
+`explain` avoids a rejected manifest.
+</Trick>
+
+<Trick title="Test from inside when there is no outside">
+With no load balancer, call the gateway's Service from a throwaway Pod:
+`kubectl run t --rm -it --restart=Never --image=curlimages/curl -- curl -s -H "Host: shop.example.com" http://web-nginx.infra/cart`.
+The Service name comes from `kubectl -n infra get svc`.
+</Trick>
+
+<Trick title="Count attached routes">
+`kubectl -n infra get gateway web -o jsonpath='{.status.listeners[*].attachedRoutes}'` prints one number per
+listener. A zero where you expected a route is the quickest sign that attachment failed.
+</Trick>
+
+## Common mistakes
+
+- **Writing the route first** and discovering afterwards that there is no Gateway, or that its class is not accepted.
+- **The Secret in the application's namespace.** `certificateRefs` looks in the Gateway's namespace unless a
+  ReferenceGrant says otherwise.
+- **`backendRefs` in a redirect rule,** or a redirect route attached to the HTTPS listener as well.
+- **`ReplacePrefixMatch` without a `PathPrefix` match** in the same rule: the route is rejected.
+- **Treating weights as percentages that must add up to 100.** They are proportions.
+- **Putting the Service port under `port.number`,** as in an Ingress. In `backendRefs` it is just `port: 8080`.
+- **Testing without the Host header** when the route has `hostnames`.
+- **Testing on port 80 of a node** when the gateway's Service is a NodePort.
+- **Deleting the old Ingress before the new route is verified.**
+
+## Recap
+
+- Look first: `kubectl api-resources --api-group=gateway.networking.k8s.io`, `get gatewayclass`, `get gateway -A`.
+- Gateway: class, listeners with port and protocol, `allowedRoutes`, and for HTTPS a Secret in its own namespace.
+- HTTPRoute: `parentRefs` (with `namespace` and `sectionName` when needed), `hostnames`, then rules.
+- Redirect is a `RequestRedirect` filter with no backends; a prefix rewrite is `URLRewrite` with
+  `ReplacePrefixMatch`; a traffic split is two `backendRefs` with `weight`.
+- `PROGRAMMED`, `Accepted` and `ResolvedRefs` tell you which object to fix, and the reason tells you how.
