@@ -1,9 +1,10 @@
 "use client";
 
-import { useActionState } from "react";
+import { useActionState, useState } from "react";
 import { sendPlanNowAction, setExamDateAction, updateRemindersAction, type PlanFormState, type RemindersState } from "@/app/actions/plan";
 import { Button } from "@/components/ui/button";
 import { FieldError, FieldHint, Input, Label, Select } from "@/components/ui/field";
+import { DateFeasibility, type FeasibilityCheck } from "@/components/plan/date-feasibility";
 
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
@@ -26,6 +27,7 @@ export function ExamDateForm({
   today,
   max,
   choices,
+  check,
 }: {
   cert: string;
   date: string | null;
@@ -34,8 +36,12 @@ export function ExamDateForm({
   max: string;
   /** When set, the learner picks the cert from these instead. */
   choices?: { code: string; name: string }[];
+  /** When set, the form says how achievable the chosen date is while it is picked. */
+  check?: FeasibilityCheck;
 }) {
   const [state, action, pending] = useActionState<PlanFormState, FormData>(setExamDateAction, {});
+  const [chosen, setChosen] = useState(cert);
+  const [value, setValue] = useState(date ?? "");
   const id = `exam-date-${cert}`;
   return (
     <div className="flex flex-col gap-2">
@@ -43,7 +49,7 @@ export function ExamDateForm({
         {choices ? (
           <div className="flex flex-col gap-1.5">
             <Label htmlFor={`${id}-cert`}>Cert</Label>
-            <Select id={`${id}-cert`} name="cert" defaultValue={cert} className="w-56">
+            <Select id={`${id}-cert`} name="cert" value={chosen} onChange={(e) => setChosen(e.target.value)} className="w-56">
               {choices.map((c) => (
                 <option key={c.code} value={c.code}>
                   {c.code}: {c.name}
@@ -56,7 +62,7 @@ export function ExamDateForm({
         )}
         <div className="flex flex-col gap-1.5">
           <Label htmlFor={id}>{choices ? "Exam date" : `${cert} exam date`}</Label>
-          <Input id={id} name="date" type="date" required min={today} max={max} defaultValue={date ?? ""} className="w-48" />
+          <Input id={id} name="date" type="date" required min={today} max={max} value={value} onChange={(e) => setValue(e.target.value)} className="w-48" />
         </div>
         <label className="flex min-h-11 items-center gap-2 text-[15px]">
           <input type="checkbox" name="booked" defaultChecked={booked} className="size-4 accent-[var(--color-primary)]" />
@@ -66,6 +72,7 @@ export function ExamDateForm({
           {date ? "Update date" : "Build my plan"}
         </Button>
       </form>
+      {check ? <DateFeasibility cert={chosen} date={value} check={check} onUse={setValue} /> : null}
       {date ? (
         <form action={action}>
           <input type="hidden" name="cert" value={cert} />

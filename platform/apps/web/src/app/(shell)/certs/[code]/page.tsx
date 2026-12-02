@@ -22,6 +22,7 @@ import { LessonStatusIcon, lessonStatusText } from "@/components/lesson-status";
 import { getReadiness, getReported, getStatusViews } from "@/server/progress";
 import { listLabs } from "@/server/labs";
 import { listMocks } from "@/server/mocks";
+import { getStudyTime, getWorkMinutes } from "@/server/plan";
 import { listQuizMocks } from "@/server/quiz-mocks";
 import { getProfile, getUser } from "@/server/session";
 import { learnerToday } from "@/server/today";
@@ -58,6 +59,10 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
         Promise.all([listMocks(), listQuizMocks()]).then(([a, b]) => [...a, ...b].filter((m) => m.certCode === cert.code).length),
       ])
     : [0, 0];
+  // For the booking form: how achievable an exam date is, from the work left and the learner's study time.
+  const check = user
+    ? await Promise.all([getStudyTime(user.id, today), getWorkMinutes(user.id, catalog, [cert.code], today)]).then(([time, minutes]) => ({ today, time, minutes }))
+    : undefined;
 
   return (
     <>
@@ -320,7 +325,7 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
             </a>
             .
           </p>
-          <ExamStatusForm cert={cert.code} state={reported?.state ?? null} date={reported?.bookedFor ?? reported?.passedOn ?? null} today={today} />
+          <ExamStatusForm cert={cert.code} state={reported?.state ?? null} date={reported?.bookedFor ?? reported?.passedOn ?? null} today={today} {...(check ? { check } : {})} />
           <div className="mt-5 border-t pt-4 text-[15px]">
             {profile?.focusCert === cert.code ? (
               <p className="text-muted-foreground">

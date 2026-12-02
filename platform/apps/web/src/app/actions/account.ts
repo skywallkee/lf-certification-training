@@ -96,7 +96,10 @@ export async function updateProfileAction(_prev: ProfileState, form: FormData): 
   const hours = z.coerce.number().int().min(1).max(40).safeParse(form.get("hours"));
   const db = getDb();
   await db.update(userTable).set({ name }).where(eq(userTable.id, user.id));
-  const values = { timeZone, ...(hours.success ? { hoursPerWeek: hours.data } : {}), updatedAt: new Date() };
+  // New hours a week replace the per-day study time set on the plan page: the plan spreads them evenly again.
+  const [current] = await db.select({ hours: profile.hoursPerWeek }).from(profile).where(eq(profile.userId, user.id));
+  const changed = hours.success && hours.data !== current?.hours;
+  const values = { timeZone, ...(hours.success ? { hoursPerWeek: hours.data } : {}), ...(changed ? { studyMinutes: null } : {}), updatedAt: new Date() };
   await db.insert(profile).values({ userId: user.id, ...values }).onConflictDoUpdate({ target: profile.userId, set: values });
   revalidatePath("/", "layout");
   return { ok: true };

@@ -24,6 +24,11 @@ export const profile = pgTable("profile", {
   /** The single cert when goal is "one". */
   goalCert: text("goal_cert"),
   hoursPerWeek: integer("hours_per_week"),
+  /**
+   * Study minutes for each weekday of a usual week, Monday first (ADR 0029). Null until the learner sets them on
+   * the plan page: the plan then spreads hoursPerWeek evenly over the week.
+   */
+  studyMinutes: jsonb("study_minutes").$type<number[]>(),
   focusCert: text("focus_cert"),
   onboardedAt: timestamp("onboarded_at", { withTimezone: true }),
   /** Study reminder emails, all opt-in (lib/reminders.ts): this week's plan, a nudge after a quiet spell, exam countdown. */
@@ -68,6 +73,33 @@ export const studyTarget = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.userId, t.certCode] })],
+);
+
+/** Study time for one date that differs from the learner's usual week; 0 minutes is a day off (ADR 0029). */
+export const studyDay = pgTable(
+  "study_day",
+  {
+    userId: userRef(),
+    day: date("day").notNull(),
+    minutes: integer("minutes").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.day] })],
+);
+
+/**
+ * A plan item the learner moved to a day of their choice on the study calendar. `itemKey` names the item
+ * (lib/study-plan.ts, such as "lesson:<id>"); the plan itself is computed, so a move for an item that is done or
+ * for a day that has passed is simply ignored.
+ */
+export const studyPin = pgTable(
+  "study_pin",
+  {
+    userId: userRef(),
+    certCode: text("cert_code").notNull(),
+    itemKey: text("item_key").notNull(),
+    day: date("day").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.certCode, t.itemKey] })],
 );
 
 /** Reminder emails already sent, by key (lib/reminders.ts), so none goes out twice. */
