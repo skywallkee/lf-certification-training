@@ -1,0 +1,181 @@
+id: cka-the-file-is-the-truth
+title: "The file is the truth"
+summary: "Release a change with kubectl apply, remove a setting through the file, and bring a hand-made Deployment under apply."
+lessons: [cka-kubectl-apply-command]
+competencies:
+  - cka/workloads-scheduling/application-deployments-perform-rolling-update
+type: build
+level: 2
+minutes: 15
+images: [nginx:1.28-alpine, nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Declarative management with configuration files"
+    url: https://kubernetes.io/docs/tasks/manage-kubernetes-objects/declarative-config/
+  - title: "Kubernetes docs: Server-Side Apply"
+    url: https://kubernetes.io/docs/reference/using-api/server-side-apply/
+
+scenario: |
+  The shop team at Larkspur Outfitters has agreed on a rule: what runs in the cluster is what the manifest
+  files say, and changes go through `kubectl apply`. The Deployment `web` in `shop` already follows it. Its
+  manifest was applied last week, and a copy is kept in the ConfigMap `release` in `shop`, under the key
+  `web.yaml`. The Deployment `cron-helper` does not follow the rule: somebody created it by hand with
+  `kubectl create`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: release
+    namespace: shop
+  data:
+    web.yaml: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: web
+        namespace: shop
+      spec:
+        replicas: 2
+        selector:
+          matchLabels:
+            app: web
+        template:
+          metadata:
+            labels:
+              app: web
+          spec:
+            containers:
+              - name: web
+                image: nginx:1.28-alpine
+                env:
+                  - name: GREETING
+                    value: hello
+                  - name: LEGACY_MODE
+                    value: "true"
+
+# web is applied the way the team did it last week; cron-helper is made by hand. The uid of cron-helper is
+# kept so that a check can tell whether the Deployment was deleted and made again.
+setup: |
+  kubectl -n shop get configmap release -o jsonpath='{.data.web\.yaml}' | kubectl apply -f -
+  kubectl -n shop create deployment cron-helper --image=nginx:1.29-alpine
+  kubectl -n shop rollout status deployment/web --timeout=150s
+  kubectl -n shop rollout status deployment/cron-helper --timeout=150s
+  kubectl create namespace lab-state
+  kubectl -n lab-state create configmap cron-helper --from-literal=uid="$(kubectl -n shop get deployment cron-helper -o jsonpath='{.metadata.uid}')"
+
+tasks:
+  - id: release
+    title: Release the new version through the file
+    weight: 40
+    goal: |
+      `web` must run three ready copies of `nginx:1.29-alpine`. Make the change in the manifest and send it
+      with `kubectl apply`, so that the record `kubectl apply` keeps of the manifest says the same as the
+      cluster.
+
+      To get the file: `kubectl -n shop get configmap release -o jsonpath='{.data.web\.yaml}' > web.yaml`
+    hints:
+      - "Edit the image and the number of copies in web.yaml, then apply the file. `kubectl diff -f web.yaml` shows what will change before you do."
+      - "`kubectl scale` and `kubectl set image` change the cluster but not the record of the last apply. The next apply of the old file would quietly undo them."
+      - "`kubectl -n shop apply view-last-applied deployment/web` prints what apply remembers."
+    checks:
+      - id: web-released
+        description: web has three ready copies of nginx:1.29-alpine
+        failMessage: Deployment web does not run three ready copies of nginx:1.29-alpine yet.
+        wait: 90s
+        script: |
+          kubectl -n shop get deployment web -o jsonpath='{.spec.template.spec.containers[*].image}' | tr ' ' '\n' | grep -Eqx '(docker\.io/(library/)?)?nginx:1\.29-alpine'
+          kubectl -n shop rollout status deployment/web --timeout=5s
+          [ "$(kubectl -n shop get deployment web -o jsonpath='{.status.readyReplicas}')" = 3 ]
+      - id: web-record-matches
+        description: The record of the last apply says the same as the cluster
+        failMessage: What kubectl apply remembers of web still shows the old image or the old number of copies. The change did not go through the file and kubectl apply.
+        script: |
+          kubectl -n shop get deployment web -o json --show-managed-fields | jq -e '
+            (.metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"] // "") as $a
+            | if $a != "" then
+                ($a | fromjson) as $l
+                | ($l.spec.replicas == 3 and ($l.spec.template.spec.containers[0].image | test("nginx:1\\.29-alpine$")))
+              else
+                any(.metadata.managedFields[]; .operation == "Apply")
+              end' >/dev/null
+
+  - id: legacy
+    title: Remove the old setting
+    weight: 30
+    goal: |
+      The environment variable `LEGACY_MODE` is no longer used. The containers of `web` must not have it any
+      more, and `GREETING` must stay.
+    hints:
+      - "Delete the two lines of that variable from web.yaml and apply the file again."
+      - "apply removes a field from the cluster when the field was in the last applied file and is gone from the new one."
+      - "Check with `kubectl -n shop set env deployment/web --list`."
+    checks:
+      - id: legacy-gone
+        description: The containers of web have GREETING and no LEGACY_MODE
+        failMessage: The Pod template of web still sets LEGACY_MODE, or it lost GREETING.
+        script: |
+          env=$(kubectl -n shop get deployment web -o jsonpath='{.spec.template.spec.containers[0].env[*].name}')
+          echo "$env" | tr ' ' '\n' | grep -qx GREETING
+          [ "$(echo "$env" | tr ' ' '\n' | grep -cx LEGACY_MODE || true)" = 0 ]
+
+  - id: adopt
+    title: Bring cron-helper under apply
+    weight: 30
+    goal: |
+      `cron-helper` was made with `kubectl create`, so `kubectl apply` has no record of it. Bring it under
+      apply without disturbing it: afterwards apply must have a record for it, and the Deployment and its
+      Pods must be the same ones as before.
+    hints:
+      - "You need a manifest for it first. The cluster can give you one: `kubectl get ... -o yaml`."
+      - "Applying a manifest that matches the live object changes nothing in the Pods. It only adds the record."
+      - "`kubectl apply -f` on the exported file works (the warning is expected). `kubectl apply set-last-applied --create-annotation=true -f` writes the record alone."
+    checks:
+      - id: cron-helper-recorded
+        description: kubectl apply has a record for cron-helper
+        failMessage: Deployment cron-helper has no record of an apply yet.
+        script: |
+          kubectl -n shop get deployment cron-helper -o json --show-managed-fields | jq -e '
+            ((.metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"] // "") != "")
+            or any(.metadata.managedFields[]; .operation == "Apply")' >/dev/null
+      - id: cron-helper-undisturbed
+        guard: true
+        description: cron-helper is the same Deployment with the same Pods as before
+        failMessage: Deployment cron-helper was deleted and made again, or its Pods were replaced. It had to stay as it was.
+        script: |
+          [ "$(kubectl -n shop get deployment cron-helper -o jsonpath='{.metadata.uid}')" = "$(kubectl -n lab-state get configmap cron-helper -o jsonpath='{.data.uid}')" ]
+          [ "$(kubectl -n shop get deployment cron-helper -o jsonpath='{.metadata.annotations.deployment\.kubernetes\.io/revision}')" = 1 ]
+
+solutions:
+  - title: Edit the file and apply it, then record cron-helper
+    script: |
+      kubectl -n shop get configmap release -o jsonpath='{.data.web\.yaml}' > web.yaml
+      sed -i 's|nginx:1.28-alpine|nginx:1.29-alpine|; s|replicas: 2|replicas: 3|; /name: LEGACY_MODE/,+1d' web.yaml
+      kubectl apply -f web.yaml
+      kubectl -n shop get deployment cron-helper -o yaml > cron-helper.yaml
+      kubectl apply set-last-applied --create-annotation=true -f cron-helper.yaml
+  - title: Server-side apply
+    script: |
+      kubectl -n shop get configmap release -o jsonpath='{.data.web\.yaml}' > web.yaml
+      sed -i 's|nginx:1.28-alpine|nginx:1.29-alpine|; s|replicas: 2|replicas: 3|; /name: LEGACY_MODE/,+1d' web.yaml
+      kubectl apply --server-side --force-conflicts -f web.yaml
+      kubectl -n shop create deployment cron-helper --image=nginx:1.29-alpine --dry-run=client -o yaml > cron-helper.yaml
+      kubectl apply --server-side --force-conflicts -f cron-helper.yaml
+
+wrong:
+  - title: The release made with commands, so the record of the last apply is out of date
+    fails: web-record-matches
+    script: |
+      kubectl -n shop set image deployment/web web=nginx:1.29-alpine
+      kubectl -n shop scale deployment web --replicas=3
+      kubectl -n shop set env deployment/web LEGACY_MODE-
+  - title: cron-helper deleted and applied again from an exported file
+    fails: cron-helper-undisturbed
+    script: |
+      kubectl -n shop create deployment cron-helper --image=nginx:1.29-alpine --dry-run=client -o yaml > cron-helper.yaml
+      kubectl -n shop delete deployment cron-helper
+      kubectl apply -f cron-helper.yaml

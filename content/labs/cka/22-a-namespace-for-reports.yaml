@@ -1,0 +1,199 @@
+id: cka-a-namespace-for-reports
+title: "A namespace for the reports team"
+summary: "Give a new team its own namespace with a limit on Pods, run their first workload, and point it at a Service in another namespace."
+lessons: [cka-namespaces]
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+type: build
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Namespaces"
+    url: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/
+  - title: "Kubernetes docs: Resource Quotas"
+    url: https://kubernetes.io/docs/concepts/policy/resource-quotas/
+  - title: "Kubernetes docs: DNS for Services and Pods"
+    url: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/
+
+scenario: |
+  Larkspur Outfitters has a new reports team. Until now everybody worked in the namespace `shop`, and the
+  reports jobs got in the way of the storefront. The team gets its own namespace, with a ceiling on how many
+  Pods it may run. Their first workload reads the product catalog, which stays where it is: the Service
+  `catalog` in `shop`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: catalog
+    template:
+      metadata:
+        labels:
+          app: catalog
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    selector:
+      app: catalog
+    ports:
+      - port: 80
+
+tasks:
+  - id: namespace
+    title: Create the namespace
+    weight: 20
+    goal: |
+      Create a namespace named `reports`. It must carry the label `team=reports`, which the billing scripts
+      use to find it.
+    hints:
+      - "`kubectl create namespace` makes it. A namespace is an object like any other, so it can be labelled."
+      - "`kubectl label namespace reports team=reports`, or a manifest with the label under `metadata.labels`."
+      - "Check with `kubectl get namespace reports --show-labels`."
+    checks:
+      - id: namespace-labelled
+        description: Namespace reports exists with the label team=reports
+        failMessage: Namespace reports is missing, or it does not carry the label team=reports.
+        script: |
+          [ "$(kubectl get namespace reports -o jsonpath='{.metadata.labels.team}')" = reports ]
+
+  - id: quota
+    title: Limit the namespace to four Pods
+    weight: 30
+    goal: |
+      The namespace `reports` must never hold more than **four** Pods at a time, whoever creates them.
+    hints:
+      - "Limits for a whole namespace are set by an object that lives inside that namespace."
+      - "It is a ResourceQuota. Its `spec.hard` lists the ceilings, and `pods` is one of the names it knows."
+      - "`kubectl -n reports create quota pod-limit --hard=pods=4`."
+    checks:
+      - id: four-pods-at-most
+        description: A quota in reports caps the number of Pods at four
+        failMessage: No ResourceQuota in the namespace reports limits pods to 4.
+        script: |
+          kubectl -n reports get resourcequota -o jsonpath='{range .items[*]}{.spec.hard.pods}{"\n"}{end}' | grep -qx 4
+
+  - id: workload
+    title: Run the first workload
+    weight: 25
+    goal: |
+      In `reports`, a Deployment named `nightly` must run two ready copies of `nginx:1.29-alpine`.
+    hints:
+      - "Every namespaced command takes `-n reports`. Without it you work in `default`."
+      - "`kubectl -n reports create deployment nightly --image=nginx:1.29-alpine --replicas=2`."
+      - "To stop typing the flag: `kubectl config set-context --current --namespace=reports`."
+    checks:
+      - id: nightly-ready
+        description: Deployment nightly has two ready copies of nginx:1.29-alpine in reports
+        failMessage: Deployment nightly is missing in the namespace reports, runs another image, or does not have two ready copies yet.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n reports get deployment nightly -o jsonpath='{.status.readyReplicas}')" = 2 ]
+          kubectl -n reports get deployment nightly -o jsonpath='{.spec.template.spec.containers[*].image}' | tr ' ' '\n' | grep -Eqx '(docker\.io/(library/)?)?nginx:1\.29-alpine'
+
+  - id: address
+    title: The catalog's address from another namespace
+    weight: 25
+    goal: |
+      The nightly job has to call the Service `catalog`, which is in `shop`. Save the DNS name a Pod in
+      `reports` must use to reach it to `/opt/answers/catalog-address.txt` on your workstation.
+    hints:
+      - "Inside its own namespace, a Service is found by its bare name. From another namespace, the name alone finds nothing."
+      - "The name grows to the right: service, then namespace, then `svc`, then the cluster's domain."
+      - "`catalog.shop` is enough. `catalog.shop.svc.cluster.local` is the full form."
+    checks:
+      - id: address-file
+        description: /opt/answers/catalog-address.txt holds a name that finds catalog from another namespace
+        failMessage: The file is missing, or the name in it does not find the Service catalog of shop from a Pod in reports.
+        runIn: workstation
+        script: |
+          tr -d '[:space:]' < /opt/answers/catalog-address.txt | grep -Eqx '(http://)?catalog\.shop(\.svc(\.cluster\.local)?)?\.?(:80)?/?'
+
+solutions:
+  - title: Commands
+    script: |
+      kubectl create namespace reports
+      kubectl label namespace reports team=reports
+      kubectl -n reports create quota pod-limit --hard=pods=4
+      kubectl -n reports create deployment nightly --image=nginx:1.29-alpine --replicas=2
+      echo catalog.shop.svc.cluster.local > /opt/answers/catalog-address.txt
+  - title: One manifest
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: reports
+        labels:
+          team: reports
+      ---
+      apiVersion: v1
+      kind: ResourceQuota
+      metadata:
+        name: reports-quota
+        namespace: reports
+      spec:
+        hard:
+          pods: "4"
+          requests.cpu: "2"
+      ---
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: nightly
+        namespace: reports
+      spec:
+        replicas: 2
+        selector:
+          matchLabels:
+            app: nightly
+        template:
+          metadata:
+            labels:
+              app: nightly
+          spec:
+            containers:
+              - name: web
+                image: nginx:1.29-alpine
+                resources:
+                  requests:
+                    cpu: 50m
+      YAML
+      echo http://catalog.shop > /opt/answers/catalog-address.txt
+
+wrong:
+  - title: The workload created in the default namespace
+    fails: nightly-ready
+    script: |
+      kubectl create namespace reports
+      kubectl label namespace reports team=reports
+      kubectl -n reports create quota pod-limit --hard=pods=4
+      kubectl create deployment nightly --image=nginx:1.29-alpine --replicas=2
+  - title: The bare Service name, which only works inside shop
+    fails: address-file
+    script: |
+      echo catalog > /opt/answers/catalog-address.txt
+  - title: The quota created in the wrong namespace
+    fails: four-pods-at-most
+    script: |
+      kubectl create namespace reports
+      kubectl -n shop create quota pod-limit --hard=pods=4
