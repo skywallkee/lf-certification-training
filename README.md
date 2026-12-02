@@ -47,7 +47,9 @@ Lessons can have a narrated, animated video (see [content/README.md](content/REA
 service speaks the narration with [Kokoro](https://github.com/thewh1teagle/kokoro-onnx), a small open text-to-speech
 model that runs on the CPU, so nothing goes to an outside service. Each sentence is synthesised once and kept in the
 `narration` volume; published lessons are narrated in the background a few seconds after the stack starts. Set
-`NARRATOR_URL=` (empty) in `.env` to skip it: the player then uses your browser's own voice.
+`NARRATOR_URL=` (empty) in `.env` to skip it: the player then uses your browser's own voice. In
+`docker compose logs narrator` each lesson gets a line when its narration starts and a summary line when it ends; set
+`LOG_LEVEL=debug` in `.env` to also log every sentence.
 
 Emails the app sends (sign-up verification, password reset links and study reminders) go to a local test inbox, [Mailpit](https://mailpit.axllent.org),
 at http://localhost:4025. Study reminders are off until a learner turns them on under Account; the web app checks for due

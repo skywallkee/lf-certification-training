@@ -29,7 +29,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ less
   }
   if (!sentence) return NextResponse.json({ error: "not found" }, { status: 404 });
   try {
-    const audio = await narrate(sentence);
+    const audio = await narrate(sentence, lesson);
     return new NextResponse(new Uint8Array(audio), {
       headers: {
         "content-type": "audio/mpeg",
@@ -39,7 +39,18 @@ export async function GET(request: Request, { params }: { params: Promise<{ less
       },
     });
   } catch (err) {
-    if (err instanceof NarratorUnavailable) return NextResponse.json({ error: "narrator unavailable" }, { status: 503 });
+    if (err instanceof NarratorUnavailable) {
+      warnUnavailable(err.message);
+      return NextResponse.json({ error: "narrator unavailable" }, { status: 503 });
+    }
     throw err;
   }
+}
+
+/** One warning a minute at most: a player asks for every sentence, and each would fail the same way. */
+let lastWarning = 0;
+function warnUnavailable(reason: string) {
+  if (Date.now() - lastWarning < 60_000) return;
+  lastWarning = Date.now();
+  console.warn(`[narration] the narrator is unavailable (${reason}); players use the browser's voice`);
 }
