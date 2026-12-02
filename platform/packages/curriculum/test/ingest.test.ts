@@ -117,7 +117,7 @@ describe.skipIf(!url)("content ingest", () => {
     // Each lesson row keeps the section its front matter names, so editor exports keep it too.
     const placed = await pool.query("SELECT l.id FROM lesson l JOIN lesson_section s ON s.cert_code = l.cert_code AND s.key = l.section AND l.id = ANY(s.lesson_ids) WHERE l.cert_code = 'CKA'");
     expect(placed.rows).toHaveLength(content.lessons.filter((l) => l.cert === "CKA").length);
-  });
+  }, 30_000); // loads and ingests the whole course: slower with every lesson and lab that is added
 
   it("removes the items marked mock in one step", async () => {
     const db = drizzle(pool, { schema });
