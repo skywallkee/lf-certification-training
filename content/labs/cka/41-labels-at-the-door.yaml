@@ -1,0 +1,306 @@
+id: cka-admission-labels-at-the-door
+title: "Labels at the door"
+summary: "Unblock a namespace held up by a dead admission webhook, then write an admission policy that turns away pods without an owner label in one namespace only."
+lessons: [cka-validating-and-mutating-admission-controllers]
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+  - cka/troubleshooting/troubleshoot-cluster-components
+type: build
+level: 3
+minutes: 20
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Validating Admission Policy"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/
+  - title: "Kubernetes docs: Dynamic Admission Control"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/
+
+scenario: |
+  Larkspur Outfitters wants every pod to say who owns it. A first attempt used a webhook server called
+  `label-checker`. That server was retired last week, but nobody removed its registration, and since then
+  nothing new starts in the reports namespace. The platform team now wants the rule back without a server to
+  look after: first for the shop only, as a trial.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: platform
+  ---
+  apiVersion: admissionregistration.k8s.io/v1
+  kind: ValidatingWebhookConfiguration
+  metadata:
+    name: label-checker
+  webhooks:
+    - name: pods.label-checker.larkspur.example
+      admissionReviewVersions: [v1]
+      sideEffects: None
+      failurePolicy: Fail
+      timeoutSeconds: 3
+      clientConfig:
+        service:
+          namespace: platform
+          name: label-checker
+          path: /validate
+          port: 443
+      rules:
+        - apiGroups: [""]
+          apiVersions: [v1]
+          operations: [CREATE]
+          resources: [pods]
+      namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: reports
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+
+# The nightly report is created only once the dead webhook is in force, so that none of its pods slips through.
+setup: |
+  timeout 60 sh -c "while kubectl -n reports run lfct-probe --image=nginx:1.29-alpine --dry-run=server >/dev/null 2>&1; do sleep 1; done"
+  kubectl -n reports create deployment nightly --image=nginx:1.29-alpine
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+
+tasks:
+  - id: webhook
+    title: Unblock the reports namespace
+    weight: 30
+    goal: |
+      Nothing new starts in `reports`: the Deployment `nightly` there has no pod. The webhook server
+      `label-checker` is gone for good and will not come back. Make pods start in `reports` again, and get the
+      pod of `nightly` running.
+    hints:
+      - "The Deployment exists and its pod does not. The object that tried to create the pod knows why: look at the events of the ReplicaSet."
+      - "The error says a webhook could not be called. Webhooks are registered in cluster-wide objects. See 'How a webhook works' in the lesson, and what `failurePolicy` decides."
+      - "Remove the registration of the dead webhook, or let it fail open. The Deployment retries slowly by now; restarting its rollout makes it try at once."
+    checks:
+      - id: reports-open
+        description: Pods can be created in reports again
+        failMessage: Creating a pod in reports still fails.
+        script: |
+          kubectl -n reports run lfct-probe --image=nginx:1.29-alpine --dry-run=server
+      - id: nightly-runs
+        description: The pod of nightly runs
+        failMessage: The Deployment nightly has no running pod yet. It may be waiting a long time before it tries again.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n reports get deployment nightly -o jsonpath='{.status.availableReplicas}')" = 1 ]
+
+  - id: policy
+    title: No owner, no entry, in the shop
+    weight: 45
+    goal: |
+      In the namespace `shop`, creating a pod that has no label with the key `owner` must be rejected by the
+      API server, with no webhook server involved. Pods that carry an `owner` label must be accepted as
+      before, and every other namespace must stay as open as it is now.
+    hints:
+      - "The API server can evaluate a rule by itself. See 'Webhook, policy or built-in plugin' in the lesson."
+      - "Two objects are needed: one holds the rule as a CEL expression, the other switches it on and says where. Without the second, the first does nothing."
+      - "Write a ValidatingAdmissionPolicy for the creation of pods whose expression requires the label key, and a binding with the action Deny that is limited to the namespace shop. Test with `kubectl run --dry-run=server`."
+    checks:
+      - id: shop-rejects-unlabelled
+        description: A pod without an owner label is rejected in shop by an admission policy
+        failMessage: A pod without an owner label can still be created in shop, or it is not an admission policy that rejects it.
+        wait: 30s
+        script: |
+          if out=$(kubectl -n shop run lfct-probe --image=nginx:1.29-alpine --dry-run=server 2>&1); then
+            echo "a pod without an owner label was accepted"
+            exit 1
+          fi
+          echo "$out"
+          echo "$out" | grep -q ValidatingAdmissionPolicy
+      - id: shop-accepts-labelled
+        guard: true
+        description: A pod with an owner label is accepted in shop
+        failMessage: A pod that carries an owner label is rejected in shop too.
+        script: |
+          kubectl -n shop run lfct-probe --image=nginx:1.29-alpine --labels=owner=team-shop --dry-run=server
+      - id: other-namespaces-open
+        guard: true
+        description: Pods without an owner label are still accepted outside shop
+        failMessage: Pods without an owner label are now rejected outside shop as well. The rule must apply to shop only.
+        script: |
+          kubectl -n payments run lfct-probe --image=nginx:1.29-alpine --dry-run=server
+          kubectl -n kube-system run lfct-probe --image=nginx:1.29-alpine --dry-run=server
+          kubectl -n default run lfct-probe --image=nginx:1.29-alpine --dry-run=server
+
+  - id: storefront
+    title: Make the storefront comply
+    weight: 25
+    goal: |
+      The pods of the Deployment `storefront` in `shop` were created before the rule and have no owner. Its
+      next rollout would be turned away at the door. Make every storefront pod carry the label
+      `owner=team-shop`, now and after any later rollout, with both copies ready.
+    hints:
+      - "An admission rule looks only at requests. Pods that already run are not checked again, but their replacements will be."
+      - "Pods get their labels from the Deployment's pod template."
+      - "Add the label to the pod template of the Deployment and wait for the rollout. The selector can stay as it is."
+    checks:
+      - id: storefront-owned
+        description: Both storefront pods run and carry owner=team-shop
+        failMessage: Not every storefront pod carries owner=team-shop, or two of them are not ready yet.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.updatedReplicas}/{.status.availableReplicas}/{.status.replicas}')" = 2/2/2 ]
+          [ "$(kubectl -n shop get pods -l app=storefront -o json | jq '[.items[] | select(.metadata.deletionTimestamp == null) | select(.metadata.labels.owner != "team-shop")] | length')" = 0 ]
+      - id: storefront-next-rollout
+        description: Pods of the next storefront rollout will carry the label too
+        failMessage: A storefront pod created from now on would have no owner label.
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.spec.template.metadata.labels.owner}')" = team-shop ]
+
+solutions:
+  - title: Delete the dead webhook; a policy bound to the namespace shop
+    script: |
+      kubectl delete validatingwebhookconfiguration label-checker
+      kubectl -n reports rollout restart deployment nightly
+      kubectl apply -f - <<'YAML'
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicy
+      metadata:
+        name: require-owner
+      spec:
+        failurePolicy: Fail
+        matchConstraints:
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: ["v1"]
+              operations: ["CREATE"]
+              resources: ["pods"]
+        validations:
+          - expression: "has(object.metadata.labels) && 'owner' in object.metadata.labels"
+            message: "Pods in shop need an owner label"
+      ---
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicyBinding
+      metadata:
+        name: require-owner-in-shop
+      spec:
+        policyName: require-owner
+        validationActions: [Deny]
+        matchResources:
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: shop
+      YAML
+      kubectl -n shop patch deployment storefront --type merge -p '{"spec":{"template":{"metadata":{"labels":{"owner":"team-shop"}}}}}'
+  - title: Let the webhook fail open; the namespace written into the policy itself
+    script: |
+      kubectl patch validatingwebhookconfiguration label-checker --type json -p '[{"op":"replace","path":"/webhooks/0/failurePolicy","value":"Ignore"}]'
+      kubectl -n reports scale deployment nightly --replicas=0
+      kubectl -n reports scale deployment nightly --replicas=1
+      kubectl -n shop get deployment storefront -o json | jq 'del(.metadata.resourceVersion) | .spec.template.metadata.labels.owner = "team-shop"' | kubectl replace -f -
+      kubectl apply -f - <<'YAML'
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicy
+      metadata:
+        name: shop-pods-have-owners
+      spec:
+        matchConstraints:
+          namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: [shop]
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: ["v1"]
+              operations: ["CREATE"]
+              resources: ["pods"]
+        validations:
+          - expression: "'owner' in object.metadata.?labels.orValue({})"
+      ---
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicyBinding
+      metadata:
+        name: shop-pods-have-owners
+      spec:
+        policyName: shop-pods-have-owners
+        validationActions: [Deny]
+      YAML
+
+wrong:
+  - title: A stand-in Service for the dead webhook, with nothing behind it
+    fails: reports-open
+    script: |
+      kubectl -n platform create service clusterip label-checker --tcp=443:443
+  - title: A policy without a binding
+    fails: shop-rejects-unlabelled
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicy
+      metadata:
+        name: require-owner
+      spec:
+        matchConstraints:
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: ["v1"]
+              operations: ["CREATE"]
+              resources: ["pods"]
+        validations:
+          - expression: "has(object.metadata.labels) && 'owner' in object.metadata.labels"
+      YAML
+  - title: A binding for the whole cluster
+    fails: other-namespaces-open
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicy
+      metadata:
+        name: require-owner
+      spec:
+        matchConstraints:
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: ["v1"]
+              operations: ["CREATE"]
+              resources: ["pods"]
+        validations:
+          - expression: "has(object.metadata.labels) && 'owner' in object.metadata.labels"
+      ---
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicyBinding
+      metadata:
+        name: require-owner-everywhere
+      spec:
+        policyName: require-owner
+        validationActions: [Deny]
+      YAML
+  - title: Labelling only the storefront pods that run now
+    fails: storefront-next-rollout
+    script: |
+      kubectl -n shop label pods -l app=storefront owner=team-shop
