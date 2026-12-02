@@ -1,0 +1,169 @@
+id: cka-node-selectors-reports-on-the-fast-disks
+title: "Reports on the fast disks"
+summary: "Describe three nodes with labels, pin a workload to the nodes with fast disks, and get a pod running whose node selector matches no node."
+lessons: [cka-node-selectors]
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+type: build
+level: 1
+minutes: 12
+clusters:
+  - name: k8s
+    workers: 2
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Assigning Pods to Nodes"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/
+  - title: "Kubernetes docs: Assign Pods to Nodes"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/assign-pods-nodes/
+
+scenario: |
+  Larkspur Outfitters bought two new machines. `node01` and `node02` have fast SSDs; `controlplane` still has
+  the old spinning disk, down in the cellar rack. Nobody told the cluster. The report builder crawls when it
+  lands on the slow disk, and the archiver, which wants exactly that slow, cheap disk, has not started at all.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: report-builder
+    namespace: reports
+  spec:
+    replicas: 3
+    selector:
+      matchLabels:
+        app: report-builder
+    template:
+      metadata:
+        labels:
+          app: report-builder
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: archiver
+    namespace: reports
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: archiver
+    template:
+      metadata:
+        labels:
+          app: archiver
+      spec:
+        terminationGracePeriodSeconds: 1
+        nodeSelector:
+          disktype: hdd
+          rack: cellar
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl -n reports rollout status deployment report-builder --timeout=150s
+
+tasks:
+  - id: builder
+    title: Keep the report builder on the SSD nodes
+    weight: 60
+    goal: |
+      Record on the nodes which ones have an SSD: `node01` and `node02` get the label `disktype=ssd`, and no
+      other node does. Then make sure every pod of the Deployment `report-builder` in `reports` runs on a node
+      with that label, now and after every future restart.
+    hints:
+      - "Two steps: first the nodes must say what they have, then the pods must say what they need."
+      - "Node labels are ordinary labels. The pod side is one field in the pod template. See 'Your own labels' and 'What it is' in the lesson."
+      - "`kubectl label node node01 node02 disktype=ssd`, then add `nodeSelector: {disktype: ssd}` to the Deployment's pod template and wait for the rollout."
+    checks:
+      - id: ssd-labels
+        description: node01 and node02, and only they, carry disktype=ssd
+        failMessage: The nodes with the label disktype=ssd are not exactly node01 and node02.
+        script: |
+          [ "$(kubectl get nodes -l disktype=ssd -o jsonpath='{.items[*].metadata.name}' | tr ' ' '\n' | sort | xargs)" = "node01 node02" ]
+      - id: builder-on-ssd
+        description: All three report-builder pods run on SSD nodes, and their template asks for one
+        failMessage: Not every report-builder pod runs on node01 or node02, or nothing in the pod template keeps the next pod there.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n reports get deployment report-builder -o jsonpath='{.status.updatedReplicas}/{.status.availableReplicas}/{.status.replicas}')" = 3/3/3 ]
+          pods=$(kubectl -n reports get pods -l app=report-builder -o json | jq '[.items[] | select(.metadata.deletionTimestamp == null)]')
+          [ "$(jq 'length' <<<"$pods")" = 3 ]
+          [ "$(jq '[.[] | select(.spec.nodeName != "node01" and .spec.nodeName != "node02")] | length' <<<"$pods")" = 0 ]
+          # The pods ask for the label themselves: with a node selector, or with a required node affinity rule on it.
+          jq -e 'all(.[]; .spec.nodeSelector.disktype == "ssd"
+            or ((.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms // []) | length > 0
+                and all(.[]; any(.matchExpressions[]?; .key == "disktype" and .operator == "In" and .values == ["ssd"]))))' <<<"$pods" >/dev/null
+      - id: builder-still-three
+        guard: true
+        description: The Deployment report-builder still wants three copies
+        failMessage: The Deployment report-builder was scaled or removed.
+        script: |
+          [ "$(kubectl -n reports get deployment report-builder -o jsonpath='{.spec.replicas}')" = 3 ]
+
+  - id: archiver
+    title: Start the archiver
+    weight: 40
+    goal: |
+      The pod of the Deployment `archiver` in `reports` is waiting. Its node selector is right: the archiver
+      belongs on the slow disk in the cellar rack, which is `controlplane`. Make it run there without changing
+      the Deployment.
+    hints:
+      - "Ask the pod why it waits, then compare what it asks for with what the nodes say about themselves."
+      - "A node selector with several keys needs a node that has all of them. See 'Several keys: all of them must match' in the lesson."
+      - "`kubectl get nodes --show-labels` shows that no node has `disktype=hdd` or `rack=cellar`. Put both labels on `controlplane`."
+    checks:
+      - id: archiver-runs
+        description: The archiver's pod runs on controlplane
+        failMessage: The archiver has no running pod on controlplane.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n reports get deployment archiver -o jsonpath='{.status.availableReplicas}')" = 1 ]
+          [ "$(kubectl -n reports get pods -l app=archiver -o jsonpath='{.items[*].spec.nodeName}')" = controlplane ]
+      - id: archiver-untouched
+        guard: true
+        description: The archiver still asks for disktype=hdd and rack=cellar
+        failMessage: The archiver's node selector was changed. The Deployment is right; the nodes are not described.
+        script: |
+          [ "$(kubectl -n reports get deployment archiver -o json | jq -c '.spec.template.spec.nodeSelector')" = '{"disktype":"hdd","rack":"cellar"}' ]
+          [ "$(kubectl -n reports get deployment archiver -o json | jq '.spec.template.spec.nodeName // ""')" = '""' ]
+
+solutions:
+  - title: Labels with kubectl label, a node selector by patch
+    script: |
+      kubectl label node node01 node02 disktype=ssd
+      kubectl -n reports patch deployment report-builder --type merge -p '{"spec":{"template":{"spec":{"nodeSelector":{"disktype":"ssd"}}}}}'
+      kubectl label node controlplane disktype=hdd rack=cellar
+  - title: A required node affinity rule instead of a node selector
+    script: |
+      kubectl label node node01 disktype=ssd
+      kubectl label node node02 disktype=ssd
+      kubectl -n reports patch deployment report-builder --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"disktype","operator":"In","values":["ssd"]}]}]}}}}}}}'
+      kubectl label node controlplane rack=cellar disktype=hdd
+
+wrong:
+  - title: Every node labelled ssd
+    fails: ssd-labels
+    script: |
+      kubectl label nodes --all disktype=ssd
+      kubectl -n reports patch deployment report-builder --type merge -p '{"spec":{"template":{"spec":{"nodeSelector":{"disktype":"ssd"}}}}}'
+  - title: Labels on the nodes, nothing in the pod template
+    fails: builder-on-ssd
+    script: |
+      kubectl label node node01 node02 disktype=ssd
+      kubectl -n reports rollout restart deployment report-builder
+  - title: The archiver's selector removed
+    fails: archiver-untouched
+    script: |
+      kubectl -n reports patch deployment archiver --type json -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector"}]'

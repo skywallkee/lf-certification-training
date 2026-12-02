@@ -1,0 +1,205 @@
+id: cka-os-upgrades-node01-goes-to-the-workshop
+title: "node01 goes to the workshop"
+summary: "Put a node back into service that was left cordoned, then empty another node for maintenance: past a DaemonSet, a pod with local data and a pod nobody manages."
+lessons: [cka-os-upgrades]
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: build
+level: 2
+minutes: 15
+clusters:
+  - name: k8s
+    workers: 2
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Safely Drain a Node"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/safely-drain-node/
+  - title: "Kubernetes docs: Disruptions"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/disruptions/
+  - title: "kubectl reference: kubectl drain"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_drain/
+
+scenario: |
+  `node01` at Larkspur Outfitters gets a new kernel this afternoon, and the technician wants it empty before
+  he touches it. Almost everything in the shop runs on `node01` at the moment, because `node02` came back from
+  the same treatment last week and nobody told the cluster that it may be used again. The pod `scratch` in
+  `shop` is the leftover of a test; nobody will miss it.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: monitoring
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: DaemonSet
+  metadata:
+    name: node-agent
+    namespace: monitoring
+  spec:
+    selector:
+      matchLabels:
+        app: node-agent
+    template:
+      metadata:
+        labels:
+          app: node-agent
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 0
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: cart
+    namespace: shop
+  spec:
+    replicas: 0
+    selector:
+      matchLabels:
+        app: cart
+    template:
+      metadata:
+        labels:
+          app: cart
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - name: cache
+                mountPath: /cache
+        volumes:
+          - name: cache
+            emptyDir: {}
+
+# The workloads start while node01 is the only open node, so all of their pods land there. node02 stays closed.
+setup: |
+  kubectl -n monitoring rollout status daemonset node-agent --timeout=150s
+  kubectl cordon controlplane node02
+  kubectl -n shop scale deployment storefront --replicas=3
+  kubectl -n shop scale deployment cart --replicas=2
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  kubectl -n shop rollout status deployment cart --timeout=150s
+  timeout 60 sh -c 'until kubectl -n shop get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n shop run scratch --image=nginx:1.29-alpine
+  kubectl -n shop wait --for=condition=Ready pod/scratch --timeout=120s
+  kubectl uncordon controlplane
+
+tasks:
+  - id: node02
+    title: Put node02 back into service
+    weight: 30
+    goal: |
+      `node02` is healthy, yet no new pod is placed on it. Make it take pods again.
+    hints:
+      - "`kubectl get nodes` shows more than Ready in the STATUS column."
+      - "A node stays closed after a drain until somebody opens it again. See 'The three commands' in the lesson."
+      - "`kubectl uncordon node02`"
+    checks:
+      - id: node02-open
+        description: node02 takes new pods again
+        failMessage: node02 is still closed for scheduling.
+        script: |
+          [ "$(kubectl get node node02 -o json | jq -c '[.spec.unschedulable // false, (.spec.taints // [] | length)]')" = '[false,0]' ]
+
+  - id: drain
+    title: Empty node01
+    weight: 70
+    goal: |
+      Prepare `node01` for the technician: no new pod may be placed on it, and no pod may run on it any more,
+      apart from the pods of DaemonSets, which belong to the node. The Deployments `storefront` and `cart` in
+      `shop` must be back at full strength on the other nodes. The local cache data of `cart` and the pod
+      `scratch` may be lost.
+    hints:
+      - "One kubectl command closes a node and evicts its pods. Run it without options first and read what it refuses to do."
+      - "It refuses three kinds of pods until you say that you know what you are doing: DaemonSet pods, pods with emptyDir data, and pods without a controller. See 'The three commands' in the lesson."
+      - "`kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --force`"
+    checks:
+      - id: node01-closed
+        description: node01 is closed for new pods
+        failMessage: node01 still takes new pods.
+        script: |
+          [ "$(kubectl get node node01 -o jsonpath='{.spec.unschedulable}')" = true ]
+      - id: node01-empty
+        description: Only DaemonSet pods are left on node01
+        failMessage: Pods that do not belong to a DaemonSet still run on node01.
+        wait: 60s
+        script: |
+          [ "$(kubectl get pods -A --field-selector spec.nodeName=node01 -o json | jq '[.items[] | select(.status.phase == "Running" or .status.phase == "Pending") | select(any(.metadata.ownerReferences[]?; .kind == "DaemonSet") | not)] | length')" = 0 ]
+      - id: shop-recovered
+        description: storefront and cart run at full strength on the other nodes
+        failMessage: storefront does not have 3 available pods, or cart does not have 2.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n shop get deployment storefront cart -o jsonpath='{range .items[*]}{.status.availableReplicas}/{.spec.replicas} {end}')" = "3/3 2/2 " ]
+      - id: agents-stay
+        guard: true
+        description: The node agent still runs on all three nodes, and node01 is still part of the cluster
+        failMessage: The DaemonSet node-agent was removed or no longer runs on every node, or node01 was deleted from the cluster.
+        script: |
+          [ "$(kubectl -n monitoring get daemonset node-agent -o jsonpath='{.status.desiredNumberScheduled}/{.status.numberReady}')" = 3/3 ]
+          kubectl get node node01 >/dev/null
+
+solutions:
+  - title: Uncordon, then drain with the three options
+    script: |
+      kubectl uncordon node02
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --force --timeout=120s
+  - title: Cordon, remove the unmanaged pod by hand, drain, uncordon last
+    script: |
+      kubectl cordon node01
+      kubectl -n shop delete pod scratch
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --timeout=120s
+      kubectl uncordon node02
+
+wrong:
+  - title: Cordon only
+    fails: node01-empty
+    script: |
+      kubectl uncordon node02
+      kubectl cordon node01
+  - title: Draining without opening node02
+    fails: node02-open
+    script: |
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --force --timeout=120s
+  - title: Deleting the DaemonSet so that the drain has nothing to complain about
+    fails: agents-stay
+    script: |
+      kubectl uncordon node02
+      kubectl -n monitoring delete daemonset node-agent
+      kubectl drain node01 --delete-emptydir-data --force --timeout=120s
+  - title: Deleting the pods without closing the node
+    fails: node01-closed
+    script: |
+      kubectl uncordon node02
+      kubectl -n shop delete pods --all

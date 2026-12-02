@@ -1,0 +1,130 @@
+id: cka-manual-scheduling-the-scheduler-is-out
+title: "The scheduler is out"
+summary: "Get a waiting pod onto a node while the cluster has no scheduler, and place a second pod on the control plane node, past its taint."
+lessons: [cka-manual-scheduling]
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+  - cka/troubleshooting/troubleshoot-cluster-components
+type: fix
+level: 2
+minutes: 15
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Assigning Pods to Nodes (nodeName)"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#nodename
+  - title: "Kubernetes docs: Kubernetes Scheduler"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/kube-scheduler/
+
+scenario: |
+  The security team at Larkspur Outfitters took the scheduler of this cluster out of service an hour ago to
+  examine it, and they want it to stay out until they are done. The shop does not wait: the receipt printer's
+  pod was created ten minutes ago and has not moved since, and the platform team needs a small pod on the
+  control plane node itself. Today you are the scheduler.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+
+setup: |
+  ssh controlplane 'mv /etc/kubernetes/manifests/kube-scheduler.yaml /root/kube-scheduler.yaml'
+  timeout 90 sh -c 'until [ -z "$(kubectl -n kube-system get pods -l component=kube-scheduler -o name)" ]; do sleep 1; done'
+  timeout 60 sh -c 'until kubectl -n shop get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n shop run receipt-printer --image=nginx:1.29-alpine --labels=app=receipt-printer
+
+tasks:
+  - id: printer
+    title: Get the receipt printer running
+    weight: 60
+    goal: |
+      The pod `receipt-printer` in `shop` has no node. Get a pod with that name and the same image running on
+      `node01`. The scheduler must stay out of service: do not start it again.
+    hints:
+      - "`kubectl get pod -o wide` shows no node, and `kubectl describe pod` shows no events at all. Nobody is looking at this pod."
+      - "A pod runs on the node named in one field of its spec. That field cannot be changed on a pod that exists. See 'How it works' and 'Using it' in the lesson."
+      - "Save the pod with `kubectl get pod receipt-printer -o yaml`, add `nodeName: node01` under `spec`, then `kubectl replace --force -f` the file."
+    checks:
+      - id: printer-runs
+        description: The pod receipt-printer runs on node01
+        failMessage: There is no running pod receipt-printer on node01 with the image nginx:1.29-alpine.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get pod receipt-printer -o jsonpath='{.spec.nodeName} {.status.phase} {.spec.containers[0].image}')" = "node01 Running nginx:1.29-alpine" ]
+      - id: scheduler-still-out
+        guard: true
+        description: The scheduler is still out of service
+        failMessage: The scheduler runs again. The security team asked for it to stay out of service.
+        script: |
+          [ -z "$(ssh controlplane 'grep -rls kube-scheduler /etc/kubernetes/manifests || true')" ]
+          [ -z "$(kubectl get pods -A -o json | jq -r '.items[] | select(any(.spec.containers[]; ((.command // []) + (.args // [])) | any(test("kube-scheduler")))) | .metadata.name')" ]
+
+  - id: disk-check
+    title: Put a pod on the control plane node
+    weight: 40
+    goal: |
+      Run a pod named `disk-check` in `shop` with the image `nginx:1.29-alpine` on the node `controlplane`.
+      That node is closed to ordinary pods by a taint, and the taint must stay as it is.
+    hints:
+      - "A taint with the effect NoSchedule is an instruction to the scheduler. Ask yourself who reads it when there is no scheduler involved."
+      - "A pod that names its node never passes the scheduler, so nothing checks the taint. See 'nodeName compared with the alternatives' in the lesson."
+      - "`kubectl -n shop run disk-check --image=nginx:1.29-alpine --overrides='{\"spec\":{\"nodeName\":\"controlplane\"}}'`"
+    checks:
+      - id: disk-check-runs
+        description: The pod disk-check runs on controlplane
+        failMessage: There is no running pod disk-check on the node controlplane with the image nginx:1.29-alpine.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get pod disk-check -o jsonpath='{.spec.nodeName} {.status.phase} {.spec.containers[0].image}')" = "controlplane Running nginx:1.29-alpine" ]
+      - id: taint-stays
+        guard: true
+        description: The control plane node still has its taint
+        failMessage: The taint of the node controlplane is gone. It has to stay.
+        script: |
+          kubectl get node controlplane -o json | jq -e 'any(.spec.taints[]?; .key == "node-role.kubernetes.io/control-plane" and .effect == "NoSchedule")' >/dev/null
+
+solutions:
+  - title: Recreate the pod with nodeName, kubectl run with an override
+    script: |
+      kubectl -n shop get pod receipt-printer -o json | jq 'del(.metadata.resourceVersion, .metadata.uid, .status) | .spec.nodeName = "node01"' > /tmp/receipt-printer.json
+      kubectl -n shop delete pod receipt-printer --wait
+      kubectl create -f /tmp/receipt-printer.json
+      kubectl -n shop run disk-check --image=nginx:1.29-alpine --overrides='{"spec":{"nodeName":"controlplane"}}'
+  - title: Bind the waiting pod, as the scheduler would, and a manifest for the second
+    script: |
+      echo '{"apiVersion":"v1","kind":"Binding","metadata":{"name":"receipt-printer"},"target":{"apiVersion":"v1","kind":"Node","name":"node01"}}' | kubectl create --raw /api/v1/namespaces/shop/pods/receipt-printer/binding -f -
+      kubectl apply -f - <<MANIFEST
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: disk-check
+        namespace: shop
+      spec:
+        nodeName: controlplane
+        containers:
+          - name: disk-check
+            image: nginx:1.29-alpine
+      MANIFEST
+
+wrong:
+  - title: A node selector, which only the scheduler reads
+    fails: printer-runs
+    script: |
+      kubectl -n shop delete pod receipt-printer --wait
+      kubectl -n shop run receipt-printer --image=nginx:1.29-alpine --overrides='{"spec":{"nodeSelector":{"kubernetes.io/hostname":"node01"}}}'
+      kubectl -n shop run disk-check --image=nginx:1.29-alpine --overrides='{"spec":{"nodeName":"controlplane"}}'
+  - title: Starting the scheduler again
+    fails: scheduler-still-out
+    script: |
+      ssh controlplane sudo mv /root/kube-scheduler.yaml /etc/kubernetes/manifests/kube-scheduler.yaml
+      kubectl -n shop run disk-check --image=nginx:1.29-alpine --overrides='{"spec":{"nodeName":"controlplane"}}'
+  - title: Removing the taint to let the pod in
+    fails: taint-stays
+    script: |
+      echo '{"apiVersion":"v1","kind":"Binding","metadata":{"name":"receipt-printer"},"target":{"apiVersion":"v1","kind":"Node","name":"node01"}}' | kubectl create --raw /api/v1/namespaces/shop/pods/receipt-printer/binding -f -
+      kubectl taint nodes controlplane node-role.kubernetes.io/control-plane:NoSchedule-
+      kubectl -n shop run disk-check --image=nginx:1.29-alpine --overrides='{"spec":{"nodeName":"controlplane"}}'

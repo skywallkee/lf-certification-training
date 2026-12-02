@@ -1,0 +1,184 @@
+id: cka-taints-thrown-off-the-node
+title: "Thrown off the node"
+summary: "Find out why a workload lost its node to a NoExecute taint, reopen the node, and give another workload a limited time to stay on a node that gets the same taint tonight."
+lessons: [cka-taints-and-tolerations]
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+type: fix
+level: 2
+minutes: 15
+clusters:
+  - name: k8s
+    workers: 2
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Taints and Tolerations"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
+  - title: "kubectl reference: kubectl taint"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_taint/
+
+scenario: |
+  This morning a technician swapped a network card in `node01` at Larkspur Outfitters. Before he started, a
+  colleague marked the node so that everything moved away. The card is in, the node is healthy, the colleague
+  went home, and the payments ledger, which may only run on `node01`, has been down since. Tonight the same
+  technician does `node02`, and the session cache that lives there loses every login when it is moved too early.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: ledger
+    template:
+      metadata:
+        labels:
+          app: ledger
+      spec:
+        terminationGracePeriodSeconds: 1
+        nodeSelector:
+          kubernetes.io/hostname: node01
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: sessions
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: sessions
+    template:
+      metadata:
+        labels:
+          app: sessions
+      spec:
+        terminationGracePeriodSeconds: 1
+        nodeSelector:
+          kubernetes.io/hostname: node02
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl -n payments rollout status deployment ledger --timeout=150s
+  kubectl -n shop rollout status deployment sessions --timeout=150s
+  kubectl taint nodes node01 hardware=maintenance:NoExecute
+  timeout 90 sh -c "until kubectl -n payments get pods -l app=ledger -o jsonpath='{.items[*].status.conditions[?(@.type==\"PodScheduled\")].reason}' | grep -q Unschedulable; do sleep 1; done"
+
+tasks:
+  - id: ledger
+    title: Bring the ledger back
+    weight: 50
+    goal: |
+      The Deployment `ledger` in `payments` has no running pod. Find out what keeps it off `node01` and remove
+      the cause: the maintenance on `node01` is over, and the node must take ordinary pods again. The ledger
+      itself is configured correctly and must not be changed.
+    hints:
+      - "Start with the pod that waits: its events name what stands in the way."
+      - "The node carries something that repels pods and also removed the ones that were running. See 'NoExecute and tolerationSeconds' in the lesson."
+      - "`kubectl describe node node01` shows the taint `hardware=maintenance:NoExecute`. Remove it with `kubectl taint nodes node01 hardware=maintenance:NoExecute-`."
+    checks:
+      - id: ledger-runs
+        description: The ledger's pod runs on node01
+        failMessage: The ledger has no running pod on node01.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n payments get deployment ledger -o jsonpath='{.status.availableReplicas}')" = 1 ]
+          [ "$(kubectl -n payments get pods -l app=ledger -o jsonpath='{.items[*].spec.nodeName}')" = node01 ]
+      - id: node01-open
+        description: node01 takes ordinary pods again
+        failMessage: node01 still has a taint, or is closed for scheduling.
+        script: |
+          [ "$(kubectl get node node01 -o json | jq '(.spec.taints // []) | length')" = 0 ]
+          [ "$(kubectl get node node01 -o json | jq '.spec.unschedulable // false')" = false ]
+      - id: ledger-untouched
+        guard: true
+        description: The ledger has no tolerations of its own and is still pinned to node01
+        failMessage: The Deployment ledger was changed. It is right as it is; the node is not.
+        script: |
+          [ "$(kubectl -n payments get deployment ledger -o json | jq -c '[.spec.template.spec.tolerations // [], .spec.template.spec.nodeSelector]')" = '[[],{"kubernetes.io/hostname":"node01"}]' ]
+
+  - id: sessions
+    title: Give the session cache ten minutes
+    weight: 50
+    goal: |
+      Tonight `node02` gets the same taint, `hardware=maintenance` with the effect that evicts running pods.
+      The pods of the Deployment `sessions` in `shop` must then stay on the node for 10 minutes, long enough
+      to hand their logins over, and be evicted after that. Prepare the Deployment now. Do not taint `node02`
+      yourself.
+    hints:
+      - "A toleration can let a pod stay for a limited time after the taint appears."
+      - "The field is `tolerationSeconds`, and it only means something together with one effect. See 'NoExecute and tolerationSeconds' in the lesson."
+      - "Add `tolerations: [{key: hardware, operator: Equal, value: maintenance, effect: NoExecute, tolerationSeconds: 600}]` to the pod template."
+    checks:
+      - id: sessions-stay-ten-minutes
+        description: The sessions pods tolerate hardware=maintenance:NoExecute for 600 seconds
+        failMessage: The pods of sessions would not stay exactly 10 minutes on a node tainted hardware=maintenance:NoExecute. They would leave at once, or never.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deployment sessions -o jsonpath='{.status.updatedReplicas}/{.status.availableReplicas}/{.status.replicas}')" = 2/2/2 ]
+          pods=$(kubectl -n shop get pods -l app=sessions -o json | jq '[.items[] | select(.metadata.deletionTimestamp == null)]')
+          # Every toleration that matches the taint decides together: the pod stays as long as the most generous one says.
+          jq -e 'length == 2 and all(.[];
+            [.spec.tolerations[]? | select(((.key // "") == "" and .operator == "Exists") or (.key == "hardware" and ((.operator // "Equal") == "Exists" or .value == "maintenance")))
+                                  | select((.effect // "") == "" or .effect == "NoExecute")] as $m
+            | ($m | length) > 0 and all($m[]; .tolerationSeconds == 600))' <<<"$pods" >/dev/null
+      - id: node02-not-tainted
+        guard: true
+        description: node02 is not tainted yet, and the sessions pods run there
+        failMessage: node02 is tainted or closed already, or the sessions pods left it. The maintenance is tonight, not now.
+        script: |
+          [ "$(kubectl get node node02 -o json | jq -c '[((.spec.taints // []) | length), (.spec.unschedulable // false)]')" = '[0,false]' ]
+          [ "$(kubectl -n shop get pods -l app=sessions -o json | jq '[.items[] | select(.metadata.deletionTimestamp == null and .spec.nodeName != "node02")] | length')" = 0 ]
+
+solutions:
+  - title: Remove the taint, add a timed toleration by patch
+    script: |
+      kubectl taint nodes node01 hardware=maintenance:NoExecute-
+      kubectl -n shop patch deployment sessions --type merge -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"hardware","operator":"Equal","value":"maintenance","effect":"NoExecute","tolerationSeconds":600}]}}}}'
+  - title: Remove every taint with that key, toleration with Exists
+    script: |
+      kubectl taint node node01 hardware-
+      kubectl -n shop get deployment sessions -o json | jq 'del(.metadata.resourceVersion) | .spec.template.spec.tolerations = [{"key":"hardware","operator":"Exists","effect":"NoExecute","tolerationSeconds":600}]' | kubectl replace -f -
+
+wrong:
+  - title: A toleration on the ledger instead of reopening the node
+    fails: node01-open
+    script: |
+      kubectl -n payments patch deployment ledger --type merge -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"hardware","operator":"Exists","effect":"NoExecute"}]}}}}'
+  - title: A toleration without a time limit
+    fails: sessions-stay-ten-minutes
+    script: |
+      kubectl taint nodes node01 hardware=maintenance:NoExecute-
+      kubectl -n shop patch deployment sessions --type merge -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"hardware","operator":"Equal","value":"maintenance","effect":"NoExecute"}]}}}}'
+  - title: Ten minutes, but for the wrong effect
+    fails: sessions-stay-ten-minutes
+    script: |
+      kubectl taint nodes node01 hardware=maintenance:NoExecute-
+      kubectl -n shop patch deployment sessions --type merge -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"hardware","operator":"Equal","value":"maintenance","effect":"NoSchedule"}]}}}}'
+  - title: Trying it out on node02 already
+    fails: node02-not-tainted
+    script: |
+      kubectl taint nodes node01 hardware=maintenance:NoExecute-
+      kubectl -n shop patch deployment sessions --type merge -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"hardware","operator":"Equal","value":"maintenance","effect":"NoExecute","tolerationSeconds":600}]}}}}'
+      kubectl taint nodes node02 hardware=maintenance:NoExecute
