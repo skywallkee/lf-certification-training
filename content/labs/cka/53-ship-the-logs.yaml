@@ -1,0 +1,165 @@
+id: cka-sidecar-ship-the-logs
+title: "Ship the logs of an app that writes to a file"
+summary: "Add a sidecar and a shared volume to a running app so that its log file shows up in kubectl logs."
+lessons: [cka-multi-container-pods, cka-multi-container-pods-design-pattern]
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+  - cka/troubleshooting/manage-evaluate-container-output-streams
+type: build
+level: 2
+minutes: 15
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Sidecar Containers"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/
+  - title: "Kubernetes docs: Logging architecture"
+    url: https://kubernetes.io/docs/concepts/cluster-administration/logging/
+  - title: "Kubernetes docs: Communicate Between Containers in the Same Pod Using a Shared Volume"
+    url: https://kubernetes.io/docs/tasks/access-application-cluster/communicate-containers-same-pod-shared-volume/
+
+scenario: |
+  The `checkout` app in `payments` is old: it writes its log to the file `/var/log/app/checkout.log` and
+  prints nothing. `kubectl logs` is empty, and Larkspur's log collection only reads what containers print.
+  Nobody can change the app this quarter. The payments team asks for a helper in the same pod that prints
+  the file.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: checkout
+    namespace: payments
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: checkout
+    template:
+      metadata:
+        labels:
+          app: checkout
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: busybox:1.37
+            command:
+              - sh
+              - -c
+              - |
+                mkdir -p /var/log/app
+                n=0
+                while true; do
+                  n=$((n + 1))
+                  echo "$(date +%T) payment $n accepted" >> /var/log/app/checkout.log
+                  sleep 2
+                done
+
+setup: |
+  kubectl -n payments rollout status deployment/checkout --timeout=150s
+
+tasks:
+  - id: sidecar
+    title: Print the log file from a second container
+    weight: 100
+    goal: |
+      Add a container named `log-shipper` to the pods of the Deployment `checkout` in `payments`. It must print
+      the lines that the app writes to `/var/log/app/checkout.log`, as they arrive, so that
+      `kubectl logs -c log-shipper` shows them. The container `app` keeps its image and its command, and keeps
+      writing to the same path.
+    hints:
+      - "Each container has a filesystem of its own. How can one container read a file another one writes?"
+      - "A volume mounted in both containers is shared. A sidecar can be a second container, or an init container that keeps running. See the lesson's patterns."
+      - "Add an emptyDir, mount it at /var/log/app in both containers, and let log-shipper follow the file with tail."
+    checks:
+      - id: shipper-prints
+        description: log-shipper prints the lines of the app's log file
+        failMessage: kubectl logs -c log-shipper does not show the app's log lines yet.
+        wait: 90s
+        script: |
+          d=$(kubectl -n payments get deployment checkout -o json)
+          [ "$(jq -r '.status.observedGeneration' <<<"$d")" = "$(jq -r '.metadata.generation' <<<"$d")" ]
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = 2 ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" = 2 ]
+          [ "$(jq -r '.status.replicas' <<<"$d")" = 2 ]
+          for pod in $(kubectl -n payments get pods -l app=checkout -o name); do
+            kubectl -n payments logs "$pod" -c log-shipper --tail=20 | grep -Eq 'payment [0-9]+ accepted'
+          done
+      - id: shipper-follows
+        description: log-shipper keeps printing new lines as they arrive
+        failMessage: log-shipper printed some lines, but new lines of the file do not arrive in its output.
+        wait: 30s
+        script: |
+          pod=$(kubectl -n payments get pods -l app=checkout -o name | head -1)
+          last() { kubectl -n payments logs "$pod" -c log-shipper --tail=1 | sed -E 's/.*payment ([0-9]+) accepted.*/\1/'; }
+          a=$(last)
+          sleep 5
+          b=$(last)
+          [ "$b" -gt "$a" ]
+      - id: app-untouched
+        guard: true
+        description: The container app keeps its image and its command
+        failMessage: The container app was changed. It must keep its image and its command.
+        script: |
+          d=$(kubectl -n payments get deployment checkout -o json)
+          [ "$(jq -r '.spec.template.spec.containers[] | select(.name == "app") | .image' <<<"$d")" = busybox:1.37 ]
+          jq -r '.spec.template.spec.containers[] | select(.name == "app") | .command | join(" ")' <<<"$d" | grep -q 'accepted" >> /var/log/app/checkout.log'
+          for pod in $(kubectl -n payments get pods -l app=checkout --field-selector=status.phase=Running -o name); do
+            kubectl -n payments exec "$pod" -c app -- test -s /var/log/app/checkout.log
+          done
+
+solutions:
+  - title: A second container next to the app
+    script: |
+      kubectl -n payments patch deployment checkout --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/volumes","value":[{"name":"logs","emptyDir":{}}]},
+        {"op":"add","path":"/spec/template/spec/containers/0/volumeMounts","value":[{"name":"logs","mountPath":"/var/log/app"}]},
+        {"op":"add","path":"/spec/template/spec/containers/-","value":{
+          "name":"log-shipper","image":"busybox:1.37",
+          "command":["sh","-c","tail -n +1 -F /var/log/app/checkout.log"],
+          "volumeMounts":[{"name":"logs","mountPath":"/var/log/app","readOnly":true}]}}]'
+      kubectl -n payments rollout status deployment/checkout --timeout=120s
+  - title: A sidecar that starts first, as an init container that keeps running
+    script: |
+      kubectl -n payments patch deployment checkout --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/volumes","value":[{"name":"app-logs","emptyDir":{}}]},
+        {"op":"add","path":"/spec/template/spec/containers/0/volumeMounts","value":[{"name":"app-logs","mountPath":"/var/log/app"}]},
+        {"op":"add","path":"/spec/template/spec/initContainers","value":[{
+          "name":"log-shipper","image":"busybox:1.37","restartPolicy":"Always",
+          "command":["tail","-F","/shared/checkout.log"],
+          "volumeMounts":[{"name":"app-logs","mountPath":"/shared"}]}]}]'
+      kubectl -n payments rollout status deployment/checkout --timeout=120s
+
+wrong:
+  - title: A sidecar without a shared volume, which follows a file it cannot see
+    fails: shipper-prints
+    script: |
+      kubectl -n payments patch deployment checkout --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/containers/-","value":{
+          "name":"log-shipper","image":"busybox:1.37",
+          "command":["sh","-c","tail -F /var/log/app/checkout.log"]}}]'
+      kubectl -n payments rollout status deployment/checkout --timeout=120s
+  - title: The app itself changed to print its log
+    fails: app-untouched
+    script: |
+      kubectl -n payments patch deployment checkout --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/containers/0/command","value":["sh","-c","n=0; while true; do n=$((n + 1)); echo \"payment $n accepted\"; sleep 2; done"]},
+        {"op":"add","path":"/spec/template/spec/containers/-","value":{
+          "name":"log-shipper","image":"busybox:1.37","command":["sh","-c","n=0; while true; do n=$((n + 1)); echo \"payment $n accepted\"; sleep 2; done"]}}]'
+      kubectl -n payments rollout status deployment/checkout --timeout=120s
+  - title: A sidecar that prints the file once and then sleeps
+    fails: shipper-follows
+    script: |
+      kubectl -n payments patch deployment checkout --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/volumes","value":[{"name":"logs","emptyDir":{}}]},
+        {"op":"add","path":"/spec/template/spec/containers/0/volumeMounts","value":[{"name":"logs","mountPath":"/var/log/app"}]},
+        {"op":"add","path":"/spec/template/spec/containers/-","value":{
+          "name":"log-shipper","image":"busybox:1.37",
+          "command":["sh","-c","sleep 6; cat /var/log/app/checkout.log; sleep 3600"],
+          "volumeMounts":[{"name":"logs","mountPath":"/var/log/app"}]}}]'
+      kubectl -n payments rollout status deployment/checkout --timeout=120s

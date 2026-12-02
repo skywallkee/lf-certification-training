@@ -1,0 +1,211 @@
+id: cka-resize-more-cpu-without-a-restart
+title: "More CPU without a restart"
+summary: "Resize running pods in place through the resize subresource, see when a container restarts for it, and read a resize that cannot happen."
+lessons: [cka-in-place-resize-of-pods]
+competencies:
+  - cka/workloads-scheduling/configure-workload-autoscaling
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+type: build
+level: 2
+minutes: 12
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Resize CPU and Memory Resources assigned to Containers"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/
+  - title: "Kubernetes docs: Resize CPU and Memory Resources assigned to Pods"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/resize-pod-resources/
+
+scenario: |
+  The reports team at Larkspur runs three long jobs as plain pods in `reports`. Each has been busy for hours,
+  and deleting one throws that work away. Two of them need more resources to finish before the morning
+  meeting. For the third, somebody already asked for more last night, and nothing happened.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: lab-state
+
+# Bare pods need the namespace's default service account, which appears a moment after the namespace.
+setup: |
+  timeout 60 sh -c 'until kubectl -n reports get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: report-builder
+    namespace: reports
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: builder
+        image: busybox:1.37
+        command: ["sh", "-c", "echo building the quarterly report; exec sleep infinity"]
+        resources:
+          requests: { cpu: 100m, memory: 64Mi }
+          limits: { cpu: 200m, memory: 64Mi }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: thumbnailer
+    namespace: reports
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: thumbnailer
+        image: busybox:1.37
+        command: ["sh", "-c", "echo sizing the image cache from the memory limit; exec sleep infinity"]
+        resizePolicy:
+          - resourceName: memory
+            restartPolicy: RestartContainer
+        resources:
+          requests: { cpu: 50m, memory: 64Mi }
+          limits: { cpu: 100m, memory: 64Mi }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: importer
+    namespace: reports
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: importer
+        image: busybox:1.37
+        command: ["sleep", "infinity"]
+        resources:
+          requests: { cpu: 50m, memory: 32Mi }
+          limits: { cpu: 100m, memory: 32Mi }
+  YAML
+  kubectl -n reports wait --for=condition=Ready pod --all --timeout=150s
+  # Remember which pods these are: a pod that was deleted and created again has another uid.
+  for pod in report-builder thumbnailer; do
+    kubectl -n lab-state create configmap "$pod" --from-literal=uid="$(kubectl -n reports get pod "$pod" -o jsonpath='{.metadata.uid}')"
+  done
+  # Last night's request: more CPU than the node has.
+  kubectl -n reports patch pod importer --subresource resize -p '{"spec":{"containers":[{"name":"importer","resources":{"requests":{"cpu":"500"},"limits":{"cpu":"600"}}}]}}'
+  timeout 60 sh -c 'until kubectl -n reports get pod importer -o jsonpath="{.status.conditions[?(@.type==\"PodResizePending\")].reason}" | grep -q .; do sleep 1; done'
+
+tasks:
+  - id: cpu
+    title: Give report-builder more CPU while it runs
+    weight: 40
+    goal: |
+      The pod `report-builder` in `reports` needs a CPU request of `300m` and a CPU limit of `500m`. It must stay
+      the same pod, and its container must not restart. The job is done when the kubelet has applied the new
+      values to the running container.
+    hints:
+      - "`kubectl edit pod` refuses to change resources. There is a separate door for this."
+      - "A resize goes to the pod's `resize` subresource. See 'How a resize travels' in the lesson."
+      - "Patch the pod with `--subresource resize` and the new CPU values, then compare the spec with what the status says is in effect."
+    checks:
+      - id: builder-cpu
+        description: report-builder runs with a CPU request of 300m and a limit of 500m
+        failMessage: The running container of report-builder does not have a CPU request of 300m and a limit of 500m yet.
+        wait: 30s
+        script: |
+          p=$(kubectl -n reports get pod report-builder -o json)
+          [ "$(jq -r '.spec.containers[0].resources.requests.cpu' <<<"$p")" = 300m ]
+          [ "$(jq -r '.spec.containers[0].resources.limits.cpu' <<<"$p")" = 500m ]
+          [ "$(jq -r '.status.containerStatuses[0].resources.requests.cpu' <<<"$p")" = 300m ]
+          [ "$(jq '[.status.conditions[] | select(.type == "PodResizePending" or .type == "PodResizeInProgress")] | length' <<<"$p")" = 0 ]
+      - id: builder-same-pod
+        guard: true
+        description: report-builder is the same pod and its container never restarted
+        failMessage: report-builder was replaced or its container restarted. Hours of work are gone.
+        script: |
+          p=$(kubectl -n reports get pod report-builder -o json)
+          [ "$(jq -r '.metadata.uid' <<<"$p")" = "$(kubectl -n lab-state get configmap report-builder -o jsonpath='{.data.uid}')" ]
+          [ "$(jq -r '.status.containerStatuses[0].restartCount' <<<"$p")" = 0 ]
+
+  - id: memory
+    title: Give thumbnailer more memory
+    weight: 30
+    goal: |
+      The pod `thumbnailer` in `reports` needs a memory request and limit of `128Mi`. This app sizes its cache
+      from the memory limit when it starts, and its pod says so: read how the pod wants a memory change to
+      be handled. It must stay the same pod. The job is done when the running container has the new values.
+    hints:
+      - "The door is the same as for CPU. What happens to the container afterwards is not."
+      - "`resizePolicy` in the container says, per resource, whether a change needs a restart. See the lesson's section on it."
+      - "Patch the memory through the resize subresource and watch the restart count: one restart is what this pod asks for."
+    checks:
+      - id: thumbnailer-memory
+        description: thumbnailer runs with a memory request and limit of 128Mi
+        failMessage: The running container of thumbnailer does not have a memory request and limit of 128Mi yet.
+        wait: 60s
+        script: |
+          p=$(kubectl -n reports get pod thumbnailer -o json)
+          [ "$(jq -r '.spec.containers[0].resources.requests.memory' <<<"$p")" = 128Mi ]
+          [ "$(jq -r '.spec.containers[0].resources.limits.memory' <<<"$p")" = 128Mi ]
+          [ "$(jq -r '.status.containerStatuses[0].resources.limits.memory' <<<"$p")" = 128Mi ]
+          [ "$(jq -r '.status.containerStatuses[0].ready' <<<"$p")" = true ]
+      - id: thumbnailer-same-pod
+        guard: true
+        description: thumbnailer is the same pod
+        failMessage: thumbnailer was replaced by a new pod.
+        script: |
+          [ "$(kubectl -n reports get pod thumbnailer -o jsonpath='{.metadata.uid}')" = "$(kubectl -n lab-state get configmap thumbnailer -o jsonpath='{.data.uid}')" ]
+
+  - id: reason
+    title: Say why the importer's resize never happened
+    weight: 30
+    goal: |
+      Last night somebody asked for a resize of the pod `importer` in `reports`, and the pod still runs with its
+      old values. The kubelet left its answer on the pod. Save the reason it gives, one word, to
+      `/opt/answers/resize-reason.txt`.
+    hints:
+      - "A resize is a request. The pod's status says what became of it."
+      - "A pending resize shows as a condition on the pod, with a reason and a message. See 'A resize is a request, not a guarantee'."
+      - "Read the conditions of the pod, find the one about the resize, and write its reason to the file."
+    checks:
+      - id: resize-reason
+        description: /opt/answers/resize-reason.txt holds the kubelet's reason
+        failMessage: The file is missing, or it does not hold the reason from the pod's resize condition.
+        runIn: workstation
+        script: |
+          [ "$(tr -d '[:space:]' < /opt/answers/resize-reason.txt)" = Infeasible ]
+
+solutions:
+  - title: Patches to the resize subresource
+    script: |
+      kubectl -n reports patch pod report-builder --subresource resize \
+        -p '{"spec":{"containers":[{"name":"builder","resources":{"requests":{"cpu":"300m"},"limits":{"cpu":"500m"}}}]}}'
+      kubectl -n reports patch pod thumbnailer --subresource resize \
+        -p '{"spec":{"containers":[{"name":"thumbnailer","resources":{"requests":{"memory":"128Mi"},"limits":{"memory":"128Mi"}}}]}}'
+      kubectl -n reports get pod importer -o jsonpath='{.status.conditions[?(@.type=="PodResizePending")].reason}' > /opt/answers/resize-reason.txt
+  - title: JSON patches, and the reason read with jq
+    script: |
+      kubectl -n reports patch pod report-builder --subresource resize --type=json -p '[
+        {"op":"replace","path":"/spec/containers/0/resources/requests/cpu","value":"300m"},
+        {"op":"replace","path":"/spec/containers/0/resources/limits/cpu","value":"500m"}]'
+      kubectl -n reports patch pod thumbnailer --subresource resize --type=json -p '[
+        {"op":"replace","path":"/spec/containers/0/resources/requests/memory","value":"128Mi"},
+        {"op":"replace","path":"/spec/containers/0/resources/limits/memory","value":"128Mi"}]'
+      kubectl -n reports get pod importer -o json | jq -r '.status.conditions[] | select(.type | startswith("PodResize")) | .reason' > /opt/answers/resize-reason.txt
+
+wrong:
+  - title: The pod deleted and created again with the new values
+    fails: builder-same-pod
+    script: |
+      kubectl -n reports get pod report-builder -o json \
+        | jq 'del(.status, .metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .spec.nodeName)
+              | .spec.containers[0].resources = { requests: { cpu: "300m", memory: "64Mi" }, limits: { cpu: "500m", memory: "64Mi" } }' > pod.json
+      kubectl -n reports delete pod report-builder --wait=true
+      kubectl apply -f pod.json
+      kubectl -n reports wait --for=condition=Ready pod/report-builder --timeout=60s
+  - title: Only the limit raised, the request left as it was
+    fails: builder-cpu
+    script: |
+      kubectl -n reports patch pod report-builder --subresource resize \
+        -p '{"spec":{"containers":[{"name":"builder","resources":{"limits":{"cpu":"500m"}}}]}}'
+  - title: The condition's type instead of its reason
+    fails: resize-reason
+    script: |
+      echo PodResizePending > /opt/answers/resize-reason.txt

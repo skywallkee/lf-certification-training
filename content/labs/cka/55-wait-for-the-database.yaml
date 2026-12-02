@@ -1,0 +1,279 @@
+id: cka-init-wait-for-the-database
+title: "Make an app wait for its database"
+summary: "Add an init container that holds an app back until its database is reachable, and repair one that waits forever."
+lessons: [cka-init-containers]
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: build
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Init Containers"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/init-containers/
+  - title: "Kubernetes docs: Debug Init Containers"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-init-containers/
+
+scenario: |
+  Two apps at Larkspur depend on a database and handle it badly. `orders` in `shop` starts before its
+  database can be reached and fills its log with connection errors, so the team wants it to wait. `invoices`
+  in `payments` already waits for its database, but it has been waiting since yesterday.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: orders-db
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: orders-db
+    template:
+      metadata:
+        labels:
+          app: orders-db
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: db
+            image: busybox:1.37
+            command: ["sh", "-c", "while true; do nc -l -p 5432 < /dev/null > /dev/null; done"]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: orders
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: orders
+    template:
+      metadata:
+        labels:
+          app: orders
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: invoices-db
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: invoices-db
+    template:
+      metadata:
+        labels:
+          app: invoices-db
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: db
+            image: busybox:1.37
+            command: ["sh", "-c", "while true; do nc -l -p 5432 < /dev/null > /dev/null; done"]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: invoices-db
+    namespace: payments
+  spec:
+    selector:
+      app: invoices-db
+    ports:
+      - port: 5432
+        targetPort: 5432
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: invoices
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: invoices
+    template:
+      metadata:
+        labels:
+          app: invoices
+      spec:
+        terminationGracePeriodSeconds: 2
+        initContainers:
+          - name: wait-for-db
+            image: busybox:1.37
+            command: ["sh", "-c", "until nc -z -w 2 invoice-db 5432; do echo waiting for invoice-db; sleep 2; done"]
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl -n shop rollout status deployment/orders --timeout=150s
+  kubectl -n shop rollout status deployment/orders-db --timeout=150s
+  kubectl -n payments rollout status deployment/invoices-db --timeout=150s
+
+tasks:
+  - id: wait
+    title: Hold orders back until its database answers
+    weight: 55
+    goal: |
+      The database of `orders` runs as the Deployment `orders-db` in `shop` and listens on port 5432, but it has
+      no Service yet, so nothing can reach it by name. Do two things, in this order:
+
+      1. Change the Deployment `orders` so that its container `web` starts only once the name `orders-db`
+         answers on port 5432. Watch the new pod wait.
+      2. Then create the Service `orders-db` in `shop` on port 5432 in front of the database, and watch the
+         pod get past its wait and become ready.
+
+      The proof is in the order of events: the pod's wait must have begun before the Service existed, and
+      ended after.
+    hints:
+      - "The kubelet already has a place for work that must finish before the app containers start."
+      - "An init container runs to completion first. A small loop that tests the port makes it a gate. See 'Using it' in the lesson."
+      - "Add an init container that loops until orders-db:5432 answers, see the pod sit in Init, then expose the database Deployment as orders-db."
+    checks:
+      - id: orders-ready
+        description: orders is ready and its database has a Service on port 5432
+        failMessage: orders is not ready, or there is no Service orders-db on port 5432 in shop.
+        wait: 90s
+        script: |
+          d=$(kubectl -n shop get deployment orders -o json)
+          [ "$(jq -r '.status.observedGeneration' <<<"$d")" = "$(jq -r '.metadata.generation' <<<"$d")" ]
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = 1 ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" = 1 ]
+          [ "$(jq -r '.status.replicas' <<<"$d")" = 1 ]
+          [ "$(kubectl -n shop get service orders-db -o jsonpath='{.spec.ports[0].port}')" = 5432 ]
+          [ -n "$(kubectl -n shop get endpointslices -l kubernetes.io/service-name=orders-db -o jsonpath='{.items[*].endpoints[*].addresses[*]}')" ]
+      - id: orders-waited
+        description: The pod of orders waited in an init container until the Service appeared
+        failMessage: No init container of the running orders pod was waiting when the Service orders-db was created. If the Service came first, delete it, let a new pod wait, and create it again.
+        wait: 30s
+        script: |
+          svc=$(kubectl -n shop get service orders-db -o jsonpath='{.metadata.creationTimestamp}')
+          [ -n "$svc" ]
+          kubectl -n shop get pods -l app=orders -o json | jq -e --arg svc "$svc" '
+            [.items[] | select(.status.phase == "Running") | .status.initContainerStatuses[]?.state.terminated
+             | select(. != null and .exitCode == 0 and .startedAt <= $svc and .finishedAt >= $svc)] | length > 0' >/dev/null
+      - id: orders-image
+        guard: true
+        description: orders still runs its container web on nginx:1.29-alpine
+        failMessage: The container web of orders was changed. Only the waiting was asked for.
+        script: |
+          [ "$(kubectl -n shop get deployment orders -o jsonpath='{.spec.template.spec.containers[?(@.name=="web")].image}')" = nginx:1.29-alpine ]
+
+  - id: stuck
+    title: Free invoices from its endless wait
+    weight: 45
+    goal: |
+      The pod of the Deployment `invoices` in `payments` never gets past its init container. Find out what it
+      is waiting for and why that never comes, then get `invoices` ready. It must still wait for its database
+      before it starts: do not remove the init container.
+    hints:
+      - "An init container has a log like any other container. What does it say it is waiting for?"
+      - "`kubectl logs <pod> -c <init container>` reads it. Compare the name it asks for with what exists in the namespace."
+      - "The wait asks for a name that no Service has. Correct the name in the init container, or give the database that name too."
+    checks:
+      - id: invoices-ready
+        description: invoices is ready
+        failMessage: The pod of invoices is still not ready.
+        wait: 90s
+        script: |
+          d=$(kubectl -n payments get deployment invoices -o json)
+          [ "$(jq -r '.status.observedGeneration' <<<"$d")" = "$(jq -r '.metadata.generation' <<<"$d")" ]
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = 1 ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" = 1 ]
+          [ "$(jq -r '.status.replicas' <<<"$d")" = 1 ]
+      - id: invoices-still-waits
+        guard: true
+        description: invoices still has an init container that waits for a database on port 5432
+        failMessage: invoices no longer waits for its database before it starts.
+        script: |
+          kubectl -n payments get deployment invoices -o json \
+            | jq -e '[.spec.template.spec.initContainers[]? | ((.command // []) + (.args // [])) | join(" ") | select(test("5432"))] | length > 0' >/dev/null
+
+solutions:
+  - title: Gates that test the port, and the right name for invoices
+    script: |
+      kubectl -n shop patch deployment orders --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/initContainers","value":[{
+          "name":"wait-for-db","image":"busybox:1.37",
+          "command":["sh","-c","until nc -z -w 2 orders-db 5432; do echo waiting for orders-db; sleep 2; done"]}]}]'
+      # Let the new pod reach its init container before the Service exists.
+      timeout 90 sh -c 'until kubectl -n shop get pods -l app=orders -o jsonpath="{.items[*].status.initContainerStatuses[*].state.running.startedAt}" | grep -q .; do sleep 1; done'
+      sleep 3
+      kubectl -n shop expose deployment orders-db --port=5432
+      kubectl -n shop rollout status deployment/orders --timeout=120s
+      kubectl -n payments patch deployment invoices --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/initContainers/0/command","value":["sh","-c","until nc -z -w 2 invoices-db 5432; do echo waiting for invoices-db; sleep 2; done"]}]'
+      kubectl -n payments rollout status deployment/invoices --timeout=120s
+  - title: A gate that waits for the name, and a second Service name for the invoices database
+    script: |
+      kubectl -n shop patch deployment orders --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/initContainers","value":[{
+          "name":"db-gate","image":"busybox:1.37",
+          "command":["sh","-c","until nslookup orders-db.shop.svc.cluster.local; do sleep 2; done; until nc -z -w 2 orders-db.shop.svc.cluster.local 5432; do sleep 1; done"]}]}]'
+      timeout 90 sh -c 'until kubectl -n shop get pods -l app=orders -o jsonpath="{.items[*].status.initContainerStatuses[*].state.running.startedAt}" | grep -q .; do sleep 1; done'
+      sleep 3
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: orders-db
+        namespace: shop
+      spec:
+        selector:
+          app: orders-db
+        ports:
+          - port: 5432
+            targetPort: 5432
+      YAML
+      kubectl -n shop rollout status deployment/orders --timeout=120s
+      kubectl -n payments expose deployment invoices-db --name=invoice-db --port=5432
+      kubectl -n payments rollout status deployment/invoices --timeout=120s
+
+wrong:
+  - title: The Service first, so the init container never has to wait
+    fails: orders-waited
+    script: |
+      kubectl -n shop expose deployment orders-db --port=5432
+      sleep 3
+      kubectl -n shop patch deployment orders --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/initContainers","value":[{
+          "name":"wait-for-db","image":"busybox:1.37",
+          "command":["sh","-c","until nc -z -w 2 orders-db 5432; do sleep 2; done"]}]}]'
+      kubectl -n shop rollout status deployment/orders --timeout=120s
+  - title: A fixed sleep instead of a test
+    fails: orders-waited
+    script: |
+      kubectl -n shop patch deployment orders --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/initContainers","value":[{
+          "name":"wait-for-db","image":"busybox:1.37","command":["sleep","4"]}]}]'
+      kubectl -n shop rollout status deployment/orders --timeout=120s
+      sleep 3
+      kubectl -n shop expose deployment orders-db --port=5432
+  - title: The init container of invoices removed
+    fails: invoices-still-waits
+    script: |
+      kubectl -n payments patch deployment invoices --type=json -p '[{"op":"remove","path":"/spec/template/spec/initContainers"}]'
+      kubectl -n payments rollout status deployment/invoices --timeout=120s
