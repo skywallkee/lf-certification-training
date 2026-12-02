@@ -1,0 +1,660 @@
+---
+id: cka-container-storage-interface
+section: storage
+title: "Container Storage Interface: how Kubernetes talks to storage"
+summary: "CSI is the standard that lets any storage system plug into Kubernetes without changing Kubernetes. What the interface contains, which Pods make up a CSI driver, what happens from a claim to a mounted volume, and where to look when a volume will not attach."
+minutes: 16
+competencies:
+  - cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+  - cka/storage/implement-storage-classes-dynamic-volume
+docs:
+  - title: "Kubernetes docs: Volumes, CSI"
+    url: https://kubernetes.io/docs/concepts/storage/volumes/#csi
+  - title: "Kubernetes docs: Persistent Volumes"
+    url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/
+  - title: "Kubernetes docs: Ephemeral Volumes"
+    url: https://kubernetes.io/docs/concepts/storage/ephemeral-volumes/
+  - title: "Kubernetes docs: Storage API reference (CSIDriver, CSINode, VolumeAttachment)"
+    url: https://kubernetes.io/docs/reference/kubernetes-api/storage/
+  - title: "Kubernetes CSI developer documentation"
+    url: https://kubernetes-csi.github.io/docs/
+  - title: "Container Storage Interface specification"
+    url: https://github.com/container-storage-interface/spec/blob/master/spec.md
+mock: false
+diagrams:
+  interfaces:
+    title: "Three interfaces keep vendors out of the Kubernetes code"
+    caption: "Kubernetes defines what it needs and calls a standard interface. Whoever implements the interface can be swapped without a new Kubernetes release."
+    nodes:
+      - { id: k8s, label: "Kubernetes", sub: "kubelet and controllers", icon: cluster, col: 0, row: 1 }
+      - { id: cri, label: "CRI", sub: "run containers", icon: container, col: 1, row: 0 }
+      - { id: cni, label: "CNI", sub: "connect Pods", icon: proxy, col: 1, row: 1 }
+      - { id: csi, label: "CSI", sub: "provide volumes", icon: volume, col: 1, row: 2, tone: primary }
+      - { id: rt, label: "containerd, CRI-O", icon: process, col: 2, row: 0 }
+      - { id: net, label: "Calico, Cilium, Flannel", icon: process, col: 2, row: 1 }
+      - { id: st, label: "EBS, Ceph, NFS, Longhorn", sub: "one driver each", icon: database, col: 2, row: 2, tone: primary }
+    edges:
+      - { from: k8s, to: cri }
+      - { from: k8s, to: cni }
+      - { from: k8s, to: csi }
+      - { from: cri, to: rt, label: "plugs in" }
+      - { from: cni, to: net, label: "plugs in" }
+      - { from: csi, to: st, label: "plugs in" }
+  architecture:
+    title: "The parts of a CSI driver in a cluster"
+    caption: "The controller plugin runs once and talks to the storage system's API. The node plugin runs on every node and mounts volumes for the kubelet. Sidecar containers translate Kubernetes objects into CSI calls."
+    nodes:
+      - { id: api, label: "kube-apiserver", sub: "PVC, PV, VolumeAttachment", icon: control-plane, col: 0, row: 0 }
+      - { id: prov, label: "external-provisioner", sub: "sidecar: watches PVCs", icon: process, col: 1, row: 0 }
+      - { id: att, label: "external-attacher", sub: "sidecar: VolumeAttachments", icon: process, col: 1, row: 1 }
+      - { id: ctrl, label: "CSI driver", sub: "controller service", icon: container, col: 2, row: 0, tone: primary }
+      - { id: cloud, label: "Storage system", sub: "cloud API, Ceph, array", icon: database, col: 2, row: 2 }
+      - { id: kubelet, label: "kubelet", sub: "on each node", icon: node, col: 0, row: 3 }
+      - { id: nodedrv, label: "CSI driver", sub: "node service", icon: container, col: 1, row: 3, tone: primary }
+      - { id: mnt, label: "Pod volume directory", sub: "under /var/lib/kubelet/pods", icon: volume, col: 2, row: 3, tone: success }
+    edges:
+      - { from: api, to: prov, label: "watch" }
+      - { from: api, to: att, label: "watch" }
+      - { from: prov, to: ctrl, label: "gRPC" }
+      - { from: att, to: ctrl, label: "gRPC" }
+      - { from: ctrl, to: cloud, label: "create, attach" }
+      - { from: kubelet, to: nodedrv, label: "gRPC" }
+      - { from: nodedrv, to: mnt, label: "mounts" }
+      - { from: cloud, to: mnt, label: "the attached disk", dashed: true }
+    groups:
+      - { id: controller, label: "Controller plugin", nodes: [prov, att, ctrl] }
+      - { id: nodeplugin, label: "Node plugin", nodes: [nodedrv] }
+  lifecycle:
+    title: "From a claim to a mounted volume"
+    caption: "Three CSI steps hide behind one starting Pod: the volume is created, attached to the node, then mounted. Each step is done by a different part, and each can fail on its own."
+    nodes:
+      - { id: pvc, label: "1. PVC created", sub: "names a StorageClass", icon: config, col: 0, row: 0 }
+      - { id: create, label: "2. CreateVolume", sub: "controller plugin", icon: process, col: 1, row: 0, tone: primary }
+      - { id: pv, label: "3. PV created", sub: "bound to the PVC", icon: volume, col: 2, row: 0 }
+      - { id: sched, label: "4. Pod scheduled", sub: "to node-1", icon: pod, col: 2, row: 1 }
+      - { id: attach, label: "5. ControllerPublish", sub: "attach disk to node-1", icon: process, col: 1, row: 1, tone: primary }
+      - { id: stage, label: "6. NodeStage", sub: "format, mount on the node", icon: process, col: 0, row: 1, tone: primary }
+      - { id: publish, label: "7. NodePublish", sub: "mount into the Pod", icon: process, col: 0, row: 2, tone: primary }
+      - { id: run, label: "8. Container starts", sub: "volume at mountPath", icon: container, col: 1, row: 2, tone: success }
+    edges:
+      - { from: pvc, to: create, label: "watch" }
+      - { from: create, to: pv, label: "makes" }
+      - { from: pv, to: sched, label: "Pod uses the claim" }
+      - { from: sched, to: attach, label: "attach" }
+      - { from: attach, to: stage, label: "then" }
+      - { from: stage, to: publish, label: "then" }
+      - { from: publish, to: run, label: "ready" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Container Storage Interface"
+      narration: >-
+        Kubernetes can use disks from every cloud and from dozens of storage products. It does not know any of
+        them. In this lesson you will learn how the Container Storage Interface makes that possible, which parts a
+        CSI driver has, and what really happens between a claim and a mounted volume.
+      visual:
+        kind: title
+        heading: "Container Storage Interface"
+        subheading: "How Kubernetes talks to storage"
+    - id: problem
+      title: "The problem with built-in storage code"
+      narration: >-
+        In early Kubernetes, the code for every storage system was compiled into Kubernetes itself. A vendor who
+        wanted to fix a bug had to wait for the next Kubernetes release. A bug in one storage plugin could crash a
+        core component. And the code ran with the full rights of that component. This did not scale.
+      visual:
+        kind: points
+        heading: "In-tree volume plugins"
+        items:
+          - "Storage code compiled into kube-controller-manager and kubelet"
+          - "Fixes and new features tied to Kubernetes releases"
+          - "One vendor's bug could break a core component"
+          - "Third-party code with the rights of the control plane"
+    - id: interfaces
+      title: "Three interfaces"
+      narration: >-
+        Kubernetes solved the same problem three times with the same idea. For container runtimes there is the
+        CRI. For Pod networking there is the CNI. And for storage there is the CSI. Kubernetes defines the calls
+        it needs, and each vendor ships a driver that answers them.
+      visual:
+        kind: diagram
+        diagram: interfaces
+        steps:
+          - [k8s]
+          - [cri, k8s-cri, rt, cri-rt]
+          - [cni, k8s-cni, net, cni-net]
+          - [csi, k8s-csi, st, csi-st]
+          - [rt, net, st]
+    - id: calls
+      title: "What the interface contains"
+      narration: >-
+        CSI is a list of remote procedure calls. A driver must answer them, and it may skip the optional ones.
+        Create volume and delete volume manage the volume in the storage system. Controller publish volume
+        attaches it to a node. Node stage volume formats it and mounts it once on that node. Node publish volume
+        mounts it into the directory of one Pod.
+      visual:
+        kind: code
+        heading: "The main CSI calls"
+        lang: text
+        code: |
+          Controller service (once per cluster)
+            CreateVolume            DeleteVolume
+            ControllerPublishVolume ControllerUnpublishVolume
+            ControllerExpandVolume  CreateSnapshot
+
+          Node service (on every node)
+            NodeStageVolume         NodeUnstageVolume
+            NodePublishVolume       NodeUnpublishVolume
+            NodeExpandVolume        NodeGetInfo
+        steps:
+          - "1-9"
+          - "1-9"
+          - "2"
+          - "3"
+          - "7"
+          - "8"
+    - id: architecture
+      title: "The parts of a driver"
+      narration: >-
+        In a cluster, a CSI driver is a set of Pods. The controller plugin runs once. Its sidecar containers watch
+        the API server for claims and for volume attachments. They turn each one into a call to the driver's
+        controller service, and the driver calls the storage system. The node plugin runs on every node as a
+        daemon set. The kubelet calls it through a local socket, and it mounts the volume into the directory of
+        the Pod.
+      visual:
+        kind: diagram
+        diagram: architecture
+        steps:
+          - [api]
+          - [controller, ctrl]
+          - [prov, att, api-prov, api-att]
+          - [prov-ctrl, att-ctrl, ctrl-cloud, cloud]
+          - [nodeplugin, nodedrv]
+          - [kubelet, kubelet-nodedrv, mnt, nodedrv-mnt, cloud-mnt]
+    - id: lifecycle
+      title: "From claim to mounted volume"
+      narration: >-
+        Follow one volume. A user creates a claim that names a storage class. The provisioner sidecar sees it and
+        calls create volume. A persistent volume object appears and is bound to the claim. Later a Pod that uses
+        the claim is scheduled to a node. The attacher calls controller publish, and the disk is attached to that
+        node. The kubelet asks the node plugin to stage the volume, which formats and mounts it on the node. Then
+        it asks to publish the volume into the Pod. Only now can the container start.
+      visual:
+        kind: diagram
+        diagram: lifecycle
+        steps:
+          - [pvc]
+          - [pvc]
+          - [create, pvc-create]
+          - [pv, create-pv]
+          - [sched, pv-sched]
+          - [attach, sched-attach]
+          - [stage, attach-stage]
+          - [publish, stage-publish]
+          - [run, publish-run]
+    - id: objects
+      title: "See the driver in the cluster"
+      narration: >-
+        Three kinds of object show you the state of CSI. The CSI driver list names every driver installed in the
+        cluster. The CSI node objects say which drivers are ready on which node. And the volume attachments show
+        which volume is attached to which node right now.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get csidrivers"
+            out: "NAME              ATTACHREQUIRED   PODINFOONMOUNT   MODES        AGE\nebs.csi.aws.com   true             false            Persistent   12d"
+          - cmd: "kubectl get csinodes"
+            out: "NAME     DRIVERS   AGE\nnode-1   1         12d\nnode-2   1         12d"
+          - cmd: "kubectl get volumeattachments"
+            out: "NAME           ATTACHER          PV             NODE     ATTACHED   AGE\ncsi-3f2a91…   ebs.csi.aws.com   pvc-8d1c04…   node-1   true       2m"
+    - id: storageclass
+      title: "Where you meet the driver name"
+      narration: >-
+        As an administrator you rarely call CSI yourself. You meet the driver by its name. A storage class names
+        it in the provisioner field. The parameters below are passed to the driver unchanged. And every persistent
+        volume that the driver created carries the same name in its CSI section.
+      visual:
+        kind: code
+        heading: "A StorageClass selects a CSI driver"
+        lang: yaml
+        code: |
+          apiVersion: storage.k8s.io/v1
+          kind: StorageClass
+          metadata:
+            name: fast
+          provisioner: ebs.csi.aws.com
+          parameters:
+            type: gp3
+            encrypted: "true"
+          reclaimPolicy: Delete
+          volumeBindingMode: WaitForFirstConsumer
+        steps:
+          - "1-4"
+          - "1-4"
+          - "5"
+          - "6-8"
+          - "5"
+    - id: tricks
+      title: "Tricks"
+      narration: >-
+        First, when a Pod hangs in container creating, describe it and read the events. A failed attach points to
+        the controller plugin, and a failed mount points to the node plugin on that node. Second, a claim that
+        stays pending with an unknown provisioner name means the driver is not installed. Third, the driver name
+        in the storage class must match the CSI driver object exactly. And last, a driver is made of Pods, so
+        check that those Pods are running.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "FailedAttachVolume: controller plugin. FailedMount: node plugin"
+          - "PVC Pending + unknown provisioner: driver not installed"
+          - "provisioner in the StorageClass = name in kubectl get csidrivers"
+          - "kubectl get pods -A | grep csi: the driver is just Pods"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        CSI is a standard set of calls between a container platform and a storage driver. It moved storage code
+        out of Kubernetes. A driver has a controller plugin that creates and attaches volumes, and a node plugin
+        that mounts them. Sidecar containers connect the driver to the Kubernetes API. You select a driver by its
+        name in a storage class. The next lessons use it through volumes, persistent volumes and claims.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "CSI: a vendor-neutral set of gRPC calls for storage"
+          - "Storage code lives in drivers, not in Kubernetes"
+          - "Controller plugin: create, delete, attach"
+          - "Node plugin on every node: stage and publish (mount)"
+          - "Selected by name: provisioner in a StorageClass"
+---
+
+## What this lesson is about
+
+The last two lessons showed storage in Docker: a volume belongs to a driver, and a plugin can put that volume on
+external storage. Kubernetes needs the same thing for a whole cluster, with hundreds of nodes and many storage
+vendors. Its answer is the **Container Storage Interface**, CSI.
+
+You will not write a CSI driver, and in the exam you will not install one from scratch. But every dynamically
+provisioned volume in a modern cluster passes through CSI, and when a Pod hangs with a volume that will not
+attach, you need to know which part to look at. The CKA curriculum lists CSI next to CRI and CNI as an extension
+interface you must understand.
+
+<KeyIdea>
+CSI is a contract. Kubernetes promises to make a fixed set of calls ("create a volume", "attach it to this node",
+"mount it here"), and a storage vendor ships a **driver** that answers them. Kubernetes contains no vendor code,
+and the vendor needs no change in Kubernetes.
+</KeyIdea>
+
+## Why it exists
+
+Kubernetes first supported storage with **in-tree volume plugins**: Go code for AWS EBS, GCE Persistent Disk,
+Azure Disk, Ceph, GlusterFS and many others, compiled into `kube-controller-manager` and the kubelet. You can
+still see the traces in the API, for example the `awsElasticBlockStore` field of a volume.
+
+That design had four problems:
+
+- **Release coupling.** A vendor could ship a fix only with a Kubernetes release, and users got it only after a
+  cluster upgrade.
+- **Stability.** A bug in one plugin could crash the kubelet or the controller manager for everybody.
+- **Security.** Third-party code ran with the rights of core components.
+- **Maintenance.** Kubernetes maintainers had to test and review code for storage systems they could not access.
+
+Kubernetes had already solved this problem for two other areas with a standard interface.
+
+<Diagram id="interfaces" />
+
+| Interface | Kubernetes asks | Implementations |
+|-----------|-----------------|-----------------|
+| **CRI**, Container Runtime Interface | "Pull this image, start this container" | containerd, CRI-O |
+| **CNI**, Container Network Interface | "Connect this Pod to the network" | Calico, Cilium, Flannel |
+| **CSI**, Container Storage Interface | "Create this volume, attach it, mount it" | One driver per storage system |
+
+CSI is not a Kubernetes standard alone. The specification was written together with other orchestrators, such as
+Mesos, Nomad and Cloud Foundry, so one driver works with all of them. CSI has been stable in Kubernetes since
+version 1.13.
+
+## What the interface contains
+
+CSI is a set of remote procedure calls, defined with gRPC and served by the driver on a Unix socket. They are
+grouped in three services.
+
+| Service | Runs | Main calls | Purpose |
+|---------|------|------------|---------|
+| **Identity** | Everywhere | `GetPluginInfo`, `GetPluginCapabilities`, `Probe` | Name, version and abilities of the driver, health |
+| **Controller** | Once per cluster | `CreateVolume`, `DeleteVolume`, `ControllerPublishVolume`, `ControllerUnpublishVolume`, `ControllerExpandVolume`, `CreateSnapshot` | Work done through the storage system's API, from anywhere |
+| **Node** | On every node | `NodeStageVolume`, `NodeUnstageVolume`, `NodePublishVolume`, `NodeUnpublishVolume`, `NodeExpandVolume`, `NodeGetInfo` | Work that must happen on the machine where the Pod runs |
+
+The words are worth translating once:
+
+| CSI call | Plain meaning |
+|----------|---------------|
+| `CreateVolume` | **Provision**: create a 10 GiB disk in the storage system |
+| `ControllerPublishVolume` | **Attach**: connect that disk to the virtual machine `node-1` |
+| `NodeStageVolume` | Format the device if it is empty and mount it once at a node-wide directory |
+| `NodePublishVolume` | **Mount**: bind-mount it into the directory of one Pod |
+
+Many calls are optional. An NFS driver has nothing to attach, so it does not implement
+`ControllerPublishVolume`, and Kubernetes skips that step. A driver reports what it can do through capability
+calls.
+
+## How a driver is deployed
+
+A CSI driver is ordinary software running in Pods, usually in `kube-system` or in a namespace of its own. It has
+two halves.
+
+<Diagram id="architecture" />
+
+**The controller plugin** is a Deployment (or StatefulSet) with one active replica. It can run on any node,
+because it only talks to the storage system's API. Next to the vendor's driver container run **sidecar**
+containers maintained by the Kubernetes storage team. They are the glue: the driver itself knows nothing about
+Kubernetes objects.
+
+| Sidecar | Watches | Calls on the driver |
+|---------|---------|---------------------|
+| `external-provisioner` | PersistentVolumeClaims | `CreateVolume`, `DeleteVolume` |
+| `external-attacher` | VolumeAttachment objects | `ControllerPublishVolume`, `ControllerUnpublishVolume` |
+| `external-resizer` | Claims whose requested size grew | `ControllerExpandVolume` |
+| `external-snapshotter` | VolumeSnapshot objects | `CreateSnapshot`, `DeleteSnapshot` |
+| `livenessprobe` | Nothing | `Probe`, so the kubelet can restart a hung driver |
+
+**The node plugin** is a DaemonSet, because volumes must be mounted on the node where the Pod runs. It contains
+the driver container and one sidecar, `node-driver-registrar`, which tells the kubelet that the driver exists.
+The kubelet then calls the driver directly over its socket under `/var/lib/kubelet/plugins/`. The node plugin
+runs privileged, since mounting file systems on the host needs it.
+
+### The API objects
+
+| Object | Scope | Who creates it | What it tells you |
+|--------|-------|----------------|-------------------|
+| `CSIDriver` | Cluster | The driver's installer | A driver with this name exists, and how Kubernetes should treat it (for example `attachRequired`) |
+| `CSINode` | Cluster, one per node | The kubelet, on registration | Which drivers are ready on this node, and the node's ID in the storage system |
+| `VolumeAttachment` | Cluster | The attach/detach controller | "Volume X should be attached to node Y", and whether it is |
+| `StorageClass` | Cluster | The administrator | Which driver (`provisioner`) creates volumes of this class, with which `parameters` |
+
+```bash
+kubectl get csidrivers
+kubectl get csinodes
+kubectl get volumeattachments
+```
+
+```text
+NAME              ATTACHREQUIRED   PODINFOONMOUNT   STORAGECAPACITY   TOKENREQUESTS   REQUIRESREPUBLISH   MODES        AGE
+ebs.csi.aws.com   true             false            false             <unset>         false               Persistent   12d
+
+NAME     DRIVERS   AGE
+node-1   1         12d
+node-2   1         12d
+
+NAME                    ATTACHER          PV                    NODE     ATTACHED   AGE
+csi-3f2a91c07d…        ebs.csi.aws.com   pvc-8d1c04e2-5b7f…   node-1   true       2m
+```
+
+## From a claim to a mounted volume
+
+<Diagram id="lifecycle" />
+
+1. A user creates a PersistentVolumeClaim that names a StorageClass.
+2. `external-provisioner` sees a claim for its driver and calls `CreateVolume` with the size and the class's
+   `parameters`. The driver creates the disk.
+3. The provisioner creates a PersistentVolume that describes the new disk, and the claim is bound to it.
+4. A Pod that uses the claim is scheduled to `node-1`.
+5. The attach/detach controller in `kube-controller-manager` creates a VolumeAttachment. `external-attacher`
+   sees it and calls `ControllerPublishVolume`. The disk is attached to `node-1`.
+6. The kubelet on `node-1` calls `NodeStageVolume`. The node plugin formats the device if needed and mounts it
+   once at a node-wide directory.
+7. The kubelet calls `NodePublishVolume`. The node plugin bind-mounts the staged volume into the Pod's directory
+   under `/var/lib/kubelet/pods/POD-UID/volumes/kubernetes.io~csi/`.
+8. The kubelet starts the container with that directory mounted at `mountPath`.
+
+Deleting the Pod runs steps 7 to 5 in reverse: unpublish, unstage, detach. Deleting the claim leads to
+`DeleteVolume` if the reclaim policy is `Delete`.
+
+<Callout kind="tip" title="Map the error to the step">
+`kubectl describe pod` shows which step is stuck. `FailedScheduling` with a message about unbound claims is
+steps 1 to 3. `FailedAttachVolume` is step 5: look at the controller plugin and at `kubectl get
+volumeattachments`. `FailedMount` is steps 6 and 7: look at the node plugin Pod **on that node**.
+</Callout>
+
+## Where you meet CSI as an administrator
+
+**In a StorageClass.** The `provisioner` is the name of the CSI driver, and `parameters` are passed to
+`CreateVolume` unchanged. Their meaning is defined by the driver, not by Kubernetes.
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: fast
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+  encrypted: "true"
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+```
+
+**In a PersistentVolume.** Every volume a driver provisioned has a `csi` section. You can also write one by hand
+for a disk that already exists:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: reports
+spec:
+  capacity:
+    storage: 20Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  csi:
+    driver: ebs.csi.aws.com
+    volumeHandle: vol-0a1b2c3d4e5f67890
+    fsType: ext4
+```
+
+`volumeHandle` is the ID of the volume in the storage system. It is the one value Kubernetes hands back to the
+driver in every later call.
+
+**In a Pod, directly.** Some drivers provide small volumes that live and die with the Pod, called CSI ephemeral
+volumes. The Secrets Store CSI driver, which mounts secrets from an external vault, is the best-known example:
+
+```yaml
+volumes:
+  - name: vault-secrets
+    csi:
+      driver: secrets-store.csi.k8s.io
+      readOnly: true
+      volumeAttributes:
+        secretProviderClass: app-secrets
+```
+
+Common driver names:
+
+| Driver name | Storage |
+|-------------|---------|
+| `ebs.csi.aws.com`, `efs.csi.aws.com` | AWS EBS disks, EFS file systems |
+| `disk.csi.azure.com`, `file.csi.azure.com` | Azure Disk, Azure Files |
+| `pd.csi.storage.gke.io` | Google Persistent Disk |
+| `nfs.csi.k8s.io` | Any NFS server |
+| `rbd.csi.ceph.com`, `cephfs.csi.ceph.com` | Ceph, often through Rook |
+| `driver.longhorn.io` | Longhorn |
+| `hostpath.csi.k8s.io` | A demo driver for test clusters |
+
+<DeepDive title="CSI migration: what happened to the in-tree plugins">
+Old manifests still say `provisioner: kubernetes.io/aws-ebs` or use the `awsElasticBlockStore` volume type. The
+in-tree code behind them has been removed from Kubernetes. To keep those objects working, the **CSI migration**
+feature (stable since v1.25) translates every operation on such a volume into a call to the matching CSI driver:
+`kubernetes.io/aws-ebs` goes to `ebs.csi.aws.com`, `kubernetes.io/gce-pd` to `pd.csi.storage.gke.io`,
+`kubernetes.io/azure-disk` to `disk.csi.azure.com`, and so on.
+
+Existing PersistentVolumes and StorageClasses need no change. But the translation only redirects: the cluster
+administrator must have **installed** the CSI driver. Kubernetes does not install it. A cluster that was upgraded
+without the driver has volumes that can no longer attach.
+
+Only a few volume types remain truly built in, the ones that need no vendor: `emptyDir`, `hostPath`, `local`,
+`nfs`, `configMap`, `secret`, `downwardAPI`, `projected` and `image`, with `iscsi` and `fc` for raw network
+block devices.
+</DeepDive>
+
+<DeepDive title="Why NodeStage and NodePublish are two steps">
+One disk can be used by several Pods on the same node. A block device can be formatted and mounted only once,
+so `NodeStageVolume` does that at a node-wide path:
+
+```text
+/var/lib/kubelet/plugins/kubernetes.io/csi/ebs.csi.aws.com/<hash>/globalmount
+```
+
+`NodePublishVolume` then makes a cheap bind mount from that path into each Pod's own directory. The second Pod
+on the node needs only another publish, not another stage. Drivers for shared file systems such as NFS often
+skip staging and mount in the publish step.
+</DeepDive>
+
+## Using it
+
+<Example title="Check which drivers a cluster has, and which is the default">
+```bash
+kubectl get csidrivers
+kubectl get storageclass
+```
+
+```text
+NAME              ATTACHREQUIRED   PODINFOONMOUNT   STORAGECAPACITY   TOKENREQUESTS   REQUIRESREPUBLISH   MODES        AGE
+nfs.csi.k8s.io    false            false            false             <unset>         false               Persistent   3d
+
+NAME                PROVISIONER       RECLAIMPOLICY   VOLUMEBINDINGMODE   ALLOWVOLUMEEXPANSION   AGE
+nfs-csi (default)   nfs.csi.k8s.io    Delete          Immediate           true                   3d
+```
+
+The `PROVISIONER` column of the StorageClass must match a name in the first list. `ATTACHREQUIRED false` says
+this driver has no attach step, so no VolumeAttachment objects will appear for it.
+</Example>
+
+<Example title="Find the driver's Pods and read their logs">
+```bash
+kubectl get pods -A -o wide | grep -i csi
+```
+
+```text
+kube-system   csi-nfs-controller-6f7d9c5b8-x2lqp   4/4   Running   0   3d   10.244.1.7    node-1
+kube-system   csi-nfs-node-4kz8m                    3/3   Running   0   3d   192.168.56.11  node-1
+kube-system   csi-nfs-node-tq9wd                    3/3   Running   0   3d   192.168.56.12  node-2
+```
+
+One controller Pod with several containers (driver plus sidecars), and one node Pod per node. A Pod with several
+containers needs `-c` for logs:
+
+```bash
+kubectl -n kube-system logs deploy/csi-nfs-controller -c csi-provisioner --tail=20
+kubectl -n kube-system logs csi-nfs-node-4kz8m -c nfs --tail=20
+```
+
+Provisioning problems are in the provisioner sidecar's log. Mount problems are in the driver container of the
+node Pod on the node where the application Pod was scheduled.
+</Example>
+
+<Example title="Debug a Pod stuck in ContainerCreating">
+```bash
+kubectl describe pod reports-0 | sed -n '/Events/,$p'
+```
+
+```text
+Events:
+  Type     Reason              Age   From                     Message
+  ----     ------              ----  ----                     -------
+  Normal   Scheduled           2m    default-scheduler        Successfully assigned default/reports-0 to node-2
+  Warning  FailedAttachVolume  12s   attachdetach-controller  AttachVolume.Attach failed for volume "pvc-8d1c04e2" : rpc error: code = Internal desc = Could not attach volume "vol-0a1b" to node "i-07f3": volume is in use
+```
+
+The Pod was scheduled, so provisioning worked. The attach step failed, and the message comes from the driver:
+the disk is still attached somewhere else.
+
+```bash
+kubectl get volumeattachments | grep pvc-8d1c04e2
+```
+
+```text
+csi-3f2a91c07d…   ebs.csi.aws.com   pvc-8d1c04e2-5b7f…   node-1   true   3h
+```
+
+A ReadWriteOnce disk is still attached to `node-1`, where an old Pod of the same workload has not finished
+terminating. Once that Pod is gone, the controller detaches the volume and the attach to `node-2` succeeds.
+</Example>
+
+<Example title="See which driver is behind a volume">
+```bash
+kubectl get pv -o custom-columns=NAME:.metadata.name,DRIVER:.spec.csi.driver,HANDLE:.spec.csi.volumeHandle
+```
+
+```text
+NAME                                       DRIVER            HANDLE
+pvc-8d1c04e2-5b7f-4a55-9c1e-2f6f0c7d1a11   ebs.csi.aws.com   vol-0a1b2c3d4e5f67890
+legacy-nfs                                 <none>            <none>
+```
+
+`<none>` means the volume does not use CSI. Here it is a built-in `nfs` volume.
+</Example>
+
+## Tricks
+
+<Trick title="A driver is just Pods">
+If volumes misbehave on one node only, check the node plugin Pod on that node first:
+`kubectl get pods -A -o wide --field-selector spec.nodeName=node-2 | grep csi`. A node plugin that is not
+running means no volume of that driver can be mounted there, and the node's entry in `kubectl get csinode node-2
+-o yaml` lists no driver.
+</Trick>
+
+<Trick title="Pending claim: read the claim's events">
+`kubectl describe pvc NAME` tells you whether anybody is working on it. `waiting for a volume to be created,
+either by external provisioner "X" or manually` means Kubernetes handed the claim to driver X. If no such driver
+is installed, the claim waits forever with no error.
+</Trick>
+
+<Trick title="Use kubectl explain for the csi fields">
+```bash
+kubectl explain pv.spec.csi
+kubectl explain csidriver.spec
+```
+
+The field list with descriptions is faster than searching the documentation.
+</Trick>
+
+<Trick title="Not every provisioner is a CSI driver">
+A StorageClass `provisioner` is only a name that some controller answers to. `rancher.io/local-path`, the
+default in many test clusters, is an external provisioner that creates `hostPath` or `local` volumes without
+CSI. If `kubectl get csidrivers` is empty but dynamic provisioning works, that is why.
+</Trick>
+
+<Trick title="kubernetes.io/no-provisioner">
+A StorageClass with `provisioner: kubernetes.io/no-provisioner` creates nothing. It exists to group manually
+created volumes, typically `local` volumes, and to delay binding. Do not wait for a volume to appear.
+</Trick>
+
+## Common mistakes
+
+- **Thinking CSI is part of Kubernetes that is "just there".** The interface is. The drivers are not: a cluster
+  built with kubeadm has no CSI driver until you install one.
+- **Looking for the problem in the kubelet when attach fails.** Attaching is done by the controller plugin, far
+  from the node. The kubelet only waits.
+- **Reading the wrong container's log.** Controller and node Pods have several containers. Without `-c` you get
+  one of them, often a sidecar with nothing useful.
+- **Expecting StorageClass parameters to be validated.** Kubernetes passes them through. A wrong parameter
+  surfaces only as a provisioning error in the claim's events.
+- **Confusing a StorageClass with a driver.** Several classes can use one driver with different parameters, for
+  example fast and cheap disks from the same cloud.
+- **Assuming old in-tree names work without a driver.** `kubernetes.io/aws-ebs` is redirected to the CSI driver,
+  which must be installed.
+
+## Recap
+
+- CSI is a vendor-neutral set of gRPC calls for storage, like CRI for runtimes and CNI for networks. It replaced
+  the storage code that used to be compiled into Kubernetes.
+- A driver has a controller plugin (create, delete, attach, resize, snapshot) and a node plugin on every node
+  (stage and publish, which means mount).
+- Sidecars such as `external-provisioner` and `external-attacher` translate claims and VolumeAttachments into CSI
+  calls.
+- `kubectl get csidrivers`, `csinodes` and `volumeattachments` show the state. You select a driver with
+  `provisioner` in a StorageClass.
+- Read Pod events by step: unbound claim, `FailedAttachVolume` (controller plugin), `FailedMount` (node plugin).

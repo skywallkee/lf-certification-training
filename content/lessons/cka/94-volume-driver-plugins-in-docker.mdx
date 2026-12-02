@@ -1,0 +1,560 @@
+---
+id: cka-volume-driver-plugins-in-docker
+section: storage
+title: "Volume driver plugins in Docker: volumes beyond the local disk"
+summary: "Who actually creates and mounts a Docker volume: the built-in local driver, what it can do with NFS, and third-party plugins that put a volume on network or cloud storage. The idea that Kubernetes later standardised as CSI."
+minutes: 13
+competencies:
+  - cka/storage/configure-volume-types-access-modes
+  - cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+docs:
+  - title: "Docker docs: Volumes"
+    url: https://docs.docker.com/engine/storage/volumes/
+  - title: "Docker docs: Docker volume plugins"
+    url: https://docs.docker.com/engine/extend/plugins_volume/
+  - title: "Docker docs: Docker Engine managed plugin system"
+    url: https://docs.docker.com/engine/extend/
+  - title: "Docker docs: docker volume create"
+    url: https://docs.docker.com/reference/cli/docker/volume/create/
+  - title: "Kubernetes docs: Volumes, Out-of-tree volume plugins"
+    url: https://kubernetes.io/docs/concepts/storage/volumes/#out-of-tree-volume-plugins
+mock: false
+diagrams:
+  two-drivers:
+    title: "Two different drivers behind one container"
+    caption: "The storage driver builds the container's root file system from layers. The volume driver provides the directories you mount on top. They are configured separately and do not know about each other."
+    nodes:
+      - { id: ctr, label: "Container db", sub: "MySQL", icon: container, col: 0, row: 0 }
+      - { id: sdrv, label: "Storage driver", sub: "overlay2 or overlayfs", icon: process, col: 1, row: 0 }
+      - { id: vdrv, label: "Volume driver", sub: "local, or a plugin", icon: process, col: 1, row: 1, tone: primary }
+      - { id: layers, label: "Layers", sub: "image + container layer", icon: file, col: 2, row: 0 }
+      - { id: data, label: "Volume data", sub: "disk, NFS, cloud disk", icon: volume, col: 2, row: 1, tone: primary }
+    edges:
+      - { from: ctr, to: sdrv, label: "/" }
+      - { from: ctr, to: vdrv, label: "/var/lib/mysql" }
+      - { from: sdrv, to: layers, label: "stores" }
+      - { from: vdrv, to: data, label: "stores" }
+  plugin-call:
+    title: "What happens when a container mounts a plugin volume"
+    caption: "Docker never talks to the storage system itself. It asks the plugin to mount the volume, gets a path on the host back, and bind-mounts that path into the container."
+    nodes:
+      - { id: cli, label: "docker run", sub: "--mount ...,volume-driver=X", icon: user, col: 0, row: 0 }
+      - { id: daemon, label: "dockerd", sub: "Docker daemon", icon: process, col: 1, row: 0 }
+      - { id: plugin, label: "Volume plugin X", sub: "listens on a Unix socket", icon: process, col: 2, row: 0, tone: primary }
+      - { id: backend, label: "Storage system", sub: "NFS, SSH host, cloud disk", icon: database, col: 2, row: 1 }
+      - { id: mnt, label: "Path on the host", sub: "returned by the plugin", icon: file, col: 1, row: 1 }
+      - { id: ctr, label: "Container", sub: "/var/lib/mysql", icon: container, col: 0, row: 1, tone: success }
+    edges:
+      - { from: cli, to: daemon, label: "asks" }
+      - { from: daemon, to: plugin, label: "Mount" }
+      - { from: plugin, to: backend, label: "attaches the storage" }
+      - { from: backend, to: mnt, label: "mounted" }
+      - { from: mnt, to: ctr, label: "bind" }
+  to-kubernetes:
+    title: "The same four ideas in Kubernetes"
+    caption: "Kubernetes does not use Docker volume plugins, but it keeps the design: a driver installed per cluster, selected by name, configured with options, and asked for volumes on demand."
+    nodes:
+      - { id: d1, label: "docker plugin install", sub: "per host", icon: container, col: 0, row: 0 }
+      - { id: d2, label: "--driver NAME", sub: "docker volume create", icon: container, col: 0, row: 1 }
+      - { id: d3, label: "--opt key=value", sub: "docker volume create", icon: container, col: 0, row: 2 }
+      - { id: d4, label: "docker volume create", sub: "asks for a volume", icon: container, col: 0, row: 3 }
+      - { id: k1, label: "CSI driver Pods", sub: "installed in the cluster", icon: pod, col: 1, row: 0, tone: primary }
+      - { id: k2, label: "provisioner: NAME", sub: "in a StorageClass", icon: config, col: 1, row: 1, tone: primary }
+      - { id: k3, label: "parameters:", sub: "in a StorageClass", icon: config, col: 1, row: 2, tone: primary }
+      - { id: k4, label: "PersistentVolumeClaim", sub: "asks for a volume", icon: volume, col: 1, row: 3, tone: primary }
+    edges:
+      - { from: d1, to: k1, label: "becomes" }
+      - { from: d2, to: k2, label: "becomes" }
+      - { from: d3, to: k3, label: "becomes" }
+      - { from: d4, to: k4, label: "becomes" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Volume driver plugins in Docker"
+      narration: >-
+        In the last lesson a volume was a directory on the host's own disk. But what if the host dies, or the
+        container must move to another host? In this lesson you will meet volume drivers, the part of Docker that
+        decides where a volume really lives.
+      visual:
+        kind: title
+        heading: "Volume driver plugins"
+        subheading: "Volumes beyond the local disk"
+    - id: two-drivers
+      title: "Storage driver or volume driver?"
+      narration: >-
+        Two drivers work behind every container, and they are easy to confuse. The storage driver builds the root
+        file system of the container from image layers. The volume driver handles the directories that you mount
+        on top, and it decides where that data is stored. This lesson is only about the second one.
+      visual:
+        kind: diagram
+        diagram: two-drivers
+        steps:
+          - [ctr]
+          - [sdrv, ctr-sdrv, layers, sdrv-layers]
+          - [vdrv, ctr-vdrv, data, vdrv-data]
+          - [vdrv, data]
+    - id: local
+      title: "The local driver"
+      narration: >-
+        Every volume has a driver. If you do not name one, Docker uses the built-in driver called local. It
+        keeps the volume in a directory under var lib docker volumes on this host. The data is safe from
+        container removal, but it is still on one disk of one machine.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "docker volume create data_volume"
+            out: "data_volume"
+          - cmd: "docker volume ls"
+            out: "DRIVER    VOLUME NAME\nlocal     data_volume"
+          - cmd: "docker volume inspect -f '{{.Driver}} {{.Mountpoint}}' data_volume"
+            out: "local /var/lib/docker/volumes/data_volume/_data"
+    - id: local-nfs
+      title: "The local driver can mount NFS"
+      narration: >-
+        The local driver can do more than plain directories. Give it mount options, and it mounts a network share
+        each time a container uses the volume. Here the type is NFS, the address option names the server, and the
+        device is the exported path. No plugin is needed for this.
+      visual:
+        kind: code
+        heading: "An NFS volume with the local driver"
+        lang: bash
+        code: |
+          docker volume create --driver local \
+            --opt type=nfs \
+            --opt o=addr=10.0.0.10,rw,nfsvers=4 \
+            --opt device=:/exports/db \
+            nfs-db
+
+          docker run -d --name db \
+            --mount type=volume,source=nfs-db,target=/var/lib/mysql mysql:8.4
+        steps:
+          - "1"
+          - "1-5"
+          - "2-4"
+          - "7-8"
+    - id: plugins
+      title: "Third-party plugins"
+      narration: >-
+        For other storage systems, vendors write volume plugins. A plugin is a small program that Docker asks to
+        create, mount and remove volumes. There are plugins for cloud block storage, for distributed file systems
+        and for storage appliances. You install a plugin once on a host, and then you select it by name with the
+        driver option.
+      visual:
+        kind: points
+        heading: "Volume plugins"
+        items:
+          - "A program that creates, mounts and removes volumes for Docker"
+          - "Written by storage vendors and the community"
+          - "Cloud disks, distributed file systems, storage appliances"
+          - "Installed per host, selected with --driver or volume-driver="
+    - id: plugin-demo
+      title: "Install and use a plugin"
+      narration: >-
+        Install a plugin from a registry and grant the permissions it asks for. Create a volume with that driver
+        and pass the options the plugin understands. The volume list now shows the plugin as the driver. Any
+        container can mount the volume by name, exactly like a local one.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "docker plugin install --grant-all-permissions vieux/sshfs"
+            out: "Installed plugin vieux/sshfs"
+          - cmd: "docker volume create -d vieux/sshfs -o sshcmd=backup@10.0.0.20:/srv/data -o password=secret ssh-data"
+            out: "ssh-data"
+          - cmd: "docker volume ls"
+            out: "DRIVER               VOLUME NAME\nlocal                data_volume\nvieux/sshfs:latest   ssh-data"
+          - cmd: "docker run --rm -v ssh-data:/data alpine:3.22 ls /data"
+            out: "invoices  reports"
+    - id: plugin-call
+      title: "How a plugin is called"
+      narration: >-
+        Here is what happens underneath. You ask Docker to run a container with a volume from a plugin. The
+        daemon sends a mount request to the plugin over a Unix socket. The plugin attaches or mounts the real
+        storage. It mounts it at a path on the host and returns that path. Docker then bind mounts the path into
+        the container.
+      visual:
+        kind: diagram
+        diagram: plugin-call
+        steps:
+          - [cli]
+          - [cli, daemon, cli-daemon]
+          - [plugin, daemon-plugin]
+          - [backend, plugin-backend]
+          - [mnt, backend-mnt]
+          - [ctr, mnt-ctr]
+    - id: kubernetes
+      title: "From Docker plugins to CSI"
+      narration: >-
+        Kubernetes does not use Docker volume plugins, but the design is the same. A driver is installed in the
+        cluster as Pods. A storage class selects it by name in the provisioner field. The options go into the
+        parameters of the storage class. And a persistent volume claim asks for a volume. The standard interface
+        behind all of this is the Container Storage Interface, the topic of the next lesson.
+      visual:
+        kind: diagram
+        diagram: to-kubernetes
+        steps:
+          - [d1, d2, d3, d4]
+          - [k1, d1-k1]
+          - [k2, d2-k2]
+          - [k3, d3-k3]
+          - [k4, d4-k4]
+          - [k1, k2, k3, k4]
+    - id: tricks
+      title: "Tricks"
+      narration: >-
+        First, the driver column of docker volume ls tells you at once where a volume lives. Second, to pass
+        driver options in docker run, use the mount flag, because the short v flag cannot carry them. Third, the
+        local driver with NFS options often saves you from installing a plugin at all. And last, do not mix up
+        the storage driver and the volume driver in a question.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "docker volume ls: the DRIVER column says where data lives"
+          - "Driver options in docker run need --mount, not -v"
+          - "local + type=nfs: a network volume without a plugin"
+          - "Storage driver = layers, volume driver = volumes"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Every Docker volume is handled by a volume driver. The default driver, local, stores data on the host
+        and can also mount network shares. Plugins add other storage systems, and you select them by name. Docker
+        only asks the plugin for a path and mounts it into the container. Kubernetes turned this idea into a
+        standard, and that standard is next.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Every volume has a driver; the default is local"
+          - "local can mount NFS, CIFS or tmpfs with --opt"
+          - "Plugins put volumes on external storage"
+          - "The plugin mounts, Docker binds the path into the container"
+          - "Kubernetes: the same idea, standardised as CSI"
+---
+
+## What this lesson is about
+
+In the previous lesson a volume was a directory under `/var/lib/docker/volumes`. That protects data from
+`docker rm`, but not from a broken disk, and it ties the data to one host. If the container is started on another
+machine, the volume there is empty.
+
+Real systems keep data on storage that is independent of any single host: an NFS server, a cloud disk, a storage
+cluster. Docker reaches such storage through **volume drivers**. This lesson shows what a volume driver is, what
+the built-in one can already do, and how third-party plugins extend it.
+
+You will not install Docker plugins on a Kubernetes cluster, and the CKA exam does not ask you to. The lesson is
+here because the idea, **storage as a pluggable driver selected by name**, is exactly what the Container Storage
+Interface, storage classes and PersistentVolumes are built on.
+
+<KeyIdea>
+Docker does not store volume data itself. Every volume belongs to a **volume driver**. The default driver,
+`local`, uses the host's disk. A plugin can put the same volume on network or cloud storage, and containers use it
+in the same way, by name.
+</KeyIdea>
+
+## Two kinds of driver
+
+Docker has two unrelated plug-in points for storage, and their names are easy to mix up.
+
+| | Storage driver | Volume driver |
+|---|----------------|---------------|
+| Manages | Image layers and the container's writable layer | Volumes |
+| Examples | `overlay2`, containerd snapshotters such as `overlayfs` | `local`, plus plugins |
+| Chosen | Once per daemon, in the daemon configuration | Per volume, with `--driver` |
+| Chosen by | The host's operating system and file system | Where you want the data to live |
+| Data survives the container | No | Yes |
+
+<Diagram id="two-drivers" />
+
+A storage driver question is about layers and copy-on-write. A volume driver question is about where persistent
+data is kept.
+
+## The local driver
+
+Every volume records which driver owns it:
+
+```bash
+docker volume create data_volume
+docker volume ls
+docker volume inspect data_volume
+```
+
+```text
+DRIVER    VOLUME NAME
+local     data_volume
+```
+
+```json
+[
+    {
+        "CreatedAt": "2026-12-02T10:14:03Z",
+        "Driver": "local",
+        "Labels": null,
+        "Mountpoint": "/var/lib/docker/volumes/data_volume/_data",
+        "Name": "data_volume",
+        "Options": null,
+        "Scope": "local"
+    }
+]
+```
+
+`local` is built into the daemon. With no options it creates a directory under `/var/lib/docker/volumes`. With
+options it does something more useful: it runs a `mount` for you each time a container starts using the volume,
+and unmounts when the last container stops. The options are those of the Linux `mount` command.
+
+| Option | Meaning | Example |
+|--------|---------|---------|
+| `type` | File system type | `nfs`, `cifs`, `tmpfs`, `ext4` |
+| `device` | What to mount | `:/exports/db`, `//server/share`, `/dev/sdb1` |
+| `o` | Mount options, comma separated | `addr=10.0.0.10,rw,nfsvers=4` |
+
+An NFS share as a Docker volume, with nothing extra installed in Docker:
+
+```bash
+docker volume create --driver local \
+  --opt type=nfs \
+  --opt o=addr=10.0.0.10,rw,nfsvers=4 \
+  --opt device=:/exports/db \
+  nfs-db
+
+docker run -d --name db -e MYSQL_ROOT_PASSWORD=pw \
+  --mount type=volume,source=nfs-db,target=/var/lib/mysql mysql:8.4
+```
+
+Create the same volume definition on a second host, and a container there sees the same files, because the data
+is on the NFS server and not on either host.
+
+<Callout kind="note" title="Scope: local">
+`"Scope": "local"` means the volume object is known only to this Docker host. The NFS volume above must be
+created on every host that should use it. Each host holds only the definition. The data is shared because the
+server is shared.
+</Callout>
+
+## Volume plugins
+
+For storage that a plain `mount` cannot reach, such as a cloud disk that must first be created through an API and
+attached to the virtual machine, Docker offers a plugin interface. A **volume plugin** is a program, written by a
+storage vendor or the community, that implements a small API. Docker calls it whenever it needs a volume.
+
+Plugins exist or have existed for many systems:
+
+| Storage | Plugins (examples) |
+|---------|--------------------|
+| Cloud block storage (AWS EBS, Azure Disk, Google Persistent Disk) | REX-Ray, vendor plugins |
+| Cloud and network file shares | Azure File Storage plugin, NetApp Trident, `vieux/sshfs` |
+| Distributed storage | GlusterFS, Portworx, Flocker, Convoy |
+| Many cloud and remote back ends | rclone |
+
+<Callout kind="note" title="A historical ecosystem">
+Many of these plugins, REX-Ray and Flocker among them, are no longer maintained: the industry moved to
+Kubernetes and CSI. You still meet their names in course material, typically in the form
+`docker run --volume-driver rexray/ebs ...`. Learn the pattern, not the product.
+</Callout>
+
+### Installing and using a plugin
+
+Modern plugins are distributed as images in a registry and managed with `docker plugin`:
+
+```bash
+docker plugin install --grant-all-permissions vieux/sshfs
+docker plugin ls
+```
+
+```text
+ID             NAME                 DESCRIPTION               ENABLED
+ac720b8fcfdb   vieux/sshfs:latest   sshFS plugin for Docker   true
+```
+
+Then the plugin's name is the driver, and `--opt` (short `-o`) carries options that only this plugin understands:
+
+```bash
+docker volume create --driver vieux/sshfs \
+  -o sshcmd=backup@10.0.0.20:/srv/data \
+  -o password=secret \
+  ssh-data
+
+docker run --rm -v ssh-data:/data alpine:3.22 ls /data
+```
+
+You can also create the volume and start the container in one command. There are two spellings:
+
+```bash
+# --mount carries the driver and its options
+docker run -d --name db \
+  --mount type=volume,volume-driver=vieux/sshfs,source=ssh-data,target=/data,volume-opt=sshcmd=backup@10.0.0.20:/srv/data,volume-opt=password=secret \
+  alpine:3.22 sleep 3600
+
+# -v with --volume-driver: the driver name only, no options
+docker run -d --name db2 --volume-driver vieux/sshfs -v ssh-data:/data alpine:3.22 sleep 3600
+```
+
+The classic example from the days of cloud block storage plugins reads the same way: a MySQL container whose data
+directory is an AWS EBS disk that the plugin creates and attaches on demand.
+
+```bash
+docker run -d --name mysql \
+  --volume-driver rexray/ebs \
+  --mount source=ebs-vol,target=/var/lib/mysql \
+  mysql
+```
+
+When that container is removed, the EBS disk and its data stay in the cloud, ready for a container on another
+host.
+
+<Callout kind="warning" title="-v cannot pass driver options">
+If the driver needs options, use `--mount` with `volume-opt=`, or create the volume first with
+`docker volume create -o`. `--volume-driver` together with `-v` only names the driver.
+</Callout>
+
+## How it works
+
+A plugin runs next to the Docker daemon and listens on a Unix socket, which the daemon finds under
+`/run/docker/plugins`. The daemon sends it small HTTP requests with JSON bodies.
+
+| Request | When Docker sends it | What the plugin does |
+|---------|----------------------|----------------------|
+| `VolumeDriver.Create` | `docker volume create` | Creates the volume in the storage system, or records it |
+| `VolumeDriver.Mount` | A container that uses the volume starts | Attaches and mounts the storage on the host, returns the path |
+| `VolumeDriver.Path` | Docker needs the host path | Returns the path |
+| `VolumeDriver.Unmount` | A container that uses the volume stops | Unmounts when nobody uses it any more |
+| `VolumeDriver.Remove` | `docker volume rm` | Deletes the volume |
+| `VolumeDriver.Get`, `List` | `docker volume inspect`, `ls` | Reports the volumes it knows |
+| `VolumeDriver.Capabilities` | On first use | Says whether its volumes are `local` to a host or `global` to a cluster |
+
+<Diagram id="plugin-call" />
+
+The important design point: **Docker knows nothing about the storage system.** It asks for a mounted path and
+bind-mounts that path into the container. All knowledge about NFS, SSH or a cloud API is inside the plugin, so a
+vendor can support new storage without any change to Docker.
+
+<DeepDive title="Why Kubernetes did not simply reuse Docker volume plugins">
+The Docker interface was designed for one daemon on one host, and three things are missing for a cluster.
+
+- **Attach is not separate from mount.** A cloud disk must be attached to the right virtual machine before it can
+  be mounted. In a cluster a central controller should do that, because nodes should not hold cloud credentials.
+  The Docker API has a single `Mount` call that runs on the host.
+- **No capacity, topology or snapshots.** The API cannot say "10 GiB, in the zone of this node".
+- **It is tied to Docker.** Kubernetes supports several container runtimes, and containerd and CRI-O have no
+  Docker plugin system.
+
+Kubernetes first compiled storage code into its own binaries ("in-tree" plugins), then added FlexVolume, an
+interface that calls executables on each node. Both are replaced by the Container Storage Interface, which
+splits the work into controller and node operations and is independent of the orchestrator. Docker Swarm itself
+has supported CSI drivers for cluster volumes since Docker Engine 23.
+</DeepDive>
+
+## From Docker to Kubernetes
+
+<Diagram id="to-kubernetes" />
+
+| Docker | Kubernetes |
+|--------|------------|
+| Volume driver `local` | `emptyDir`, `hostPath` and `local` volumes: storage of the node itself |
+| `local` with `type=nfs` | An `nfs` volume or an NFS PersistentVolume |
+| Third-party volume plugin | A CSI driver |
+| `docker plugin install`, per host | CSI driver Pods, deployed once per cluster |
+| `--driver NAME` | `provisioner: NAME` in a StorageClass, or `csi.driver` in a PersistentVolume |
+| `--opt key=value` | `parameters:` in a StorageClass |
+| `docker volume create` | A PersistentVolumeClaim |
+
+## Using it
+
+<Example title="Find out which driver holds a container's data">
+```bash
+docker inspect -f '{{range .Mounts}}{{.Type}} {{.Driver}} {{.Name}} -> {{.Destination}}{{"\n"}}{{end}}' db
+```
+
+```text
+volume local nfs-db -> /var/lib/mysql
+```
+
+Then ask the volume for its options:
+
+```bash
+docker volume inspect -f '{{json .Options}}' nfs-db
+```
+
+```json
+{"device":":/exports/db","o":"addr=10.0.0.10,rw,nfsvers=4","type":"nfs"}
+```
+
+The driver is `local`, but the options show that the data is on an NFS server.
+</Example>
+
+<Example title="A memory-backed volume with the local driver">
+```bash
+docker volume create --driver local \
+  --opt type=tmpfs --opt device=tmpfs --opt o=size=100m,uid=1000 scratch
+docker run --rm -v scratch:/scratch alpine:3.22 df -h /scratch
+```
+
+```text
+Filesystem      Size      Used Available Use% Mounted on
+tmpfs         100.0M         0    100.0M   0% /scratch
+```
+
+The same `type`, `device` and `o` options work for any file system the host can mount.
+</Example>
+
+<Example title="Manage plugins">
+```bash
+docker plugin ls                      # installed plugins and whether they are enabled
+docker plugin inspect vieux/sshfs     # settings, mounts and the socket of a plugin
+docker plugin disable vieux/sshfs     # stop it; its volumes cannot be mounted now
+docker plugin enable vieux/sshfs
+docker plugin rm vieux/sshfs          # refuses while volumes of this driver exist
+```
+
+`docker volume rm` asks the driver to delete the volume. With an external driver that can mean deleting the
+remote data, so read the plugin's documentation first.
+</Example>
+
+## Tricks
+
+<Trick title="The DRIVER column answers 'where is my data?'">
+`docker volume ls` prints the driver of every volume. `local` with empty options means a directory on this
+host. `local` with options means whatever `type` and `device` say. Any other name is a plugin.
+</Trick>
+
+<Trick title="Filter volumes by driver">
+```bash
+docker volume ls --filter driver=local
+docker volume ls --filter dangling=true      # volumes that no container uses
+```
+</Trick>
+
+<Trick title="Try local with NFS before you look for a plugin">
+NFS, CIFS and block devices need no plugin: the `local` driver mounts them. A plugin is needed only when the
+storage must be created or attached through an API first.
+</Trick>
+
+<Trick title="Translate the vocabulary once">
+Driver, options, volume in Docker are provisioner, parameters, claim in Kubernetes. When a StorageClass looks
+strange later in this section, read it as a saved `docker volume create --driver ... --opt ...` command.
+</Trick>
+
+## Common mistakes
+
+- **Mixing up storage drivers and volume drivers.** `overlay2` has nothing to do with where volumes are stored,
+  and a volume plugin has nothing to do with image layers.
+- **Assuming a `local` volume follows the container to another host.** Only the definition is per host, and
+  without NFS options the data is on that host's disk.
+- **Passing driver options with `-v`.** They are ignored or rejected. Use `--mount` with `volume-opt=` or create
+  the volume first.
+- **Forgetting that options are plugin-specific.** `sshcmd` means something to `vieux/sshfs` and nothing to any
+  other driver. There is no standard list.
+- **Removing a volume to "detach" it.** `docker volume rm` can delete the remote data. Removing the container is
+  enough to detach.
+- **Expecting Docker plugins to work in Kubernetes.** Kubernetes nodes run containerd, and Kubernetes has its own
+  storage interface, CSI.
+
+## Recap
+
+- Every Docker volume belongs to a volume driver. A storage driver is something else: it manages layers.
+- The default driver, `local`, keeps data under `/var/lib/docker/volumes`, and with `--opt type=`, `device=` and
+  `o=` it mounts NFS, CIFS, tmpfs or a block device instead.
+- Third-party plugins put volumes on external storage. Install with `docker plugin install`, select with
+  `--driver` or `volume-driver=`, configure with `--opt` or `volume-opt=`.
+- Docker only asks the plugin to mount the volume and bind-mounts the returned path into the container.
+- Kubernetes keeps the idea and standardises it: CSI drivers, selected by a StorageClass, asked through claims.

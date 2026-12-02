@@ -1,0 +1,723 @@
+---
+id: cka-volumes
+section: storage
+title: "Volumes: giving a Pod storage that outlives its containers"
+summary: "How a Pod gets storage: a volume declared once in the Pod and mounted into its containers. What emptyDir and hostPath really do, how long each kind of volume lives, and why node-local volumes are not enough for real data."
+minutes: 17
+competencies:
+  - cka/storage/configure-volume-types-access-modes
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+docs:
+  - title: "Kubernetes docs: Volumes"
+    url: https://kubernetes.io/docs/concepts/storage/volumes/
+  - title: "Kubernetes docs: Volume types"
+    url: https://kubernetes.io/docs/reference/storage/volume-types/
+  - title: "Kubernetes docs: Ephemeral Volumes"
+    url: https://kubernetes.io/docs/concepts/storage/ephemeral-volumes/
+  - title: "Kubernetes docs: Configure a Pod to Use a Volume for Storage"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-volume-storage/
+  - title: "Kubernetes docs: Local ephemeral storage"
+    url: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#local-ephemeral-storage
+mock: false
+diagrams:
+  pod-volume:
+    title: "A volume is declared in the Pod and mounted in containers"
+    caption: "The volume belongs to the Pod. Each container that wants it adds a volumeMount with its own path, so two containers can see the same files at different paths."
+    nodes:
+      - { id: app, label: "Container writer", sub: "mountPath: /data", icon: container, col: 0, row: 0 }
+      - { id: vol, label: "Volume html", sub: "spec.volumes", icon: volume, col: 1, row: 0, tone: primary }
+      - { id: side, label: "Container web", sub: "mountPath: /usr/share/…", icon: container, col: 2, row: 0 }
+      - { id: src, label: "What backs it", sub: "emptyDir, hostPath, NFS, PVC", icon: database, col: 1, row: 1 }
+    edges:
+      - { from: app, to: vol, label: "mounts" }
+      - { from: side, to: vol, label: "mounts" }
+      - { from: vol, to: src, label: "type decides where the data is" }
+    groups:
+      - { id: pod, label: "Pod", nodes: [app, vol, side] }
+  lifetimes:
+    title: "How long the data lives"
+    caption: "The volume type decides what the data is tied to. Pick the type by asking which event must not destroy the data."
+    nodes:
+      - { id: layer, label: "Container layer", sub: "no volume", icon: container, col: 0, row: 0, tone: warning }
+      - { id: empty, label: "emptyDir", sub: "tied to the Pod", icon: volume, col: 0, row: 1 }
+      - { id: host, label: "hostPath", sub: "tied to one node", icon: node, col: 0, row: 2 }
+      - { id: ext, label: "NFS, PVC", sub: "outside the cluster nodes", icon: database, col: 0, row: 3, tone: success }
+      - { id: k1, label: "Container restart", sub: "data is gone", icon: process, col: 1, row: 0, tone: warning }
+      - { id: k2, label: "Pod deleted or evicted", sub: "data is gone", icon: pod, col: 1, row: 1 }
+      - { id: k3, label: "Pod moves to another node", sub: "data stays behind", icon: node, col: 1, row: 2 }
+      - { id: k4, label: "Only when you delete it", sub: "survives Pods and nodes", icon: database, col: 1, row: 3, tone: success }
+    edges:
+      - { from: layer, to: k1, label: "lost at" }
+      - { from: empty, to: k2, label: "lost at" }
+      - { from: host, to: k3, label: "lost at" }
+      - { from: ext, to: k4, label: "lost" }
+  hostpath-nodes:
+    title: "hostPath on a cluster with more than one node"
+    caption: "A hostPath volume is a directory of whichever node the Pod runs on. When the Pod is recreated on another node, it finds that node's directory, not its old data."
+    nodes:
+      - { id: p1, label: "Pod web, first run", sub: "writes orders.txt", icon: pod, col: 0, row: 0 }
+      - { id: d1, label: "/data on node-1", sub: "orders.txt", icon: file, col: 0, row: 1 }
+      - { id: p2, label: "Pod web, recreated", sub: "reads /data", icon: pod, col: 1, row: 0 }
+      - { id: d2, label: "/data on node-2", sub: "empty", icon: file, col: 1, row: 1, tone: warning }
+    edges:
+      - { from: p1, to: d1, label: "hostPath" }
+      - { from: p1, to: p2, label: "moved", dashed: true }
+      - { from: p2, to: d2, label: "hostPath" }
+    groups:
+      - { id: n1, label: "node-1", nodes: [p1, d1] }
+      - { id: n2, label: "node-2", nodes: [p2, d2] }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Volumes"
+      narration: >-
+        A container in a Pod loses its files every time it restarts. In this lesson you will learn how a volume
+        gives a Pod storage that survives, how to share files between containers, and which volume type keeps data
+        through which kind of failure.
+      visual:
+        kind: title
+        heading: "Volumes"
+        subheading: "Storage that outlives the container"
+    - id: problem
+      title: "The container layer is lost on restart"
+      narration: >-
+        Watch what happens without a volume. Write a file inside a running container. Then stop the main process,
+        so the kubelet restarts the container. The restart count is now one. And the file is gone, because the new
+        container started from the image with a fresh writable layer.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl exec web -- sh -c 'echo order-42 > /tmp/orders.txt'"
+            out: ""
+          - cmd: "kubectl exec web -- nginx -s stop"
+            out: ""
+          - cmd: "kubectl get pod web"
+            out: "NAME   READY   STATUS    RESTARTS     AGE\nweb    1/1     Running   1 (5s ago)   3m"
+          - cmd: "kubectl exec web -- cat /tmp/orders.txt"
+            out: "cat: /tmp/orders.txt: No such file or directory"
+    - id: two-parts
+      title: "Two parts: volumes and volumeMounts"
+      narration: >-
+        A volume has two parts in the manifest. First, you declare the volume once at the Pod level, with a name
+        and a type. Second, every container that wants it adds a volume mount with that name and a path. Two
+        containers can mount the same volume at different paths. The type of the volume decides where the data
+        really is.
+      visual:
+        kind: diagram
+        diagram: pod-volume
+        steps:
+          - [pod]
+          - [vol]
+          - [app, app-vol]
+          - [side, side-vol]
+          - [src, vol-src]
+    - id: emptydir
+      title: "emptyDir: scratch space shared in a Pod"
+      narration: >-
+        The simplest type is empty dir. The kubelet creates an empty directory on the node when the Pod starts.
+        Here the volume is declared under volumes. The writer container mounts it at data and writes a page every
+        few seconds. The web container mounts the same volume at the directory that the web server serves. The
+        names must match exactly.
+      visual:
+        kind: code
+        heading: "Two containers, one emptyDir"
+        lang: yaml
+        code: |
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: web
+          spec:
+            volumes:
+              - name: html
+                emptyDir: {}
+            containers:
+              - name: writer
+                image: busybox:1.37
+                command: ["sh", "-c", "while true; do date > /data/index.html; sleep 5; done"]
+                volumeMounts:
+                  - name: html
+                    mountPath: /data
+              - name: web
+                image: nginx:1.29-alpine
+                volumeMounts:
+                  - name: html
+                    mountPath: /usr/share/nginx/html
+                    readOnly: true
+        steps:
+          - "6-8"
+          - "8"
+          - "6-8"
+          - "10-15"
+          - "16-21"
+          - "7,14,19"
+    - id: lifetimes
+      title: "How long the data lives"
+      narration: >-
+        The type decides what the data is tied to. Without a volume, data dies with the container. An empty dir
+        survives container restarts, but it is deleted when the Pod is deleted or evicted. A host path is a
+        directory of one node, so the data stays behind when the Pod moves to another node. Only storage outside
+        the nodes, such as NFS or a persistent volume claim, survives both Pods and nodes.
+      visual:
+        kind: diagram
+        diagram: lifetimes
+        steps:
+          - [layer, empty, host, ext]
+          - [layer, k1, layer-k1]
+          - [empty, k2, empty-k2]
+          - [host, k3, host-k3]
+          - [ext, k4, ext-k4]
+    - id: hostpath
+      title: "hostPath: a directory of the node"
+      narration: >-
+        A host path volume mounts a file or directory of the node into the Pod. You give the path on the node.
+        The optional type tells the kubelet what to check. Directory or create makes the directory if it is
+        missing. Host path is meant for system Pods that must read files of the node, such as log collectors.
+      visual:
+        kind: code
+        heading: "A hostPath volume"
+        lang: yaml
+        code: |
+          spec:
+            volumes:
+              - name: data
+                hostPath:
+                  path: /data
+                  type: DirectoryOrCreate
+            containers:
+              - name: app
+                image: busybox:1.37
+                command: ["sh", "-c", "echo $RANDOM >> /opt/number.out; sleep 3600"]
+                volumeMounts:
+                  - name: data
+                    mountPath: /opt
+        steps:
+          - "2-6"
+          - "5"
+          - "6"
+          - "6"
+          - "2-6"
+    - id: hostpath-nodes
+      title: "Why hostPath fails on real clusters"
+      narration: >-
+        On a single node this looks like persistent storage. On a real cluster it is a trap. The Pod writes its
+        file into the data directory of node one. Later the Pod is recreated, and the scheduler puts it on node
+        two. It mounts the data directory of node two, which is empty. The old file is still on node one, where
+        nobody reads it.
+      visual:
+        kind: diagram
+        diagram: hostpath-nodes
+        steps:
+          - [n1, p1]
+          - [n1, p1]
+          - [d1, p1-d1]
+          - [n2, p2, p1-p2]
+          - [d2, p2-d2]
+          - [d1]
+    - id: types
+      title: "The volume types you will meet"
+      narration: >-
+        There are many volume types, but they fall into a few groups. Empty dir is scratch space for the Pod.
+        Config map, secret, downward API and projected volumes inject configuration as files. Host path exposes
+        the node. NFS mounts a network share directly. And a persistent volume claim points to storage that an
+        administrator or a CSI driver provides, which the next lessons explain.
+      visual:
+        kind: points
+        heading: "Volume types by purpose"
+        items:
+          - "emptyDir: scratch space, shared between containers"
+          - "configMap, secret, downwardAPI, projected: configuration as files"
+          - "hostPath: files of the node, for system Pods"
+          - "nfs: a network share, mounted directly"
+          - "persistentVolumeClaim: real storage, requested by name"
+    - id: tricks
+      title: "Tricks"
+      narration: >-
+        First, kubectl has no flag for volumes, so generate the Pod with a dry run and add the two blocks by
+        hand. Second, kubectl explain shows every field of a volume type without leaving the terminal. Third,
+        describe the Pod to check the result, because it lists the volumes and the mounts of every container. And
+        last, a mount hides whatever the image had at that path, so never mount over a directory the program
+        needs.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "kubectl run --dry-run=client -o yaml, then add volumes + volumeMounts"
+          - "kubectl explain pod.spec.volumes.emptyDir"
+          - "kubectl describe pod: Volumes and Mounts sections"
+          - "A mount hides the image's files at that path"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A volume is declared once in the Pod and mounted in each container that needs it. An empty dir lives as
+        long as the Pod and is the way to share files between containers. A host path is a directory of one node
+        and does not follow the Pod. For data that must survive Pods and nodes, you need storage outside the node.
+        That is what persistent volumes are for, in the next lesson.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "spec.volumes declares, volumeMounts mounts, the name links them"
+          - "emptyDir: lives and dies with the Pod"
+          - "hostPath: one node's directory, not for application data"
+          - "Data that must survive needs storage outside the node"
+          - "Next: PersistentVolumes"
+---
+
+## What this lesson is about
+
+You saw in the lesson Storage in Docker that a container has a thin writable layer that is deleted with the
+container, and that a mount is the way to keep data outside it. Kubernetes has the same problem in a sharper
+form: the kubelet replaces a container on **every restart**, so a crashed process is enough to lose everything
+it wrote.
+
+A **volume** is the Kubernetes answer. This lesson covers the volume mechanism itself and the types that need no
+other objects: `emptyDir`, `hostPath` and direct network mounts such as `nfs`. PersistentVolumes, claims and
+storage classes build on the same mechanism and follow in the next lessons.
+
+<KeyIdea>
+A volume is a directory that the **Pod** owns and its containers mount. It is declared once under `spec.volumes`
+and mounted with `volumeMounts` in every container that needs it. The volume **type** decides where the data
+really is, and therefore what it survives: a container restart, the Pod, or the node.
+</KeyIdea>
+
+## Why it exists
+
+Two problems of a bare container:
+
+- **Files are lost on restart.** The kubelet does not restart a container in place. It creates a new one from
+  the image, with a new empty writable layer.
+- **Containers of a Pod cannot see each other's files.** Each has its own root file system, even though they
+  share the network.
+
+```bash
+kubectl run web --image=nginx:1.29-alpine
+kubectl exec web -- sh -c 'echo order-42 > /tmp/orders.txt'
+kubectl exec web -- nginx -s stop          # the main process exits, the kubelet restarts the container
+kubectl get pod web
+kubectl exec web -- cat /tmp/orders.txt
+```
+
+```text
+NAME   READY   STATUS    RESTARTS     AGE
+web    1/1     Running   1 (5s ago)   3m
+
+cat: /tmp/orders.txt: No such file or directory
+```
+
+The Pod is the same Pod, with the same name and IP address. Only the container was replaced, and that was
+enough.
+
+## What it is
+
+A volume always has two parts in the manifest.
+
+<Diagram id="pod-volume" />
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  volumes:                       # 1. the Pod declares the volume: a name and a type
+    - name: html
+      emptyDir: {}
+  containers:
+    - name: writer
+      image: busybox:1.37
+      command: ["sh", "-c", "while true; do date > /data/index.html; sleep 5; done"]
+      volumeMounts:              # 2. a container mounts it: the same name and a path
+        - name: html
+          mountPath: /data
+    - name: web
+      image: nginx:1.29-alpine
+      volumeMounts:
+        - name: html
+          mountPath: /usr/share/nginx/html
+          readOnly: true
+```
+
+| Field | Level | Meaning |
+|-------|-------|---------|
+| `volumes[].name` | Pod | The name containers refer to. Unique in the Pod |
+| `volumes[].<type>` | Pod | Exactly one type per volume, for example `emptyDir`, `hostPath`, `nfs`, `persistentVolumeClaim` |
+| `volumeMounts[].name` | Container | Must equal a volume name of the Pod |
+| `volumeMounts[].mountPath` | Container | Where the volume appears inside this container |
+| `volumeMounts[].readOnly` | Container | Mount read-only in this container. Default `false` |
+| `volumeMounts[].subPath` | Container | Mount only one file or subdirectory of the volume |
+
+The split has a purpose. The Pod decides **what** storage exists. Each container decides **whether and where**
+it sees it. In the example, `writer` sees the volume at `/data` and may write, and `web` sees the same files at
+`/usr/share/nginx/html` read-only. Init containers can mount volumes too, which is the usual way to prepare
+files before the application starts.
+
+<Callout kind="warning" title="A mount hides what the image had there">
+If you mount a volume at `/usr/share/nginx/html`, the default page that the nginx image ships in that directory
+is no longer visible: the container sees the volume instead. Unlike a new Docker volume, a Kubernetes volume is
+**not** filled from the image. Mounting an empty volume over `/etc` or over the directory with the program's
+binaries breaks the container.
+</Callout>
+
+## How it works
+
+The kubelet sets up every volume of a Pod **before** it starts any container. For each Pod it keeps a directory
+on the node:
+
+```text
+/var/lib/kubelet/pods/<pod-uid>/volumes/kubernetes.io~empty-dir/html/
+/var/lib/kubelet/pods/<pod-uid>/volumes/kubernetes.io~nfs/reports/
+/var/lib/kubelet/pods/<pod-uid>/volumes/kubernetes.io~csi/pvc-8d1c04e2/mount/
+```
+
+Depending on the type, the kubelet creates an empty directory there (`emptyDir`), writes files into it
+(`configMap`, `secret`), mounts a network share on it (`nfs`), or asks a CSI driver to mount a disk on it. A
+`hostPath` needs no such directory, because the path on the node is used directly. Then the kubelet tells the
+container runtime to bind-mount the directory into each container at its `mountPath`. This is the same bind
+mount you made by hand with `docker run -v`.
+
+Two consequences follow:
+
+- If a volume cannot be set up, **no** container starts. The Pod stays in `ContainerCreating` and the events show
+  `FailedMount`.
+- A volume lives at the Pod level, so a restarting container finds the volume exactly as it left it.
+
+<Diagram id="lifetimes" />
+
+## The volume types
+
+| Type | Where the data is | Lives as long as | Use it for |
+|------|-------------------|------------------|------------|
+| `emptyDir` | A directory on the node, or memory | The Pod | Scratch space, caches, sharing files between containers |
+| `configMap`, `secret`, `downwardAPI`, `projected` | Files written by the kubelet | The Pod (the source object lives on) | Configuration and credentials as files |
+| `image` | A read-only OCI image or artifact pulled by the node | The Pod | Shipping data files or models separately from the application image |
+| `hostPath` | A path of the node's own file system | The node | System Pods that need the node's files or sockets |
+| `nfs` | An NFS server | The server | A network share mounted without any PersistentVolume |
+| `persistentVolumeClaim` | Whatever the bound PersistentVolume describes | The PersistentVolume | Application data |
+| `ephemeral`, `csi` | A volume created by a driver for this Pod | The Pod | Per-Pod volumes from a storage driver |
+
+Cloud-specific types that you may see in old manifests, such as `awsElasticBlockStore`, `gcePersistentDisk` or
+`azureDisk`, are deprecated. Their work is done by CSI drivers today, and you reach those through a
+`persistentVolumeClaim`. The `gitRepo` type has been removed: use an init container that clones into an
+`emptyDir`.
+
+### emptyDir
+
+The kubelet creates an empty directory when the Pod is assigned to a node and deletes it when the Pod is removed
+from the node for any reason: deletion, eviction, a finished Job, node drain.
+
+```yaml
+volumes:
+  - name: cache
+    emptyDir:
+      sizeLimit: 500Mi
+  - name: scratch
+    emptyDir:
+      medium: Memory
+      sizeLimit: 64Mi
+```
+
+| Field | Meaning |
+|-------|---------|
+| `medium` | Empty (default): the node's disk, where the kubelet keeps its data. `Memory`: a tmpfs in RAM |
+| `sizeLimit` | The most the volume may hold. If the Pod writes more, the kubelet **evicts** the Pod |
+
+Things to know:
+
+- **It survives container restarts**, not Pod deletion. A Deployment that replaces a Pod gives the new Pod a new,
+  empty directory.
+- **It counts as ephemeral storage** of the node, together with container layers and logs. A Pod with an
+  `ephemeral-storage` limit is evicted when the sum exceeds it.
+- **`medium: Memory` counts as memory** of the containers that write to it. Files there use up the container's
+  memory limit, and the data is gone when the node reboots.
+
+### hostPath
+
+A `hostPath` volume mounts a file or directory of the node into the Pod.
+
+```yaml
+volumes:
+  - name: data
+    hostPath:
+      path: /data
+      type: DirectoryOrCreate
+```
+
+| `type` | The kubelet checks before the Pod starts |
+|--------|-------------------------------------------|
+| Empty (default) | Nothing |
+| `DirectoryOrCreate` | Creates an empty directory with mode 0755, owned by the kubelet's user, if nothing is there |
+| `Directory` | A directory must exist |
+| `FileOrCreate` | Creates an empty file with mode 0644 if nothing is there. The parent directory must exist |
+| `File` | A file must exist |
+| `Socket`, `CharDevice`, `BlockDevice` | A socket or device of that kind must exist |
+
+On a one-node cluster a `hostPath` looks like persistent storage, and many tutorials use it that way. On a
+cluster with several nodes it is not.
+
+<Diagram id="hostpath-nodes" />
+
+- **The data does not follow the Pod.** Each node has its own `/data`. A Pod recreated on another node starts
+  with that node's directory.
+- **Replicas do not share it.** Three replicas on three nodes write to three different directories.
+- **It is a security risk.** A Pod that may mount `/` or `/var/lib/kubelet` or the container runtime's socket can
+  take over the node. The baseline Pod Security Standard forbids `hostPath` volumes for this reason.
+- **Permissions surprise.** A directory created by `DirectoryOrCreate` belongs to root. A container that runs as
+  another user cannot write to it.
+
+Legitimate users are node-level agents, normally DaemonSets: a log collector reading `/var/log`, a monitoring
+agent reading `/proc` and `/sys`, a CNI or CSI plugin installing files on the node. The control plane's static
+Pods use `hostPath` too, for example for `/etc/kubernetes/pki`. Mount it `readOnly` whenever reading is enough.
+
+### Network storage directly in the Pod
+
+To keep data when a Pod moves between nodes, the data must be outside the nodes. The most direct way is to name
+the storage in the Pod itself:
+
+```yaml
+volumes:
+  - name: reports
+    nfs:
+      server: 10.0.0.10
+      path: /exports/reports
+      readOnly: false
+```
+
+Every node that runs this Pod mounts the same share, so the Pod finds its data anywhere, and many Pods can use
+it at once. The nodes need the NFS client tools installed.
+
+This works, but look at what the Pod author must know: the server's address and the exported path. Every
+manifest repeats them, and a change of the storage means editing every workload. In a large cluster the people
+who write Pods are not the people who run the storage. That separation is the reason for **PersistentVolumes**
+and **PersistentVolumeClaims**: the administrator describes the storage once, and the Pod only names a claim.
+
+```yaml
+volumes:
+  - name: reports
+    persistentVolumeClaim:
+      claimName: reports-claim
+```
+
+<DeepDive title="subPath, and when a mount stops updating">
+`subPath` mounts one file or directory **inside** the volume instead of its root. Two common uses:
+
+```yaml
+volumeMounts:
+  - name: config
+    mountPath: /etc/nginx/conf.d/site.conf   # add one file without hiding the rest of conf.d
+    subPath: site.conf
+  - name: shared
+    mountPath: /var/lib/mysql                # two apps, two folders in one volume
+    subPath: mysql
+```
+
+Two details catch people out:
+
+- A `subPath` mount of a `configMap` or `secret` volume does **not** receive updates when the object changes. A
+  whole-volume mount is refreshed by the kubelet. A `subPath` mount stays as it was when the container started.
+- `subPathExpr` builds the subdirectory name from environment variables, for example `subPathExpr: $(POD_NAME)`
+  with a variable from the downward API, so every Pod writes to its own folder of a shared volume.
+
+A third mount option, `mountPropagation`, controls whether mounts made inside the volume by the container
+become visible on the host (`Bidirectional`) or the other way round (`HostToContainer`). Only node-level
+plugins such as CSI drivers need it.
+</DeepDive>
+
+## Using it
+
+<Example title="Share files between two containers with emptyDir">
+Apply the Pod from the section What it is, then:
+
+```bash
+kubectl exec web -c web -- cat /usr/share/nginx/html/index.html
+kubectl exec web -c web -- sh -c 'echo x > /usr/share/nginx/html/test'
+```
+
+```text
+Wed Dec  2 10:31:15 UTC 2026
+sh: can't create /usr/share/nginx/html/test: Read-only file system
+```
+
+The `web` container reads what `writer` produces, at another path, and cannot write because its mount is
+`readOnly`. Now restart one container and check that the volume survives:
+
+```bash
+kubectl exec web -c web -- nginx -s stop
+kubectl get pod web                       # RESTARTS 1
+kubectl exec web -c web -- cat /usr/share/nginx/html/index.html
+```
+
+The page is still there, with a fresh date from `writer`.
+</Example>
+
+<Example title="Add a volume to a Pod in the exam">
+Task: "Create a Pod `cache` with image `redis:8-alpine` and an emptyDir volume `data` mounted at `/data`."
+`kubectl run` cannot add volumes, so generate and edit:
+
+```bash
+kubectl run cache --image=redis:8-alpine --dry-run=client -o yaml > cache.yaml
+```
+
+Add the two blocks:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cache
+  labels:
+    run: cache
+spec:
+  volumes:
+    - name: data
+      emptyDir: {}
+  containers:
+    - name: cache
+      image: redis:8-alpine
+      volumeMounts:
+        - name: data
+          mountPath: /data
+```
+
+```bash
+kubectl apply -f cache.yaml
+kubectl describe pod cache | grep -A 4 -E '^Volumes|Mounts:'
+```
+
+```text
+    Mounts:
+      /data from data (rw)
+      /var/run/secrets/kubernetes.io/serviceaccount from kube-api-access-7xk2p (ro)
+--
+Volumes:
+  data:
+    Type:       EmptyDir (a temporary directory that shares a pod's lifetime)
+    Medium:
+    SizeLimit:  <unset>
+```
+</Example>
+
+<Example title="Read a node's logs with a read-only hostPath">
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: log-reader
+spec:
+  nodeName: node-1
+  volumes:
+    - name: varlog
+      hostPath:
+        path: /var/log
+        type: Directory
+  containers:
+    - name: reader
+      image: busybox:1.37
+      command: ["sh", "-c", "tail -n 3 /host/var/log/syslog; sleep 3600"]
+      volumeMounts:
+        - name: varlog
+          mountPath: /host/var/log
+          readOnly: true
+```
+
+`type: Directory` makes the Pod fail early with a clear event if the path is missing, instead of mounting
+something unexpected. `nodeName` pins the Pod, because a `hostPath` only makes sense when you know which node you
+are reading. A real log collector would be a DaemonSet, one Pod per node.
+</Example>
+
+<Example title="Find a Pod's volume on the node">
+```bash
+kubectl get pod web -o jsonpath='{.metadata.uid}{"\n"}{.spec.nodeName}{"\n"}'
+```
+
+```text
+5d1e7c0a-93b4-4f0e-8a67-2b1c9d4e6f30
+node-1
+```
+
+On `node-1`:
+
+```bash
+sudo ls /var/lib/kubelet/pods/5d1e7c0a-93b4-4f0e-8a67-2b1c9d4e6f30/volumes/kubernetes.io~empty-dir/html
+```
+
+```text
+index.html
+```
+
+The emptyDir is an ordinary directory under the kubelet's data directory, named after the Pod's UID. That is
+why it disappears with the Pod, and why a full node disk and emptyDir usage are connected.
+</Example>
+
+## Tricks
+
+<Trick title="Let kubectl explain write the fields for you">
+```bash
+kubectl explain pod.spec.volumes | grep -E '^  [a-z]'      # every volume type
+kubectl explain pod.spec.volumes.hostPath
+kubectl explain pod.spec.containers.volumeMounts
+```
+
+The exact field names (`hostPath.path`, `nfs.server`, `persistentVolumeClaim.claimName`) are there, with no
+browser needed.
+</Trick>
+
+<Trick title="volumes and containers are siblings">
+`volumes:` is indented at the same level as `containers:`, directly under `spec:`. `volumeMounts:` is inside one
+container, at the level of `image:`. Most broken volume manifests have one of the two in the wrong place. In a
+Deployment both are under `spec.template.spec`.
+</Trick>
+
+<Trick title="Changing volumes means a new Pod">
+The volumes of a running Pod cannot be edited. Save the manifest, change it, and recreate:
+
+```bash
+kubectl get pod cache -o yaml > cache.yaml      # edit volumes and volumeMounts
+kubectl replace --force -f cache.yaml
+```
+
+For a Deployment, `kubectl edit deployment NAME` is enough: the change to the Pod template rolls out new Pods.
+</Trick>
+
+<Trick title="Read the Mounts lines in describe">
+`kubectl describe pod` prints `/data from data (rw)` for each mount: path, volume name, read-write or read-only.
+The `Volumes:` section below shows the type and source of each volume. Together they answer "what is mounted
+where, from what" in one screen.
+</Trick>
+
+<Trick title="Stuck in ContainerCreating? Look for FailedMount">
+A Pod whose volume cannot be set up never starts a container, so `kubectl logs` shows nothing. `kubectl describe
+pod` shows the reason in the events: a missing ConfigMap or Secret, a `hostPath` whose `type` check failed, an
+NFS server that cannot be reached, a claim that is not bound.
+</Trick>
+
+## Common mistakes
+
+- **Different names in `volumes` and `volumeMounts`.** The API rejects the Pod with `volumeMounts[0].name: Not
+  found`. The names must be identical.
+- **Declaring a volume and forgetting to mount it.** The Pod runs, and the container still writes to its own
+  layer.
+- **Expecting emptyDir to keep data across Pods.** It survives a container restart only. A new Pod, even with
+  the same name, gets a new directory.
+- **Using hostPath for application data on a multi-node cluster.** The data stays on one node, and the next Pod
+  may run elsewhere.
+- **Mounting over a directory the image needs.** The mount hides the image's files. Use `subPath` to add a
+  single file.
+- **Filling an in-memory emptyDir.** The files count against the container's memory limit, and the container is
+  killed for running out of memory.
+- **Forgetting the NFS client on the nodes.** An `nfs` volume is mounted by the node, so the node needs the
+  client tools. The symptom is `FailedMount` with `bad option` or `mount: wrong fs type`.
+
+## Recap
+
+- A container's own files are lost at every container restart. A volume is storage owned by the Pod and mounted
+  into containers.
+- Declare under `spec.volumes` (name and type), mount under `containers[].volumeMounts` (same name and
+  `mountPath`).
+- `emptyDir` is created with the Pod and deleted with it. Use it for scratch space and for sharing files between
+  containers.
+- `hostPath` is a path of one node. It is for node-level system Pods, not for application data.
+- Data that must survive Pods and nodes needs storage outside the node: a network volume in the Pod, or better a
+  PersistentVolumeClaim, which the next lessons introduce.
