@@ -1,0 +1,428 @@
+id: cka-kubectl-output-inventory
+title: "The inventory nobody kept"
+summary: "Shape kubectl's output with jsonpath, custom columns, sorting and field selectors to answer four questions about a cluster without scrolling through YAML."
+lessons: [cka-kubectl-explain, cka-monitor-cluster-components, cka-labels-and-selectors]
+competencies:
+  - cka/troubleshooting/troubleshoot-cluster-components
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: investigate
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "kubectl reference: JSONPath support"
+    url: https://kubernetes.io/docs/reference/kubectl/jsonpath/
+  - title: "Kubernetes docs: kubectl Quick Reference (viewing and finding resources)"
+    url: https://kubernetes.io/docs/reference/kubectl/quick-reference/#viewing-and-finding-resources
+  - title: "Kubernetes docs: Field Selectors"
+    url: https://kubernetes.io/docs/concepts/overview/working-with-objects/field-selectors/
+
+scenario: |
+  Larkspur Outfitters is being audited next week, and nobody ever kept an inventory of the cluster. The
+  auditor sent four questions. Every answer is already in the API: the work is to make `kubectl get` print
+  exactly the part that is asked for, with `-o jsonpath`, `-o custom-columns`, `--sort-by` and
+  `--field-selector`, instead of reading pages of YAML. Most Deployments here are scaled to zero, so their
+  images are never pulled.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: storefront }
+    template:
+      metadata:
+        labels: { app: storefront }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: catalog }
+    template:
+      metadata:
+        labels: { app: catalog }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: search
+    namespace: shop
+  spec:
+    replicas: 0
+    selector:
+      matchLabels: { app: search }
+    template:
+      metadata:
+        labels: { app: search }
+      spec:
+        containers:
+          - name: engine
+            image: opensearchproject/opensearch:3.1.0
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: recommender
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: recommender }
+    template:
+      metadata:
+        labels: { app: recommender }
+      spec:
+        terminationGracePeriodSeconds: 2
+        nodeSelector:
+          larkspur.example/gpu: "true"
+        containers:
+          - name: model
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: mailer
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: mailer }
+    template:
+      metadata:
+        labels: { app: mailer }
+      spec:
+        terminationGracePeriodSeconds: 2
+        nodeSelector:
+          larkspur.example/zone: dmz
+        containers:
+          - name: smtp
+            image: busybox:1.37
+            command: ["sleep", "infinity"]
+  ---
+  apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: stocktake
+    namespace: shop
+  spec:
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: count
+            image: busybox:1.37
+            command: ["true"]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: payments
+    labels: { tier: data }
+    annotations:
+      larkspur.example/owner: mara
+  spec:
+    replicas: 0
+    selector:
+      matchLabels: { app: ledger }
+    template:
+      metadata:
+        labels: { app: ledger }
+      spec:
+        containers:
+          - name: db
+            image: postgres:17.5
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: gateway
+    namespace: payments
+    labels: { tier: edge }
+    annotations:
+      larkspur.example/owner: tomas
+  spec:
+    replicas: 0
+    selector:
+      matchLabels: { app: gateway }
+    template:
+      metadata:
+        labels: { app: gateway }
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+          - name: proxy
+            image: envoyproxy/envoy:v1.35.0
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: fraud-check
+    namespace: payments
+    labels: { tier: backend }
+    annotations:
+      larkspur.example/owner: ines
+  spec:
+    replicas: 0
+    selector:
+      matchLabels: { app: fraud-check }
+    template:
+      metadata:
+        labels: { app: fraud-check }
+      spec:
+        containers:
+          - name: scorer
+            image: python:3.13-slim
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: nightly
+    namespace: reports
+  spec:
+    replicas: 0
+    selector:
+      matchLabels: { app: nightly }
+    template:
+      metadata:
+        labels: { app: nightly }
+      spec:
+        containers:
+          - name: build
+            image: busybox:1.37
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: dashboards
+    namespace: reports
+  spec:
+    replicas: 0
+    selector:
+      matchLabels: { app: dashboards }
+    template:
+      metadata:
+        labels: { app: dashboards }
+      spec:
+        containers:
+          - name: ui
+            image: grafana/grafana:12.1.0
+  ---
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: vol-amber
+  spec:
+    capacity: { storage: 2Gi }
+    accessModes: [ReadWriteOnce]
+    storageClassName: manual
+    hostPath: { path: /var/lib/larkspur/amber }
+  ---
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: vol-birch
+  spec:
+    capacity: { storage: 500Mi }
+    accessModes: [ReadWriteOnce]
+    storageClassName: manual
+    hostPath: { path: /var/lib/larkspur/birch }
+  ---
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: vol-cedar
+  spec:
+    capacity: { storage: 10Gi }
+    accessModes: [ReadWriteOnce]
+    storageClassName: manual
+    hostPath: { path: /var/lib/larkspur/cedar }
+  ---
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: vol-dune
+  spec:
+    capacity: { storage: 750Mi }
+    accessModes: [ReadWriteOnce]
+    storageClassName: manual
+    hostPath: { path: /var/lib/larkspur/dune }
+  ---
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: vol-elm
+  spec:
+    capacity: { storage: 1Gi }
+    accessModes: [ReadWriteOnce]
+    storageClassName: manual
+    hostPath: { path: /var/lib/larkspur/elm }
+
+# The two healthy Deployments are up and the Job is done before the clock starts, so that the only Pending pods
+# are the three that fit no node.
+setup: |
+  kubectl -n shop rollout status deployment/storefront deployment/catalog --timeout=150s
+  kubectl -n shop wait --for=condition=complete job/stocktake --timeout=150s
+  timeout 60 sh -c 'until [ "$(kubectl -n shop get pods --field-selector status.phase=Pending -o name | wc -l)" = 3 ]; do sleep 1; done'
+
+tasks:
+  - id: images
+    title: Every image the teams deploy
+    weight: 25
+    goal: |
+      "Which container images do your Deployments use?" Save every image named in a Deployment of the
+      namespaces `shop`, `payments` and `reports` to `/opt/answers/images.txt`: one image per line, each
+      image once, in any order. Some Deployments have more than one container.
+    hints:
+      - "Reading eleven Deployments by eye is slow and one of them hides a second container. Let kubectl print only the image fields."
+      - "`-o jsonpath` takes a path through the object. In a list, `.items[*]` walks every object and `containers[*]` every container. `kubectl explain deployment.spec.template.spec.containers` shows the path."
+      - "Print one image per line with a `{range ...}{...}{\"\\n\"}{end}` template over all namespaces, keep the three namespaces asked for, then pipe through `sort -u` to drop the repeats."
+    checks:
+      - id: image-list
+        description: /opt/answers/images.txt lists the seven images, each once
+        failMessage: The file is missing, an image is missing or listed twice, or it holds an image that no Deployment in the three namespaces uses.
+        runIn: workstation
+        script: |
+          want=$(for ns in shop payments reports; do kubectl -n "$ns" get deployments -o jsonpath='{range .items[*].spec.template.spec.containers[*]}{.image}{"\n"}{end}'; done | sort -u)
+          got=$(tr -d ' \t\r' < /opt/answers/images.txt | grep -v '^$' | sort)
+          [ "$(printf '%s\n' "$want" | wc -l)" = 7 ]
+          [ "$got" = "$want" ]
+
+  - id: volumes
+    title: Volumes from small to large
+    weight: 25
+    goal: |
+      "List your PersistentVolumes by size." Save the names of all PersistentVolumes to
+      `/opt/answers/volumes.txt`, one per line, the **smallest first** and the largest last.
+    hints:
+      - "The sizes are written in different units, so sorting the printed column as text gives the wrong order."
+      - "`--sort-by` takes a jsonpath to the field to sort on, and kubectl compares quantities such as 500Mi and 1Gi by their real size."
+      - "Sort on `.spec.capacity.storage`, and print only the names with `-o name` or `-o custom-columns=NAME:.metadata.name --no-headers`."
+    checks:
+      - id: volume-order
+        description: /opt/answers/volumes.txt names the five volumes from smallest to largest
+        failMessage: The file is missing, a volume is missing, or the order is not from the smallest capacity to the largest.
+        runIn: workstation
+        script: |
+          got=$(sed 's#^persistentvolume/##' /opt/answers/volumes.txt | tr -d ' \t\r' | grep -v '^$' | tr '\n' ' ')
+          [ "$got" = "vol-birch vol-dune vol-elm vol-amber vol-cedar " ]
+
+  - id: owners
+    title: Who owns what in payments
+    weight: 25
+    goal: |
+      "Who is responsible for each payments application?" Every Deployment in `payments` has a label `tier`
+      and an annotation `larkspur.example/owner`. Save a table to `/opt/answers/owners.txt` with one line per
+      Deployment and three columns separated by spaces, in this order: the Deployment's name, its tier, its
+      owner. A header line is allowed.
+    hints:
+      - "`-o custom-columns` builds a table from pairs of a header and a path: `HEADER:.path.to.field`, joined by commas."
+      - "Labels and annotations are maps: `.metadata.labels.tier` reads one label. The annotation's key contains dots, and a dot normally separates path steps."
+      - "Escape each dot inside the key with a backslash, and quote the whole argument so the shell leaves it alone: `'OWNER:.metadata.annotations.larkspur\\.example/owner'`."
+    checks:
+      - id: owner-table
+        description: /opt/answers/owners.txt has name, tier and owner of the three Deployments
+        failMessage: The file is missing, a Deployment of payments is missing, or a line does not hold name, tier and owner in that order.
+        runIn: workstation
+        script: |
+          f=/opt/answers/owners.txt
+          grep -Eq '^[[:space:]]*ledger[[:space:]]+data[[:space:]]+mara[[:space:]]*$' "$f"
+          grep -Eq '^[[:space:]]*gateway[[:space:]]+edge[[:space:]]+tomas[[:space:]]*$' "$f"
+          grep -Eq '^[[:space:]]*fraud-check[[:space:]]+backend[[:space:]]+ines[[:space:]]*$' "$f"
+          [ "$(grep -cv '^[[:space:]]*$' "$f")" -le 4 ]
+
+  - id: pending
+    title: The pods that are waiting
+    weight: 25
+    goal: |
+      "Which of the shop's pods are not running yet?" Some pods in `shop` are in the phase `Pending`. Save
+      their names to `/opt/answers/pending.txt`, one per line. A pod that has finished its work is not
+      pending.
+    hints:
+      - "The STATUS column of `kubectl get pods` is a summary for people. The API field behind the question is `status.phase`."
+      - "`--field-selector` filters on a few fields on the server, the way `-l` filters on labels: `--field-selector status.phase=Pending`."
+      - "Add `-o name` or a jsonpath that prints `.metadata.name`, and write the result to the file."
+    checks:
+      - id: pending-pods
+        description: /opt/answers/pending.txt names exactly the Pending pods of shop
+        failMessage: The file is missing, or its names are not exactly the pods of shop whose phase is Pending right now.
+        runIn: workstation
+        script: |
+          want=$(kubectl -n shop get pods --field-selector status.phase=Pending -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sort)
+          got=$(sed 's#^pod/##' /opt/answers/pending.txt | tr -d ' \t\r' | grep -v '^$' | sort)
+          [ -n "$want" ]
+          [ "$got" = "$want" ]
+
+solutions:
+  - title: jsonpath, --sort-by, custom-columns and a field selector
+    script: |
+      kubectl get deployments -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"\t"}{range .spec.template.spec.containers[*]}{.image}{" "}{end}{"\n"}{end}' \
+        | awk '$1=="shop"||$1=="payments"||$1=="reports"{for(i=2;i<=NF;i++)print $i}' | sort -u > /opt/answers/images.txt
+      kubectl get pv --sort-by=.spec.capacity.storage -o custom-columns=NAME:.metadata.name --no-headers > /opt/answers/volumes.txt
+      kubectl -n payments get deployments -o 'custom-columns=NAME:.metadata.name,TIER:.metadata.labels.tier,OWNER:.metadata.annotations.larkspur\.example/owner' > /opt/answers/owners.txt
+      kubectl -n shop get pods --field-selector status.phase=Pending -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' > /opt/answers/pending.txt
+  - title: One namespace at a time, -o name and jq
+    script: |
+      for ns in shop payments reports; do
+        kubectl -n "$ns" get deployments -o jsonpath='{.items[*].spec.template.spec.containers[*].image}{"\n"}' | tr ' ' '\n'
+      done | sort -u > /opt/answers/images.txt
+      kubectl get pv --sort-by='{.spec.capacity.storage}' -o name > /opt/answers/volumes.txt
+      kubectl -n payments get deployments -o json \
+        | jq -r '.items[] | [.metadata.name, .metadata.labels.tier, .metadata.annotations["larkspur.example/owner"]] | join("  ")' > /opt/answers/owners.txt
+      kubectl -n shop get pods --field-selector=status.phase=Pending -o name > /opt/answers/pending.txt
+
+wrong:
+  - title: Only the first container of each Deployment read
+    fails: image-list
+    script: |
+      for ns in shop payments reports; do
+        kubectl -n "$ns" get deployments -o jsonpath='{range .items[*]}{.spec.template.spec.containers[0].image}{"\n"}{end}'
+      done | sort -u > /opt/answers/images.txt
+  - title: Volumes listed in kubectl's default order, by name
+    fails: volume-order
+    script: |
+      kubectl get pv -o name > /opt/answers/volumes.txt
+  - title: Every pod that is not Running, the finished Job included
+    fails: pending-pods
+    script: |
+      kubectl -n shop get pods --field-selector status.phase!=Running -o name > /opt/answers/pending.txt
+  - title: The annotation's dots left unescaped, so the owner column is empty
+    fails: owner-table
+    script: |
+      kubectl -n payments get deployments -o 'custom-columns=NAME:.metadata.name,TIER:.metadata.labels.tier,OWNER:.metadata.annotations.larkspur.example/owner' > /opt/answers/owners.txt

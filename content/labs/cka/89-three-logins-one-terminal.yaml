@@ -1,0 +1,233 @@
+id: cka-kubectx-three-logins-one-terminal
+title: "Three logins, one terminal"
+summary: "Merge two team logins into your own kubeconfig, then rename contexts, give each a default namespace and switch between them with kubectx and kubens or with plain kubectl config."
+lessons: [cka-kubectx-and-kubens, cka-kubeconfig]
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+type: build
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Configure Access to Multiple Clusters"
+    url: https://kubernetes.io/docs/tasks/access-application-cluster/configure-access-multiple-clusters/
+  - title: "kubectl reference: kubectl config"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_config/
+  - title: "kubectx and kubens: project page and README"
+    url: https://github.com/ahmetb/kubectx
+
+scenario: |
+  You are on call for Larkspur Outfitters this week. Besides your own admin login you will work as two team
+  accounts: `ines`, who may change things in `shop`, and `mara`, who may only read `reports`. Their logins
+  come as one kubeconfig, stored under the key `kubeconfig` in the Secret `team-logins` in the namespace
+  `ops`. Its context names are clumsy, none has a default namespace, and it still carries a context for a
+  staging cluster that was switched off last year. This workstation has `kubectx` and `kubens`. The exam
+  does not, so try the `kubectl config` commands that do the same work as well.
+
+# Two client certificates from the Certificates API, their RBAC, and a kubeconfig with three contexts.
+setup: |
+  d=$(mktemp -d) && cd "$d"
+  for ns in ops shop reports; do kubectl create namespace "$ns"; done
+  kubectl -n shop create deployment storefront --image=nginx:1.29-alpine
+  kubectl -n reports create configmap schedule --from-literal=nightly="02:00"
+  for user in ines mara; do
+    openssl req -new -newkey rsa:2048 -nodes -keyout "$user.key" -out "$user.csr" -subj "/CN=$user/O=on-call" 2>/dev/null
+    kubectl apply -f - <<YAML
+  apiVersion: certificates.k8s.io/v1
+  kind: CertificateSigningRequest
+  metadata:
+    name: team-login-$user
+  spec:
+    request: $(base64 -w 0 < "$user.csr")
+    signerName: kubernetes.io/kube-apiserver-client
+    usages: ["client auth"]
+  YAML
+    kubectl certificate approve "team-login-$user"
+  done
+  for user in ines mara; do
+    timeout 90 sh -c "until kubectl get csr team-login-$user -o jsonpath='{.status.certificate}' | grep -q .; do sleep 1; done"
+    kubectl get csr "team-login-$user" -o jsonpath='{.status.certificate}' | base64 -d > "$user.crt"
+  done
+  kubectl create clusterrole namespace-reader --verb=get,list --resource=namespaces
+  kubectl create clusterrolebinding team-namespace-readers --clusterrole=namespace-reader --user=ines --user=mara
+  kubectl -n shop create rolebinding ines-edit --clusterrole=edit --user=ines
+  kubectl -n reports create rolebinding mara-view --clusterrole=view --user=mara
+  kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ca.crt
+  server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+  f="$d/teams.kubeconfig"
+  kc() { kubectl config --kubeconfig="$f" "$@" > /dev/null; }
+  kc set-cluster larkspur --server="$server" --certificate-authority=ca.crt --embed-certs=true
+  kc set-cluster staging --server=https://staging.larkspur.invalid:6443 --certificate-authority=ca.crt --embed-certs=true
+  for user in ines mara; do
+    kc set-credentials "$user" --client-certificate="$user.crt" --client-key="$user.key" --embed-certs=true
+  done
+  kc set-context ines@larkspur --cluster=larkspur --user=ines
+  kc set-context mara@larkspur --cluster=larkspur --user=mara
+  kc set-context staging --cluster=staging --user=ines
+  kc use-context staging
+  kubectl -n ops create secret generic team-logins --from-file=kubeconfig="$f"
+  cd / && rm -rf "$d"
+
+tasks:
+  - id: merge
+    title: Two more logins in your kubeconfig
+    weight: 40
+    goal: |
+      Add the two team logins to **your own kubeconfig**, `~/.kube/config`, next to the admin context `k8s`
+      that is already there. When you are done, that one file has:
+
+      - a context named `shop-dev` that logs in as the user `ines`,
+      - a context named `reports-ro` that logs in as the user `mara`,
+      - and your admin context `k8s`, working as before.
+
+      `kubectl --context <name> auth whoami` shows who the API server sees.
+    hints:
+      - "Do not copy the team file over your own: your admin login lives only in `~/.kube/config`. The two files have to become one."
+      - "kubectl reads every file listed in the `KUBECONFIG` variable, separated by colons, as one merged configuration. `kubectl config view --flatten` prints that merged configuration with all certificates embedded."
+      - "Write the merged output to a new file first, then move it over `~/.kube/config`: redirecting straight into a file kubectl is still reading empties it. Rename a context with `kubectx NEW=OLD` or `kubectl config rename-context OLD NEW`."
+    checks:
+      - id: shop-dev-login
+        description: The context shop-dev in ~/.kube/config logs in as ines
+        failMessage: Your kubeconfig has no context shop-dev, or the API server does not see the user ines with it.
+        runIn: workstation
+        script: |
+          [ "$(kubectl --kubeconfig /home/candidate/.kube/config --context shop-dev --request-timeout=10s auth whoami -o jsonpath='{.status.userInfo.username}')" = ines ]
+      - id: reports-ro-login
+        description: The context reports-ro in ~/.kube/config logs in as mara
+        failMessage: Your kubeconfig has no context reports-ro, or the API server does not see the user mara with it.
+        runIn: workstation
+        script: |
+          [ "$(kubectl --kubeconfig /home/candidate/.kube/config --context reports-ro --request-timeout=10s auth whoami -o jsonpath='{.status.userInfo.username}')" = mara ]
+      - id: admin-kept
+        guard: true
+        description: The admin context k8s still works
+        failMessage: The context k8s is gone from ~/.kube/config or no longer has admin rights. The team logins must be added to your file, not replace it.
+        runIn: workstation
+        script: |
+          [ "$(kubectl --kubeconfig /home/candidate/.kube/config --context k8s --request-timeout=10s auth can-i '*' '*' --all-namespaces)" = yes ]
+
+  - id: tidy
+    title: Default namespaces, and nothing left over
+    weight: 40
+    goal: |
+      Make each context start in the right place, so that nobody needs `-n`:
+
+      - `shop-dev` uses the namespace `shop`,
+      - `reports-ro` uses the namespace `reports`,
+      - `k8s` uses the namespace `ops`.
+
+      The context `staging` and the old context names from the team file must not be in your kubeconfig.
+    hints:
+      - "The default namespace is a field of the context, not of the user or the cluster. Each context has its own."
+      - "`kubens NAME` sets it for the current context, so switch first with `kubectx NAME`. Plain kubectl does it for any context: `kubectl config set-context NAME --namespace=NS`, or `--current` instead of a name."
+      - "`kubectx -d NAME` or `kubectl config delete-context NAME` removes a context. `kubectl config get-contexts` shows names and namespaces in one table."
+    checks:
+      - id: team-namespaces
+        description: shop-dev, reports-ro and k8s default to shop, reports and ops
+        failMessage: At least one of the three contexts is missing or does not have the default namespace the goal names.
+        runIn: workstation
+        script: |
+          f=/home/candidate/.kube/config
+          ns() { kubectl --kubeconfig "$f" config view -o jsonpath="{.contexts[?(@.name==\"$1\")].context.namespace}"; }
+          [ "$(ns shop-dev)" = shop ]
+          [ "$(ns reports-ro)" = reports ]
+          [ "$(ns k8s)" = ops ]
+      - id: no-leftovers
+        guard: true
+        description: No staging context and no old context name is left
+        failMessage: Your kubeconfig still has the context staging, or a context under its old name from the team file.
+        runIn: workstation
+        script: |
+          names=$(kubectl --kubeconfig /home/candidate/.kube/config config get-contexts -o name)
+          [ -z "$(printf '%s\n' "$names" | grep -Ex 'staging|(ines|mara)@larkspur' || true)" ]
+
+  - id: switch
+    title: Start the shift as ines
+    weight: 20
+    goal: |
+      Your first ticket is for the shop team. Leave your terminal so that a plain `kubectl get pods`, with
+      no flags, runs as `ines` in the namespace `shop`.
+    hints:
+      - "Which login a plain kubectl command uses is one line near the top of the kubeconfig."
+      - "It is `current-context`. `kubectx NAME` or `kubectl config use-context NAME` rewrites it, and `kubectx -` goes back to the context you used before."
+      - "Check with `kubectl config current-context` and `kubectl auth whoami`."
+    checks:
+      - id: current-shop-dev
+        description: The current context is shop-dev
+        failMessage: A plain kubectl command does not use the context shop-dev yet.
+        runIn: workstation
+        script: |
+          [ "$(kubectl --kubeconfig /home/candidate/.kube/config config current-context)" = shop-dev ]
+
+solutions:
+  - title: Merge with KUBECONFIG, then kubectx and kubens
+    script: |
+      kubectl -n ops get secret team-logins -o jsonpath='{.data.kubeconfig}' | base64 -d > teams.kubeconfig
+      KUBECONFIG="$HOME/.kube/config:$PWD/teams.kubeconfig" kubectl config view --flatten > merged.kubeconfig
+      cp merged.kubeconfig "$HOME/.kube/config"
+      kubectx -d staging
+      kubectx shop-dev=ines@larkspur
+      kubectx reports-ro=mara@larkspur
+      kubens ops
+      kubectx reports-ro
+      kubens reports
+      kubectx shop-dev
+      kubens shop
+  - title: The same with plain kubectl config, as in the exam
+    script: |
+      kubectl -n ops get secret team-logins -o jsonpath='{.data.kubeconfig}' | base64 -d > teams.kubeconfig
+      KUBECONFIG="$HOME/.kube/config:$PWD/teams.kubeconfig" kubectl config view --flatten > merged.kubeconfig
+      cp merged.kubeconfig "$HOME/.kube/config"
+      kubectl config delete-context staging
+      kubectl config rename-context ines@larkspur shop-dev
+      kubectl config rename-context mara@larkspur reports-ro
+      kubectl config set-context shop-dev --namespace=shop
+      kubectl config set-context reports-ro --namespace=reports
+      kubectl config set-context --current --namespace=ops
+      kubectl config use-context shop-dev
+
+wrong:
+  - title: The team file copied over the own kubeconfig, so the admin login is lost
+    fails: admin-kept
+    script: |
+      kubectl -n ops get secret team-logins -o jsonpath='{.data.kubeconfig}' | base64 -d > teams.kubeconfig
+      cp teams.kubeconfig "$HOME/.kube/config"
+      kubectl config rename-context ines@larkspur shop-dev
+      kubectl config rename-context mara@larkspur reports-ro
+      kubectl config delete-context staging
+      kubectl config use-context shop-dev
+  - title: Contexts merged and renamed, but no default namespaces set
+    fails: team-namespaces
+    script: |
+      kubectl -n ops get secret team-logins -o jsonpath='{.data.kubeconfig}' | base64 -d > teams.kubeconfig
+      KUBECONFIG="$HOME/.kube/config:$PWD/teams.kubeconfig" kubectl config view --flatten > merged.kubeconfig
+      cp merged.kubeconfig "$HOME/.kube/config"
+      kubectl config delete-context staging
+      kubectl config rename-context ines@larkspur shop-dev
+      kubectl config rename-context mara@larkspur reports-ro
+      kubectl config use-context shop-dev
+  - title: Every namespace set on the current context, which never changed
+    fails: team-namespaces
+    script: |
+      kubectl -n ops get secret team-logins -o jsonpath='{.data.kubeconfig}' | base64 -d > teams.kubeconfig
+      KUBECONFIG="$HOME/.kube/config:$PWD/teams.kubeconfig" kubectl config view --flatten > merged.kubeconfig
+      cp merged.kubeconfig "$HOME/.kube/config"
+      kubectl config delete-context staging
+      kubectl config rename-context ines@larkspur shop-dev
+      kubectl config rename-context mara@larkspur reports-ro
+      kubectl config set-context --current --namespace=shop
+      kubectl config set-context --current --namespace=reports
+      kubectl config set-context --current --namespace=ops
+      kubectl config use-context shop-dev
+  - title: The staging context left in the file
+    fails: no-leftovers
+    script: |
+      kubectl -n ops get secret team-logins -o jsonpath='{.data.kubeconfig}' | base64 -d > teams.kubeconfig
+      KUBECONFIG="$HOME/.kube/config:$PWD/teams.kubeconfig" kubectl config view --flatten > merged.kubeconfig
+      cp merged.kubeconfig "$HOME/.kube/config"
+      kubectl config rename-context ines@larkspur shop-dev
+      kubectl config rename-context mara@larkspur reports-ro
+      kubectl config set-context shop-dev --namespace=shop
+      kubectl config set-context reports-ro --namespace=reports
+      kubectl config set-context k8s --namespace=ops
+      kubectl config use-context shop-dev
