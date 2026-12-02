@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { and, eq, inArray, like, ne, notInArray, or } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import pg from "pg";
-import { loadContent, type Content } from "../content.ts";
+import { labColumns, loadContent, type Content } from "../content.ts";
 import { loadCurriculum, type Cert, type Curriculum } from "../load.ts";
 import { sourceUrl } from "../queries.ts";
 import { migrateFolder } from "./migrate.ts";
@@ -230,25 +230,7 @@ export async function ingestContent(db: Db, content: Content): Promise<ContentIn
         .onConflictDoUpdate({ target: schema.question.id, set: { ...values, updatedAt: new Date() }, setWhere: eq(schema.question.origin, "file") });
     }
     for (const l of content.labs) {
-      const values = {
-        certCode: l.cert,
-        title: l.title,
-        summary: l.summary,
-        tier: l.tier,
-        minutes: l.minutes,
-        docs: l.docs,
-        clusters: l.clusters,
-        images: l.images,
-        setup: l.setup ?? null,
-        solution: l.solution,
-        tasks: l.tasks.map((t) => ({ ...t, cluster: t.cluster ?? l.clusters[0]! })),
-        competencyRefs: l.competencies,
-        kind: l.kind,
-        passPercent: l.passPercent ?? null,
-        mock: l.mock,
-        file: l.file,
-        contentHash: l.hash,
-      };
+      const values = { certCode: l.cert, ...labColumns(l), kind: l.kind, file: l.file, contentHash: l.hash };
       await tx
         .insert(schema.lab)
         .values({ id: l.id, ...values })

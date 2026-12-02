@@ -8,7 +8,8 @@ import { SampleBadge } from "@/components/status-chip";
 import { buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { en } from "@/messages/en";
-import { getCatalog } from "@/server/catalog";
+import { labFacts } from "@/lib/lab-facts";
+import { getCatalog, lessonOutline, lessonPath, numberedTitle } from "@/server/catalog";
 import { blockFor, getBootTimes, getCapacity, getHistory, getUsage, listLabs, queueEntryFor } from "@/server/labs";
 import { requireUser } from "@/server/session";
 
@@ -32,6 +33,26 @@ export default async function LabsPage() {
   const sharedBlock = shared && (shared.reason === "controller-down" || shared.reason === "capacity") ? shared : null;
   const byCert = new Map<string, typeof labs>();
   for (const lab of labs) byCert.set(lab.certCode, [...(byCert.get(lab.certCode) ?? []), lab]);
+  // Within a cert, labs follow the course: grouped by the section of their first lesson, in lesson order. Labs that
+  // name no lesson come last.
+  const groupsOf = (cert: string, list: typeof labs) => {
+    const c = catalog.certs.get(cert);
+    const outline = c ? lessonOutline(catalog, c).filter((s) => s.number !== null) : [];
+    const place = new Map(outline.flatMap((s) => s.lessons.map((l) => [l.lesson.id, { section: s, lesson: l }] as const)));
+    const first = (lab: (typeof labs)[number]) => lab.lessons.map((id) => place.get(id)).find((p) => p !== undefined);
+    const groups = outline
+      .map((s) => ({
+        key: s.key,
+        title: `Section ${s.number}: ${s.title}`,
+        labs: list
+          .filter((lab) => first(lab)?.section.key === s.key)
+          .sort((a, b) => (first(a)!.lesson.number ?? 0) - (first(b)!.lesson.number ?? 0) || (a.level ?? 2) - (b.level ?? 2) || a.title.localeCompare(b.title)),
+      }))
+      .filter((g) => g.labs.length > 0);
+    const rest = list.filter((lab) => !first(lab));
+    if (rest.length > 0) groups.push({ key: "more", title: groups.length > 0 ? "More labs" : "", labs: rest });
+    return { groups, first };
+  };
 
   return (
     <>
@@ -61,22 +82,32 @@ export default async function LabsPage() {
               <h2 id={`cert-${cert}`} className="mb-3 text-lg font-semibold">
                 {cert} · {catalog.certs.get(cert)?.name ?? ""}
               </h2>
+              {(() => {
+                const { groups, first } = groupsOf(cert, list);
+                return groups.map((group) => (
+                  <div key={group.key} className="mb-6">
+                    {group.title ? <h3 className="mb-2 text-sm font-semibold uppercase tracking-wide text-muted-foreground">{group.title}</h3> : null}
               <ul className="grid gap-4 lg:grid-cols-2">
-                {list.map((lab) => (
+                {group.labs.map((lab) => (
                   <li key={lab.id}>
                     <Card className="flex h-full flex-col gap-3">
                       <div className="flex flex-wrap items-center gap-2">
                         <FlaskConical aria-hidden="true" className="size-4 text-primary" />
-                        <h3 className="text-base font-semibold">
+                        <h4 className="text-base font-semibold">
                           <Link href={`/labs/${lab.id}`}>{lab.title}</Link>
-                        </h3>
+                        </h4>
                         {lab.mock ? <SampleBadge /> : null}
                       </div>
                       <p className="text-[15px] text-muted-foreground">{lab.summary}</p>
                       <p className="text-sm">
-                        Tier {lab.tier} · {lab.minutes} min · {lab.tasks.length} task{lab.tasks.length === 1 ? "" : "s"} ·{" "}
-                        {lab.tasks.reduce((n, t) => n + t.checks.length, 0)} checks
+                        {labFacts(lab).join(" · ")} · {lab.tasks.length} {lab.tasks.some((t) => t.goal) ? "goal" : "task"}
+                        {lab.tasks.length === 1 ? "" : "s"}
                       </p>
+                      {first(lab) ? (
+                        <p className="text-sm text-muted-foreground">
+                          After <Link href={lessonPath(first(lab)!.lesson.lesson)}>{numberedTitle(first(lab)!.lesson.lesson.title, first(lab)!.lesson.number)}</Link>
+                        </p>
+                      ) : null}
                       {runs.get(lab.id) ? (
                         <p className="text-sm text-muted-foreground">
                           Your last score {runs.get(lab.id)![0]}% · best {Math.max(...runs.get(lab.id)!)}% · {runs.get(lab.id)!.length} graded run
@@ -90,6 +121,9 @@ export default async function LabsPage() {
                   </li>
                 ))}
               </ul>
+                  </div>
+                ));
+              })()}
             </section>
           ))
         )}

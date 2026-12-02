@@ -10,6 +10,7 @@ import { Markdown } from "@/components/markdown";
 import { SampleBadge } from "@/components/status-chip";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
+import { getCatalog, lessonPath } from "@/server/catalog";
 import { getHintUses, getLab, getLastCheck, getSession } from "@/server/labs";
 import { requireUser } from "@/server/session";
 
@@ -25,6 +26,10 @@ export default async function LabResultPage({ params }: { params: Promise<{ id: 
   const [lab, final, hintUses] = await Promise.all([getLab(session.labId), getLastCheck(id, "final"), getHintUses(id)]);
   const active = isActive(session.status);
   const results = final?.results ?? [];
+  const scored = results.filter((r) => !r.guard);
+  const solutions = lab ? (lab.solutions.length > 0 ? lab.solutions : [{ title: "Reference solution", script: lab.solution }]) : [];
+  const catalog = lab && lab.lessons.length > 0 ? await getCatalog() : null;
+  const lesson = lab?.lessons.map((lessonId) => catalog?.lessonsById.get(lessonId)).find((l) => l !== undefined);
 
   return (
     <article className="flex flex-col gap-6">
@@ -38,7 +43,8 @@ export default async function LabResultPage({ params }: { params: Promise<{ id: 
           <SessionStatus status={session.status} />
         </div>
         <p className="text-sm text-muted-foreground">
-          Started <LocalTime value={session.createdAt} /> · time used {durationLabel(session.readyAt, session.endedAt)} · {hintUses.length} hint
+          Started <LocalTime value={session.createdAt} /> · time used {durationLabel(session.readyAt, session.endedAt)}
+          {lab?.kind === "lab" ? ` (target ${lab.minutes} min)` : ""} · {hintUses.length} hint
           {hintUses.length === 1 ? "" : "s"} used
         </p>
         {session.statusMessage ? <p className="text-[15px]">{session.statusMessage}</p> : null}
@@ -63,7 +69,7 @@ export default async function LabResultPage({ params }: { params: Promise<{ id: 
           <p className="mt-2 text-[15px]">
             <span className="text-3xl font-bold">{session.score}%</span>{" "}
             <span className="text-muted-foreground">
-              · {results.filter((r) => r.passed).length} of {results.length} checks passed
+              · {scored.filter((r) => r.passed).length} of {scored.length} checks passed
             </span>
           </p>
         )}
@@ -93,6 +99,7 @@ export default async function LabResultPage({ params }: { params: Promise<{ id: 
                           )}
                           <span>
                             <span className="sr-only">{r.passed ? "Passed: " : "Failed: "}</span>
+                            {r.guard ? <span className="font-medium">{r.passed ? "Kept safe: " : "This voids the task: "}</span> : null}
                             {r.passed ? r.message : `${t.checks.find((c) => c.id === r.checkId)?.description ?? r.checkId}. ${r.message}`}
                           </span>
                         </li>
@@ -108,11 +115,22 @@ export default async function LabResultPage({ params }: { params: Promise<{ id: 
 
       {lab && !active ? (
         <Card aria-labelledby="solution">
-          <CardTitle id="solution">Reference solution</CardTitle>
-          <p className="mt-1 text-sm text-muted-foreground">One way to do it. Other answers that pass the checks are just as right.</p>
-          <pre tabIndex={0} className="mt-3 overflow-x-auto rounded-md bg-terminal p-4 font-mono text-[13px] text-terminal-foreground">
-            {lab.solution}
-          </pre>
+          <CardTitle id="solution">{solutions.length > 1 ? "Reference solutions" : "Reference solution"}</CardTitle>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {solutions.length > 1 ? `${solutions.length} ways to do it.` : "One way to do it."} Other answers that pass the checks are just as right.
+          </p>
+          {solutions.map((s, i) => (
+            <div key={s.title}>
+              {solutions.length > 1 ? (
+                <h3 className="mt-4 text-sm font-semibold">
+                  {i + 1}. {s.title}
+                </h3>
+              ) : null}
+              <pre tabIndex={0} className="mt-3 overflow-x-auto rounded-md bg-terminal p-4 font-mono text-[13px] text-terminal-foreground">
+                {s.script}
+              </pre>
+            </div>
+          ))}
         </Card>
       ) : null}
 
@@ -120,6 +138,11 @@ export default async function LabResultPage({ params }: { params: Promise<{ id: 
         {lab ? (
           <Link href={`/labs/${lab.id}`} className={buttonVariants({ variant: "outline" })}>
             Run it again
+          </Link>
+        ) : null}
+        {lesson ? (
+          <Link href={lessonPath(lesson)} className={buttonVariants({ variant: "outline" })}>
+            Review the lesson
           </Link>
         ) : null}
         <Link href="/labs" className={buttonVariants({ variant: "ghost" })}>

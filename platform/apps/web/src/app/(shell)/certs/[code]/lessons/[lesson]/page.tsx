@@ -9,7 +9,9 @@ import { Discussion } from "@/components/discussions/discussion";
 import { FlagButton } from "@/components/item-tools";
 import { LessonBody } from "@/components/lesson-body";
 import { LessonNotesPanel, LessonNotesProvider } from "@/components/lesson-notes";
+import { LessonLabsCard } from "@/components/lesson-labs-card";
 import { LessonQuizCard } from "@/components/lesson-quiz-card";
+import { labsForLesson } from "@/server/labs";
 import { LessonProgressBar, LessonProgressProvider } from "@/components/lesson-progress";
 import { LessonVideo } from "@/components/lesson-video";
 import { SampleBadge } from "@/components/status-chip";
@@ -54,6 +56,7 @@ export default async function LessonPage({ params }: { params: Promise<Params> }
   const notes = user ? await getLessonNotes(user.id, l.id) : [];
   const activity = user ? await getLessonActivity(user.id, l.id) : EMPTY_ACTIVITY;
   const quizState = await getLessonQuizState(user?.id ?? null, l.id);
+  const labs = await labsForLesson(l.id);
   const scenes = l.video ? playerScenes(l.id, l.video, l.diagrams) : null;
   const done = completed.has(l.id);
   const back = lessonPath(meta);
@@ -151,6 +154,7 @@ export default async function LessonPage({ params }: { params: Promise<Params> }
             ) : null}
           </div>
           <LessonQuizCard lessonId={l.id} state={quizState} signedIn={Boolean(user)} back={back} />
+          <LessonLabsCard lessonId={l.id} labs={labs} />
           {user ? (
             <div className="mt-8 flex max-w-[72ch] flex-col gap-4 rounded-lg border bg-card p-5">
               <div className="flex flex-wrap items-center gap-3">

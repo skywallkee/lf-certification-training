@@ -8,7 +8,7 @@
  * Needs Docker and the lab tools image (docker compose build lab-tools). No database.
  */
 import { randomUUID } from "node:crypto";
-import { loadContent, loadCurriculum } from "@lfct/curriculum";
+import { labColumns, labSolutions, loadContent, loadCurriculum } from "@lfct/curriculum";
 import { loadConfig } from "./config.ts";
 import type { LabRow } from "./db.ts";
 import { runChecks, runSolution } from "./grader.ts";
@@ -23,7 +23,7 @@ const config = loadConfig();
 const provider: LabProvider = config.provider === "fake" ? new FakeProvider(0) : new DockerProvider(config.docker);
 
 const only = process.argv.slice(2);
-// The test fixtures hold the only labs and mock exams so far; ids never clash with real content.
+// The real labs in content/labs, and the fixture labs and mock exams next to them; ids never clash.
 const content = await loadContent(await loadCurriculum(), { testFixtures: true });
 const labs = content.labs.filter((l) => only.length === 0 || only.includes(l.id));
 if (labs.length === 0) {
@@ -36,58 +36,86 @@ for (const l of labs) {
   const lab: LabRow = {
     id: l.id,
     certCode: l.cert,
-    title: l.title,
-    summary: l.summary,
-    tier: l.tier,
-    minutes: l.minutes,
-    docs: l.docs,
-    clusters: l.clusters,
-    images: l.images,
-    setup: l.setup ?? null,
-    solution: l.solution,
-    tasks: l.tasks.map((t) => ({ ...t, cluster: t.cluster ?? l.clusters[0]! })),
-    competencyRefs: l.competencies,
+    ...labColumns(l),
     kind: l.kind,
-    passPercent: l.passPercent ?? null,
-    mock: l.mock,
     origin: "file",
     published: true,
     file: l.file,
     contentHash: l.hash,
     updatedAt: new Date(),
   };
+  console.log(`\n== ${lab.id}`);
+  const solutions = labSolutions(l);
+  let ok = true;
+  // Every reference solution, on a cluster of its own, must turn every check green.
+  for (const [i, solution] of solutions.entries()) {
+    ok = (await attempt(lab, `solution ${i + 1}/${solutions.length}: ${solution.title}`, solution.script, { first: i === 0 })) && ok;
+  }
+  // Every wrong answer must leave the check it names failing. The fake provider cannot tell answers apart.
+  for (const wrong of config.provider === "fake" ? [] : l.wrong) {
+    ok = (await attempt(lab, `wrong answer: ${wrong.title}`, wrong.script, { fails: wrong.fails })) && ok;
+  }
+  if (!ok) failures++;
+}
+
+/**
+ * Boots a fresh session, runs the script as the learner and grades. A reference solution passes when every check
+ * passes (and, for the first one, not every check passed before it ran); a wrong answer passes when the check it
+ * names fails.
+ */
+async function attempt(lab: LabRow, label: string, script: string, expect: { first?: boolean; fails?: string }): Promise<boolean> {
   const sessionId = randomUUID();
   const started = Date.now();
-  console.log(`\n== ${lab.id} (session ${sessionId})`);
+  let ok = true;
+  console.log(`   -- ${label} (session ${sessionId})`);
   try {
     const resources = await provider.provision({
       sessionId,
       lab,
       deleteAfter: new Date(Date.now() + 30 * 60_000),
-      onStep: async (step, message) => console.log(`   ${step}: ${message ?? ""}`),
+      onStep: async (step, message) => console.log(`      ${step}: ${message ?? ""}`),
     });
-    console.log(`   ready in ${Math.round((Date.now() - started) / 1000)} s`);
-    const before = await runChecks(provider, sessionId, resources, lab);
-    const vacuous = before.filter((r) => r.passed);
-    if (vacuous.length === before.length) {
-      console.log("   FAIL: every check passes before the solution is applied");
-      failures++;
-    } else if (vacuous.length > 0) {
-      console.log(`   note: ${vacuous.length} check(s) pass before the solution: ${vacuous.map((r) => r.checkId).join(", ")}`);
+    console.log(`      ready in ${Math.round((Date.now() - started) / 1000)} s`);
+    if (expect.first) {
+      // Unsolved, the lab must not already pass: a scored check that is green from the start proves nothing.
+      const before = await runChecks(provider, sessionId, resources, lab, undefined, { noWait: true });
+      const scored = before.filter((r) => !r.guard);
+      const vacuous = scored.filter((r) => r.passed);
+      if (vacuous.length === scored.length) {
+        console.log("      FAIL: every scored check passes before the solution is applied");
+        ok = false;
+      } else if (vacuous.length > 0) {
+        console.log(`      note: ${vacuous.length} check(s) pass before the solution: ${vacuous.map((r) => r.checkId).join(", ")}`);
+      }
+      const brokenGuards = before.filter((r) => r.guard && !r.passed);
+      if (brokenGuards.length > 0) {
+        console.log(`      FAIL: guard check(s) fail on the untouched lab: ${brokenGuards.map((r) => r.checkId).join(", ")}`);
+        ok = false;
+      }
     }
-    const solution = await runSolution(provider, sessionId, resources, lab);
-    if (solution.exitCode !== 0) console.log(`   solution exited ${solution.exitCode}: ${solution.output.slice(-500)}`);
+    const run = await runSolution(provider, sessionId, resources, script);
+    if (run.exitCode !== 0) console.log(`      script exited ${run.exitCode}: ${run.output.slice(-500)}`);
+    // Checks keep their waiting time here too: a wrong answer is rejected only if the check still fails once things settled.
     const after = await runChecks(provider, sessionId, resources, lab);
-    for (const r of after) {
-      console.log(`   ${r.passed ? "PASS" : "FAIL"} ${r.taskId}/${r.checkId}${r.passed ? "" : `\n        ${(r.detail ?? "").split("\n").slice(-6).join("\n        ")}`}`);
+    if (expect.fails) {
+      const target = after.find((r) => r.checkId === expect.fails);
+      const rejected = target !== undefined && !target.passed;
+      console.log(`      ${rejected ? "PASS" : "FAIL"} check ${expect.fails} ${rejected ? "rejects it" : "accepts this wrong answer"}`);
+      if (!rejected) ok = false;
+    } else {
+      for (const r of after) {
+        console.log(`      ${r.passed ? "PASS" : "FAIL"} ${r.taskId}/${r.checkId}${r.passed ? "" : `\n           ${(r.detail ?? "").split("\n").slice(-6).join("\n           ")}`}`);
+      }
+      if (after.some((r) => !r.passed)) ok = false;
     }
-    if (after.some((r) => !r.passed)) failures++;
   } catch (err) {
-    console.log(`   FAIL: ${(err as Error).message}`);
-    failures++;
+    console.log(`      FAIL: ${(err as Error).message}`);
+    ok = false;
   } finally {
     await provider.destroy(sessionId);
   }
+  return ok;
 }
-console.log(failures === 0 ? `\nAll ${labs.length} lab(s) pass with their reference solutions.` : `\n${failures} lab(s) failed.`);
+
+console.log(failures === 0 ? `\nAll ${labs.length} lab(s) pass with their reference solutions and reject their wrong answers.` : `\n${failures} lab(s) failed.`);
 process.exit(failures === 0 ? 0 : 1);

@@ -3,6 +3,7 @@ import { and, asc, desc, eq } from "drizzle-orm";
 import {
   certOfItem,
   hashOfItem,
+  labColumns,
   type AuthoringContext,
   type ItemType,
   type LabEdit,
@@ -86,10 +87,22 @@ export function labEditOf(row: LabRow): LabEdit {
     docs: row.docs,
     clusters: row.clusters,
     images: row.images,
+    lessons: row.lessons,
+    ...(row.labType ? { type: row.labType } : {}),
+    ...(row.level ? { level: row.level as 1 | 2 | 3 } : {}),
+    ...(row.scenario ? { scenario: row.scenario } : {}),
+    ...(row.seed ? { seed: row.seed } : {}),
     ...(row.setup ? { setup: row.setup } : {}),
-    solution: row.solution,
-    // The ingest fills in the cluster of single-cluster labs; leave it out again so the file stays short.
-    tasks: row.tasks.map(({ cluster, ...t }) => ({ ...t, ...(single ? {} : { cluster }) })),
+    ...(row.solutions.length > 0 ? { solutions: row.solutions.map(({ title, script }) => ({ title, script })) } : { solution: row.solution }),
+    wrong: row.wrong.map(({ title, script, fails }) => ({ title, script, fails: fails ?? "" })),
+    // The ingest fills in the cluster of single-cluster labs and copies a goal into body; undo both so the file
+    // reads as it was written.
+    tasks: row.tasks.map(({ cluster, body, goal, checks, ...t }) => ({
+      ...t,
+      ...(goal ? { goal } : { body }),
+      ...(single ? {} : { cluster }),
+      checks: checks.map((c) => ({ ...c, guard: c.guard ?? false })),
+    })),
     ...(row.passPercent !== null ? { passPercent: row.passPercent } : {}),
     mock: row.mock,
   };
@@ -148,24 +161,7 @@ export function questionValues(q: QuestionEdit) {
 }
 
 export function labValues(l: LabEdit, kind: "lab" | "mock") {
-  return {
-    certCode: certOfItem(l),
-    title: l.title,
-    summary: l.summary,
-    tier: l.tier,
-    minutes: l.minutes,
-    docs: l.docs,
-    clusters: l.clusters,
-    images: l.images,
-    setup: l.setup ?? null,
-    solution: l.solution,
-    tasks: l.tasks.map((t) => ({ ...t, cluster: t.cluster ?? l.clusters[0]! })),
-    competencyRefs: l.competencies,
-    kind,
-    passPercent: l.passPercent ?? null,
-    mock: l.mock,
-    contentHash: hashOfItem(l),
-  };
+  return { certCode: certOfItem(l), ...labColumns(l), kind, contentHash: hashOfItem(l) };
 }
 
 export function quizMockValues(m: QuizMockEdit) {
@@ -340,8 +336,8 @@ export function newItemTemplate(type: ItemType): Record<string, unknown> {
     id: `task-${n}`,
     title: "",
     weight,
-    body: "",
-    ...(type === "lab" ? { hints: [] } : {}),
+    // Lesson labs state a goal; mock exam tasks keep the plain task text.
+    ...(type === "lab" ? { goal: "", hints: [] } : { body: "" }),
     checks: [{ id: `task-${n}-check`, description: "", script: "kubectl get pods" }],
   });
   return {
@@ -354,6 +350,8 @@ export function newItemTemplate(type: ItemType): Record<string, unknown> {
     docs: [],
     clusters: ["k8s"],
     images: [],
+    lessons: [],
+    wrong: [],
     solution: "# commands that solve every task\n",
     tasks: type === "mock" ? [task(1, 25), task(2, 25), task(3, 25), task(4, 25)] : [task(1, 100)],
     ...(type === "mock" ? { passPercent: 66 } : {}),

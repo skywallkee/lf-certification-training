@@ -214,7 +214,9 @@ test("the progress dashboard shows readiness per cert from questions, lessons, l
   const [row] = await query<{ n: number }>("select count(*)::int as n from lesson where cert_code = 'CKA' and published");
   const ckaLessons = row!.n;
   await expect(cka.getByText(new RegExp(`^${Math.min(3, ckaLessons)} of ${ckaLessons}$`))).toBeVisible();
-  await expect(cka.getByText(/1 of 2 solved/)).toBeVisible();
+  // Labs solved: the seed solves one CKA lab, and the total grows with every real CKA lab.
+  const [labs] = await query<{ n: number }>("select count(*)::int as n from lab where cert_code = 'CKA' and kind = 'lab' and published");
+  await expect(cka.getByText(new RegExp(`1 of ${labs!.n} solved`))).toBeVisible();
   await expect(cka.getByText(/^Best \d+%$/)).toBeVisible();
   await expect(cka.getByRole("heading", { name: "Before you book" })).toBeVisible();
   await expect(cka.getByText(/Pass a timed mock exam/)).toBeVisible();

@@ -163,3 +163,50 @@ test("a full server puts the learner in line and starts their lab on their turn"
     await query(`DELETE FROM lab_queue`);
   }
 });
+
+test("a lesson lab: found on its lesson, a scenario and goals, several reference solutions", async ({ page }) => {
+  await signIn(page, "mid@example.com");
+  // The lesson ends with a Practise card that lists the labs naming it.
+  await page.goto("/certs/cka/lessons/cka-role-based-access-controls");
+  const card = page.getByTestId("lesson-labs");
+  await expect(card.getByRole("heading", { name: "Practise: try it on a real cluster" })).toBeVisible();
+  await expect(card).toContainText("Build · Level 2 · standard · target 15 min");
+  await card.getByRole("link", { name: "Let the CI bot roll out the shop" }).click();
+
+  // The lab page tells the story, states goals and links back to the lesson.
+  await expect(page).toHaveURL(/\/labs\/cka-rbac-ci-bot-rollouts$/);
+  await expect(page.getByRole("heading", { name: "The situation" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Your goals" })).toBeVisible();
+  await expect(page.getByText("15 minutes is the target. The lab stays open for 30")).toBeVisible();
+  await expect(page.getByRole("link", { name: /Role-based access control/ })).toBeVisible();
+  await expectAccessible(page, "Lesson lab detail");
+
+  // The Labs page lists it under its lesson's course section.
+  await page.goto("/labs");
+  await expect(page.getByRole("heading", { name: /Section \d+: Security/ })).toBeVisible();
+
+  await page.goto("/labs/cka-rbac-ci-bot-rollouts");
+  await page.getByRole("button", { name: "Start lab" }).click();
+  await expect(page).toHaveURL(/\/labs\/sessions\//);
+  await page.locator("[data-region=terminal][data-state=connected]").waitFor({ timeout: 30_000 });
+  // The scenario stays above the goal, and the session runs for twice the target.
+  await expect(page.getByText("The situation · target 15 min")).toBeVisible();
+  const [session] = await query<{ minutes: number }>("select minutes from lab_session order by created_at desc limit 1");
+  expect(session?.minutes).toBe(30);
+  await expectAccessible(page, "Lesson lab player");
+
+  await page.getByTestId("terminal").click();
+  await page.keyboard.type("solve");
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("terminal")).toContainText("Applied the reference solution");
+  await page.getByRole("button", { name: "Finish" }).click();
+  await page.getByRole("button", { name: "Finish and delete cluster" }).click();
+  await expect(page).toHaveURL(/\/labs\/history\//, { timeout: 30_000 });
+  // One scored check and two guards: the guards are conditions, not points.
+  await expect(page.getByText("100%", { exact: true })).toBeVisible();
+  await expect(page.getByText("1 of 1 checks passed")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Reference solutions" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "2. A reusable ClusterRole, bound only in shop" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Review the lesson" })).toBeVisible();
+  await expectAccessible(page, "Lesson lab results");
+});

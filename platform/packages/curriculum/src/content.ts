@@ -139,6 +139,16 @@ export const LabCheckSchema = z
     namespace: KeySchema.optional(),
     script: z.string().trim().min(1).optional(),
     runIn: z.enum(["grader", "workstation"]).default("grader"),
+    /**
+     * A guard states something that must stay true (the account cannot read Secrets, the other app still runs). It earns
+     * no points; while it fails, the task scores zero. Guards stop shortcuts that reach the goal by breaking something.
+     */
+    guard: z.boolean().default(false),
+    /** How long the grader waits for the outcome, for example "60s" for pods that must become Ready. Default 5 s. */
+    wait: z
+      .string()
+      .regex(/^([1-9]|[1-9][0-9]|1[01][0-9]|120)s$/, "must be seconds from 1s to 120s")
+      .optional(),
   })
   .superRefine((c, ctx) => {
     if (Boolean(c.assert) === Boolean(c.script)) {
@@ -154,9 +164,13 @@ export const LabTaskSchema = z.strictObject({
   title: z.string().trim().min(1).max(120),
   /** Share of the lab score, in percent. Task weights add up to 100. */
   weight: z.int().min(1).max(100),
-  /** Markdown task text, as the learner reads it. */
-  body: z.string().trim().min(1),
-  /** Up to three progressive hints; using one is recorded. */
+  /**
+   * Markdown task text, as the learner reads it. Lesson labs write it as `goal`: a result to reach in the scenario's
+   * terms, never the steps. Mock exams and older labs use `body`. Exactly one of the two.
+   */
+  body: z.string().trim().min(1).optional(),
+  goal: z.string().trim().min(1).optional(),
+  /** Up to three progressive hints (a nudge, the concept, the approach in words); using one is recorded. */
   hints: z.array(z.string().trim().min(1)).max(3).default([]),
   /** The cluster this task is about (one of the lab's `clusters`). Required when the lab has more than one. */
   cluster: z.string().optional(),
@@ -173,15 +187,32 @@ export const ClusterNameSchema = z
   .regex(/^[a-z][a-z0-9-]{0,15}$/, "must be a short lowercase name (letters, digits, hyphens)")
   .refine((n) => !["grader", "workstation", "localhost"].includes(n), "is reserved");
 
+/** A named shell script run in the workstation as the learner: a reference solution, or a tempting wrong answer. */
+const LabScriptSchema = z.string().trim().min(1);
+
+export const LAB_TYPES = ["build", "fix", "investigate"] as const;
+export type LabType = (typeof LAB_TYPES)[number];
+
 export const LabSchema = z
   .strictObject({
     id: KeySchema,
     title: z.string().trim().min(1).max(120),
     summary: z.string().trim().min(1).max(280),
     /** 1: virtual cluster sized (k3s), 2: kubeadm VMs, 3: Linux VM. Phase 2 runs tier 1 only. */
-    tier: z.union([z.literal(1), z.literal(2), z.literal(3)]),
-    /** Session length: the timer the learner sees. */
+    tier: z.union([z.literal(1), z.literal(2), z.literal(3)]).default(1),
+    /**
+     * Lesson labs: the target time, shown as a soft goal (the session itself runs for twice as long, 20 minutes at
+     * least). Mock exams: the exam timer.
+     */
     minutes: z.int().min(5).max(240),
+    /** Lesson ids the lab belongs to: it is listed on these lesson pages, under the first lesson's course section. */
+    lessons: z.array(KeySchema).max(5).default([]),
+    /** What the learner does: builds something, fixes something broken in the seed state, or finds facts out. */
+    type: z.enum(LAB_TYPES).optional(),
+    /** 1 warm-up (one idea from the lesson), 2 standard (ideas combined, exam-like wording), 3 challenge. */
+    level: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
+    /** Markdown: the story the goals belong to, in two or three sentences. Shown before and during the lab. */
+    scenario: z.string().trim().min(1).max(1200).optional(),
     competencies: z.array(CompetencyRefSchema).min(1),
     docs: z.array(DocLinkSchema).default([]),
     /**
@@ -192,12 +223,28 @@ export const LabSchema = z
     /** Container images the tasks need, loaded into every cluster before the learner starts. */
     images: z.array(z.string().regex(/^[a-z0-9./_:-]+$/, "must be an image reference")).default([]),
     /**
-     * Shell run once in the grader with cluster-admin rights before the terminal opens. Every cluster is a
+     * The starting state as Kubernetes manifests (one YAML stream), applied to the first cluster with cluster-admin
+     * rights before the clock starts and before `setup` runs.
+     */
+    seed: z.string().trim().min(1).optional(),
+    /**
+     * Shell run once in the grader with cluster-admin rights before the terminal opens, after `seed`: for what
+     * manifests cannot express (waiting for a rollout, breaking something on purpose). Every cluster is a
      * context (`kubectl --context <name>`); the first one is the current context.
      */
     setup: z.string().trim().min(1).optional(),
     /** Reference solution, run in the workstation by the self-test, shown to the learner after the lab. */
-    solution: z.string().trim().min(1),
+    solution: LabScriptSchema.optional(),
+    /**
+     * Several reference solutions instead of one `solution`, when there is more than one real way to reach the goals.
+     * The self-test proves every one passes every check; the learner sees them all after the lab.
+     */
+    solutions: z.array(z.strictObject({ title: z.string().trim().min(1).max(120), script: LabScriptSchema })).min(1).max(4).optional(),
+    /**
+     * Tempting wrong answers. The self-test runs each on a fresh cluster and expects the check named in `fails` to
+     * fail, which proves the checks reject it. Never shown to the learner.
+     */
+    wrong: z.array(z.strictObject({ title: z.string().trim().min(1).max(120), fails: KeySchema, script: LabScriptSchema })).max(6).default([]),
     tasks: z.array(LabTaskSchema).min(1),
     /** Mock exams only: the pass mark in percent (66 for CKA and CKAD, 67 for CKS). */
     passPercent: z.int().min(1).max(100).optional(),
@@ -211,7 +258,20 @@ export const LabSchema = z
     const checkIds = lab.tasks.flatMap((t) => t.checks.map((c) => c.id));
     if (new Set(checkIds).size !== checkIds.length) ctx.addIssue({ code: "custom", path: ["tasks"], message: "duplicate check id" });
     if (new Set(lab.clusters).size !== lab.clusters.length) ctx.addIssue({ code: "custom", path: ["clusters"], message: "duplicate cluster name" });
+    if (Boolean(lab.solution) === Boolean(lab.solutions)) {
+      ctx.addIssue({ code: "custom", path: ["solutions"], message: "a lab needs exactly one of solution or solutions" });
+    }
+    if (new Set(lab.lessons).size !== lab.lessons.length) ctx.addIssue({ code: "custom", path: ["lessons"], message: "duplicate lesson id" });
+    lab.wrong.forEach((w, i) => {
+      if (!checkIds.includes(w.fails)) ctx.addIssue({ code: "custom", path: ["wrong", i, "fails"], message: `"${w.fails}" is not a check of this lab` });
+    });
     lab.tasks.forEach((t, i) => {
+      if (Boolean(t.body) === Boolean(t.goal)) {
+        ctx.addIssue({ code: "custom", path: ["tasks", i, "goal"], message: "a task needs exactly one of goal or body" });
+      }
+      if (t.checks.every((c) => c.guard)) {
+        ctx.addIssue({ code: "custom", path: ["tasks", i, "checks"], message: "a task needs at least one check that is not a guard" });
+      }
       if (t.cluster !== undefined && !lab.clusters.includes(t.cluster)) {
         ctx.addIssue({ code: "custom", path: ["tasks", i, "cluster"], message: `"${t.cluster}" is not one of the lab's clusters (${lab.clusters.join(", ")})` });
       }
@@ -255,6 +315,46 @@ export const QuizMockSchema = z
 export type QuizMockInput = z.infer<typeof QuizMockSchema>;
 
 export type LabInput = z.infer<typeof LabSchema>;
+
+/** A task's text, whichever field holds it. */
+export function taskText(task: { goal?: string | undefined; body?: string | undefined }): string {
+  return task.goal ?? task.body ?? "";
+}
+
+/**
+ * The columns of the lab table that come straight from a lab definition; the ingest, the admin editor and the
+ * self-test all build their rows from this.
+ */
+export function labColumns(l: LabInput) {
+  const solutions = labSolutions(l);
+  return {
+    title: l.title,
+    summary: l.summary,
+    tier: l.tier,
+    minutes: l.minutes,
+    docs: l.docs,
+    clusters: l.clusters,
+    images: l.images,
+    seed: l.seed ?? null,
+    setup: l.setup ?? null,
+    solution: solutions[0]?.script ?? "",
+    solutions: l.solutions ?? [],
+    wrong: l.wrong,
+    lessons: l.lessons,
+    labType: l.type ?? null,
+    level: l.level ?? null,
+    scenario: l.scenario ?? null,
+    tasks: l.tasks.map((t) => ({ ...t, body: taskText(t), cluster: t.cluster ?? l.clusters[0]! })),
+    competencyRefs: l.competencies,
+    passPercent: l.passPercent ?? null,
+    mock: l.mock,
+  };
+}
+
+/** A lab's reference solutions as a list: the named ones, or the single `solution` under a default title. */
+export function labSolutions(lab: Pick<LabInput, "solution" | "solutions">): { title: string; script: string }[] {
+  return lab.solutions ?? (lab.solution ? [{ title: "Reference solution", script: lab.solution }] : []);
+}
 export type LabTask = z.infer<typeof LabTaskSchema>;
 export type LabCheck = z.infer<typeof LabCheckSchema>;
 
@@ -488,6 +588,12 @@ export async function loadContent(curriculum: Curriculum, opts: LoadContentOptio
     if (kind === "mock") problems.push(...mockProblems(lab).map((p) => `${file}: ${p}`));
     else if (lab.passPercent !== undefined) problems.push(`${file}: passPercent: only mock exams (content/mocks) have a pass mark`);
     lab.tasks.forEach((t, i) => t.competency && checkRefs(file, `tasks.${i}.competency`, [t.competency]));
+    const labCert = certOf(lab.competencies[0]!);
+    lab.lessons.forEach((id, i) => {
+      const lesson = lessons.find((l) => l.id === id);
+      if (!lesson) problems.push(`${file}: lessons.${i}: unknown lesson "${id}"`);
+      else if (lesson.cert !== labCert) problems.push(`${file}: lessons.${i}: "${id}" is a ${lesson.cert} lesson, but the lab is ${labCert}`);
+    });
     labs.push({ ...lab, kind, cert: certOf(lab.competencies[0]!), file, hash: hashOf(lab) });
   }
 
