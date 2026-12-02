@@ -1,0 +1,325 @@
+id: cka-crd-backup-resource-type
+title: "Teach the API a Backup resource"
+summary: "Define a new resource type with a schema that rejects bad input, then create the first object of that type."
+lessons: [cka-custom-resource-definition]
+competencies:
+  - cka/cluster-architecture-installation-configuration/crds-install-configure-operators
+type: build
+level: 2
+minutes: 20
+docs:
+  - title: "Kubernetes docs: Extend the Kubernetes API with CustomResourceDefinitions"
+    url: https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/
+  - title: "Kubernetes docs: Custom Resources"
+    url: https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/custom-resources/
+
+scenario: |
+  Larkspur's teams describe their database backups in wiki pages, and nobody trusts those pages. The platform
+  team wants backups described where everything else is described: in the cluster, as objects that `kubectl`
+  can list. A controller that acts on them comes next quarter. Your job is the first half: teach the API what
+  a Backup is, strictly enough that nonsense is refused, and record the shop's nightly backup as the first one.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+
+tasks:
+  - id: type
+    title: Define the Backup resource type
+    weight: 60
+    goal: |
+      The API must serve a new namespaced resource type:
+
+      | | |
+      |---|---|
+      | Group | `ops.larkspur.example` |
+      | Version | `v1` |
+      | Kind | `Backup` |
+      | Plural name | `backups` |
+      | Short name | `bk` |
+
+      A Backup's `spec` has three fields, and the API must check them:
+
+      - `source`: a string, required.
+      - `schedule`: a string, optional.
+      - `retentionDays`: an integer of at least 1, optional.
+
+      An object without `spec.source`, or with a `retentionDays` that is zero, negative or not a number, must
+      be rejected by the API server.
+    hints:
+      - "A new resource type is itself an object you create. Its name is not free: it is built from two of the values in the table."
+      - "The schema inside a version is what makes the API server refuse bad objects. See 'The schema: validate, default, prune' in the lesson."
+      - "Copy the CustomResourceDefinition skeleton from the docs tab. Fill in group, names and scope, and write an openAPIV3Schema for spec with types, `required` and `minimum`. Test it with `kubectl apply --dry-run=server` on a good and a bad object."
+    checks:
+      - id: type-served
+        description: The API serves namespaced backups in ops.larkspur.example/v1 with the kind Backup and the short name bk
+        failMessage: The API does not serve the resource as the table describes it. Compare each value with `kubectl api-resources --api-group=ops.larkspur.example`.
+        wait: 20s
+        script: |
+          line=$(kubectl api-resources --api-group=ops.larkspur.example --no-headers | awk '$1 == "backups"')
+          [ -n "$line" ]
+          echo "$line" | awk '{ exit !($2 == "bk" && $3 == "ops.larkspur.example/v1" && $4 == "true" && $5 == "Backup") }'
+      - id: accepts-good
+        description: A Backup with a source, a schedule and 14 retention days is accepted
+        failMessage: The API server refuses a valid Backup. Read the error of a server-side dry run.
+        wait: 20s
+        script: |
+          printf '%s\n' 'apiVersion: ops.larkspur.example/v1' 'kind: Backup' 'metadata: {name: lfct-probe-good, namespace: default}' \
+            'spec: {source: probe-db, schedule: "0 2 * * *", retentionDays: 14}' | kubectl create --dry-run=server -f -
+          printf '%s\n' 'apiVersion: ops.larkspur.example/v1' 'kind: Backup' 'metadata: {name: lfct-probe-minimal, namespace: default}' \
+            'spec: {source: probe-db}' | kubectl create --dry-run=server -f -
+      - id: rejects-missing-source
+        description: A Backup without a source is rejected
+        failMessage: The API server accepts a Backup that has no spec.source, or one that has no spec at all.
+        script: |
+          kubectl get crd backups.ops.larkspur.example > /dev/null
+          if printf '%s\n' 'apiVersion: ops.larkspur.example/v1' 'kind: Backup' 'metadata: {name: lfct-probe-nosource, namespace: default}' \
+            'spec: {schedule: "0 2 * * *"}' | kubectl create --dry-run=server -f - 2> /dev/null; then exit 1; fi
+          if printf '%s\n' 'apiVersion: ops.larkspur.example/v1' 'kind: Backup' 'metadata: {name: lfct-probe-nospec, namespace: default}' \
+            | kubectl create --dry-run=server -f - 2> /dev/null; then exit 1; fi
+      - id: rejects-bad-retention
+        description: A Backup with a retention of zero, a negative number or text is rejected
+        failMessage: The API server accepts a Backup whose retentionDays is zero, negative or not a whole number.
+        script: |
+          kubectl get crd backups.ops.larkspur.example > /dev/null
+          for value in 0 -3 '"two weeks"' 1.5; do
+            if printf '%s\n' 'apiVersion: ops.larkspur.example/v1' 'kind: Backup' 'metadata: {name: lfct-probe-retention, namespace: default}' \
+              "spec: {source: probe-db, retentionDays: $value}" | kubectl create --dry-run=server -f - 2> /dev/null; then exit 1; fi
+          done
+
+  - id: object
+    title: Record the shop's nightly backup
+    weight: 40
+    goal: |
+      Create the first Backup: an object named `orders-nightly` in the namespace `shop`, with the source
+      `orders-db`, the schedule `0 2 * * *` and 14 retention days.
+    hints:
+      - "Once the type exists, an object of it is written like any other manifest."
+      - "apiVersion is the group and the version joined by a slash, and kind is the kind. See 'A custom resource is only data' in the lesson."
+      - "Write a manifest with the new apiVersion and kind, the name and namespace from the goal and the three spec fields, and apply it. Quote the schedule, because it contains asterisks."
+    checks:
+      - id: backup-recorded
+        description: The Backup orders-nightly exists in shop with the source, schedule and retention of the goal
+        failMessage: The Backup orders-nightly is missing in shop, or one of its three spec fields differs from the goal.
+        script: |
+          [ "$(kubectl -n shop get backups.ops.larkspur.example orders-nightly -o jsonpath='{.spec.source}')" = orders-db ]
+          [ "$(kubectl -n shop get backups.ops.larkspur.example orders-nightly -o jsonpath='{.spec.schedule}')" = "0 2 * * *" ]
+          [ "$(kubectl -n shop get backups.ops.larkspur.example orders-nightly -o jsonpath='{.spec.retentionDays}')" = 14 ]
+
+solutions:
+  - title: A CRD with a strict schema, then the object
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: backups.ops.larkspur.example
+      spec:
+        group: ops.larkspur.example
+        scope: Namespaced
+        names:
+          plural: backups
+          singular: backup
+          kind: Backup
+          shortNames: ["bk"]
+        versions:
+          - name: v1
+            served: true
+            storage: true
+            schema:
+              openAPIV3Schema:
+                type: object
+                required: ["spec"]
+                properties:
+                  spec:
+                    type: object
+                    required: ["source"]
+                    properties:
+                      source:
+                        type: string
+                      schedule:
+                        type: string
+                      retentionDays:
+                        type: integer
+                        minimum: 1
+      YAML
+      kubectl wait --for=condition=Established crd/backups.ops.larkspur.example --timeout=60s
+      kubectl apply -f - <<'YAML'
+      apiVersion: ops.larkspur.example/v1
+      kind: Backup
+      metadata:
+        name: orders-nightly
+        namespace: shop
+      spec:
+        source: orders-db
+        schedule: "0 2 * * *"
+        retentionDays: 14
+      YAML
+  - title: The same type with extras, a non-empty source, printer columns and a status block
+    script: |
+      cat > /tmp/backup-crd.yaml <<'YAML'
+      apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: backups.ops.larkspur.example
+      spec:
+        group: ops.larkspur.example
+        scope: Namespaced
+        names:
+          plural: backups
+          singular: backup
+          kind: Backup
+          listKind: BackupList
+          shortNames:
+            - bk
+          categories:
+            - larkspur
+        versions:
+          - name: v1
+            served: true
+            storage: true
+            additionalPrinterColumns:
+              - name: Source
+                type: string
+                jsonPath: .spec.source
+              - name: Keep
+                type: integer
+                jsonPath: .spec.retentionDays
+            subresources:
+              status: {}
+            schema:
+              openAPIV3Schema:
+                type: object
+                required: [spec]
+                properties:
+                  spec:
+                    type: object
+                    required: [source]
+                    properties:
+                      source:
+                        type: string
+                        minLength: 1
+                      schedule:
+                        type: string
+                      retentionDays:
+                        type: integer
+                        minimum: 1
+                        default: 7
+                  status:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+      YAML
+      kubectl create -f /tmp/backup-crd.yaml
+      kubectl wait --for=condition=Established crd/backups.ops.larkspur.example --timeout=60s
+      timeout 60 sh -c 'until kubectl -n shop get bk > /dev/null 2>&1; do sleep 1; done'
+      kubectl -n shop create -f - <<'YAML'
+      apiVersion: ops.larkspur.example/v1
+      kind: Backup
+      metadata:
+        name: orders-nightly
+      spec:
+        source: orders-db
+        schedule: 0 2 * * *
+        retentionDays: 14
+      YAML
+
+wrong:
+  - title: A schema that accepts anything
+    fails: rejects-missing-source
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: backups.ops.larkspur.example
+      spec:
+        group: ops.larkspur.example
+        scope: Namespaced
+        names:
+          plural: backups
+          singular: backup
+          kind: Backup
+          shortNames: ["bk"]
+        versions:
+          - name: v1
+            served: true
+            storage: true
+            schema:
+              openAPIV3Schema:
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+      YAML
+  - title: Types in the schema, but no lower limit for the retention
+    fails: rejects-bad-retention
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: backups.ops.larkspur.example
+      spec:
+        group: ops.larkspur.example
+        scope: Namespaced
+        names:
+          plural: backups
+          singular: backup
+          kind: Backup
+          shortNames: ["bk"]
+        versions:
+          - name: v1
+            served: true
+            storage: true
+            schema:
+              openAPIV3Schema:
+                type: object
+                required: ["spec"]
+                properties:
+                  spec:
+                    type: object
+                    required: ["source"]
+                    properties:
+                      source:
+                        type: string
+                      schedule:
+                        type: string
+                      retentionDays:
+                        type: integer
+      YAML
+  - title: A cluster-scoped type without the short name
+    fails: type-served
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: backups.ops.larkspur.example
+      spec:
+        group: ops.larkspur.example
+        scope: Cluster
+        names:
+          plural: backups
+          singular: backup
+          kind: Backup
+        versions:
+          - name: v1
+            served: true
+            storage: true
+            schema:
+              openAPIV3Schema:
+                type: object
+                required: ["spec"]
+                properties:
+                  spec:
+                    type: object
+                    required: ["source"]
+                    properties:
+                      source:
+                        type: string
+                      schedule:
+                        type: string
+                      retentionDays:
+                        type: integer
+                        minimum: 1
+      YAML
