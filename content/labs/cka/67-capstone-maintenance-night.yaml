@@ -1,0 +1,342 @@
+id: cka-capstone-cluster-maintenance
+title: "Capstone: Maintenance night"
+summary: "Section capstone on a kubeadm cluster. Empty a node for repair without hurting a protected app, save an etcd snapshot, unpack an older snapshot next to the live data, and upgrade the control plane node to the next Kubernetes version."
+lessons:
+  - cka-working-with-etcdctl-and-etcdutl
+  - cka-os-upgrades
+  - cka-demo-cluster-upgrade
+  - cka-backup-and-restore-methods
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+type: build
+level: 3
+minutes: 45
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 2
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Safely Drain a Node"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/safely-drain-node/
+  - title: "Kubernetes docs: Specifying a Disruption Budget for your Application"
+    url: https://kubernetes.io/docs/tasks/run-application/configure-pdb/
+  - title: "Kubernetes docs: Operating etcd clusters for Kubernetes"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/
+  - title: "Kubernetes docs: Upgrading kubeadm clusters"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-upgrade/
+
+scenario: |
+  Tonight is maintenance night at Larkspur Outfitters. The cluster was built with kubeadm and has three nodes:
+  `controlplane`, `node01` and `node02`. You reach a node with `ssh controlplane` or `ssh node01` and become
+  root there with `sudo -i`.
+
+  The plan for the night: `node01` goes to the hardware team for a new disk, the control plane moves from
+  Kubernetes v1.36 to v1.37.0, and nothing of that starts without a backup. The shop team also lost a
+  ConfigMap on Tuesday and asks for a look into Monday's backup, `/opt/backups/etcd-monday.db` on
+  `controlplane`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+
+# Everything is started while node02 is cordoned, so that all of it runs on node01. Monday's snapshot is taken
+# while the ConfigMap still exists.
+setup: |
+  kubectl wait --for=condition=Ready nodes --all --timeout=180s
+  timeout 60 sh -c 'until kubectl -n reports get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl cordon node02
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: checkout
+    namespace: payments
+  spec:
+    replicas: 3
+    selector:
+      matchLabels:
+        app: checkout
+    template:
+      metadata:
+        labels:
+          app: checkout
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            readinessProbe:
+              httpGet:
+                path: /
+                port: 80
+              periodSeconds: 2
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - name: cache
+                mountPath: /var/cache/nginx
+        volumes:
+          - name: cache
+            emptyDir: {}
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: one-off-report
+    namespace: reports
+  spec:
+    nodeName: node01
+    terminationGracePeriodSeconds: 2
+    containers:
+      - name: report
+        image: busybox:1.37
+        command: ["sleep", "3600000"]
+  YAML
+  kubectl -n payments rollout status deployment/checkout --timeout=180s
+  kubectl -n shop rollout status deployment/storefront --timeout=180s
+  kubectl -n reports wait --for=condition=Ready pod/one-off-report --timeout=120s
+  kubectl uncordon node02
+  kubectl -n shop create configmap pricing-rules --from-literal=winter-discount=15 --from-literal=free-shipping-from=80
+  ssh controlplane 'mkdir -p /opt/backups && ETCDCTL_API=3 etcdctl --endpoints=https://127.0.0.1:2379 \
+    --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key \
+    snapshot save /opt/backups/etcd-monday.db'
+  kubectl -n shop delete configmap pricing-rules
+
+tasks:
+  - id: protect
+    title: Protect checkout from the maintenance
+    weight: 10
+    goal: |
+      `checkout` in `payments` runs three copies. Before anything is moved tonight, make sure that a drain, or
+      any other voluntary disruption, can never leave fewer than two of them ready.
+    hints:
+      - "A drain does not delete Pods, it asks to evict them. Something can say no to an eviction."
+      - "A PodDisruptionBudget names Pods by label and states how many must stay available, or how many may be missing. See 'PodDisruptionBudgets: when a drain has to wait' in the OS upgrades lesson."
+      - "Create a PodDisruptionBudget in payments that selects the checkout Pods, with minAvailable 2 or maxUnavailable 1, and read its status."
+    checks:
+      - id: checkout-budget
+        description: A disruption budget keeps two of the three checkout Pods ready
+        failMessage: No PodDisruptionBudget in payments covers the three checkout Pods with exactly two that must stay ready.
+        wait: 20s
+        script: |
+          kubectl -n payments get poddisruptionbudgets -o json | jq -e '
+            [.items[] | select(.spec.selector.matchLabels.app == "checkout" or ([.spec.selector.matchExpressions[]? | select(.key == "app")] | length > 0))
+             | select(.status.expectedPods == 3 and .status.desiredHealthy == 2)] | length >= 1' >/dev/null
+
+  - id: drain
+    title: Hand node01 to the hardware team
+    weight: 20
+    goal: |
+      Empty `node01` and keep it empty: no workload may run there and no new Pod may be scheduled there, while
+      the node itself stays part of the cluster. Pods that belong to a DaemonSet stay. The Pod
+      `one-off-report` in `reports` has done its work and may be lost.
+
+      `checkout` and `storefront` must end up with all their copies ready on another node.
+    hints:
+      - "One kubectl command does both halves, and it refuses to start when it finds Pods it cannot move safely. Read what it complains about."
+      - "`kubectl drain` cordons the node and evicts its Pods. DaemonSet Pods, Pods without a controller and Pods with emptyDir data each need a flag. See 'Drain: cordon, then evict' in the OS upgrades lesson."
+      - "Drain node01 with the flags for DaemonSets, emptyDir data and unmanaged Pods, then check where the Pods of checkout and storefront run."
+    checks:
+      - id: node01-empty
+        description: node01 is closed for new Pods and runs nothing but DaemonSet Pods
+        failMessage: node01 still accepts new Pods, or a workload Pod still runs on it.
+        wait: 60s
+        script: |
+          [ "$(kubectl get node node01 -o jsonpath='{.spec.unschedulable}')" = true ]
+          [ "$(kubectl get pods --all-namespaces --field-selector spec.nodeName=node01 -o json \
+            | jq '[.items[] | select(.status.phase != "Succeeded" and .status.phase != "Failed")
+                | select(([.metadata.ownerReferences[]? | select(.kind == "DaemonSet")] | length) == 0)] | length')" = 0 ]
+      - id: workloads-moved
+        description: checkout and storefront are fully ready on other nodes
+        failMessage: checkout or storefront does not have all its copies ready away from node01.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n payments get deployment checkout -o jsonpath='{.status.readyReplicas}')" = 3 ]
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.readyReplicas}')" = 2 ]
+          [ "$(kubectl get pods -n payments -l app=checkout --field-selector spec.nodeName=node01 -o name | wc -l)" = 0 ]
+          [ "$(kubectl get pods -n shop -l app=storefront --field-selector spec.nodeName=node01 -o name | wc -l)" = 0 ]
+      - id: node01-still-a-node
+        guard: true
+        description: node01 is still a member of the cluster
+        failMessage: node01 is no longer a node of the cluster. It only goes away for a new disk.
+        script: |
+          kubectl get node node01 >/dev/null
+
+  - id: backup
+    title: Save a snapshot before the upgrade
+    weight: 15
+    goal: |
+      On `controlplane`, save a snapshot of the cluster's etcd as it is now to
+      `/opt/backups/etcd-before-upgrade.db`.
+    hints:
+      - "etcd runs as a static Pod. Its manifest in /etc/kubernetes/manifests shows the address it listens on and the certificate files it trusts."
+      - "`etcdctl snapshot save` talks to the running etcd over TLS and needs an endpoint, a CA certificate, a client certificate and its key. See 'Online and offline' in the lesson on etcdctl and etcdutl."
+      - "As root on controlplane, run etcdctl snapshot save with the endpoint https://127.0.0.1:2379 and the three files from /etc/kubernetes/pki/etcd, then check the file with etcdutl snapshot status."
+    checks:
+      - id: snapshot-saved
+        description: /opt/backups/etcd-before-upgrade.db is a valid etcd snapshot of this cluster
+        failMessage: /opt/backups/etcd-before-upgrade.db on controlplane is missing or is not a complete etcd snapshot.
+        script: |
+          ssh controlplane 'etcdutl snapshot status /opt/backups/etcd-before-upgrade.db -w json' | jq -e '.totalKey > 100' >/dev/null
+
+  - id: unpack
+    title: Unpack Monday's backup next to the live data
+    weight: 15
+    goal: |
+      The shop team wants to read the ConfigMap `pricing-rules` that was deleted on Tuesday. Nobody wants the
+      whole cluster rolled back to Monday for it. Restore the snapshot `/opt/backups/etcd-monday.db` into the
+      new directory `/var/lib/etcd-monday` on `controlplane`, where they can inspect it.
+
+      The cluster's own etcd must keep running from `/var/lib/etcd`, untouched.
+    hints:
+      - "Restoring a snapshot does not need a running etcd. It writes a fresh data directory."
+      - "`etcdutl snapshot restore` works offline on a file, and `--data-dir` says where the data directory is created. The cluster only changes if etcd is then pointed at it. See 'The flags of snapshot restore' in the lesson on etcdctl and etcdutl."
+      - "As root on controlplane, restore the Monday snapshot with the data directory /var/lib/etcd-monday and leave the etcd manifest alone."
+    checks:
+      - id: monday-unpacked
+        description: /var/lib/etcd-monday holds Monday's data, pricing-rules included
+        failMessage: /var/lib/etcd-monday on controlplane is not a data directory restored from Monday's snapshot.
+        script: |
+          ssh controlplane 'test -f /var/lib/etcd-monday/member/snap/db && grep -qa /registry/configmaps/shop/pricing-rules /var/lib/etcd-monday/member/snap/db'
+      - id: live-etcd-untouched
+        guard: true
+        description: The cluster's etcd still runs from /var/lib/etcd
+        failMessage: The etcd of the cluster no longer runs from /var/lib/etcd, or the API server no longer answers.
+        wait: 30s
+        script: |
+          ssh controlplane 'grep -Eq -- "--data-dir=/var/lib/etcd$" /etc/kubernetes/manifests/etcd.yaml'
+          kubectl get --raw /readyz >/dev/null
+          kubectl -n payments get deployment checkout >/dev/null
+
+  - id: upgrade
+    title: Upgrade the control plane node
+    weight: 40
+    goal: |
+      Upgrade `controlplane` to Kubernetes `v1.37.0` with kubeadm: the control plane components and the
+      node's kubelet and kubectl. The worker nodes stay on their version tonight.
+
+      The nodes have no internet access. The packages come from a local apt repository with one folder per
+      minor version, and `/etc/apt/sources.list.d/kubernetes.list` on the node points at the folder for v1.36,
+      the way it would point at a `pkgs.k8s.io` URL on a real server. When you are done, `controlplane` must be
+      `Ready` and open for scheduling.
+    hints:
+      - "The order matters: the tool first, then the control plane, then the kubelet. `apt-cache madison kubeadm` shows which package versions the repository offers."
+      - "Each minor version has its own package repository, and the packages are held. See 'One repository per minor version' and 'The walkthrough' in the cluster upgrade demo."
+      - "On controlplane: point the repository at v1.37, update apt, unhold and install kubeadm 1.37.0, run kubeadm upgrade plan and kubeadm upgrade apply v1.37.0, then install kubelet and kubectl 1.37.0, reload systemd and restart the kubelet. Uncordon the node if you drained it."
+    checks:
+      - id: control-plane-upgraded
+        description: The API server, controller manager and scheduler run v1.37.0
+        failMessage: The control plane components do not all run v1.37.0 yet.
+        wait: 60s
+        script: |
+          [ "$(kubectl version -o json | jq -r '.serverVersion.gitVersion')" = v1.37.0 ]
+          for component in kube-apiserver kube-controller-manager kube-scheduler; do
+            kubectl -n kube-system get pod "$component-controlplane" -o jsonpath='{.spec.containers[0].image} {.status.phase}' | grep -Eq ':v1\.37\.0 Running$'
+          done
+      - id: kubelet-upgraded
+        description: The kubelet on controlplane runs v1.37.0, and the node is Ready and open for scheduling
+        failMessage: The kubelet on controlplane does not report v1.37.0, or the node is not Ready, or it is still cordoned.
+        wait: 60s
+        script: |
+          n=$(kubectl get node controlplane -o json)
+          [ "$(jq -r '.status.nodeInfo.kubeletVersion' <<<"$n")" = v1.37.0 ]
+          [ "$(jq -r '.status.conditions[] | select(.type == "Ready") | .status' <<<"$n")" = True ]
+          [ "$(jq -r '.spec.unschedulable // false' <<<"$n")" = false ]
+          ssh controlplane 'kubectl version --client -o json' | jq -e '.clientVersion.gitVersion == "v1.37.0"' >/dev/null
+
+solutions:
+  - title: A budget with minAvailable, one drain with every flag, and the upgrade with the node drained
+    script: |
+      kubectl -n payments create poddisruptionbudget checkout --selector=app=checkout --min-available=2
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --force --timeout=180s
+      ssh controlplane 'sudo ETCDCTL_API=3 etcdctl --endpoints=https://127.0.0.1:2379 \
+        --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key \
+        snapshot save /opt/backups/etcd-before-upgrade.db'
+      ssh controlplane 'sudo etcdutl snapshot restore /opt/backups/etcd-monday.db --data-dir /var/lib/etcd-monday'
+      ssh controlplane 'sudo sed -i "s#/v1.36/#/v1.37/#" /etc/apt/sources.list.d/kubernetes.list && sudo apt-get update \
+        && sudo apt-mark unhold kubeadm && sudo apt-get install -y kubeadm=1.37.0-1.1 && sudo apt-mark hold kubeadm'
+      ssh controlplane 'sudo kubeadm upgrade plan && sudo kubeadm upgrade apply v1.37.0 -y'
+      kubectl drain controlplane --ignore-daemonsets --delete-emptydir-data --timeout=180s
+      ssh controlplane 'sudo apt-mark unhold kubelet kubectl && sudo apt-get install -y kubelet=1.37.0-1.1 kubectl=1.37.0-1.1 \
+        && sudo apt-mark hold kubelet kubectl && sudo systemctl daemon-reload && sudo systemctl restart kubelet'
+      kubectl uncordon controlplane
+      timeout 120 sh -c 'until [ "$(kubectl get node controlplane -o jsonpath="{.status.nodeInfo.kubeletVersion}")" = v1.37.0 ]; do sleep 2; done'
+  - title: A budget with maxUnavailable, the stray Pod deleted first, and the etcd client certificate of the API server
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: policy/v1
+      kind: PodDisruptionBudget
+      metadata:
+        name: checkout-one-at-a-time
+        namespace: payments
+      spec:
+        maxUnavailable: 1
+        selector:
+          matchLabels:
+            app: checkout
+      YAML
+      kubectl -n reports delete pod one-off-report
+      kubectl cordon node01
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --timeout=180s
+      ssh controlplane 'sudo etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+        --cert=/etc/kubernetes/pki/apiserver-etcd-client.crt --key=/etc/kubernetes/pki/apiserver-etcd-client.key \
+        snapshot save /opt/backups/etcd-before-upgrade.db && sudo etcdutl snapshot status /opt/backups/etcd-before-upgrade.db -w table'
+      ssh controlplane 'sudo etcdutl --data-dir=/var/lib/etcd-monday snapshot restore /opt/backups/etcd-monday.db'
+      ssh controlplane 'echo "deb [trusted=yes] file:/opt/pkgs.k8s.io/core/stable/v1.37/deb/ /" | sudo tee /etc/apt/sources.list.d/kubernetes.list \
+        && sudo apt-get update && sudo apt-cache madison kubeadm \
+        && sudo apt-get install -y --allow-change-held-packages kubeadm=1.37.0-1.1'
+      ssh controlplane 'sudo kubeadm upgrade apply v1.37.0 --yes'
+      ssh controlplane 'sudo apt-get install -y --allow-change-held-packages kubelet=1.37.0-1.1 kubectl=1.37.0-1.1 \
+        && sudo systemctl daemon-reload && sudo systemctl restart kubelet'
+      timeout 120 sh -c 'until [ "$(kubectl get node controlplane -o jsonpath="{.status.nodeInfo.kubeletVersion}")" = v1.37.0 ]; do sleep 2; done'
+
+wrong:
+  - title: A budget that allows no disruption at all
+    fails: checkout-budget
+    script: |
+      kubectl -n payments create poddisruptionbudget checkout --selector=app=checkout --min-available=3
+  - title: node01 cordoned, with everything still running on it
+    fails: node01-empty
+    script: |
+      kubectl cordon node01
+  - title: The snapshot file copied into the new directory
+    fails: monday-unpacked
+    script: |
+      ssh controlplane 'sudo mkdir -p /var/lib/etcd-monday && sudo cp /opt/backups/etcd-monday.db /var/lib/etcd-monday/'
+  - title: The new kubeadm installed, and nothing applied
+    fails: control-plane-upgraded
+    script: |
+      ssh controlplane 'sudo sed -i "s#/v1.36/#/v1.37/#" /etc/apt/sources.list.d/kubernetes.list && sudo apt-get update \
+        && sudo apt-mark unhold kubeadm && sudo apt-get install -y kubeadm=1.37.0-1.1 && sudo apt-mark hold kubeadm'
