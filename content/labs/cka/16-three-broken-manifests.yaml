@@ -1,0 +1,165 @@
+id: cka-three-broken-manifests
+title: "Three manifests that do not work"
+summary: "A colleague left three Pod manifests behind. Each has a different mistake. Get all three Pods running."
+lessons: [cka-pods-with-yaml]
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: fix
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Pods"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/
+  - title: "Kubernetes docs: Objects in Kubernetes"
+    url: https://kubernetes.io/docs/concepts/overview/working-with-objects/
+
+scenario: |
+  A colleague at Larkspur Outfitters went on holiday and left a handover: three Pod manifests for the shop,
+  written in a hurry and never applied. They are stored in the ConfigMap `handover` in the namespace `shop`,
+  one key per file: `cart.yaml`, `search.yaml` and `mailer.yaml`. None of them works as it is.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: handover
+    namespace: shop
+  data:
+    cart.yaml: |
+      apiVersion: apps/v1
+      kind: Pod
+      metadata:
+        name: cart
+        namespace: shop
+        labels:
+          app: cart
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+    search.yaml: |
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: search
+        namespace: shop
+        labels:
+          tier: frontend
+      spec:
+        container:
+          - name: web
+            image: nginx:1.29-alpine
+            ports:
+              - containerPort: 80
+    mailer.yaml: |
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: mailer
+        namespace: shop
+      spec:
+        containers:
+          - name: worker
+            image: busybox:1.37
+            command: ["sleeep", "3600"]
+
+setup: |
+  timeout 60 sh -c "until kubectl -n shop get serviceaccount default >/dev/null 2>&1; do sleep 1; done"
+
+tasks:
+  - id: cart
+    title: Get the cart Pod running
+    weight: 30
+    goal: |
+      A Pod named `cart` must be running in `shop` with the image `nginx:1.29-alpine`, as `cart.yaml` meant it.
+
+      To get a file out of the ConfigMap:
+      `kubectl -n shop get configmap handover -o jsonpath='{.data.cart\.yaml}' > cart.yaml`
+    hints:
+      - "Apply the file as it is and read the error. It names what the cluster did not understand."
+      - "The error is about the kind and its version. Which API version do Pods belong to? `kubectl explain pod` shows it on its first lines."
+      - "Pods are in the core group: the first line has to be `apiVersion: v1`."
+    checks:
+      - id: cart-running
+        description: Pod cart runs nginx:1.29-alpine in shop
+        failMessage: Pod cart is missing in shop, is not Running yet, or runs another image.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get pod cart -o jsonpath='{.status.phase}')" = Running ]
+          kubectl -n shop get pod cart -o jsonpath='{.spec.containers[*].image}' | tr ' ' '\n' | grep -Eqx '(docker\.io/(library/)?)?nginx:1\.29-alpine'
+
+  - id: search
+    title: Get the search Pod running
+    weight: 30
+    goal: |
+      A Pod named `search` must be running in `shop` with the image `nginx:1.29-alpine` and the label
+      `tier=frontend`, as `search.yaml` meant it.
+    hints:
+      - "This file gives two errors at once: a field the cluster does not know, and a required field that is missing. They are the same mistake."
+      - "Compare the field names under `spec` with `kubectl explain pod.spec`."
+      - "The list of containers is called `containers`, with an s."
+    checks:
+      - id: search-running
+        description: Pod search runs nginx:1.29-alpine in shop with the label tier=frontend
+        failMessage: Pod search is missing in shop, is not Running yet, runs another image, or lost its label tier=frontend.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get pod search -o jsonpath='{.status.phase}')" = Running ]
+          [ "$(kubectl -n shop get pod search -o jsonpath='{.metadata.labels.tier}')" = frontend ]
+          kubectl -n shop get pod search -o jsonpath='{.spec.containers[*].image}' | tr ' ' '\n' | grep -Eqx '(docker\.io/(library/)?)?nginx:1\.29-alpine'
+
+  - id: mailer
+    title: Get the mailer Pod to stay up
+    weight: 40
+    goal: |
+      A Pod named `mailer` must be running in `shop` with the image `busybox:1.37`, and it must stay up. The
+      real mail worker is not written yet, so the container is only meant to sleep for an hour.
+    hints:
+      - "This file applies without an error. The mistake shows only once the container tries to start: look at STATUS and at the Pod's Events."
+      - "The Events quote the program that could not be started. Compare it, letter by letter, with the command in the file."
+      - "Most of a running Pod cannot be changed, its command included. Correct the file, then replace the Pod: delete and apply, or `kubectl replace --force -f`."
+    checks:
+      - id: mailer-stays-up
+        description: Pod mailer runs busybox:1.37 in shop and stays up
+        failMessage: Pod mailer is missing in shop, runs another image, or its container does not stay up.
+        wait: 60s
+        script: |
+          kubectl -n shop get pod mailer -o jsonpath='{.spec.containers[*].image}' | tr ' ' '\n' | grep -Eqx '(docker\.io/(library/)?)?busybox:1\.37'
+          [ "$(kubectl -n shop get pod mailer -o jsonpath='{.status.containerStatuses[0].ready}')" = true ]
+          started=$(kubectl -n shop get pod mailer -o jsonpath='{.status.containerStatuses[0].state.running.startedAt}')
+          [ -n "$started" ]
+          [ $(( $(date +%s) - $(date -d "$started" +%s) )) -ge 5 ]
+
+solutions:
+  - title: Correct the three files and apply them
+    script: |
+      for f in cart search mailer; do
+        kubectl -n shop get configmap handover -o jsonpath="{.data.$f\.yaml}" > "$f.yaml"
+      done
+      sed -i 's|^apiVersion: apps/v1|apiVersion: v1|' cart.yaml
+      sed -i 's|^  container:|  containers:|' search.yaml
+      kubectl apply -f mailer.yaml
+      sed -i 's|sleeep|sleep|' mailer.yaml
+      kubectl apply -f cart.yaml -f search.yaml
+      kubectl replace --force -f mailer.yaml
+  - title: Write the three Pods again with kubectl run
+    script: |
+      kubectl -n shop run cart --image=nginx:1.29-alpine --labels=app=cart
+      kubectl -n shop run search --image=nginx:1.29-alpine --labels=tier=frontend --port=80
+      kubectl -n shop run mailer --image=busybox:1.37 --command -- sleep 3600
+
+wrong:
+  - title: The mailer started without its command, so the container exits at once
+    fails: mailer-stays-up
+    script: |
+      kubectl -n shop run mailer --image=busybox:1.37
+  - title: The search Pod written again without its label
+    fails: search-running
+    script: |
+      kubectl -n shop run search --image=nginx:1.29-alpine --port=80

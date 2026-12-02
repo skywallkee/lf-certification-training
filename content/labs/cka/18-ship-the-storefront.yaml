@@ -1,0 +1,142 @@
+id: cka-ship-the-storefront
+title: "Ship the storefront"
+summary: "Create a Deployment, release a new version as a rolling update, and scale it for a busy day."
+lessons: [cka-deployments]
+competencies:
+  - cka/workloads-scheduling/application-deployments-perform-rolling-update
+type: build
+level: 2
+minutes: 15
+images: [nginx:1.28-alpine, nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Deployments"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/
+
+scenario: |
+  The product page test went well, and Larkspur Outfitters wants the storefront to run properly: several
+  copies, replaced one by one when a new version comes out. The first version is built on
+  `nginx:1.28-alpine`. While you work, the developers finish the next one, built on `nginx:1.29-alpine`, and
+  marketing announces a sale. Do the three jobs in order.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+
+tasks:
+  - id: create
+    title: Run the storefront as a Deployment
+    weight: 40
+    goal: |
+      In `shop`, create a Deployment named `storefront` that runs three copies of `nginx:1.28-alpine`. Its
+      Pods must carry the label `tier=web` next to whatever label the Deployment selects them by.
+    hints:
+      - "`kubectl create deployment` writes most of this for you. What can it not write?"
+      - "The extra label belongs to the Pod template, under `spec.template.metadata.labels`."
+      - "Let kubectl write the manifest with `--dry-run=client -o yaml`, add the label to the template, then apply the file."
+    checks:
+      - id: storefront-runs
+        description: Deployment storefront is available in shop, and its Pods carry tier=web
+        failMessage: Deployment storefront is missing in shop, has no ready copies, or its Pod template lacks the label tier=web.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.spec.template.metadata.labels.tier}')" = web ]
+          ready=$(kubectl -n shop get deployment storefront -o jsonpath='{.status.readyReplicas}')
+          [ "${ready:-0}" -ge 3 ]
+          [ "$(kubectl -n shop get pods -l tier=web --field-selector=status.phase=Running -o name | wc -l)" -ge 3 ]
+
+  - id: release
+    title: Release the new version
+    weight: 35
+    goal: |
+      The new version is ready. Move the same Deployment to `nginx:1.29-alpine` as a rolling update, and wait
+      until every copy runs the new version. The old version must stay in the Deployment's history, so that
+      the team can roll back.
+    hints:
+      - "Changing the image in the Pod template starts a rolling update. Nothing has to be deleted."
+      - "`kubectl set image` changes it in one line, and `kubectl rollout status` waits for the end."
+      - "`kubectl -n shop rollout history deployment/storefront` should list two revisions afterwards."
+    checks:
+      - id: on-new-version
+        description: Every copy of storefront runs nginx:1.29-alpine and the rollout is complete
+        failMessage: The Deployment does not run nginx:1.29-alpine yet, or its rollout has not finished.
+        wait: 90s
+        script: |
+          kubectl -n shop get deployment storefront -o jsonpath='{.spec.template.spec.containers[*].image}' | tr ' ' '\n' | grep -Eqx '(docker\.io/(library/)?)?nginx:1\.29-alpine'
+          kubectl -n shop rollout status deployment/storefront --timeout=5s
+      - id: old-version-kept
+        description: The 1.28 version is in the rollout history, ready for a rollback
+        failMessage: The Deployment has no earlier revision on nginx:1.28-alpine. The new version has to arrive as an update of the first one.
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.metadata.annotations.deployment\.kubernetes\.io/revision}')" -ge 2 ]
+          kubectl -n shop get rs -l tier=web -o jsonpath='{range .items[*]}{.spec.template.spec.containers[*].image}{"\n"}{end}' | grep -Eq 'nginx:1\.28-alpine'
+
+  - id: scale
+    title: Scale for the sale
+    weight: 25
+    goal: |
+      The sale starts. The storefront must run five ready copies.
+    hints:
+      - "The number of copies is the Deployment's `replicas`."
+      - "Scaling does not start a new rollout: the Pod template stays the same."
+      - "`kubectl -n shop scale deployment storefront --replicas=5`."
+    checks:
+      - id: five-copies
+        description: Deployment storefront has five ready copies
+        failMessage: Deployment storefront does not have five ready copies yet.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.readyReplicas}')" = 5 ]
+
+solutions:
+  - title: A generated manifest, then commands
+    script: |
+      kubectl -n shop create deployment storefront --image=nginx:1.28-alpine --replicas=3 --dry-run=client -o yaml > storefront.yaml
+      sed -i 's|^        app: storefront|        app: storefront\n        tier: web|' storefront.yaml
+      kubectl apply -f storefront.yaml
+      kubectl -n shop rollout status deployment/storefront --timeout=120s
+      kubectl -n shop set image deployment/storefront nginx=nginx:1.29-alpine
+      kubectl -n shop rollout status deployment/storefront --timeout=120s
+      kubectl -n shop scale deployment storefront --replicas=5
+  - title: One manifest, edited and applied three times
+    script: |
+      cat > storefront.yaml <<'YAML'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: storefront
+        namespace: shop
+      spec:
+        replicas: 3
+        selector:
+          matchLabels:
+            app: storefront
+        template:
+          metadata:
+            labels:
+              app: storefront
+              tier: web
+          spec:
+            containers:
+              - name: web
+                image: nginx:1.28-alpine
+      YAML
+      kubectl apply -f storefront.yaml
+      kubectl -n shop rollout status deployment/storefront --timeout=120s
+      sed -i 's|nginx:1.28-alpine|nginx:1.29-alpine|' storefront.yaml
+      kubectl apply -f storefront.yaml
+      kubectl -n shop rollout status deployment/storefront --timeout=120s
+      sed -i 's|replicas: 3|replicas: 5|' storefront.yaml
+      kubectl apply -f storefront.yaml
+
+wrong:
+  - title: The final state created in one step, so there is no version to roll back to
+    fails: old-version-kept
+    script: |
+      kubectl -n shop create deployment storefront --image=nginx:1.29-alpine --replicas=5 --dry-run=client -o yaml \
+        | sed 's|^        app: storefront|        app: storefront\n        tier: web|' | kubectl apply -f -
+  - title: The Deployment created without the extra Pod label
+    fails: storefront-runs
+    script: |
+      kubectl -n shop create deployment storefront --image=nginx:1.28-alpine --replicas=3

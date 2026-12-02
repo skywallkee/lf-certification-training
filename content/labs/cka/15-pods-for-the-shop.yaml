@@ -1,0 +1,126 @@
+id: cka-pods-for-the-shop
+title: "Pods for the shop team"
+summary: "Run a Pod, look inside it, and get a Pod that will not start running again."
+lessons: [cka-pods]
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: build
+level: 1
+minutes: 10
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Pods"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/
+  - title: "Kubernetes docs: kubectl Quick Reference"
+    url: https://kubernetes.io/docs/reference/kubectl/quick-reference/
+
+scenario: |
+  The shop team at Larkspur Outfitters is trying out a new product page. Before they build anything bigger,
+  they want one plain Pod to test with, and a fact about the web server inside it. A colleague also left a
+  Pod named `checkout` behind that never started, and nobody has had time to look at it.
+
+# A bare Pod needs the namespace's default service account, which appears a moment after the namespace.
+setup: |
+  kubectl create namespace shop
+  timeout 60 sh -c "until kubectl -n shop get serviceaccount default >/dev/null 2>&1; do sleep 1; done"
+  kubectl -n shop run checkout --image=nginx:1.29-alpin --labels=app=checkout
+
+tasks:
+  - id: storefront
+    title: Run the test Pod
+    weight: 35
+    goal: |
+      In the namespace `shop`, a Pod named `storefront` must be running the image `nginx:1.29-alpine`, and it
+      must carry the label `app=storefront`.
+    hints:
+      - "One Pod, one container. You need a name, an image and a label."
+      - "`kubectl run` creates a single Pod and has a flag for labels. A manifest works just as well."
+      - "Create it in shop, then watch `kubectl -n shop get pod storefront` until STATUS says Running."
+    checks:
+      - id: storefront-running
+        description: Pod storefront runs nginx:1.29-alpine in shop with the label app=storefront
+        failMessage: Pod storefront is missing in shop, is not Running, runs another image, or lacks the label app=storefront.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get pod storefront -o jsonpath='{.status.phase}')" = Running ]
+          [ "$(kubectl -n shop get pod storefront -o jsonpath='{.metadata.labels.app}')" = storefront ]
+          kubectl -n shop get pod storefront -o jsonpath='{.spec.containers[*].image}' | tr ' ' '\n' | grep -Eqx '(docker\.io/(library/)?)?nginx:1\.29-alpine'
+
+  - id: version
+    title: Find the exact nginx version
+    weight: 25
+    goal: |
+      The team needs the exact version of nginx inside that image, patch number included. The program prints
+      it when it is run as `nginx -v`. Save that output to `/opt/answers/nginx-version.txt` on your
+      workstation.
+    hints:
+      - "The program lives inside the container, so the command has to run there, not on your workstation."
+      - "`kubectl exec` runs a command in a running Pod. Everything after `--` is the command."
+      - "If the file stays empty: nginx prints its version on the error stream. Redirect that stream too, with `2>&1`."
+    checks:
+      - id: version-file
+        description: /opt/answers/nginx-version.txt holds the full nginx version
+        failMessage: The file is missing or empty, or it does not hold the output of nginx -v with the full version.
+        runIn: workstation
+        script: grep -Eq 'nginx/1\.29\.[0-9]+' /opt/answers/nginx-version.txt
+
+  - id: checkout
+    title: Get the checkout Pod running
+    weight: 40
+    goal: |
+      The Pod `checkout` in `shop` never started. Find out why, and get a Pod named `checkout` running in
+      `shop`. It is meant to serve the same nginx as the storefront, `nginx:1.29-alpine`.
+    hints:
+      - "The STATUS column of `kubectl get pods` already names the kind of problem."
+      - "`kubectl describe pod` ends with Events. Read the last few lines, then compare with what the Pod was meant to run."
+      - "The image name has a typo. You can correct the image of a running Pod in place, or delete the Pod and create it again."
+    checks:
+      - id: checkout-running
+        description: Pod checkout runs nginx:1.29-alpine in shop
+        failMessage: Pod checkout is missing in shop, is not Running yet, or runs another image.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get pod checkout -o jsonpath='{.status.phase}')" = Running ]
+          [ "$(kubectl -n shop get pod checkout -o jsonpath='{.status.containerStatuses[0].ready}')" = true ]
+          kubectl -n shop get pod checkout -o jsonpath='{.spec.containers[*].image}' | tr ' ' '\n' | grep -Eqx '(docker\.io/(library/)?)?nginx:1\.29-alpine'
+
+solutions:
+  - title: Commands, and the image corrected in place
+    script: |
+      kubectl -n shop run storefront --image=nginx:1.29-alpine --labels=app=storefront
+      kubectl -n shop wait --for=condition=Ready pod/storefront --timeout=90s
+      kubectl -n shop exec storefront -- nginx -v > /opt/answers/nginx-version.txt 2>&1
+      kubectl -n shop set image pod/checkout checkout=nginx:1.29-alpine
+  - title: A manifest, a throwaway Pod, and the broken Pod replaced
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: storefront
+        namespace: shop
+        labels:
+          app: storefront
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+      YAML
+      kubectl -n shop run version-check --image=nginx:1.29-alpine --restart=Never --command -- nginx -v
+      kubectl -n shop wait --for=jsonpath='{.status.phase}'=Succeeded pod/version-check --timeout=90s
+      kubectl -n shop logs version-check > /opt/answers/nginx-version.txt
+      kubectl -n shop delete pod version-check
+      kubectl -n shop delete pod checkout
+      kubectl -n shop run checkout --image=nginx:1.29-alpine
+
+wrong:
+  - title: Only the standard output of nginx -v saved, which is empty
+    fails: version-file
+    script: |
+      kubectl -n shop run storefront --image=nginx:1.29-alpine --labels=app=storefront
+      kubectl -n shop wait --for=condition=Ready pod/storefront --timeout=90s
+      kubectl -n shop exec storefront -- nginx -v > /opt/answers/nginx-version.txt
+  - title: The broken Pod deleted and not replaced
+    fails: checkout-running
+    script: |
+      kubectl -n shop delete pod checkout
