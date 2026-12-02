@@ -1,8 +1,11 @@
 import { evidenceSummary, pct, type Readiness } from "@/lib/readiness";
 import { en } from "@/messages/en";
 
-/** Weighted readiness with its band and evidence count, or "not enough evidence" below the threshold. */
-export function ReadinessRing({ readiness, size = 96 }: { readiness: Readiness; size?: number }) {
+/**
+ * Weighted readiness with its band and evidence count, or "not enough evidence" below the threshold.
+ * `detail={false}` draws the ring alone, for pages that word the numbers themselves (Progress).
+ */
+export function ReadinessRing({ readiness, size = 96, detail = true }: { readiness: Readiness; size?: number; detail?: boolean }) {
   const r = size / 2 - 8;
   const circumference = 2 * Math.PI * r;
   const score = pct(readiness.score);
@@ -15,7 +18,7 @@ export function ReadinessRing({ readiness, size = 96 }: { readiness: Readiness; 
             ?
           </text>
         </svg>
-        <p className="text-sm text-muted-foreground">{en.readiness.little(readiness.answersNeeded || 1, readiness.domainsNeeded)}</p>
+        {detail ? <p className="text-sm text-muted-foreground">{en.readiness.little(readiness.answersNeeded || 1, readiness.domainsNeeded)}</p> : null}
       </div>
     );
   }
@@ -38,12 +41,14 @@ export function ReadinessRing({ readiness, size = 96 }: { readiness: Readiness; 
           {score}%
         </text>
       </svg>
-      <div className="flex flex-col gap-1 text-sm text-muted-foreground">
-        <span>
-          Range {pct(readiness.low)} to {pct(readiness.high)}%, from {evidenceSummary(readiness.bySource)}
-        </span>
-        <span>{readiness.ready ? "Ready to book" : en.readiness.bookReady}</span>
-      </div>
+      {detail ? (
+        <div className="flex flex-col gap-1 text-sm text-muted-foreground">
+          <span>
+            Range {pct(readiness.low)} to {pct(readiness.high)}%, from {evidenceSummary(readiness.bySource)}
+          </span>
+          <span>{readiness.ready ? "Ready to book" : en.readiness.bookReady}</span>
+        </div>
+      ) : null}
     </div>
   );
 }

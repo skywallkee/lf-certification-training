@@ -5,6 +5,7 @@ import { Captions, ChevronLeft, ChevronRight, ListVideo, Maximize, Minimize, Pau
 import { type CSSProperties, type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DiagramView } from "@/components/diagram";
 import { useLessonProgress } from "@/components/lesson-progress";
+import { lessonVideoBus } from "@/lib/lesson-video-bus";
 import { cn } from "@/lib/utils";
 
 /**
@@ -347,6 +348,26 @@ export function LessonVideo({ title, scenes, rate: baseRate = 1 }: { title: stri
   );
 
   const sceneStart = (si: number) => flat.findIndex((f) => f.scene === si);
+
+  // The notes panel pins notes to the moment the video is at, and jumps back to it (lib/lesson-video-bus.ts).
+  const touched = useRef(false);
+  const tracked = Boolean(progress);
+  useEffect(() => {
+    if (!tracked) return;
+    if (playing) touched.current = true;
+    lessonVideoBus.publish({ sentence: pos, seconds: Math.round(starts[pos] ?? 0), playing, touched: touched.current, sceneTitle: scene.title });
+  }, [tracked, pos, playing, starts, scene.title]);
+  useEffect(() => {
+    if (!tracked) return;
+    lessonVideoBus.register((i, start) => {
+      touched.current = true;
+      frame.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+      if (start) play(Math.max(0, Math.min(flat.length - 1, i)));
+      else seek(i);
+    });
+    return () => lessonVideoBus.register(null);
+  }, [tracked, play, seek, flat.length]);
+  useEffect(() => () => lessonVideoBus.publish(null), []);
 
   // Restart the current sentence at the new speed (only when the speed changes, not on every position change).
   const lastRate = useRef(rate);

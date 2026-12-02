@@ -116,11 +116,14 @@ test("marking a lesson done, saving it and writing a note show up on Saved", asy
     await markDone.click();
     await expect(lesson.getByRole("button", { name: /Done · mark as not done/ })).toBeVisible();
   }
-  await lesson.getByRole("button", { name: "Save", exact: true }).click();
-  await expect(lesson.getByRole("button", { name: "Saved", exact: true })).toBeVisible();
-  await lesson.getByLabel("Your private note").fill("Remember: alias k=kubectl and its completion.");
-  await lesson.getByRole("button", { name: "Save note" }).click();
-  await expect(lesson.getByText("Saved", { exact: true }).last()).toBeVisible();
+  // Save sits on the floating bar, so it is in reach wherever the learner is in the lesson.
+  const bar = page.getByRole("navigation", { name: "Lesson progress and navigation" });
+  await bar.getByRole("button", { name: "Save lesson" }).click();
+  await expect(bar.getByRole("button", { name: "Saved lesson" })).toHaveAttribute("aria-pressed", "true");
+  await bar.getByRole("button", { name: /^Note.*add a note here/ }).click();
+  await page.getByRole("textbox", { name: "Your note" }).fill("Remember: alias k=kubectl and its completion.");
+  await page.getByRole("button", { name: "Save note" }).click();
+  await expect(page.getByRole("complementary", { name: "Your notes" }).getByText("Remember: alias k=kubectl and its completion.")).toBeVisible();
 
   await page.goto("/saved");
   await expect(page.getByText("Remember: alias k=kubectl and its completion.")).toBeVisible();
@@ -201,7 +204,9 @@ test("the progress dashboard shows readiness per cert from questions, lessons, l
   await expect(page.getByRole("heading", { name: "Progress", level: 1 })).toBeVisible();
 
   const cka = page.getByRole("region", { name: /^CKA / });
-  await expect(cka.getByText("Booked")).toBeVisible();
+  // CKA is booked and in focus: it reads "Studying", with the exam date next to it.
+  await expect(cka.getByText("Studying")).toBeVisible();
+  await expect(cka.getByText(/^Exam on /)).toBeVisible();
   await expect(cka.getByRole("img", { name: /Readiness \d+ percent/ })).toBeVisible();
   await expect(cka.getByText(/lab tasks? and \d+ mock exam tasks?/)).toBeVisible();
   // Lessons read: the seed marks the first three CKA lessons read (fewer while fewer exist), and the total grows with

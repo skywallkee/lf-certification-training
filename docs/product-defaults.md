@@ -78,3 +78,13 @@ Chosen when the floating lesson progress bar was added on 2026-11-30 and not yet
 | G1 | The text counts as read when its end reaches the screen; the video counts as watched at 95% of its narration | `READ_DONE`, `VIDEO_DONE` |
 | G2 | Unfinished lessons reopen at the saved reading position; finished ones open at the top | `LessonProgressProvider` |
 | G3 | Mark as not done resets the reading and video percentages | `resetLessonProgress` |
+
+## H. Lesson notes (ADR 0030)
+
+Chosen when the notes panel was added on 2026-12-02 and not yet reviewed.
+
+| # | Default | Where |
+|---|---------|-------|
+| H1 | A new note is pinned to the video while it plays, else to the spot on screen once the learner is in the text, else to the whole lesson; the learner can change it before saving | `startNote` in `components/lesson-notes.tsx` |
+| H2 | The panel opens on All (newest first) and remembers the last view in the browser | `VIEW_KEY` |
+| H3 | Up to 200 notes per lesson, 5,000 characters per note, 300 characters of quoted text | `NOTES_PER_LESSON`, `NOTE_MAX`, `QUOTE_MAX` |

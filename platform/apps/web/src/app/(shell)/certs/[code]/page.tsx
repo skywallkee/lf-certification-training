@@ -310,7 +310,7 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
                 </a>
                 .
               </p>
-              <ExamStatusForm cert={cert.code} state={reported?.state ?? null} date={reported?.bookedFor ?? reported?.passedOn ?? null} today={today} />
+              <ExamStatusForm cert={cert.code} state={reported?.state ?? null} date={reported?.bookedFor ?? reported?.passedOn ?? null} today={today} {...(check ? { check } : {})} />
               <div className="mt-5 border-t pt-4 text-[15px]">
                 {isFocus ? (
                   <p className="flex items-start gap-2 text-sm text-muted-foreground">
@@ -400,38 +400,6 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
           See the source
         </a>
       </p>
-
-      {user ? (
-        <Card id="status" aria-labelledby="status-title" className="mt-6">
-          <CardTitle id="status-title">Your {cert.code} exam</CardTitle>
-          <p className="mb-4 mt-1 text-[15px] text-muted-foreground">
-            {view?.status === "passed" || view?.status === "expiring" || view?.status === "expired"
-              ? `Passed ${formatLong(view.passedOn!)}. ${view.status === "expired" ? "Expired" : "Expires"} ${formatLong(view.expiresOn!)}.`
-              : "Tell us when your exam is booked or passed. Expiry dates are worked out for you."}{" "}
-            {cert.code} stays current for {validityMonths(cert.code)} months after you pass{" "}
-            <a href={VALIDITY_SOURCE.url} target="_blank" rel="noreferrer">
-              (Linux Foundation policy)
-            </a>
-            .
-          </p>
-          <ExamStatusForm cert={cert.code} state={reported?.state ?? null} date={reported?.bookedFor ?? reported?.passedOn ?? null} today={today} {...(check ? { check } : {})} />
-          <div className="mt-5 border-t pt-4 text-[15px]">
-            {profile?.focusCert === cert.code ? (
-              <p className="text-muted-foreground">
-                {cert.code} is your focus cert: Today and your study plan follow it.
-              </p>
-            ) : (
-              <form action={setFocusAction} className="flex flex-wrap items-center gap-3">
-                <input type="hidden" name="cert" value={cert.code} />
-                <button type="submit" className={buttonVariants({ variant: "outline", size: "sm" })}>
-                  Make {cert.code} my focus
-                </button>
-                <span className="text-[13px] text-muted-foreground">Today and your study plan follow your focus cert.</span>
-              </form>
-            )}
-          </div>
-        </Card>
-      ) : null}
     </>
   );
 }
