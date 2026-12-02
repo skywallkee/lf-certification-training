@@ -38,7 +38,7 @@ function TaskList({ tasks }: { tasks: PlanTask[] }) {
           return (
             <li key={`${t.kind}-${t.label}`} className="flex items-start gap-3 py-2.5 text-[15px]">
               <Icon aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-              <span className="min-w-0 flex-1">{t.href ? <Link href={t.href}>{t.label}</Link> : t.label}</span>
+              <span className="min-w-0 flex-1">{t.href ? <Link href={t.href} className="inline-block min-h-6">{t.label}</Link> : t.label}</span>
               {t.minutes > 0 ? <span className="shrink-0 text-sm text-muted-foreground">{formatMinutes(t.minutes)}</span> : null}
             </li>
           );

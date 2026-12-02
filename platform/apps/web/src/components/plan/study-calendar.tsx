@@ -363,7 +363,7 @@ export function PlanCalendar({ cert, today, examOn, days, stretched }: { cert: s
                 <li className="flex items-start gap-3 py-2.5 text-[15px]">
                   <RotateCcw aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
                   <span className="min-w-0 flex-1">
-                    <Link href="/review">Review queue</Link>
+                    <Link href="/review" className="inline-block min-h-6">Review queue</Link>
                   </span>
                   <span className="shrink-0 text-sm text-muted-foreground">{formatMinutes(selected.review)}</span>
                 </li>
@@ -426,7 +426,7 @@ function DayItem(props: {
         <Icon aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
         <span className="min-w-0 flex-1">
           <span className="sr-only">{KIND[item.kind]}: </span>
-          {item.href ? <Link href={item.href}>{item.label}</Link> : item.label}
+          {item.href ? <Link href={item.href} className="inline-block min-h-6">{item.label}</Link> : item.label}
           {item.pinned ? <span className="ml-2 whitespace-nowrap text-[13px] text-muted-foreground">moved here by you</span> : null}
         </span>
         <span className="shrink-0 text-sm text-muted-foreground">{formatMinutes(item.minutes)}</span>
