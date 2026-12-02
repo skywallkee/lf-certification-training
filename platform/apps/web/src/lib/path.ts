@@ -30,6 +30,27 @@ export const SUGGESTED_ORDER = [
 
 export const KUBESTRONAUT = ["KCNA", "KCSA", "CKA", "CKAD", "CKS"] as const;
 
+/** Which certs the Certifications list shows: the five Kubestronaut exams, or every Golden Kubestronaut cert. */
+export type PathView = "kubestronaut" | "golden";
+
+export const PATH_VIEWS: { view: PathView; name: string }[] = [
+  { view: "kubestronaut", name: "Kubestronaut" },
+  { view: "golden", name: "Golden Kubestronaut" },
+];
+
+/** The list follows the learner's goal; a learner aiming for one cert sees every cert until they pick a title. */
+export function pathViewOf(goal: Goal | null | undefined): PathView {
+  return goal === "kubestronaut" ? "kubestronaut" : "golden";
+}
+
+export function parsePathView(value: unknown): PathView | null {
+  return value === "kubestronaut" || value === "golden" ? value : null;
+}
+
+export function groupsFor(view: PathView): PathGroup[] {
+  return view === "kubestronaut" ? PATH_GROUPS.filter((g) => g.key === "kubestronaut") : PATH_GROUPS;
+}
+
 /** Prerequisites the exam itself enforces. */
 export const PREREQUISITES: Record<string, string> = { CKS: "CKA" };
 

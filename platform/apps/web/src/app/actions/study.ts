@@ -37,6 +37,20 @@ export async function setFocusAction(form: FormData): Promise<void> {
   revalidatePath("/", "layout");
 }
 
+/**
+ * The Kubestronaut / Golden Kubestronaut choice on the Certifications list. It is the learner's goal, kept on the
+ * profile, so the list shows the same certs on every device and the next focus cert is picked inside that title.
+ */
+export async function setPathViewAction(form: FormData): Promise<void> {
+  const user = await requireUser("/certs");
+  const view = z.enum(["kubestronaut", "golden"]).parse(form.get("view"));
+  await getDb()
+    .insert(profile)
+    .values({ userId: user.id, goal: view })
+    .onConflictDoUpdate({ target: profile.userId, set: { goal: view, goalCert: null, updatedAt: new Date() } });
+  revalidatePath("/", "layout");
+}
+
 export interface StatusFormState {
   error?: string;
   ok?: string;

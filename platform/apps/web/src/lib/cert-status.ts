@@ -50,3 +50,11 @@ export function certStatusView(
 export function isHeld(view: CertStatusView): boolean {
   return view.status === "passed" || view.status === "expiring";
 }
+
+/**
+ * The status word shown on the Certifications list and the cert page. A booked exam for the focus cert reads
+ * "Studying": the learner is working on it now, and the exam date is shown next to it anyway.
+ */
+export function shownStatus(view: CertStatusView, focus: boolean): CertDisplayStatus {
+  return view.status === "booked" && focus ? "studying" : view.status;
+}
