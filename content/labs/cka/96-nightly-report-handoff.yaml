@@ -1,0 +1,233 @@
+id: cka-volumes-nightly-report
+title: "Hand the nightly report to the web server"
+summary: "Share a directory between two containers of a pod so that it outlives a container restart, and give a pod a read-only view of a directory on the node."
+lessons: [cka-volumes]
+competencies:
+  - cka/storage/configure-volume-types-access-modes
+type: build
+level: 1
+minutes: 15
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Volumes"
+    url: https://kubernetes.io/docs/concepts/storage/volumes/
+
+scenario: |
+  Larkspur's reports team runs the Deployment `nightly-report` in the namespace `reports`. Its pod has two
+  containers. `builder` adds one line to `/work/report.txt` on every run and then exits, so Kubernetes starts it
+  again and again. `web` is an nginx that should publish the report from `/usr/share/nginx/html`. Today the two
+  containers do not share a single file: the web server answers 404, and every run of the builder starts from an
+  empty report.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: nightly-report
+    namespace: reports
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: nightly-report
+    template:
+      metadata:
+        labels:
+          app: nightly-report
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: builder
+            image: busybox:1.37
+            command:
+              - sh
+              - -c
+              - |
+                mkdir -p /work
+                echo "Larkspur sales report, run finished at $(date -u +%H:%M:%S)" >> /work/report.txt
+                sleep 15
+          - name: web
+            image: nginx:1.29-alpine
+            ports:
+              - containerPort: 80
+
+# A new namespace gets its default service account a moment after it is created. Wait for it, so that a pod
+# created in the first seconds of the lab is not refused.
+setup: |
+  timeout 60 sh -c "until kubectl -n reports get serviceaccount default > /dev/null 2>&1; do sleep 1; done"
+
+tasks:
+  - id: handoff
+    title: Publish the report the builder writes
+    weight: 60
+    goal: |
+      The `web` container of `nightly-report` must serve the file that `builder` writes: a request to the pod on
+      port 80 for `/report.txt` returns the report. The report must also survive the builder's restarts, so that
+      it grows by one line per run instead of starting over.
+
+      Do not change what either container runs. `builder` keeps writing to `/work/report.txt`, and `web` keeps
+      serving `/usr/share/nginx/html`.
+    hints:
+      - "Each container has its own filesystem, and that filesystem is thrown away when the container restarts. What belongs to the pod instead of to one container?"
+      - "A volume is declared once for the pod and mounted in each container that needs it, at a path of that container's choice. See 'emptyDir' in the lesson."
+      - "Add one volume to the pod template and mount it at /work in builder and at /usr/share/nginx/html in web. Then ask the pod for /report.txt, for example with wget from inside the web container."
+    checks:
+      - id: report-served
+        description: The pod of nightly-report serves the builder's report at /report.txt
+        failMessage: A request to the pod for /report.txt does not return the builder's report yet.
+        wait: 60s
+        script: |
+          sel=$(kubectl -n reports get deployment nightly-report -o go-template='{{range $k, $v := .spec.selector.matchLabels}}{{$k}}={{$v}},{{end}}')
+          pod=$(kubectl -n reports get pods -l "${sel%,}" --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].metadata.name}')
+          kubectl get --raw "/api/v1/namespaces/reports/pods/$pod:80/proxy/report.txt" | grep -q "Larkspur sales report"
+      - id: report-grows
+        description: The report keeps its lines when the builder restarts
+        failMessage: The served report does not hold lines from two runs of the builder. Either nothing is shared yet, or the report starts over at every run.
+        wait: 90s
+        script: |
+          sel=$(kubectl -n reports get deployment nightly-report -o go-template='{{range $k, $v := .spec.selector.matchLabels}}{{$k}}={{$v}},{{end}}')
+          pod=$(kubectl -n reports get pods -l "${sel%,}" --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].metadata.name}')
+          lines=$(kubectl get --raw "/api/v1/namespaces/reports/pods/$pod:80/proxy/report.txt" | grep -c "Larkspur sales report")
+          [ "$lines" -ge 2 ]
+
+  - id: node-logs
+    title: Let the team read the node's pod logs
+    weight: 40
+    goal: |
+      When a run fails, the reports team wants to read the log files the node keeps for its pods. Run a Pod named
+      `log-reader` in `reports`, with the image `busybox:1.37`, that stays running and sees the node's directory
+      `/var/log/pods` at `/host-logs`.
+
+      The pod must only be able to read there. It must not be able to create or change a file on the node.
+    hints:
+      - "This directory is not in any image and not in the pod: it is on the node. Which volume type reaches into the node's filesystem?"
+      - "A hostPath volume mounts a path of the node. A mount can be made read-only where it is mounted. See 'hostPath' in the lesson."
+      - "Write a Pod with a hostPath volume for /var/log/pods, mount it at /host-logs with readOnly set, and give the container a command that never ends, such as a long sleep."
+    checks:
+      - id: log-reader-sees-logs
+        description: log-reader sees the node's pod logs at /host-logs
+        failMessage: The pod log-reader is not running, or /host-logs does not show the node's /var/log/pods.
+        wait: 60s
+        script: |
+          kubectl -n reports exec log-reader -- ls /host-logs | grep -q '^kube-system_'
+      - id: log-reader-read-only
+        description: log-reader cannot write to the node's directory
+        failMessage: The pod log-reader is not running, or it can still create files in the node's log directory.
+        wait: 20s
+        script: |
+          kubectl -n reports exec log-reader -- ls /host-logs > /dev/null
+          if kubectl -n reports exec log-reader -- touch /host-logs/.write-test 2> /dev/null; then
+            kubectl -n reports exec log-reader -- rm -f /host-logs/.write-test
+            exit 1
+          fi
+
+solutions:
+  - title: One emptyDir in the manifest, and a read-only hostPath mount
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: nightly-report
+        namespace: reports
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            app: nightly-report
+        template:
+          metadata:
+            labels:
+              app: nightly-report
+          spec:
+            terminationGracePeriodSeconds: 2
+            volumes:
+              - name: report
+                emptyDir: {}
+            containers:
+              - name: builder
+                image: busybox:1.37
+                command:
+                  - sh
+                  - -c
+                  - |
+                    mkdir -p /work
+                    echo "Larkspur sales report, run finished at $(date -u +%H:%M:%S)" >> /work/report.txt
+                    sleep 15
+                volumeMounts:
+                  - name: report
+                    mountPath: /work
+              - name: web
+                image: nginx:1.29-alpine
+                ports:
+                  - containerPort: 80
+                volumeMounts:
+                  - name: report
+                    mountPath: /usr/share/nginx/html
+      ---
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: log-reader
+        namespace: reports
+      spec:
+        volumes:
+          - name: pod-logs
+            hostPath:
+              path: /var/log/pods
+        containers:
+          - name: reader
+            image: busybox:1.37
+            command: ["sleep", "86400"]
+            volumeMounts:
+              - name: pod-logs
+                mountPath: /host-logs
+                readOnly: true
+      YAML
+  - title: A patch on the running Deployment, and a pod from kubectl run
+    script: |
+      kubectl -n reports patch deployment nightly-report --type=json -p '[
+        {"op": "add", "path": "/spec/template/spec/volumes", "value": [{"name": "shared", "emptyDir": {}}]},
+        {"op": "add", "path": "/spec/template/spec/containers/0/volumeMounts", "value": [{"name": "shared", "mountPath": "/work"}]},
+        {"op": "add", "path": "/spec/template/spec/containers/1/volumeMounts", "value": [{"name": "shared", "mountPath": "/usr/share/nginx/html", "readOnly": true}]}
+      ]'
+      kubectl -n reports run log-reader --image=busybox:1.37 --overrides='{
+        "spec": {
+          "volumes": [{"name": "logs", "hostPath": {"path": "/var/log/pods", "type": "Directory"}}],
+          "containers": [{
+            "name": "log-reader",
+            "image": "busybox:1.37",
+            "command": ["sh", "-c", "tail -f /dev/null"],
+            "volumeMounts": [{"name": "logs", "mountPath": "/host-logs", "readOnly": true}]
+          }]
+        }
+      }'
+
+wrong:
+  - title: A separate emptyDir for each container
+    fails: report-served
+    script: |
+      kubectl -n reports patch deployment nightly-report --type=json -p '[
+        {"op": "add", "path": "/spec/template/spec/volumes", "value": [{"name": "work", "emptyDir": {}}, {"name": "html", "emptyDir": {}}]},
+        {"op": "add", "path": "/spec/template/spec/containers/0/volumeMounts", "value": [{"name": "work", "mountPath": "/work"}]},
+        {"op": "add", "path": "/spec/template/spec/containers/1/volumeMounts", "value": [{"name": "html", "mountPath": "/usr/share/nginx/html"}]}
+      ]'
+  - title: The node's directory mounted read-write
+    fails: log-reader-read-only
+    script: |
+      kubectl -n reports run log-reader --image=busybox:1.37 --overrides='{
+        "spec": {
+          "volumes": [{"name": "logs", "hostPath": {"path": "/var/log/pods"}}],
+          "containers": [{
+            "name": "log-reader",
+            "image": "busybox:1.37",
+            "command": ["sleep", "86400"],
+            "volumeMounts": [{"name": "logs", "mountPath": "/host-logs"}]
+          }]
+        }
+      }'
