@@ -1,0 +1,127 @@
+id: cka-kube-api-server-connection-refused
+title: "Connection refused"
+summary: "The API server of a kubeadm cluster is down after somebody edited its manifest. Find both mistakes with the node's own tools, without kubectl, and bring the cluster back with nothing lost."
+lessons: [cka-kube-api-server]
+competencies:
+  - cka/troubleshooting/troubleshoot-cluster-components
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+type: fix
+level: 3
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: kube-apiserver"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
+  - title: "Kubernetes docs: Debugging Kubernetes nodes with crictl"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/
+  - title: "Kubernetes docs: Troubleshooting Clusters"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+
+scenario: |
+  Last night somebody at Larkspur Outfitters "tidied up" the API server's manifest on `controlplane`. This
+  morning every `kubectl` command ends in `connection refused`. The shop's pods still run, because nodes keep
+  going without an API server, but nobody can deploy or even look. There is no backup of the file. You have
+  `ssh controlplane` and `sudo`, and the node's own tools.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: opening-hours
+    namespace: shop
+  data:
+    weekdays: "9-18"
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+
+# Two mistakes: the etcd address points at etcd's peer port, and the client CA file has a name that does not exist.
+setup: |
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  ssh controlplane 'sed -i -e "s#--etcd-servers=https://127.0.0.1:2379#--etcd-servers=https://127.0.0.1:2380#" -e "s#--client-ca-file=/etc/kubernetes/pki/ca.crt#--client-ca-file=/etc/kubernetes/pki/ca.pem#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  timeout 120 sh -c 'while kubectl get --raw /readyz >/dev/null 2>&1; do sleep 2; done'
+
+tasks:
+  - id: api
+    title: Bring the API server back
+    weight: 70
+    goal: |
+      Make the API server of this cluster answer again. Repair what is wrong in its configuration on
+      `controlplane`; there is more than one mistake. Do not build a new cluster.
+    hints:
+      - "kubectl cannot help while the API server is down. On the node, the kubelet's journal and `crictl ps -a` show what happens to the API server's container."
+      - "`sudo crictl logs` on the exited kube-apiserver container prints the reason it stopped. Fix it in `/etc/kubernetes/manifests/kube-apiserver.yaml`, wait for the kubelet to restart the pod, and read the logs of the new container: the second mistake shows only after the first is gone. See 'How it is installed and configured' in the lesson."
+      - "Compare with what exists: `ls /etc/kubernetes/pki` for the file names, and the etcd manifest for the port etcd offers to clients (`--listen-client-urls`)."
+    checks:
+      - id: api-answers
+        description: The API server answers and reports itself ready
+        failMessage: The API server does not answer, or does not report itself ready.
+        wait: 120s
+        script: |
+          [ "$(kubectl get --raw /readyz)" = ok ]
+          [ "$(kubectl -n kube-system get pod kube-apiserver-controlplane -o jsonpath='{.status.containerStatuses[0].ready}')" = true ]
+
+  - id: intact
+    title: Nothing lost
+    weight: 30
+    goal: |
+      It must be the same cluster afterwards: the ConfigMap `opening-hours` and the Deployment `storefront` in
+      `shop` are still there, and both storefront pods run.
+    hints:
+      - "A repaired manifest loses nothing: all objects live in etcd, and etcd was never the problem."
+      - "`kubeadm reset` or a new `kubeadm init` would give you a working API server and an empty cluster."
+      - "Once kubectl works again: `kubectl -n shop get configmap,deployment,pods`."
+    checks:
+      - id: shop-intact
+        description: The shop's objects are still there and the storefront runs
+        failMessage: The ConfigMap opening-hours or the Deployment storefront is gone or changed, or the storefront does not have two running pods. Is this still the same cluster?
+        wait: 120s
+        script: |
+          [ "$(kubectl -n shop get configmap opening-hours -o jsonpath='{.data.weekdays}')" = 9-18 ]
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.availableReplicas}')" = 2 ]
+
+solutions:
+  - title: Edit the manifest in place
+    script: |
+      ssh controlplane 'sudo sed -i -e "s#--etcd-servers=https://127.0.0.1:2380#--etcd-servers=https://127.0.0.1:2379#" -e "s#--client-ca-file=/etc/kubernetes/pki/ca.pem#--client-ca-file=/etc/kubernetes/pki/ca.crt#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  - title: Take the manifest out, repair it, put it back
+    script: |
+      ssh controlplane 'sudo mv /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml'
+      ssh controlplane 'sudo sed -i -e "s#:2380#:2379#" -e "s#pki/ca.pem#pki/ca.crt#" /root/kube-apiserver.yaml'
+      ssh controlplane 'sudo mv /root/kube-apiserver.yaml /etc/kubernetes/manifests/kube-apiserver.yaml'
+
+wrong:
+  - title: Only the file name of the CA
+    fails: api-answers
+    script: |
+      ssh controlplane 'sudo sed -i "s#--client-ca-file=/etc/kubernetes/pki/ca.pem#--client-ca-file=/etc/kubernetes/pki/ca.crt#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  - title: Only the etcd port
+    fails: api-answers
+    script: |
+      ssh controlplane 'sudo sed -i "s#--etcd-servers=https://127.0.0.1:2380#--etcd-servers=https://127.0.0.1:2379#" /etc/kubernetes/manifests/kube-apiserver.yaml'

@@ -1,0 +1,118 @@
+id: cka-kubelet-node01-stopped-reporting
+title: "node01 stopped reporting"
+summary: "A worker node is NotReady. Its kubelet is stopped, will not start, and would not come back after a reboot: find all three with systemctl and journalctl."
+lessons: [cka-kubelet]
+competencies:
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+  - cka/troubleshooting/troubleshoot-cluster-components
+type: fix
+level: 2
+minutes: 15
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Troubleshooting Clusters"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+  - title: "Kubernetes docs: kubelet"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kubelet/
+  - title: "Kubernetes docs: Kubelet Configuration (v1beta1)"
+    url: https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/
+
+scenario: |
+  The monitoring wall at Larkspur Outfitters shows `node01` in red: `NotReady`. The machine itself is up, and
+  `ssh node01` works. A colleague changed "something small" in the kubelet's settings there last night, could
+  not get it going again, and left a note saying sorry. The storefront's pods on that node will be moved away
+  in a few minutes if the node does not report back.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+
+# The kubelet's client CA file gets a name that does not exist, and the service is stopped and disabled.
+setup: |
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  ssh node01 'sed -i "s#clientCAFile: /etc/kubernetes/pki/ca.crt#clientCAFile: /etc/kubernetes/pki/CA.crt#" /var/lib/kubelet/config.yaml && systemctl disable --now kubelet >/dev/null 2>&1'
+  timeout 120 sh -c 'until [ "$(kubectl get node node01 -o jsonpath="{.status.conditions[?(@.type==\"Ready\")].status}")" != True ]; do sleep 2; done'
+
+tasks:
+  - id: ready
+    title: Get node01 Ready
+    weight: 70
+    goal: |
+      `node01` must report `Ready` again. Repair the kubelet on the node; do not remove the node from the
+      cluster and join it again.
+    hints:
+      - "On the node: `systemctl status kubelet` says whether the service runs, and `journalctl -u kubelet` why it stopped."
+      - "Starting the service is not enough here: it stops again at once. The last lines of the journal name a file it cannot load. See 'Where the configuration lives' in the lesson."
+      - "The kubelet's settings are in `/var/lib/kubelet/config.yaml`. Compare the path of the client CA file there with `ls /etc/kubernetes/pki`, correct it, and `sudo systemctl restart kubelet`."
+    checks:
+      - id: node01-ready
+        description: node01 is Ready and its kubelet runs
+        failMessage: node01 is not Ready, or the kubelet service on it is not active.
+        wait: 90s
+        script: |
+          [ "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+          [ "$(ssh node01 'systemctl is-active kubelet' || true)" = active ]
+
+  - id: boot
+    title: Make it survive a reboot
+    weight: 30
+    goal: |
+      The technician restarts `node01` tonight. The kubelet must start by itself when the machine boots.
+    hints:
+      - "A service can run now and still be absent after the next boot. systemd keeps the two apart."
+      - "`systemctl is-enabled kubelet` answers the question."
+      - "`sudo systemctl enable kubelet`, or `enable --now` to start it in the same step."
+    checks:
+      - id: kubelet-enabled
+        description: The kubelet service is enabled on node01
+        failMessage: The kubelet on node01 would not start at the next boot.
+        script: |
+          [ "$(ssh node01 'systemctl is-enabled kubelet' || true)" = enabled ]
+
+solutions:
+  - title: Correct the path, enable and start in one step
+    script: |
+      ssh node01 'sudo sed -i "s#pki/CA.crt#pki/ca.crt#" /var/lib/kubelet/config.yaml'
+      ssh node01 'sudo systemctl enable --now kubelet'
+  - title: Start, read the journal, correct, restart, enable
+    script: |
+      ssh node01 'sudo systemctl start kubelet; sleep 3; sudo journalctl -u kubelet --no-pager | tail -n 5' || true
+      ssh node01 'sudo sed -i -E "s#^( *)clientCAFile:.*#\1clientCAFile: /etc/kubernetes/pki/ca.crt#" /var/lib/kubelet/config.yaml'
+      ssh node01 'sudo systemctl restart kubelet && sudo systemctl enable kubelet'
+
+wrong:
+  - title: Starting the service without reading why it stopped
+    fails: node01-ready
+    script: |
+      ssh node01 'sudo systemctl enable kubelet; sudo systemctl start kubelet' || true
+  - title: Repaired and started, but not enabled
+    fails: kubelet-enabled
+    script: |
+      ssh node01 'sudo sed -i "s#pki/CA.crt#pki/ca.crt#" /var/lib/kubelet/config.yaml'
+      ssh node01 'sudo systemctl start kubelet'

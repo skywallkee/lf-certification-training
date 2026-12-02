@@ -1,0 +1,123 @@
+id: cka-kube-scheduler-everything-is-pending
+title: "Everything is Pending"
+summary: "New pods stay Pending without a single event. Find out why the scheduler of a kubeadm cluster does not run, and repair it instead of doing its work by hand."
+lessons: [cka-kube-scheduler]
+competencies:
+  - cka/troubleshooting/troubleshoot-cluster-components
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+type: fix
+level: 2
+minutes: 15
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Kubernetes Scheduler"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/kube-scheduler/
+  - title: "Kubernetes docs: kube-scheduler"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-scheduler/
+  - title: "Kubernetes docs: Troubleshooting Clusters"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+
+scenario: |
+  Yesterday a colleague at Larkspur Outfitters "prepared the upgrade" on `controlplane` and left early. Since
+  then every new pod in the cluster stays `Pending`: the checkout that was rolled out this morning has not
+  started a single one. `kubectl describe pod` shows no events at all, not even a complaint. Pods that ran
+  before are fine.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: checkout
+    namespace: shop
+  spec:
+    replicas: 0
+    selector:
+      matchLabels:
+        app: checkout
+    template:
+      metadata:
+        labels:
+          app: checkout
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+
+# The scheduler's image gets a version that does not exist: 1.36.4 becomes 1.36.44.
+setup: |
+  ssh controlplane 'sed -i -E "s#(image: .*kube-scheduler:v[0-9.]+)#\14#" /etc/kubernetes/manifests/kube-scheduler.yaml'
+  timeout 120 sh -c 'until [ "$(kubectl -n kube-system get pod kube-scheduler-controlplane -o jsonpath="{.status.containerStatuses[0].ready}")" = false ]; do sleep 2; done'
+  kubectl -n shop scale deployment checkout --replicas=2
+
+tasks:
+  - id: scheduler
+    title: Get the scheduler running
+    weight: 60
+    goal: |
+      Find out why this cluster's scheduler does not run and repair it on `controlplane`. Afterwards the
+      scheduler must run in the same version as the API server.
+    hints:
+      - "A Pending pod with no events means nobody even tried to place it. Look at the component whose job that is: `kubectl -n kube-system get pods`."
+      - "`kubectl -n kube-system describe pod kube-scheduler-controlplane` shows why its container does not start. The pod comes from a file on the node. See 'Where it runs in a kubeadm cluster' in the lesson."
+      - "The image tag in `/etc/kubernetes/manifests/kube-scheduler.yaml` names a version that does not exist. The other manifests in that directory show the cluster's version."
+    checks:
+      - id: scheduler-works
+        description: The scheduler runs in the API server's version and holds its leader lease
+        failMessage: The scheduler is not running and ready in the same version as the API server, or it has not renewed its leader lease in the last 30 seconds.
+        wait: 120s
+        script: |
+          [ "$(kubectl -n kube-system get pod kube-scheduler-controlplane -o jsonpath='{.status.containerStatuses[0].ready}')" = true ]
+          api=$(kubectl -n kube-system get pod kube-apiserver-controlplane -o jsonpath='{.spec.containers[0].image}')
+          [ "$(kubectl -n kube-system get pod kube-scheduler-controlplane -o jsonpath='{.spec.containers[0].image}' | sed 's/.*://')" = "${api##*:}" ]
+          renewed=$(kubectl -n kube-system get lease kube-scheduler -o jsonpath='{.spec.renewTime}')
+          [ $(( $(date +%s) - $(date -d "$renewed" +%s) )) -lt 30 ]
+
+  - id: checkout
+    title: The checkout starts
+    weight: 40
+    goal: |
+      Both pods of the Deployment `checkout` in `shop` must run. Let the scheduler place them; the Deployment
+      needs no change.
+    hints:
+      - "Nothing is wrong with the checkout."
+      - "A scheduler that comes back finds every pod that is still waiting and places it."
+      - "`kubectl -n shop get pods -o wide -w` until both pods are Running."
+    checks:
+      - id: checkout-runs
+        description: Both checkout pods run
+        failMessage: The Deployment checkout does not have two available pods.
+        wait: 120s
+        script: |
+          [ "$(kubectl -n shop get deployment checkout -o jsonpath='{.status.availableReplicas}')" = 2 ]
+
+solutions:
+  - title: Take the version from the API server's manifest
+    script: |
+      tag=$(ssh controlplane "sudo grep -o 'kube-apiserver:v[0-9.]*' /etc/kubernetes/manifests/kube-apiserver.yaml" | cut -d: -f2)
+      ssh controlplane "sudo sed -i -E 's#(image: .*kube-scheduler):v[0-9.]+#\1:$tag#' /etc/kubernetes/manifests/kube-scheduler.yaml"
+  - title: Ask kubeadm which version the cluster has
+    script: |
+      tag=$(ssh controlplane 'sudo kubeadm version -o short')
+      ssh controlplane "sudo sed -i -E 's#(image: .*kube-scheduler):v[0-9.]+#\1:$tag#' /etc/kubernetes/manifests/kube-scheduler.yaml"
+
+wrong:
+  - title: Placing the pods by hand
+    fails: scheduler-works
+    script: |
+      for pod in $(kubectl -n shop get pods -l app=checkout -o name | sed 's#pod/##'); do
+        echo "{\"apiVersion\":\"v1\",\"kind\":\"Binding\",\"metadata\":{\"name\":\"$pod\"},\"target\":{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"name\":\"node01\"}}" | kubectl create --raw "/api/v1/namespaces/shop/pods/$pod/binding" -f -
+      done
+  - title: The next version's image, which happens to be on the node
+    fails: scheduler-works
+    script: |
+      ssh controlplane "sudo sed -i -E 's#(image: .*kube-scheduler):v[0-9.]+#\1:v1.37.0#' /etc/kubernetes/manifests/kube-scheduler.yaml"
