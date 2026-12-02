@@ -3,13 +3,20 @@
  * local Docker provider, grade it before anything is done (some checks must fail, so they are not vacuous),
  * apply the reference solution as the learner, grade again (every check must pass), and delete the session.
  *
- *   pnpm --filter @lfct/lab-controller selftest [lab-id ...]
+ *   pnpm --filter @lfct/lab-controller selftest [lab-id ...] [--files-from <list>] [--shard <i>/<n>] [--list]
+ *
+ * `--files-from` keeps only the labs whose file is named in a list of repository paths, one per line (CI passes
+ * the files a pull request changed). `--shard 2/4` keeps every fourth lab, starting at the second, so that a full
+ * run can be split over parallel jobs. `--list` prints the chosen lab ids and stops. With either filter, choosing
+ * no lab is not an error.
  *
  * Needs Docker and the lab tools image (docker compose build lab-tools). No database.
  */
+import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { labColumns, labSolutions, loadContent, loadCurriculum } from "@lfct/curriculum";
 import { loadConfig } from "./config.ts";
+import { parseSelftestArgs, selectLabs } from "./selftest-select.ts";
 import type { LabRow } from "./db.ts";
 import { runChecks, runSolution } from "./grader.ts";
 import { DockerProvider } from "./provider/docker.ts";
@@ -22,12 +29,21 @@ process.env.DATABASE_URL ??= "postgres://unused";
 const config = loadConfig();
 const provider: LabProvider = config.provider === "fake" ? new FakeProvider(0) : new DockerProvider(config.docker);
 
-const only = process.argv.slice(2);
+const args = parseSelftestArgs(process.argv.slice(2));
 // The real labs in content/labs, and the fixture labs and mock exams next to them; ids never clash.
 const content = await loadContent(await loadCurriculum(), { testFixtures: true });
-const labs = content.labs.filter((l) => only.length === 0 || only.includes(l.id));
+const changed = args.filesFrom === undefined ? undefined : (await readFile(args.filesFrom, "utf8")).split("\n");
+const labs = selectLabs(content.labs, { ...args, ...(changed ? { files: changed } : {}) });
+if (args.list) {
+  for (const l of labs) console.log(l.id);
+  process.exit(0);
+}
 if (labs.length === 0) {
-  console.error(only.length > 0 ? `No lab matches ${only.join(", ")}` : "No labs found");
+  if (changed || args.shard) {
+    console.log("No lab to test here.");
+    process.exit(0);
+  }
+  console.error(args.ids.length > 0 ? `No lab matches ${args.ids.join(", ")}` : "No labs found");
   process.exit(1);
 }
 
