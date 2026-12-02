@@ -1,22 +1,14 @@
 import Link from "next/link";
 import { CertTile } from "@/components/cert-tile";
 import { PageHeader } from "@/components/page-header";
-import { StatusChip } from "@/components/status-chip";
+import { PathSelector } from "@/components/path-selector";
 import { formatLong } from "@/lib/dates";
-import { PATH_GROUPS } from "@/lib/path";
+import { groupsFor, KUBESTRONAUT, pathViewOf } from "@/lib/path";
 import { pct } from "@/lib/readiness";
-import { en } from "@/messages/en";
 import { getCatalog } from "@/server/catalog";
 import { getReadiness, getStatusViews, heldCerts } from "@/server/progress";
 import type { getProfile } from "@/server/session";
 import { learnerToday } from "@/server/today";
-
-const LEGEND: { status: keyof typeof en.status; text: string }[] = [
-  { status: "passed", text: en.status.passed },
-  { status: "booked", text: "Booked or studying" },
-  { status: "expiring", text: en.status.expiring },
-  { status: "not-started", text: en.status["not-started"] },
-];
 
 type Profile = NonNullable<Awaited<ReturnType<typeof getProfile>>>;
 
@@ -39,26 +31,37 @@ export async function PathMap({ userId, profile }: { userId: string; profile: Pr
       }),
     ),
   );
-  const booked = [...views.values()].filter((v) => v.status === "booked").length;
+  const view = pathViewOf(profile.goal);
+  const groups = groupsFor(view);
+  const shown = new Set(groups.flatMap((g) => g.certs));
+  // Certs outside the chosen title that the learner has already touched stay in sight, in a group of their own.
+  const outside = [...views].filter(([code, v]) => !shown.has(code) && (v.status !== "not-started" || code === profile.focusCert)).map(([c]) => c);
+  const scope = [...shown].filter((c) => catalog.certs.has(c));
+  const passed = scope.filter((c) => held.has(c)).length;
   const total = catalog.certs.size;
-  const expiring = [...views].filter(([, v]) => v.status === "expiring" || v.status === "expired");
-  const future = [...catalog.certs.values()].filter((c) => c.requiredFrom && c.requiredFrom > today);
+  const expiring = [...views].filter(([code, v]) => (shown.has(code) || outside.includes(code)) && (v.status === "expiring" || v.status === "expired"));
+  const future = [...catalog.certs.values()].filter((c) => shown.has(c.code) && c.requiredFrom && c.requiredFrom > today);
   const noneStarted = [...views.values()].every((v) => v.status === "not-started");
+  const title = view === "kubestronaut" ? "Kubestronaut" : "Golden Kubestronaut";
+  const tile = (code: string) => {
+    const cert = catalog.certs.get(code);
+    if (!cert) return null;
+    return (
+      <CertTile key={code} cert={cert} view={views.get(code)!} today={today} focus={profile.focusCert === code} readinessPct={readiness.get(code) ?? null} held={held} />
+    );
+  };
+  const grid = "grid grid-cols-[repeat(auto-fill,minmax(210px,1fr))] gap-3";
 
   return (
     <>
       <PageHeader
         title="Certifications"
-        lead={`Your path to all ${total} Golden Kubestronaut certs: ${held.size} passed · ${booked} booked · ${total - held.size - booked} to go. Every cert must be current at the same time.`}
+        lead={`${title}: ${passed} of ${scope.length} passed. ${view === "kubestronaut" ? `The ${KUBESTRONAUT.length} exams` : `All ${scope.length} certs`} must be current at the same time.`}
+        actions={<PathSelector view={view} total={total} remember />}
       />
-      <p className="-mt-2 mb-4 text-[15px]">Open a cert to read its lessons, practise it, and set your exam date. Use <strong>Set as focus</strong> for the one you are studying now: Today and your plan follow it.</p>
-      <ul aria-label="Legend" className="mb-6 flex flex-wrap items-center gap-2 text-[13px] text-muted-foreground">
-        {LEGEND.map((l) => (
-          <li key={l.status}>
-            <StatusChip status={l.status} label={l.text} />
-          </li>
-        ))}
-      </ul>
+      <p className="-mt-2 mb-6 text-[15px] text-muted-foreground">
+        Open a cert for its lessons, practice and exam date. <strong className="text-foreground">Set as focus</strong> picks the one you are studying now: Today and your plan follow it.
+      </p>
 
       {expiring.length > 0 || future.length > 0 ? (
         <div role="status" className="mb-6 flex flex-col gap-1 rounded-lg border border-warning bg-warning-soft px-4 py-3 text-sm">
@@ -85,31 +88,28 @@ export async function PathMap({ userId, profile }: { userId: string; profile: Pr
       ) : null}
 
       <div className="flex flex-col gap-8">
-        {PATH_GROUPS.map((group) => (
+        {groups.map((group) => (
           <section key={group.key} aria-labelledby={`group-${group.key}`} className="flex flex-col gap-3">
             <h2 id={`group-${group.key}`} className="text-sm font-semibold text-muted-foreground">
               {group.name}
             </h2>
-            <ul className="grid grid-cols-[repeat(auto-fill,minmax(190px,1fr))] gap-3">
-              {group.certs.map((code) => {
-                const cert = catalog.certs.get(code);
-                if (!cert) return null;
-                return (
-                  <CertTile
-                    key={code}
-                    cert={cert}
-                    view={views.get(code)!}
-                    today={today}
-                    focus={profile.focusCert === code}
-                    readinessPct={readiness.get(code) ?? null}
-                    held={held}
-                  />
-                );
-              })}
-            </ul>
+            <ul className={grid}>{group.certs.map(tile)}</ul>
           </section>
         ))}
+        {outside.length > 0 ? (
+          <section aria-labelledby="group-outside" className="flex flex-col gap-3">
+            <h2 id="group-outside" className="text-sm font-semibold text-muted-foreground">
+              Your other certs, outside Kubestronaut
+            </h2>
+            <ul className={grid}>{outside.map(tile)}</ul>
+          </section>
+        ) : null}
       </div>
+      {view === "kubestronaut" ? (
+        <p className="mt-6 text-[15px] text-muted-foreground">
+          Golden Kubestronaut adds {total - scope.length} more certs. Switch to Golden Kubestronaut at the top to see them all.
+        </p>
+      ) : null}
     </>
   );
 }

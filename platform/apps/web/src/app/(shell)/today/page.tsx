@@ -6,21 +6,13 @@ import { PageHeader } from "@/components/page-header";
 import { ReadinessRing } from "@/components/readiness-ring";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
-import { formatLong, formatShort, formatWeekday } from "@/lib/dates";
-import { nextStep } from "@/lib/next-step";
+import { formatLong, formatWeekday } from "@/lib/dates";
 import { reviewMinutes } from "@/lib/review";
 import { formatMinutes } from "@/lib/study-plan";
 import { en } from "@/messages/en";
 import { getCatalog } from "@/server/catalog";
-import {
-  getCompletedLessons,
-  getReadiness,
-  getRecentActivity,
-  getReviewDue,
-  getStatusViews,
-  getStreak,
-  heldCerts,
-} from "@/server/progress";
+import { getNextSteps } from "@/server/next-step";
+import { getReadiness, getReviewDue, getStatusViews, getStreak, heldCerts } from "@/server/progress";
 import { getPlans } from "@/server/plan";
 import { requireOnboarded } from "@/server/session";
 import { learnerToday } from "@/server/today";
@@ -33,30 +25,19 @@ export default async function TodayPage({ searchParams }: { searchParams: Promis
   const today = learnerToday(profile);
   const catalog = await getCatalog();
   const focus = profile.focusCert ? catalog.certs.get(profile.focusCert) ?? null : null;
-  const [views, due, streak, activity, completed, readiness, plans] = await Promise.all([
+  const [views, due, streak, readiness, plans] = await Promise.all([
     getStatusViews(user.id, catalog, today, profile.focusCert),
     getReviewDue(user.id, today),
     getStreak(user.id, profile.timeZone, today),
-    getRecentActivity(user.id, catalog),
-    getCompletedLessons(user.id),
     focus ? getReadiness(user.id, focus, today) : Promise.resolve(null),
     getPlans(user.id, catalog, { today, hoursPerWeek: profile.hoursPerWeek, focusCert: profile.focusCert }),
   ]);
   const nextPlan = plans.find((p) => p.plan && p.plan.daysLeft >= 0);
   const week = nextPlan?.plan?.weeks[0];
   const held = heldCerts(views);
-  const booked = [...views.values()].filter((v) => v.status === "booked").length;
   const total = catalog.certs.size;
-  const step = nextStep({
-    cert: focus?.code ?? null,
-    domains: readiness?.domains ?? [],
-    competencies: focus ? focus.domains.flatMap((d) => d.competencies.map((c) => ({ ref: c.ref, statement: c.statement, domainKey: d.key }))) : [],
-    lessons: catalog.lessons,
-    completedLessons: completed,
-    questionsByCompetency: catalog.questionsByCompetency,
-  });
+  const steps = await getNextSteps(user.id, catalog, focus, readiness, today, due.count);
   const expiring = [...views].filter(([, v]) => v.status === "expiring").sort((a, b) => (a[1].daysLeft ?? 0) - (b[1].daysLeft ?? 0));
-  const ckne = catalog.certs.get("CKNE");
   const weakest = readiness?.sufficient ? weakestDomain(readiness.domains) : undefined;
 
   return (
@@ -79,10 +60,10 @@ export default async function TodayPage({ searchParams }: { searchParams: Promis
             <ul className="mt-3 grid gap-3 text-[15px] sm:grid-cols-3">
               <li>
                 <span className="font-semibold">Today</span>
-                <span className="block text-sm text-muted-foreground">Your next step, your review queue and your streak. Start each session here.</span>
+                <span className="block text-sm text-muted-foreground">Your next step, your readiness, this week and your review queue. Start each session here.</span>
               </li>
               <li>
-                <span className="font-semibold">Path</span>
+                <span className="font-semibold">Certifications</span>
                 <span className="block text-sm text-muted-foreground">All {total} certs in a suggested order. Add exam dates there when you book.</span>
               </li>
               <li>
@@ -110,7 +91,7 @@ export default async function TodayPage({ searchParams }: { searchParams: Promis
             </div>
           </section>
         ) : (
-          <NextStepCard step={step} />
+          <NextStepCard steps={steps} />
         )}
 
         <div className="grid gap-6 md:grid-cols-2">
@@ -180,50 +161,9 @@ export default async function TodayPage({ searchParams }: { searchParams: Promis
               ) : null}
             </Card>
 
-            <Card aria-labelledby="path-summary">
-              <div className="flex items-baseline justify-between gap-3">
-                <CardTitle id="path-summary">Path to all {total}</CardTitle>
-                <Link href="/certs" className="text-sm">
-                  All certifications
-                </Link>
-              </div>
-              <div className="mt-3 flex gap-1" role="img" aria-label={`${held.size} passed, ${booked} booked, ${total - held.size - booked} to go`}>
-                <div className="h-2.5 rounded bg-success" style={{ flex: held.size || 0.0001 }} />
-                <div className="h-2.5 rounded bg-primary" style={{ flex: booked || 0.0001 }} />
-                <div className="h-2.5 rounded bg-muted" style={{ flex: total - held.size - booked || 0.0001 }} />
-              </div>
-              <p className="mt-2 text-sm text-muted-foreground">
-                {held.size} passed · {booked} booked · {total - held.size - booked} to go
-              </p>
-              {expiring.map(([code, v]) => (
-                <p key={code} className="mt-1 text-sm font-medium text-warning">
-                  {code} expires on {formatLong(v.expiresOn!)}.
-                </p>
-              ))}
-              {ckne?.requiredFrom && ckne.requiredFrom > today ? (
-                <p className="mt-1 text-sm font-medium text-warning">CKNE joins the bundle on {formatLong(ckne.requiredFrom)}.</p>
-              ) : null}
-            </Card>
           </div>
         </div>
 
-        <Card aria-labelledby="activity">
-          <CardTitle id="activity">Recent activity</CardTitle>
-          {activity.length === 0 ? (
-            <p className="mt-2 text-[15px] text-muted-foreground">Nothing yet. Finished lessons and quizzes show up here.</p>
-          ) : (
-            <ul className="mt-3 divide-y">
-              {activity.map((a) => (
-                <li key={`${a.kind}-${a.href}-${a.at.getTime()}`} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm">
-                  <Link href={a.href}>{a.label}</Link>
-                  <span className="text-muted-foreground">
-                    {a.detail} · {formatShort(a.at.toISOString().slice(0, 10))}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Card>
       </div>
     </>
   );

@@ -4,9 +4,8 @@ import { startReviewAction } from "@/app/actions/study";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
-import { Progress } from "@/components/ui/progress";
 import { formatShort, formatWeekday, daysBetween } from "@/lib/dates";
-import { HARD_AFTER_LAPSES, INTERVAL_DAYS, isHard, reviewMinutes, stepLabel } from "@/lib/review";
+import { HARD_AFTER_LAPSES, INTERVAL_DAYS, isHard, reviewAreas, reviewMinutes } from "@/lib/review";
 import { en } from "@/messages/en";
 import { competencyPath, getCatalog, lessonPath, lessonsFor } from "@/server/catalog";
 import { getReviewCleared, getReviewQueue, getReviewUpcoming } from "@/server/progress";
@@ -21,17 +20,14 @@ function plural(n: number, word: string) {
 
 function dueText(dueOn: string, today: string): string {
   const days = daysBetween(today, dueOn);
-  if (days < 0) return `Overdue since ${formatShort(dueOn)}`;
-  if (days === 0) return "Due today";
-  if (days === 1) return "Tomorrow";
-  if (days < 7) return formatWeekday(dueOn);
-  return formatShort(dueOn);
+  if (days <= 0) return "due today";
+  if (days === 1) return "due tomorrow";
+  if (days < 7) return `due on ${formatWeekday(dueOn)}`;
+  return `due on ${formatShort(dueOn)}`;
 }
 
-function stemPreview(stem: string): string {
-  const plain = stem.replace(/[`*_>#]/g, "").replace(/\s+/g, " ").trim();
-  return plain.length > 140 ? `${plain.slice(0, 137)}…` : plain;
-}
+/** Topics listed under each area before the rest is summed up. */
+const TOPICS_SHOWN = 4;
 
 export default async function ReviewPage() {
   const { user, profile } = await requireOnboarded("/review");
@@ -47,6 +43,7 @@ export default async function ReviewPage() {
     (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
   );
   const hard = queue.filter((q) => isHard(q)).length;
+  const areas = reviewAreas(queue, today);
 
   return (
     <>
@@ -124,48 +121,76 @@ export default async function ReviewPage() {
         </div>
       </dl>
 
-      <Card aria-labelledby="queue" className="mt-6">
-        <CardTitle id="queue">Your queue</CardTitle>
-        {queue.length === 0 ? (
+      <Card aria-labelledby="areas" className="mt-6">
+        <CardTitle id="areas">Areas to review</CardTitle>
+        {areas.length === 0 ? (
           <p className="mt-2 text-[15px] text-muted-foreground">
             {cleared > 0
-              ? `Empty. You have learned all ${plural(cleared, "question")} you once missed.`
-              : "Empty. Questions you miss in a quiz show up here."}
+              ? `Nothing to review. You have learned all ${plural(cleared, "question")} you once missed.`
+              : "Nothing to review. When you miss a question in a quiz, its area shows up here."}
           </p>
         ) : (
           <>
             <p className="mt-1 text-[13px] text-muted-foreground">
-              A question missed {HARD_AFTER_LAPSES} times or more is marked hard: reading its lesson again usually helps more than
-              another try.
+              Where your missed questions come from, the areas with the most due first. A question missed {HARD_AFTER_LAPSES} times or
+              more counts as hard: reading the lesson again usually helps more than another try.
             </p>
             <ul className="mt-3 divide-y">
-              {queue.map((q) => {
-                const ref = q.competencyRefs.find((r) => r.startsWith(`${q.certCode.toLowerCase()}/`)) ?? q.competencyRefs[0];
-                const lesson = ref ? lessonsFor(catalog, ref)[0] : undefined;
+              {areas.map((a) => {
+                const cert = catalog.certs.get(a.certCode);
+                const domain = cert?.domains.find((d) => d.key === a.domainKey);
+                const name = domain?.name ?? "Other topics";
+                const topics = a.topics.slice(0, TOPICS_SHOWN).map((t) => {
+                  const lesson = lessonsFor(catalog, t.ref)[0];
+                  return {
+                    ...t,
+                    label: lesson?.title ?? catalog.competencies.get(t.ref)?.competency.statement ?? t.ref,
+                    href: lesson ? lessonPath(lesson) : competencyPath(t.ref),
+                  };
+                });
                 return (
-                  <li key={q.questionId} className="grid gap-2 py-3 sm:grid-cols-[1fr_10rem] sm:items-center sm:gap-6">
+                  <li key={`${a.certCode}-${a.domainKey ?? "other"}`} className="grid gap-3 py-4 sm:grid-cols-[1fr_auto] sm:items-start sm:gap-6">
                     <div className="min-w-0">
-                      <p className="text-[15px]">{stemPreview(q.stem)}</p>
+                      <h3 className="text-[15px] font-semibold">
+                        {domain ? <Link href={`/certs/${a.certCode.toLowerCase()}/domains/${domain.key}`}>{name}</Link> : name}
+                      </h3>
                       <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted-foreground">
-                        <span className="font-semibold text-foreground">{q.certCode}</span>
+                        <span className="font-semibold text-foreground">{a.certCode}</span>
                         <span aria-hidden="true">·</span>
-                        <span>{dueText(q.dueOn, today)}</span>
+                        <span>{plural(a.total, "question")} to review</span>
                         <span aria-hidden="true">·</span>
-                        <span>missed {q.lapses === 1 ? "once" : `${q.lapses} times`}</span>
-                        {isHard(q) ? (
-                          <>
-                            <span className="rounded-full bg-warning-soft px-2 py-0.5 text-xs font-semibold text-warning">Hard</span>
-                            {ref ? (
-                              <Link href={lesson ? lessonPath(lesson) : competencyPath(ref)}>{lesson ? `Read “${lesson.title}”` : "Open the topic"}</Link>
-                            ) : null}
-                          </>
+                        <span>{a.due > 0 ? `${a.due} due today` : `next ${dueText(a.nextDueOn, today)}`}</span>
+                        {a.hard > 0 ? (
+                          <span className="rounded-full bg-warning-soft px-2 py-0.5 text-xs font-semibold text-warning">{a.hard} hard</span>
                         ) : null}
                       </p>
+                      {topics.length > 0 ? (
+                        <ul className="mt-2 flex flex-col gap-1 text-sm" aria-label={`Topics to read again in ${name}`}>
+                          {topics.map((t) => (
+                            <li key={t.ref}>
+                              <Link href={t.href}>{t.label}</Link>
+                              <span className="whitespace-nowrap text-[13px] text-muted-foreground"> · {plural(t.count, "question")}</span>
+                            </li>
+                          ))}
+                          {a.topics.length > topics.length ? (
+                            <li className="text-[13px] text-muted-foreground">and {plural(a.topics.length - topics.length, "more topic")}</li>
+                          ) : null}
+                        </ul>
+                      ) : null}
                     </div>
-                    <div className="flex flex-col gap-1 text-[13px] text-muted-foreground">
-                      <span>{stepLabel(q.box)}</span>
-                      <Progress value={((q.box + 1) / INTERVAL_DAYS.length) * 100} label={`${stepLabel(q.box)} for this question`} />
-                    </div>
+                    {a.due > 0 && a.domainKey ? (
+                      <form action={startReviewAction}>
+                        <input type="hidden" name="cert" value={a.certCode} />
+                        <input type="hidden" name="domain" value={a.domainKey} />
+                        <Button type="submit" variant="outline" size="sm">
+                          Review {a.due} due
+                          <span className="sr-only">
+                            {" "}
+                            in {name}, {a.certCode}
+                          </span>
+                        </Button>
+                      </form>
+                    ) : null}
                   </li>
                 );
               })}

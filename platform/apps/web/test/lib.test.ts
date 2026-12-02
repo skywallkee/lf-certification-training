@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { certStatusView, expiryDate } from "../src/lib/cert-status.ts";
 import { addDays, addMonths, daysBetween, isIsoDate, todayIn } from "../src/lib/dates.ts";
-import { nextStep, rankDomains } from "../src/lib/next-step.ts";
+import { nextStep, nextSteps, rankDomains, REVIEW_FIRST_AT } from "../src/lib/next-step.ts";
 import { chooseFocus } from "../src/lib/path.ts";
 import { computeReadiness, MIN_ANSWERS, pct, type Evidence } from "../src/lib/readiness.ts";
 import { nextReviewState } from "../src/lib/review.ts";
@@ -138,19 +138,55 @@ describe("path and next step", () => {
     expect(ranked.indexOf("cluster")).toBeLessThan(ranked.indexOf("troubleshooting"));
   });
 
-  it("recommends an unfinished lesson in the top domain, then questions, then thin content", () => {
-    const base = {
-      cert: "CKA",
-      domains: readiness.domains,
-      competencies,
-      lessons: [{ id: "rbac", title: "RBAC", minutes: 9, competencyRefs: ["cka/cluster/rbac"] }],
-      completedLessons: new Set<string>(),
-      questionsByCompetency: new Map([["cka/storage/classes", 3]]),
-    };
-    expect(nextStep(base)).toMatchObject({ kind: "lesson", lesson: { id: "rbac" } });
-    expect(nextStep({ ...base, completedLessons: new Set(["rbac"]) })).toMatchObject({ kind: "quiz", domain: { key: "storage" }, questions: 3 });
-    expect(nextStep({ ...base, lessons: [], questionsByCompetency: new Map() })).toEqual({ kind: "thin-content", cert: "CKA" });
-    expect(nextStep({ ...base, cert: null })).toEqual({ kind: "pick-focus" });
+  const base = {
+    cert: "CKA",
+    domains: readiness.domains,
+    competencies,
+    lessons: [
+      { id: "intro", title: "Introduction", minutes: 5, competencyRefs: ["cka/cluster/rbac"] },
+      { id: "classes", title: "Storage classes", minutes: 9, competencyRefs: ["cka/storage/classes"] },
+    ],
+    completedLessons: new Set<string>(),
+    questionsByCompetency: new Map([["cka/cluster/rbac", 3]]),
+  };
+  const lab = { id: "lab-classes", title: "Storage class lab", minutes: 20, competencyRefs: ["cka/storage/classes"], solved: false, tried: false };
+  const mock = { id: "mock-1", title: "CKA mock", minutes: 120, href: "/mocks/mock-1" };
+  const kinds = (input: Parameters<typeof nextSteps>[0]) => nextSteps(input).map((s) => s.kind);
+
+  it("recommends the next lesson in course order, then questions, then thin content", () => {
+    expect(nextStep(base)).toMatchObject({ kind: "lesson", lesson: { id: "intro" }, position: 1, total: 2, domain: { key: "cluster" } });
+    expect(nextStep({ ...base, completedLessons: new Set(["intro"]) })).toMatchObject({ kind: "lesson", lesson: { id: "classes" }, position: 2 });
+    expect(nextStep({ ...base, completedLessons: new Set(["intro", "classes"]) })).toMatchObject({ kind: "quiz", domain: { key: "cluster" }, questions: 3, why: "ranked" });
+    expect(nextSteps({ ...base, lessons: [], questionsByCompetency: new Map() })).toEqual([{ kind: "thin-content", cert: "CKA" }]);
+    expect(nextSteps({ ...base, cert: null, reviewDue: 2 })).toEqual([{ kind: "pick-focus" }, { kind: "review", due: 2 }]);
+  });
+
+  it("puts questions on a weak practised domain before the next lesson", () => {
+    // Storage: 7 answers, 1 right.
+    const input = { ...base, questionsByCompetency: new Map([["cka/storage/classes", 4]]) };
+    expect(nextSteps(input)).toMatchObject([{ kind: "quiz", domain: { key: "storage" }, why: "weak" }, { kind: "lesson" }]);
+  });
+
+  it("offers a lab once its lesson is read, and a started one first", () => {
+    expect(kinds({ ...base, labs: [lab] })).toEqual(["lesson", "quiz"]);
+    const read = { ...base, completedLessons: new Set(["intro", "classes"]) };
+    expect(kinds({ ...read, labs: [lab] })).toEqual(["lab", "quiz"]);
+    expect(kinds({ ...read, labs: [{ ...lab, solved: true }] })).toEqual(["quiz"]);
+    const other = { ...lab, id: "lab-b", title: "B", tried: true };
+    expect(nextStep({ ...read, labs: [lab, other] })).toMatchObject({ kind: "lab", lab: { id: "lab-b" } });
+  });
+
+  it("offers a mock exam when ready or when the course is done, but not right after one", () => {
+    expect(kinds({ ...base, mocks: [mock], readinessScore: 0.5 })).toEqual(["lesson", "quiz"]);
+    expect(nextStep({ ...base, mocks: [mock], readinessScore: 0.8 })).toMatchObject({ kind: "mock", why: "ready" });
+    expect(nextStep({ ...base, mocks: [mock], readinessScore: 0.8, daysSinceMock: 3 })).toMatchObject({ kind: "lesson" });
+    expect(nextStep({ ...base, mocks: [mock], completedLessons: new Set(["intro", "classes"]), readinessScore: null })).toMatchObject({ kind: "mock", why: "course-done" });
+  });
+
+  it("puts a big review pile first and a small one second", () => {
+    expect(kinds({ ...base, reviewDue: 3 })).toEqual(["lesson", "review", "quiz"]);
+    expect(kinds({ ...base, reviewDue: REVIEW_FIRST_AT })).toEqual(["review", "lesson", "quiz"]);
+    expect(kinds({ ...base, lessons: [], questionsByCompetency: new Map(), reviewDue: 1 })).toEqual(["review", "thin-content"]);
   });
 });
 
