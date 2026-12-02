@@ -1,0 +1,154 @@
+id: cka-backup-and-restore-back-to-monday
+title: "Back to Monday"
+summary: "A namespace was deleted and only an etcd snapshot remembers it. Save the present first, then restore the whole cluster from the snapshot and get the control plane running on the restored data."
+lessons: [cka-backup-and-restore-methods, cka-working-with-etcdctl-and-etcdutl]
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+  - cka/troubleshooting/troubleshoot-cluster-components
+type: fix
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Operating etcd clusters for Kubernetes"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/
+  - title: "etcd docs: Disaster recovery"
+    url: https://etcd.io/docs/v3.6/op-guide/recovery/
+
+scenario: |
+  On Tuesday somebody at Larkspur Outfitters cleaned up "old namespaces" and deleted `shop` with everything in
+  it: the storefront, its pricing rules, all of it. No manifests were kept. What exists is the etcd snapshot
+  that the backup job wrote on Monday evening, `/opt/backups/etcd-monday.db` on `controlplane`. The platform
+  team decided to take the whole cluster back to Monday; the little that changed since then is known and can
+  be redone. You have `ssh controlplane`, `sudo`, `etcdctl` and `etcdutl` there.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: pricing-rules
+    namespace: shop
+  data:
+    winter-discount: "15"
+    free-shipping-from: "80"
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+
+# Monday: the snapshot. Tuesday: one new object, and the namespace is deleted.
+setup: |
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  ssh controlplane 'mkdir -p /opt/backups && etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key snapshot save /opt/backups/etcd-monday.db >/dev/null'
+  kubectl -n default create configmap written-on-tuesday --from-literal=note="created after the backup"
+  kubectl delete namespace shop --timeout=120s
+
+tasks:
+  - id: save
+    title: Save the present first
+    weight: 25
+    goal: |
+      A restore throws away everything etcd holds now. Before you touch anything, save a snapshot of the
+      cluster's etcd as it is to `/opt/backups/etcd-before-restore.db` on `controlplane`.
+    hints:
+      - "A snapshot is taken from the running etcd, over its client port, with its certificates."
+      - "The etcd manifest in `/etc/kubernetes/manifests` shows the endpoint and where the certificates are. See 'Find out where etcd runs' in the lesson."
+      - "`sudo etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key snapshot save /opt/backups/etcd-before-restore.db`"
+    checks:
+      - id: present-saved
+        description: /opt/backups/etcd-before-restore.db is a snapshot taken after the namespace was deleted
+        failMessage: /opt/backups/etcd-before-restore.db on controlplane is missing, is not a complete etcd snapshot, or is a copy of Monday's.
+        script: |
+          ssh controlplane 'etcdutl snapshot status /opt/backups/etcd-before-restore.db -w json' | jq -e '.totalKey > 100' >/dev/null
+          ssh controlplane 'grep -qa /registry/configmaps/default/written-on-tuesday /opt/backups/etcd-before-restore.db'
+
+  - id: restore
+    title: Take the cluster back to Monday
+    weight: 75
+    goal: |
+      Restore the cluster from `/opt/backups/etcd-monday.db`, so that it is in the state of Monday evening:
+      the namespace `shop` is back with the ConfigMap `pricing-rules` and the Deployment `storefront`, both
+      storefront pods run, and the API server answers. Recreating the objects by hand is not a restore.
+    hints:
+      - "A restore is offline work: `etcdutl snapshot restore` writes a new data directory from the snapshot. The running etcd does not notice until it is started on that directory. See 'How a restore works' in the lesson."
+      - "etcd is a static pod. Its manifest mounts a directory of the node as its data directory: either the restored data goes where the manifest points, or the manifest points to where the restored data is. Stop the control plane while you swap: move the manifests out of `/etc/kubernetes/manifests` and back. See 'What a restore needs around it' in the lesson."
+      - "`sudo etcdutl snapshot restore /opt/backups/etcd-monday.db --data-dir /var/lib/etcd-monday`, then change the hostPath `path: /var/lib/etcd` in `etcd.yaml` to `/var/lib/etcd-monday`. Restart the kubelet on both nodes afterwards if pods do not come back."
+    checks:
+      - id: shop-is-back
+        description: The namespace shop is back with its pricing rules and a running storefront
+        failMessage: The API server does not answer, or shop does not have its ConfigMap pricing-rules and two running storefront pods.
+        wait: 120s
+        script: |
+          [ "$(kubectl get --raw /readyz)" = ok ]
+          [ "$(kubectl -n shop get configmap pricing-rules -o jsonpath='{.data.winter-discount}/{.data.free-shipping-from}')" = 15/80 ]
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.availableReplicas}')" = 2 ]
+      - id: state-of-monday
+        description: The cluster is in the state of Monday evening
+        failMessage: The cluster still holds an object that was created on Tuesday. It was not restored from the snapshot.
+        wait: 120s
+        script: |
+          [ "$(kubectl get --raw /readyz)" = ok ]
+          kubectl get namespace default >/dev/null
+          [ -z "$(kubectl -n default get configmap written-on-tuesday --ignore-not-found -o name)" ]
+
+solutions:
+  - title: Restore into a new directory and point the etcd manifest at it
+    script: |
+      ssh controlplane 'sudo etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key snapshot save /opt/backups/etcd-before-restore.db'
+      ssh controlplane 'sudo etcdutl snapshot restore /opt/backups/etcd-monday.db --data-dir /var/lib/etcd-monday'
+      ssh controlplane 'sudo mkdir -p /opt/parked-manifests && sudo mv /etc/kubernetes/manifests/*.yaml /opt/parked-manifests/'
+      ssh controlplane 'timeout 90 sh -c "until [ -z \"\$(sudo crictl ps -q --name \"etcd|kube-apiserver\")\" ]; do sleep 2; done"'
+      ssh controlplane 'sudo sed -i "s#path: /var/lib/etcd\$#path: /var/lib/etcd-monday#" /opt/parked-manifests/etcd.yaml && sudo mv /opt/parked-manifests/*.yaml /etc/kubernetes/manifests/'
+      ssh controlplane 'sudo systemctl restart kubelet'
+      ssh node01 'sudo systemctl restart kubelet'
+  - title: Swap the data directory in place, manifest untouched
+    script: |
+      ssh controlplane 'sudo etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/apiserver-etcd-client.crt --key=/etc/kubernetes/pki/apiserver-etcd-client.key snapshot save /opt/backups/etcd-before-restore.db'
+      ssh controlplane 'sudo mkdir -p /opt/parked-manifests && sudo mv /etc/kubernetes/manifests/*.yaml /opt/parked-manifests/'
+      ssh controlplane 'timeout 90 sh -c "until [ -z \"\$(sudo crictl ps -q --name \"etcd|kube-apiserver\")\" ]; do sleep 2; done"'
+      ssh controlplane 'sudo mv /var/lib/etcd /var/lib/etcd-tuesday && sudo etcdutl --data-dir /var/lib/etcd snapshot restore /opt/backups/etcd-monday.db'
+      ssh controlplane 'sudo mv /opt/parked-manifests/*.yaml /etc/kubernetes/manifests/ && sudo systemctl restart kubelet'
+      ssh node01 'sudo systemctl restart kubelet'
+
+wrong:
+  - title: Recreating the namespace by hand
+    fails: state-of-monday
+    script: |
+      ssh controlplane 'sudo etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key snapshot save /opt/backups/etcd-before-restore.db'
+      kubectl create namespace shop
+      kubectl -n shop create configmap pricing-rules --from-literal=winter-discount=15 --from-literal=free-shipping-from=80
+      kubectl -n shop create deployment storefront --image=nginx:1.29-alpine --replicas=2
+  - title: Restored into a directory that etcd never uses
+    fails: shop-is-back
+    script: |
+      ssh controlplane 'sudo etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key snapshot save /opt/backups/etcd-before-restore.db'
+      ssh controlplane 'sudo etcdutl snapshot restore /opt/backups/etcd-monday.db --data-dir /var/lib/etcd-monday'
+  - title: A copy of Monday's snapshot as the safety net
+    fails: present-saved
+    script: |
+      ssh controlplane 'sudo cp /opt/backups/etcd-monday.db /opt/backups/etcd-before-restore.db'

@@ -1,0 +1,173 @@
+id: cka-network-namespaces-a-pod-network-by-hand
+title: "A pod network by hand"
+summary: "Build what a network plugin builds for pods, with nothing but ip: two network namespaces, a bridge on the host, a veth pair for each, addresses and a way out."
+lessons: [cka-network-namespaces]
+competencies:
+  - cka/servicing-networking/connectivity-between-pods
+  - cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+type: build
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+docs:
+  - title: "Kubernetes docs: Cluster Networking"
+    url: https://kubernetes.io/docs/concepts/cluster-administration/networking/
+  - title: "Kubernetes docs: Network Plugins"
+    url: https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/
+
+scenario: |
+  The network team of Larkspur Outfitters does not trust what it cannot build itself. Before the new plugin
+  goes into the cluster, they want to see the classic pod network built by hand on `node01`: two "pods" that
+  are only network namespaces, wired to a bridge on the host, able to talk to each other and to the node. Work
+  on `node01` with `sudo`. The node has `ip`, `bridge` and `ping`.
+
+tasks:
+  - id: namespaces
+    title: Two namespaces on one bridge
+    weight: 60
+    goal: |
+      On `node01`, create the network namespaces `red` and `blue` and a bridge named `larkspur0`. Connect
+      each namespace to the bridge with a veth pair. Give `red` the address `10.77.0.11/24` and `blue`
+      `10.77.0.12/24`. A ping from `red` to `10.77.0.12` must be answered, and the frames must pass through
+      the bridge.
+    hints:
+      - "The order: namespaces, bridge, one veth pair per namespace with one end moved inside and the other attached to the bridge, addresses inside, everything up. See 'The whole recipe' in the lesson."
+      - "Interfaces are down when they are created: the bridge, both ends of each pair, and `lo` inside the namespaces. `ip -n red link` and `bridge link` show the state."
+      - "For red: `ip netns add red`, `ip link add veth-red type veth peer name eth0 netns red`, `ip link set veth-red master larkspur0 up`, `ip -n red address add 10.77.0.11/24 dev eth0`, `ip -n red link set eth0 up`. The bridge: `ip link add larkspur0 type bridge` and `ip link set larkspur0 up`."
+    checks:
+      - id: red-reaches-blue
+        description: red can ping blue at 10.77.0.12, and blue can ping red at 10.77.0.11
+        failMessage: The namespaces red and blue do not exist with the addresses 10.77.0.11 and 10.77.0.12, or they cannot ping each other.
+        script: |
+          ssh node01 'ip netns exec red ping -c 1 -W 2 10.77.0.12 >/dev/null && ip netns exec blue ping -c 1 -W 2 10.77.0.11 >/dev/null'
+      - id: through-the-bridge
+        description: Both namespaces hang on the bridge larkspur0
+        failMessage: larkspur0 is not a bridge with one veth port for each of the two namespaces. A cable from red straight to blue is not a pod network.
+        script: |
+          [ "$(ssh node01 'ip -json -details link show larkspur0' | jq -r '.[0].linkinfo.info_kind')" = bridge ]
+          # The interface inside each namespace must be the other end of a port of the bridge.
+          ports=$(ssh node01 'ip -json link show master larkspur0' | jq -c '[.[].ifindex]')
+          for ns in red blue; do
+            ssh node01 "ip -n $ns -json link" | jq -e --argjson ports "$ports" 'any(.[]; .ifname != "lo" and (.link_index as $i | $ports | index($i)) != null)' >/dev/null
+          done
+
+  - id: gateway
+    title: A way out through the node
+    weight: 40
+    goal: |
+      Give the bridge the address `10.77.0.1/24`, and make it the default gateway of both namespaces. From
+      `red` and from `blue`, a ping to `10.77.0.1` and a ping to the internal IP of `node01` (the one
+      `kubectl get nodes -o wide` shows) must be answered.
+    hints:
+      - "A bridge is a switch, and on Linux it is also an interface of the host that can carry an address."
+      - "The node's own IP is in another network than 10.77.0.0/24. A namespace needs a route for it. See 'Reaching the outside world' in the lesson."
+      - "`ip address add 10.77.0.1/24 dev larkspur0`, then `ip -n red route add default via 10.77.0.1` and the same for blue."
+    checks:
+      - id: reaches-the-node
+        description: Both namespaces can ping the bridge and node01's internal IP
+        failMessage: From red or from blue, a ping to 10.77.0.1 or to node01's internal IP gets no answer.
+        script: |
+          ip=$(kubectl get node node01 -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+          ssh node01 "for ns in red blue; do ip netns exec \$ns ping -c 1 -W 2 10.77.0.1 >/dev/null && ip netns exec \$ns ping -c 1 -W 2 $ip >/dev/null || exit 1; done"
+          [ "$(ssh node01 'ip -n red -json route show default; ip -n blue -json route show default' | jq -s '[.[][] | select(.gateway == "10.77.0.1")] | length')" = 2 ]
+      - id: node-still-works
+        guard: true
+        description: node01 is still a healthy node of the cluster
+        failMessage: node01 is no longer Ready. Something that the cluster needs was changed on it.
+        script: |
+          [ "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+
+solutions:
+  - title: Step by step, as the lesson's recipe
+    script: |
+      ssh node01 'sudo sh -e' <<'RECIPE'
+      ip link add larkspur0 type bridge
+      ip link set larkspur0 up
+      ip address add 10.77.0.1/24 dev larkspur0
+      n=11
+      for ns in red blue; do
+        ip netns add $ns
+        ip link add veth-$ns type veth peer name eth0 netns $ns
+        ip link set veth-$ns master larkspur0
+        ip link set veth-$ns up
+        ip -n $ns link set lo up
+        ip -n $ns address add 10.77.0.$n/24 dev eth0
+        ip -n $ns link set eth0 up
+        ip -n $ns route add default via 10.77.0.1
+        n=$((n + 1))
+      done
+      RECIPE
+  - title: Pairs created on the host and moved in, commands run inside the namespaces
+    script: |
+      ssh node01 'sudo sh -e' <<'RECIPE'
+      ip netns add red
+      ip netns add blue
+      ip link add name larkspur0 type bridge
+      ip link add red-host type veth peer name red-pod
+      ip link add blue-host type veth peer name blue-pod
+      ip link set red-pod netns red
+      ip link set blue-pod netns blue
+      ip link set red-host master larkspur0
+      ip link set blue-host master larkspur0
+      ip link set red-host up
+      ip link set blue-host up
+      ip link set larkspur0 up
+      ip netns exec red ip address add 10.77.0.11/24 dev red-pod
+      ip netns exec blue ip address add 10.77.0.12/24 dev blue-pod
+      ip netns exec red ip link set red-pod up
+      ip netns exec blue ip link set blue-pod up
+      ip address add 10.77.0.1/24 dev larkspur0
+      ip netns exec red ip route add default via 10.77.0.1
+      ip netns exec blue ip route add default via 10.77.0.1
+      RECIPE
+
+wrong:
+  - title: One cable from red straight to blue
+    fails: through-the-bridge
+    script: |
+      ssh node01 'sudo sh -e' <<'RECIPE'
+      ip netns add red
+      ip netns add blue
+      ip link add larkspur0 type bridge
+      ip link set larkspur0 up
+      ip link add eth0 netns red type veth peer name eth0 netns blue
+      ip -n red address add 10.77.0.11/24 dev eth0
+      ip -n blue address add 10.77.0.12/24 dev eth0
+      ip -n red link set eth0 up
+      ip -n blue link set eth0 up
+      RECIPE
+  - title: Everything wired, the host ends left down
+    fails: red-reaches-blue
+    script: |
+      ssh node01 'sudo sh -e' <<'RECIPE'
+      ip link add larkspur0 type bridge
+      ip link set larkspur0 up
+      for ns in red blue; do
+        ip netns add $ns
+        ip link add veth-$ns type veth peer name eth0 netns $ns
+        ip link set veth-$ns master larkspur0
+        ip -n $ns link set eth0 up
+      done
+      ip -n red address add 10.77.0.11/24 dev eth0
+      ip -n blue address add 10.77.0.12/24 dev eth0
+      RECIPE
+  - title: The bridge has its address, the namespaces have no default route
+    fails: reaches-the-node
+    script: |
+      ssh node01 'sudo sh -e' <<'RECIPE'
+      ip link add larkspur0 type bridge
+      ip link set larkspur0 up
+      ip address add 10.77.0.1/24 dev larkspur0
+      n=11
+      for ns in red blue; do
+        ip netns add $ns
+        ip link add veth-$ns type veth peer name eth0 netns $ns
+        ip link set veth-$ns master larkspur0 up
+        ip -n $ns address add 10.77.0.$n/24 dev eth0
+        ip -n $ns link set eth0 up
+        n=$((n + 1))
+      done
+      RECIPE

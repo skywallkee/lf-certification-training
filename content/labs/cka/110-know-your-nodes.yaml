@@ -1,0 +1,146 @@
+id: cka-explore-environment-know-your-nodes
+title: "Know your nodes"
+summary: "Walk through the network of a cluster you have never seen: which interface carries a node's address, where its traffic leaves, which ports the control plane listens on, and which range each node hands to its pods."
+lessons: [cka-explore-environment]
+competencies:
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+  - cka/troubleshooting/troubleshoot-services-networking
+type: investigate
+level: 1
+minutes: 15
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+docs:
+  - title: "Kubernetes docs: Ports and Protocols"
+    url: https://kubernetes.io/docs/reference/networking/ports-and-protocols/
+  - title: "Kubernetes docs: Cluster Networking"
+    url: https://kubernetes.io/docs/concepts/cluster-administration/networking/
+
+scenario: |
+  You take over the on-call phone for a cluster of Larkspur Outfitters that you have never worked on. Before
+  the first alarm, the platform team wants you to fill in the fact sheet that hangs next to the rack. Every
+  answer is one short command away, on the node or through kubectl. You reach both nodes with `ssh`, and
+  `sudo` works there. Nothing has to be changed.
+
+tasks:
+  - id: interface
+    title: The interface behind the node's address
+    weight: 25
+    goal: |
+      `kubectl get nodes -o wide` shows an internal IP for `node01`. Find the network interface on `node01`
+      that carries this address. Write one line to `/opt/answers/node01-interface.txt` on your workstation:
+      the interface's name, a space, and its MAC address, for example `ens5 0a:1b:2c:3d:4e:5f`.
+    hints:
+      - "On the node, `ip` shows addresses and links. Its short form fits on one screen."
+      - "`ip -brief address` lists every interface with its addresses. Find the one with the node's internal IP, then ask for its link. See 'The routine' in the lesson."
+      - "`ssh node01 ip -brief address` and `ssh node01 ip -brief link`: the second column of the link line, after the state, is the MAC address. A name like `eth0@if12` is written `eth0`."
+    checks:
+      - id: node01-interface
+        description: The file names the interface with node01's internal IP and its MAC address
+        failMessage: /opt/answers/node01-interface.txt does not hold the name and the MAC address of the interface that carries node01's internal IP.
+        runIn: workstation
+        script: |
+          ip=$(kubectl get node node01 -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+          want=$(ssh node01 'ip -json address' | jq -r --arg ip "$ip" '.[] | select(any(.addr_info[]?; .local == $ip)) | "\(.ifname) \(.address)"')
+          [ -n "$want" ]
+          [ "$(grep -v '^ *$' /opt/answers/node01-interface.txt | tr 'A-Z' 'a-z' | tr -s ' \t' ' ' | sed 's/^ //; s/ $//; s/@[^ ]*//')" = "$want" ]
+
+  - id: gateway
+    title: Where traffic leaves the control plane node
+    weight: 25
+    goal: |
+      Find the default gateway of `controlplane`: the address the node sends every packet to that it has no
+      better route for. Write the address alone to `/opt/answers/controlplane-gateway.txt`.
+    hints:
+      - "The routing table of a host decides where packets go. One of its lines catches everything else."
+      - "`ip route` prints the table. See 'The routine' in the lesson."
+      - "`ssh controlplane ip route show default` prints `default via <address> dev <interface>`."
+    checks:
+      - id: controlplane-gateway
+        description: The file holds the default gateway of controlplane
+        failMessage: /opt/answers/controlplane-gateway.txt does not hold the address of controlplane's default gateway.
+        runIn: workstation
+        script: |
+          want=$(ssh controlplane 'ip -json route show default' | jq -r '.[0].gateway')
+          [ -n "$want" ]
+          [ "$(tr -d '[:space:]' < /opt/answers/controlplane-gateway.txt)" = "$want" ]
+
+  - id: ports
+    title: The ports etcd listens on
+    weight: 25
+    goal: |
+      On `controlplane`, find every TCP port on which the `etcd` process listens. Write the port numbers to
+      `/opt/answers/etcd-ports.txt`, one per line, in any order.
+    hints:
+      - "A listening socket belongs to a process, and one tool shows both."
+      - "`ss` with the options for TCP, listening, numeric and process. It needs root to show the process names. See 'The toolbox' in the lesson."
+      - "`ssh controlplane sudo ss -tlnp | grep etcd`: the port is the number after the last colon of the local address."
+    checks:
+      - id: etcd-ports
+        description: The file lists the ports etcd listens on
+        failMessage: /opt/answers/etcd-ports.txt does not list exactly the TCP ports on which etcd listens on controlplane.
+        runIn: workstation
+        script: |
+          want=$(ssh controlplane 'ss -Htlnp' | grep '"etcd"' | awk '{print $4}' | sed 's/.*://' | sort -un | tr '\n' ' ')
+          [ -n "$want" ]
+          [ "$(tr -c '0-9\n' ' ' < /opt/answers/etcd-ports.txt | tr ' ' '\n' | grep -v '^$' | sort -un | tr '\n' ' ')" = "$want" ]
+
+  - id: pods
+    title: The range each node gives its pods
+    weight: 25
+    goal: |
+      Each node of this cluster hands out pod addresses from a range of its own. Write two lines to
+      `/opt/answers/pod-ranges.txt`: the name of each node, a space, and its range in CIDR form, for example
+      `node07 192.168.7.0/24`.
+    hints:
+      - "The controller manager cuts the cluster's pod network into one slice per node and records it on the Node object."
+      - "`kubectl describe node` shows it as PodCIDR. See 'The routine' in the lesson."
+      - "`kubectl get nodes -o custom-columns=NAME:.metadata.name,RANGE:.spec.podCIDR --no-headers`"
+    checks:
+      - id: pod-ranges
+        description: The file holds the pod range of both nodes
+        failMessage: /opt/answers/pod-ranges.txt does not hold the name and the pod range of each of the two nodes.
+        runIn: workstation
+        script: |
+          want=$(kubectl get nodes -o json | jq -r '.items[] | "\(.metadata.name) \(.spec.podCIDR)"' | sort)
+          [ "$(grep -v '^ *$' /opt/answers/pod-ranges.txt | tr -s ' \t' ' ' | sed 's/^ //; s/ $//' | sort)" = "$want" ]
+
+solutions:
+  - title: ip and ss in their brief forms, kubectl for the ranges
+    script: |
+      ip=$(kubectl get node node01 -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+      dev=$(ssh node01 ip -brief address | grep -w "$ip" | awk '{print $1}' | sed 's/@.*//')
+      echo "$dev $(ssh node01 cat /sys/class/net/$dev/address)" > /opt/answers/node01-interface.txt
+      ssh controlplane ip route show default | awk '{print $3}' > /opt/answers/controlplane-gateway.txt
+      ssh controlplane sudo ss -tlnp | grep etcd | awk '{print $4}' | sed 's/.*://' | sort -u > /opt/answers/etcd-ports.txt
+      kubectl get nodes -o custom-columns=NAME:.metadata.name,RANGE:.spec.podCIDR --no-headers > /opt/answers/pod-ranges.txt
+  - title: The JSON output of ip, the etcd manifest for the ports
+    script: |
+      ip=$(kubectl get node node01 -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+      ssh node01 ip -json address | jq -r --arg ip "$ip" '.[] | select(any(.addr_info[]?; .local == $ip)) | "\(.ifname) \(.address)"' > /opt/answers/node01-interface.txt
+      ssh controlplane ip -json route show default | jq -r '.[0].gateway' > /opt/answers/controlplane-gateway.txt
+      ssh controlplane sudo cat /etc/kubernetes/manifests/etcd.yaml | grep -E -- '--listen-(client|peer|metrics)-urls' | grep -oE ':[0-9]+' | tr -d : | sort -u > /opt/answers/etcd-ports.txt
+      kubectl get nodes -o json | jq -r '.items[] | "\(.metadata.name) \(.spec.podCIDR)"' > /opt/answers/pod-ranges.txt
+
+wrong:
+  - title: The loopback interface, which every node has
+    fails: node01-interface
+    script: |
+      echo "lo 00:00:00:00:00:00" > /opt/answers/node01-interface.txt
+      ssh controlplane ip route show default | awk '{print $3}' > /opt/answers/controlplane-gateway.txt
+      ssh controlplane sudo ss -tlnp | grep etcd | awk '{print $4}' | sed 's/.*://' | sort -u > /opt/answers/etcd-ports.txt
+      kubectl get nodes -o custom-columns=NAME:.metadata.name,RANGE:.spec.podCIDR --no-headers > /opt/answers/pod-ranges.txt
+  - title: The node's own address as its gateway
+    fails: controlplane-gateway
+    script: |
+      kubectl get node controlplane -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}' > /opt/answers/controlplane-gateway.txt
+  - title: Only the client port that everybody knows
+    fails: etcd-ports
+    script: |
+      echo 2379 > /opt/answers/etcd-ports.txt
+  - title: The pod network of the whole cluster for both nodes
+    fails: pod-ranges
+    script: |
+      printf 'controlplane 10.244.0.0/16\nnode01 10.244.0.0/16\n' > /opt/answers/pod-ranges.txt
