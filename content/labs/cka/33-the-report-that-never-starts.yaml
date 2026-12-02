@@ -1,0 +1,277 @@
+id: cka-requests-report-that-never-starts
+title: "The report that never starts"
+summary: "Find out why a pod fits no node, read requests written in different units, and give a two-container pod the reservation its team measured."
+lessons: [cka-resource-requirements]
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+type: fix
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Resource Management for Pods and Containers"
+    url: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+  - title: "Kubernetes docs: Assign CPU Resources to Containers and Pods"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/assign-cpu-resource/
+
+scenario: |
+  The reports team at Larkspur Outfitters did not get its sales report this morning: the pod that builds it has
+  been waiting since last night's release. While you are at it, the platform team wants to know who reserves
+  the most memory in the shop, and the mailer still runs without any reservation at all.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: report-builder
+    namespace: reports
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: report-builder
+    template:
+      metadata:
+        labels:
+          app: report-builder
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: builder
+            image: nginx:1.29-alpine
+            resources:
+              requests:
+                cpu: "500"
+                memory: 256Mi
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: mailer
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: mailer
+    template:
+      metadata:
+        labels:
+          app: mailer
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: mailer
+            image: nginx:1.29-alpine
+          - name: log-shipper
+            image: nginx:1.29-alpine
+            command: ["sleep", "infinity"]
+
+setup: |
+  # Bare pods need their namespace's default service account, which appears a moment after the namespace.
+  timeout 60 sh -c "until kubectl -n shop get serviceaccount default >/dev/null 2>&1; do sleep 1; done"
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: checkout
+    namespace: shop
+    labels:
+      app: checkout
+  spec:
+    terminationGracePeriodSeconds: 2
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        resources:
+          requests:
+            cpu: 20m
+            memory: 110Mi
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: cart
+    namespace: shop
+    labels:
+      app: cart
+  spec:
+    terminationGracePeriodSeconds: 2
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        resources:
+          requests:
+            cpu: 20m
+            memory: 114M
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: search
+    namespace: shop
+    labels:
+      app: search
+  spec:
+    terminationGracePeriodSeconds: 2
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        resources:
+          requests:
+            cpu: 20m
+            memory: 112000Ki
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: promo
+    namespace: shop
+    labels:
+      app: promo
+  spec:
+    terminationGracePeriodSeconds: 2
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        resources:
+          requests:
+            cpu: 10m
+            memory: 60Mi
+      - name: tracker
+        image: nginx:1.29-alpine
+        command: ["sleep", "infinity"]
+        resources:
+          requests:
+            cpu: 10m
+            memory: 52Mi
+  YAML
+  kubectl -n shop rollout status deployment mailer --timeout=150s
+  kubectl -n shop wait --for=condition=Ready pod --all --timeout=150s
+
+tasks:
+  - id: pending
+    title: Get the report builder running
+    weight: 40
+    goal: |
+      The pod of the Deployment `report-builder` in `reports` has never started. The team measured what the
+      app needs: half a CPU core and 256 MiB of memory. Get it running with exactly that reserved for it,
+      no more and no less.
+    hints:
+      - "A pod that never starts has a story in its events. Ask the pod itself why it is waiting."
+      - "The scheduler compares what a pod asks for with what a node can still give. See 'How the scheduler uses requests' in the lesson, and read the numbers in the manifest with their units."
+      - "The CPU request is written in whole cores where millicores were meant. Correct it in the Deployment and keep the memory request as measured."
+    checks:
+      - id: builder-running
+        description: The report builder's pod runs
+        failMessage: The Deployment report-builder has no ready pod yet.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n reports get deployment report-builder -o jsonpath='{.status.availableReplicas}')" = 1 ]
+          [ "$(kubectl -n reports get deployment report-builder -o jsonpath='{.status.updatedReplicas}')" = 1 ]
+      - id: builder-reservation
+        description: The running pod reserves half a CPU core and 256 MiB of memory
+        failMessage: The report builder's running pod does not reserve exactly half a core and 256 MiB of memory.
+        script: |
+          req=$(kubectl -n reports get pods -l app=report-builder -o json \
+            | jq -c '[.items[] | select(.metadata.deletionTimestamp == null) | select(.status.phase == "Running")][0].spec.containers[0].resources.requests')
+          [ "$(echo "$req" | jq -r .cpu)" = 500m ]
+          [ "$(numfmt --from=auto "$(echo "$req" | jq -r .memory)")" = 268435456 ]
+
+  - id: biggest
+    title: Who reserves the most memory?
+    weight: 25
+    goal: |
+      Four pods run in `shop` next to the mailer: `checkout`, `cart`, `search` and `promo`. Which of the four
+      reserves the most memory? Write just its name to `/opt/answers/most-memory.txt`.
+    hints:
+      - "The requests are in each pod's spec. `kubectl get pods -o custom-columns=...` or `kubectl describe node` puts them side by side."
+      - "Look closely at the units: `M` and `Mi` are not the same size, and `Ki` is smaller again. See 'What a request is' in the lesson."
+      - "Convert every request to the same unit before comparing. What the scheduler counts for a pod is the sum of the requests of all its containers."
+    checks:
+      - id: most-memory
+        description: /opt/answers/most-memory.txt names the pod that reserves the most memory
+        failMessage: The file is missing, or it names a pod that does not reserve the most memory. Mind the units, and every container.
+        runIn: workstation
+        script: |
+          [ "$(tr -d '[:space:]' < /opt/answers/most-memory.txt | sed 's|^pod/||')" = promo ]
+
+  - id: mailer
+    title: Reserve room for the mailer
+    weight: 35
+    goal: |
+      The Deployment `mailer` in `shop` reserves nothing, so the scheduler treats its pods as if they needed
+      no room at all. Each mailer pod as a whole must reserve 250m of CPU and 160Mi of memory, shared between
+      its two containers as you see fit. Neither container may be left without a CPU and a memory request.
+      Both copies must be ready again afterwards.
+    hints:
+      - "Requests are set per container, never on the pod itself. This pod has two containers."
+      - "The scheduler adds up the requests of all containers in a pod. See 'How the scheduler uses requests' in the lesson."
+      - "Pick a split that adds up to the totals, for example most of it for the mailer and a small share for the log shipper, and set each container's requests in the Deployment."
+    checks:
+      - id: mailer-total
+        description: Each mailer pod reserves 250m of CPU and 160Mi of memory in total
+        failMessage: The containers of a mailer pod do not add up to 250m of CPU and 160Mi of memory, or the new pods are not ready yet.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n shop get deployment mailer -o jsonpath='{.status.updatedReplicas}/{.status.availableReplicas}/{.status.replicas}')" = 2/2/2 ]
+          pods=$(kubectl -n shop get pods -l app=mailer -o json | jq -c '[.items[] | select(.metadata.deletionTimestamp == null)]')
+          [ "$(echo "$pods" | jq length)" = 2 ]
+          for i in 0 1; do
+            cpu=0; mem=0
+            for c in $(echo "$pods" | jq -r ".[$i].spec.containers[].resources.requests.cpu // \"0\""); do
+              case "$c" in *m) cpu=$((cpu + ${c%m}));; *) cpu=$((cpu + $(echo "$c" | awk '{ printf "%d", $1 * 1000 }')));; esac
+            done
+            for m in $(echo "$pods" | jq -r ".[$i].spec.containers[].resources.requests.memory // \"0\""); do
+              mem=$((mem + $(numfmt --from=auto "$m")))
+            done
+            [ "$cpu" = 250 ]
+            [ "$mem" = 167772160 ]
+          done
+      - id: mailer-every-container
+        description: Both containers of the mailer have a CPU and a memory request
+        failMessage: One of the mailer's containers has no CPU or no memory request of its own.
+        script: |
+          [ "$(kubectl -n shop get deployment mailer -o json | jq '[.spec.template.spec.containers[] | select((.resources.requests.cpu // "") == "" or (.resources.requests.memory // "") == "")] | length')" = 0 ]
+
+solutions:
+  - title: Fix the request, set requests per container with kubectl
+    script: |
+      kubectl -n reports set resources deployment report-builder --requests=cpu=500m,memory=256Mi
+      echo promo > /opt/answers/most-memory.txt
+      kubectl -n shop set resources deployment mailer -c mailer --requests=cpu=200m,memory=128Mi
+      kubectl -n shop set resources deployment mailer -c log-shipper --requests=cpu=50m,memory=32Mi
+  - title: Requests through equal limits, and an even split by patch
+    script: |
+      kubectl -n reports patch deployment report-builder --type json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/resources","value":{"limits":{"cpu":"0.5","memory":"256Mi"}}}]'
+      echo promo > /opt/answers/most-memory.txt
+      kubectl -n shop patch deployment mailer --type strategic -p '{"spec":{"template":{"spec":{"containers":[{"name":"mailer","resources":{"requests":{"cpu":"125m","memory":"80Mi"}}},{"name":"log-shipper","resources":{"requests":{"cpu":"125m","memory":"80Mi"}}}]}}}}'
+
+wrong:
+  - title: Removing the requests so that the pod fits anywhere
+    fails: builder-reservation
+    script: |
+      kubectl -n reports patch deployment report-builder --type json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/resources/requests"}]'
+  - title: The same requests on both containers, which doubles the total
+    fails: mailer-total
+    script: |
+      kubectl -n shop set resources deployment mailer --requests=cpu=250m,memory=160Mi
+  - title: Everything on one container, nothing on the other
+    fails: mailer-every-container
+    script: |
+      kubectl -n shop set resources deployment mailer -c mailer --requests=cpu=250m,memory=160Mi
+  - title: The largest single container, forgetting that a pod's containers add up
+    fails: most-memory
+    script: |
+      echo checkout > /opt/answers/most-memory.txt

@@ -1,0 +1,219 @@
+id: cka-limits-catalog-keeps-dying
+title: "The catalog keeps dying"
+summary: "Read why a container is killed over and over, give it a limit it can live with, and set memory defaults and a ceiling for a whole namespace."
+lessons: [cka-resource-limits]
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+type: fix
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Resource Management for Pods and Containers"
+    url: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+  - title: "Kubernetes docs: Limit Ranges"
+    url: https://kubernetes.io/docs/concepts/policy/limit-range/
+
+scenario: |
+  Larkspur's product catalog went down after yesterday's release. The new version loads the whole catalogue
+  into memory when it starts, about 100 MiB, and its pods have been restarting ever since. The platform team
+  also noticed that half the containers in the shop set no memory limit at all, and wants that closed for
+  everything created from now on.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    replicas: 2
+    minReadySeconds: 10
+    selector:
+      matchLabels:
+        app: catalog
+    template:
+      metadata:
+        labels:
+          app: catalog
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: catalog
+            image: nginx:1.29-alpine
+            command:
+              - awk
+              - 'BEGIN { catalogue = sprintf("%80000000s", ""); print "catalogue loaded"; while (1) system("sleep 3600") }'
+            resources:
+              requests:
+                memory: 32Mi
+              limits:
+                memory: 64Mi
+
+# The lab starts once the catalog has been killed at least once, so the reason is there to be found.
+setup: |
+  timeout 150 sh -c "until kubectl -n shop get pods -l app=catalog -o jsonpath='{.items[*].status.containerStatuses[*].lastState.terminated.reason}' | grep -q OOMKilled; do sleep 2; done"
+
+tasks:
+  - id: oom
+    title: Stop the catalog from being killed
+    weight: 50
+    goal: |
+      The pods of the Deployment `catalog` in `shop` restart again and again. Find out why and make both copies
+      run steadily. The app itself is fine and must keep running as it is: same image, same command. It must
+      keep a memory limit, and the team's budget is at most 256Mi per container.
+    hints:
+      - "`CrashLoopBackOff` only says that the container keeps stopping. The reason for the last stop is in the pod's description."
+      - "Look at the container's last state and its exit code. See 'How a limit is enforced' in the lesson for what happens at a memory limit."
+      - "The limit is below what the app needs when it starts. Raise the memory limit in the Deployment to something above 100 MiB and within the budget."
+    checks:
+      - id: catalog-steady
+        description: Both copies of the catalog run steadily
+        failMessage: The catalog does not have two copies that stay up yet.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n shop get deployment catalog -o jsonpath='{.status.updatedReplicas}/{.status.availableReplicas}/{.status.replicas}')" = 2/2/2 ]
+      - id: catalog-limit
+        guard: true
+        description: The catalog keeps a memory limit of at most 256Mi
+        failMessage: The catalog's container has no memory limit any more, or one above the budget of 256Mi.
+        script: |
+          limit=$(kubectl -n shop get deployment catalog -o jsonpath='{.spec.template.spec.containers[0].resources.limits.memory}')
+          [ -n "$limit" ]
+          [ "$(numfmt --from=auto "$limit")" -le 268435456 ]
+      - id: catalog-same-app
+        guard: true
+        description: The catalog runs the same image and command
+        failMessage: The catalog's image or command was changed. The app must keep running as it is.
+        script: |
+          kubectl -n shop get deployment catalog -o json \
+            | jq -e '.spec.template.spec.containers | length == 1 and .[0].image == "nginx:1.29-alpine" and (.[0].command | join(" ") | contains("%80000000s"))' >/dev/null
+
+  - id: defaults
+    title: Memory defaults and a ceiling for the shop
+    weight: 50
+    goal: |
+      From now on, in the namespace `shop`:
+
+      - a container created without memory settings must get a memory request of 64Mi and a memory limit of
+        128Mi on its own;
+      - no container may be created with a memory limit above 512Mi.
+
+      Containers that set their own values within that ceiling must still be accepted as they are.
+    hints:
+      - "This is a rule for a namespace, not a change to any workload. One kind of object fills in missing requests and limits and rejects containers outside its bounds."
+      - "See 'LimitRange: defaults and bounds per container' in the lesson. The default request and the default limit are two separate fields, and so is the maximum."
+      - "Create a LimitRange in shop of type Container with a default request, a default limit and a max for memory. Try it with `kubectl run ... --dry-run=server -o yaml`."
+    checks:
+      - id: defaults-apply
+        description: A container created in shop without memory settings gets a 64Mi request and a 128Mi limit
+        failMessage: A new container without memory settings does not get a 64Mi request and a 128Mi limit in shop.
+        script: |
+          res=$(kubectl -n shop run lfct-probe --image=nginx:1.29-alpine --dry-run=server -o json | jq -c '.spec.containers[0].resources')
+          [ "$(numfmt --from=auto "$(echo "$res" | jq -r '.requests.memory // "0"')")" = 67108864 ]
+          [ "$(numfmt --from=auto "$(echo "$res" | jq -r '.limits.memory // "0"')")" = 134217728 ]
+      - id: ceiling-holds
+        description: A container with a memory limit above 512Mi is refused in shop
+        failMessage: A container with a memory limit above 512Mi is still accepted in shop.
+        script: |
+          if kubectl -n shop run lfct-probe --image=nginx:1.29-alpine --dry-run=server \
+            --overrides='{"spec":{"containers":[{"name":"lfct-probe","image":"nginx:1.29-alpine","resources":{"requests":{"memory":"64Mi"},"limits":{"memory":"513Mi"}}}]}}' >/dev/null 2>&1; then
+            echo "a 513Mi limit was accepted"
+            exit 1
+          fi
+      - id: own-values-welcome
+        guard: true
+        description: A container with its own memory settings within the ceiling is accepted unchanged
+        failMessage: A container that asks for 200Mi with a 512Mi limit is refused or changed in shop. The rule is stricter than asked.
+        script: |
+          res=$(kubectl -n shop run lfct-probe --image=nginx:1.29-alpine --dry-run=server -o json \
+            --overrides='{"spec":{"containers":[{"name":"lfct-probe","image":"nginx:1.29-alpine","resources":{"requests":{"memory":"200Mi"},"limits":{"memory":"512Mi"}}}]}}' | jq -c '.spec.containers[0].resources')
+          [ "$(echo "$res" | jq -r '.requests.memory')" = 200Mi ]
+          [ "$(echo "$res" | jq -r '.limits.memory')" = 512Mi ]
+
+solutions:
+  - title: Raise the limit with kubectl, a LimitRange from a manifest
+    script: |
+      kubectl -n shop set resources deployment catalog --limits=memory=128Mi
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: LimitRange
+      metadata:
+        name: memory-defaults
+        namespace: shop
+      spec:
+        limits:
+          - type: Container
+            defaultRequest:
+              memory: 64Mi
+            default:
+              memory: 128Mi
+            max:
+              memory: 512Mi
+      YAML
+  - title: Request and limit equal for the catalog, the same rule written in other units
+    script: |
+      kubectl -n shop patch deployment catalog --type json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/resources","value":{"requests":{"memory":"200Mi"},"limits":{"memory":"200Mi"}}}]'
+      cat > limits.yaml <<'YAML'
+      apiVersion: v1
+      kind: LimitRange
+      metadata:
+        name: shop-memory
+      spec:
+        limits:
+          - type: Container
+            defaultRequest:
+              memory: "67108864"
+            default:
+              memory: 0.125Gi
+            max:
+              memory: 0.5Gi
+      YAML
+      kubectl -n shop create -f limits.yaml
+
+wrong:
+  - title: Removing the memory limit
+    fails: catalog-limit
+    script: |
+      kubectl -n shop patch deployment catalog --type json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/resources/limits"}]'
+  - title: A limit far above the budget
+    fails: catalog-limit
+    script: |
+      kubectl -n shop set resources deployment catalog --limits=memory=1Gi
+  - title: A default limit without a default request, so the request becomes the limit
+    fails: defaults-apply
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: LimitRange
+      metadata:
+        name: memory-defaults
+        namespace: shop
+      spec:
+        limits:
+          - type: Container
+            default:
+              memory: 128Mi
+            max:
+              memory: 512Mi
+      YAML
+  - title: Only a maximum, which also becomes the default
+    fails: defaults-apply
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: LimitRange
+      metadata:
+        name: memory-ceiling
+        namespace: shop
+      spec:
+        limits:
+          - type: Container
+            max:
+              memory: 512Mi
+      YAML

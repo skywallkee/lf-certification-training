@@ -1,0 +1,194 @@
+id: cka-priority-payments-go-first
+title: "Payments go first"
+summary: "Use priority classes so that an important pod gets a place on a full node, without giving every pod that power and without evicting anyone for a job that can wait."
+lessons: [cka-priority-classes]
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+type: build
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Pod Priority and Preemption"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/
+  - title: "Kubernetes API reference: PriorityClass"
+    url: https://kubernetes.io/docs/reference/kubernetes-api/scheduling/priority-class-v1/
+
+scenario: |
+  It is month end at Larkspur Outfitters. The reports team started four number crunchers that reserve nearly
+  all the memory of the node, and now the payments ledger cannot start. Buying a bigger node takes days;
+  the ledger has to run today. Report crunching can wait, payments cannot.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+
+# The crunchers together reserve 88% of the node's memory, whatever its size, so a fifth pod of the same size
+# fits nowhere. They are placed first; the ledger is created once the node is full.
+setup: |
+  slice=$(( $(numfmt --from=auto --to-unit=1048576 "$(kubectl get nodes -o jsonpath='{.items[0].status.allocatable.memory}')") * 22 / 100 ))
+  workload() {
+    cat <<YAML
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: $2
+    namespace: $1
+  spec:
+    replicas: $3
+    selector:
+      matchLabels:
+        app: $2
+    template:
+      metadata:
+        labels:
+          app: $2
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+            resources:
+              requests:
+                memory: $4
+  YAML
+  }
+  workload reports cruncher 4 "${slice}Mi" | kubectl apply -f -
+  kubectl -n reports rollout status deployment cruncher --timeout=150s
+  workload payments ledger 1 "${slice}Mi" | kubectl apply -f -
+  workload reports export 1 16Mi | kubectl apply -f -
+  kubectl -n reports rollout status deployment export --timeout=150s
+  timeout 60 sh -c "until kubectl -n payments get pods -l app=ledger -o jsonpath='{.items[*].status.conditions[?(@.type==\"PodScheduled\")].reason}' | grep -q Unschedulable; do sleep 1; done"
+
+tasks:
+  - id: ledger
+    title: Make room for the ledger
+    weight: 65
+    goal: |
+      The pod of the Deployment `ledger` in `payments` is waiting because the node is full. Make it run today
+      by letting it outrank the report workloads, so that the scheduler makes room for it by itself.
+
+      The Deployment `cruncher` in `reports` must stay as it is: four copies wanted, same size. Do not use the
+      classes Kubernetes reserves for its own components, and do not raise the priority of pods that do not
+      ask for it.
+    hints:
+      - "Ask the waiting pod why it waits. Then ask yourself what tells the scheduler that one pod matters more than another."
+      - "A pod's priority is a number that comes from a class it names. See 'How a name becomes a number' and 'Preemption' in the lesson."
+      - "Create a PriorityClass with a value above zero and name it in the ledger's pod template. The scheduler then evicts a cruncher pod to make room; you do not have to."
+    checks:
+      - id: ledger-runs
+        description: The ledger's pod runs
+        failMessage: The ledger still has no running pod.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n payments get deployment ledger -o jsonpath='{.status.updatedReplicas}/{.status.availableReplicas}')" = 1/1 ]
+      - id: ledger-outranks
+        description: The ledger's pod has a higher priority than the report workloads, from a class of your own
+        failMessage: The ledger's pod does not have a priority above the default from a class of your own.
+        script: |
+          p=$(kubectl -n payments get pods -l app=ledger -o json | jq '[.items[] | select(.metadata.deletionTimestamp == null) | .spec.priority // 0] | min')
+          [ "$p" -gt 0 ]
+          [ "$p" -le 1000000000 ]
+      - id: crunchers-untouched
+        guard: true
+        description: The Deployment cruncher still wants four copies of the same size
+        failMessage: The Deployment cruncher was scaled, shrunk or removed. The scheduler should make the room, not you.
+        script: |
+          slice=$(( $(numfmt --from=auto --to-unit=1048576 "$(kubectl get nodes -o jsonpath='{.items[0].status.allocatable.memory}')") * 22 / 100 ))
+          [ "$(kubectl -n reports get deployment cruncher -o jsonpath='{.spec.replicas}')" = 4 ]
+          [ "$(kubectl -n reports get deployment cruncher -o jsonpath='{.spec.template.spec.containers[0].resources.requests.memory}')" = "${slice}Mi" ]
+          [ "$(kubectl -n reports get deployment cruncher -o json | jq '.spec.template.spec.priority // 0')" = 0 ]
+      - id: others-stay-default
+        guard: true
+        description: A pod that names no priority class still gets priority 0
+        failMessage: Pods that ask for no priority class now get a priority above 0. Only the workloads you chose should rank higher.
+        script: |
+          [ "$(kubectl -n reports run lfct-probe --image=nginx:1.29-alpine --dry-run=server -o json | jq '.spec.priority // 0')" = 0 ]
+
+  - id: export
+    title: Let the export queue-jump, politely
+    weight: 35
+    goal: |
+      The Deployment `export` in `reports` produces the figures the auditors wait for. When pods are waiting
+      for room, its pod should be considered before other report pods, but it must never push a running pod
+      off the node. Give it a priority above the default and below the ledger's, without the power to evict.
+      Its pod must be running afterwards.
+    hints:
+      - "Priority does two things: it orders the queue, and it allows eviction. This job should get only the first."
+      - "A priority class can be told never to preempt. See 'Non-preempting classes' in the lesson."
+      - "Create a second PriorityClass with a value between 0 and the ledger's and with its preemption policy set to Never, and name it in the export's pod template."
+    checks:
+      - id: export-ranks-between
+        description: The export's pod ranks above the default and below the ledger
+        failMessage: The export's pod does not have a priority above 0 and below the ledger's pod.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n reports get deployment export -o jsonpath='{.status.updatedReplicas}/{.status.availableReplicas}')" = 1/1 ]
+          e=$(kubectl -n reports get pods -l app=export -o json | jq '[.items[] | select(.metadata.deletionTimestamp == null) | .spec.priority // 0] | min')
+          l=$(kubectl -n payments get pods -l app=ledger -o json | jq '[.items[] | select(.metadata.deletionTimestamp == null) | .spec.priority // 0] | min')
+          [ "$e" -gt 0 ]
+          [ "$e" -lt "$l" ]
+      - id: export-never-evicts
+        description: The export's pod cannot evict other pods
+        failMessage: The export's pod may still preempt other pods to get a place.
+        script: |
+          [ "$(kubectl -n reports get pods -l app=export -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp == null) | .spec.preemptionPolicy] | unique | join(",")')" = Never ]
+
+solutions:
+  - title: Classes with kubectl create, assigned by patch
+    script: |
+      kubectl create priorityclass payments-first --value=100000 --description="Payment workloads that must run"
+      kubectl create priorityclass reports-soon --value=1000 --preemption-policy=Never --description="Ahead in the queue, never evicts"
+      kubectl -n payments patch deployment ledger --type merge -p '{"spec":{"template":{"spec":{"priorityClassName":"payments-first"}}}}'
+      kubectl -n reports patch deployment export --type merge -p '{"spec":{"template":{"spec":{"priorityClassName":"reports-soon"}}}}'
+  - title: Classes from a manifest, assigned by editing the exported Deployments
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: scheduling.k8s.io/v1
+      kind: PriorityClass
+      metadata:
+        name: critical-business
+      value: 1000000
+      globalDefault: false
+      description: Workloads the business cannot run without
+      ---
+      apiVersion: scheduling.k8s.io/v1
+      kind: PriorityClass
+      metadata:
+        name: audit-queue
+      value: 500
+      preemptionPolicy: Never
+      description: Scheduled before ordinary pods, without evicting any
+      YAML
+      kubectl -n payments get deployment ledger -o json | jq 'del(.metadata.resourceVersion) | .spec.template.spec.priorityClassName = "critical-business"' | kubectl replace -f -
+      kubectl -n reports get deployment export -o json | jq 'del(.metadata.resourceVersion) | .spec.template.spec.priorityClassName = "audit-queue"' | kubectl replace -f -
+
+wrong:
+  - title: Scaling the crunchers down by hand
+    fails: crunchers-untouched
+    script: |
+      kubectl -n reports scale deployment cruncher --replicas=3
+  - title: A class that is the default for every pod
+    fails: others-stay-default
+    script: |
+      kubectl create priorityclass everyone-first --value=100000 --global-default
+      kubectl -n payments rollout restart deployment ledger
+  - title: A class for the ledger that may not preempt, so nothing makes room
+    fails: ledger-runs
+    script: |
+      kubectl create priorityclass payments-first --value=100000 --preemption-policy=Never
+      kubectl -n payments patch deployment ledger --type merge -p '{"spec":{"template":{"spec":{"priorityClassName":"payments-first"}}}}'
+  - title: A full class for the export, which could evict
+    fails: export-never-evicts
+    script: |
+      kubectl create priorityclass payments-first --value=100000
+      kubectl create priorityclass reports-soon --value=1000
+      kubectl -n payments patch deployment ledger --type merge -p '{"spec":{"template":{"spec":{"priorityClassName":"payments-first"}}}}'
+      kubectl -n reports patch deployment export --type merge -p '{"spec":{"template":{"spec":{"priorityClassName":"reports-soon"}}}}'

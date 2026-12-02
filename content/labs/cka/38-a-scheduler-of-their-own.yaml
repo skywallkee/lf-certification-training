@@ -1,0 +1,378 @@
+id: cka-schedulers-a-scheduler-of-their-own
+title: "A scheduler of their own"
+summary: "Run a second kube-scheduler next to the default one, hand it one team's workload, and repair a pod that asks for a scheduler nobody runs."
+lessons: [cka-multiple-schedulers]
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+  - cka/troubleshooting/troubleshoot-cluster-components
+type: build
+level: 3
+minutes: 25
+images: [nginx:1.29-alpine, registry.k8s.io/kube-scheduler:v1.34.13]
+docs:
+  - title: "Kubernetes docs: Configure Multiple Schedulers"
+    url: https://kubernetes.io/docs/tasks/extend-kubernetes/configure-multiple-schedulers/
+  - title: "Kubernetes docs: Scheduler Configuration"
+    url: https://kubernetes.io/docs/reference/scheduling/config/
+
+scenario: |
+  The machine learning team at Larkspur Outfitters wants to try its own scheduling settings without touching
+  the scheduler everybody else depends on. The plan: a second scheduler, named `larkspur-scheduler`, that
+  places only the pods that ask for it. The platform team prepared the service account `larkspur-scheduler`
+  in `kube-system` with the permissions a scheduler needs. The scheduler itself is yours to run.
+
+  This cluster runs its default scheduler inside the k3s server process, so there is no scheduler pod to copy
+  from. The image to use is `registry.k8s.io/kube-scheduler:v1.34.13`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: ml
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: larkspur-scheduler
+    namespace: kube-system
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRoleBinding
+  metadata:
+    name: larkspur-scheduler-as-kube-scheduler
+  subjects:
+    - kind: ServiceAccount
+      name: larkspur-scheduler
+      namespace: kube-system
+  roleRef:
+    kind: ClusterRole
+    name: system:kube-scheduler
+    apiGroup: rbac.authorization.k8s.io
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRoleBinding
+  metadata:
+    name: larkspur-scheduler-as-volume-scheduler
+  subjects:
+    - kind: ServiceAccount
+      name: larkspur-scheduler
+      namespace: kube-system
+  roleRef:
+    kind: ClusterRole
+    name: system:volume-scheduler
+    apiGroup: rbac.authorization.k8s.io
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata:
+    name: larkspur-scheduler-extension-apiserver-authentication-reader
+    namespace: kube-system
+  subjects:
+    - kind: ServiceAccount
+      name: larkspur-scheduler
+      namespace: kube-system
+  roleRef:
+    kind: Role
+    name: extension-apiserver-authentication-reader
+    apiGroup: rbac.authorization.k8s.io
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: trainer
+    namespace: ml
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: trainer
+    template:
+      metadata:
+        labels:
+          app: trainer
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: trainer
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+
+setup: |
+  # Bare pods need their namespace's default service account, which appears a moment after the namespace.
+  timeout 60 sh -c "until kubectl -n reports get serviceaccount default >/dev/null 2>&1; do sleep 1; done"
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: nightly
+    namespace: reports
+    labels:
+      app: nightly
+  spec:
+    schedulerName: larkspur-schedular
+    terminationGracePeriodSeconds: 2
+    containers:
+      - name: nightly
+        image: nginx:1.29-alpine
+  YAML
+  kubectl -n ml rollout status deployment trainer --timeout=150s
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+
+tasks:
+  - id: scheduler
+    title: Run the second scheduler
+    weight: 45
+    goal: |
+      Run a second scheduler in `kube-system` with the service account `larkspur-scheduler` and the image
+      `registry.k8s.io/kube-scheduler:v1.34.13`. It must place every pod that asks for the scheduler name
+      `larkspur-scheduler`, next to the default scheduler, which keeps doing its job.
+    hints:
+      - "A scheduler is an ordinary program that talks to the API server. It can run as a Deployment. What tells it which pods are its own?"
+      - "The name lives in a configuration file the scheduler reads at start, in a profile. See 'How a second scheduler works' in the lesson. The docs tab has a complete example under 'Configure Multiple Schedulers'."
+      - "Put a KubeSchedulerConfiguration with one profile for the name in a ConfigMap, mount it into a Deployment that runs `kube-scheduler --config=<that file>` under the prepared service account, and switch leader election off in the file. Then read its logs."
+    checks:
+      - id: second-scheduler-places-pods
+        description: A pod that asks for larkspur-scheduler gets a node
+        failMessage: A test pod that asks for the scheduler larkspur-scheduler was not given a node. Is the scheduler running, and does it serve that name?
+        wait: 40s
+        script: |
+          kubectl create namespace lfct-probe --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+          name="probe-$RANDOM$RANDOM"
+          trap 'kubectl -n lfct-probe delete pod "$name" --wait=false --ignore-not-found >/dev/null 2>&1' EXIT
+          kubectl -n lfct-probe run "$name" --image=nginx:1.29-alpine --overrides='{"spec":{"schedulerName":"larkspur-scheduler","terminationGracePeriodSeconds":0}}' >/dev/null
+          kubectl -n lfct-probe wait --for=condition=PodScheduled "pod/$name" --timeout=12s
+      - id: default-scheduler-works
+        guard: true
+        description: A pod that asks for no scheduler still gets a node
+        failMessage: A test pod without a scheduler name was not given a node. The default scheduler must keep working.
+        script: |
+          kubectl create namespace lfct-probe --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+          name="probe-$RANDOM$RANDOM"
+          trap 'kubectl -n lfct-probe delete pod "$name" --wait=false --ignore-not-found >/dev/null 2>&1' EXIT
+          kubectl -n lfct-probe run "$name" --image=nginx:1.29-alpine --overrides='{"spec":{"terminationGracePeriodSeconds":0}}' >/dev/null
+          kubectl -n lfct-probe wait --for=condition=PodScheduled "pod/$name" --timeout=12s
+          [ "$(kubectl -n lfct-probe get pod "$name" -o jsonpath='{.spec.schedulerName}')" = default-scheduler ]
+
+  - id: trainer
+    title: Hand the trainer to the new scheduler
+    weight: 35
+    goal: |
+      The pods of the Deployment `trainer` in `ml` must be placed by `larkspur-scheduler` from now on, and both
+      must be running. The Deployment `storefront` in `shop` stays with the default scheduler.
+    hints:
+      - "Which scheduler places a pod is decided by the pod, not by the scheduler."
+      - "One field in the pod spec names the scheduler. In a Deployment it belongs in the pod template. See 'What a scheduler is to Kubernetes' in the lesson."
+      - "Set `schedulerName` in the trainer's pod template and let the rollout replace the pods. The Scheduled event of a new pod shows who placed it."
+    checks:
+      - id: trainer-placed
+        description: Both trainer pods were placed by larkspur-scheduler and run
+        failMessage: The trainer does not have two running pods that were placed by larkspur-scheduler.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n ml get deployment trainer -o jsonpath='{.status.updatedReplicas}/{.status.availableReplicas}/{.status.replicas}')" = 2/2/2 ]
+          pods=$(kubectl -n ml get pods -l app=trainer -o json | jq -c '[.items[] | select(.metadata.deletionTimestamp == null)]')
+          [ "$(echo "$pods" | jq '[.[] | select(.spec.schedulerName == "larkspur-scheduler" and .spec.nodeName != null)] | length')" = 2 ]
+          [ "$(echo "$pods" | jq '[.[] | select(.spec.schedulerName != "larkspur-scheduler")] | length')" = 0 ]
+          for p in $(echo "$pods" | jq -r '.[].metadata.name'); do
+            by=$(kubectl -n ml get events --field-selector "involvedObject.name=$p,reason=Scheduled" -o jsonpath='{.items[0].reportingComponent}')
+            [ "$by" = larkspur-scheduler ]
+          done
+      - id: storefront-stays
+        guard: true
+        description: The storefront stays with the default scheduler and keeps running
+        failMessage: The storefront's pods no longer use the default scheduler, or two of them are not running.
+        wait: 30s
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.availableReplicas}')" = 2 ]
+          [ "$(kubectl -n shop get pods -l app=storefront -o json | jq '[.items[] | select(.spec.schedulerName != "default-scheduler")] | length')" = 0 ]
+
+  - id: nightly
+    title: Get the nightly pod placed
+    weight: 20
+    goal: |
+      The pod `nightly` in `reports` was written for the new scheduler and has been waiting ever since. Even
+      with the new scheduler running it will not start. Find out why, and get a pod named `nightly` running
+      in `reports`, placed by `larkspur-scheduler`.
+    hints:
+      - "A pod that no scheduler has touched has no events at all. Which name does this pod ask for, letter by letter?"
+      - "The scheduler name of an existing pod cannot be edited. See 'A Pod for the second scheduler stays Pending' in the lesson."
+      - "Save the pod's manifest, correct the scheduler name in the file and replace the pod with it, for example with `kubectl replace --force -f`."
+    checks:
+      - id: nightly-placed
+        description: The pod nightly asks for larkspur-scheduler and runs
+        failMessage: There is no running pod nightly in reports that asks for larkspur-scheduler.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n reports get pod nightly -o jsonpath='{.spec.schedulerName}')" = larkspur-scheduler ]
+          [ "$(kubectl -n reports get pod nightly -o jsonpath='{.status.phase}')" = Running ]
+
+solutions:
+  - title: A Deployment with its configuration in a ConfigMap
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: larkspur-scheduler-config
+        namespace: kube-system
+      data:
+        config.yaml: |
+          apiVersion: kubescheduler.config.k8s.io/v1
+          kind: KubeSchedulerConfiguration
+          profiles:
+            - schedulerName: larkspur-scheduler
+          leaderElection:
+            leaderElect: false
+      ---
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: larkspur-scheduler
+        namespace: kube-system
+        labels:
+          component: larkspur-scheduler
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            component: larkspur-scheduler
+        template:
+          metadata:
+            labels:
+              component: larkspur-scheduler
+          spec:
+            serviceAccountName: larkspur-scheduler
+            containers:
+              - name: kube-scheduler
+                image: registry.k8s.io/kube-scheduler:v1.34.13
+                command:
+                  - kube-scheduler
+                  - --config=/etc/kubernetes/larkspur-scheduler/config.yaml
+                livenessProbe:
+                  httpGet: { path: /healthz, port: 10259, scheme: HTTPS }
+                  initialDelaySeconds: 15
+                readinessProbe:
+                  httpGet: { path: /healthz, port: 10259, scheme: HTTPS }
+                volumeMounts:
+                  - name: config
+                    mountPath: /etc/kubernetes/larkspur-scheduler
+            volumes:
+              - name: config
+                configMap:
+                  name: larkspur-scheduler-config
+      YAML
+      kubectl -n kube-system rollout status deployment larkspur-scheduler --timeout=120s
+      kubectl -n ml patch deployment trainer --type merge -p '{"spec":{"template":{"spec":{"schedulerName":"larkspur-scheduler"}}}}'
+      kubectl -n reports get pod nightly -o yaml > nightly.yaml
+      sed -i 's/larkspur-schedular/larkspur-scheduler/' nightly.yaml
+      kubectl replace --force -f nightly.yaml
+  - title: A single Pod with its configuration from kubectl
+    script: |
+      kubectl -n kube-system create configmap second-scheduler --from-literal=scheduler.yaml='
+      apiVersion: kubescheduler.config.k8s.io/v1
+      kind: KubeSchedulerConfiguration
+      profiles:
+        - schedulerName: larkspur-scheduler
+      leaderElection:
+        leaderElect: false
+      '
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: second-scheduler
+        namespace: kube-system
+      spec:
+        serviceAccountName: larkspur-scheduler
+        containers:
+          - name: scheduler
+            image: registry.k8s.io/kube-scheduler:v1.34.13
+            command:
+              - kube-scheduler
+              - --config=/config/scheduler.yaml
+              - --v=2
+            volumeMounts:
+              - name: config
+                mountPath: /config
+        volumes:
+          - name: config
+            configMap:
+              name: second-scheduler
+      YAML
+      kubectl -n kube-system wait --for=condition=Ready pod/second-scheduler --timeout=120s
+      kubectl -n reports delete pod nightly
+      kubectl -n reports run nightly --image=nginx:1.29-alpine --overrides='{"spec":{"schedulerName":"larkspur-scheduler"}}'
+      kubectl -n ml get deployment trainer -o json | jq 'del(.metadata.resourceVersion) | .spec.template.spec.schedulerName = "larkspur-scheduler"' | kubectl replace -f -
+
+wrong:
+  - title: Pointing the trainer at a scheduler that nobody runs
+    fails: trainer-placed
+    script: |
+      kubectl -n ml patch deployment trainer --type merge -p '{"spec":{"template":{"spec":{"schedulerName":"larkspur-scheduler"}}}}'
+  - title: Giving the nightly pod to the default scheduler instead
+    fails: nightly-placed
+    script: |
+      kubectl -n reports delete pod nightly
+      kubectl -n reports run nightly --image=nginx:1.29-alpine
+  - title: A scheduler that serves another name
+    fails: second-scheduler-places-pods
+    script: |
+      kubectl -n kube-system create configmap second-scheduler --from-literal=scheduler.yaml='
+      apiVersion: kubescheduler.config.k8s.io/v1
+      kind: KubeSchedulerConfiguration
+      profiles:
+        - schedulerName: larkspur
+      leaderElection:
+        leaderElect: false
+      '
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: second-scheduler
+        namespace: kube-system
+      spec:
+        serviceAccountName: larkspur-scheduler
+        containers:
+          - name: scheduler
+            image: registry.k8s.io/kube-scheduler:v1.34.13
+            command:
+              - kube-scheduler
+              - --config=/config/scheduler.yaml
+            volumeMounts:
+              - name: config
+                mountPath: /config
+        volumes:
+          - name: config
+            configMap:
+              name: second-scheduler
+      YAML
