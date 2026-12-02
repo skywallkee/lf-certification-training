@@ -30,7 +30,7 @@ function rng(seed: number) {
 
 /** How often learners get each domain right before practice helps; unlisted domains sit at 0.72. */
 const DOMAIN_ACCURACY: Record<string, number> = {
-  "cka/storage": 0.46,
+  "cka/storage": 0.36,
   "cka/troubleshooting": 0.52,
   "cka/servicing-networking": 0.66,
   "cka/workloads-scheduling": 0.76,
