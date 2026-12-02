@@ -1,0 +1,645 @@
+---
+id: cka-pod-networking
+section: networking
+title: "Pod Networking: one flat network for every Pod"
+summary: "Kubernetes ships no Pod network, only rules: every Pod gets its own IP, and all Pods reach each other on any node without NAT. This lesson builds such a network by hand with bridges, veth pairs and routes, then shows how that script becomes a CNI plugin."
+minutes: 17
+competencies:
+  - cka/servicing-networking/connectivity-between-pods
+  - cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+  - cka/troubleshooting/troubleshoot-services-networking
+docs:
+  - title: "Kubernetes docs: Services, Load Balancing, and Networking (the network model)"
+    url: https://kubernetes.io/docs/concepts/services-networking/
+  - title: "Kubernetes docs: Cluster Networking"
+    url: https://kubernetes.io/docs/concepts/cluster-administration/networking/
+  - title: "Kubernetes docs: Pods, Pod networking"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/#pod-networking
+  - title: "Kubernetes docs: Network Plugins"
+    url: https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/
+  - title: "Kubernetes docs: Installing Addons, Networking and Network Policy"
+    url: https://kubernetes.io/docs/concepts/cluster-administration/addons/#networking-and-network-policy
+  - title: "Kubernetes docs: Debug Services"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
+mock: false
+diagrams:
+  model:
+    title: "The rules of the Pod network"
+    caption: "Kubernetes does not say how to build the network. It says what must be true: every Pod has its own address, Pods reach Pods on any node by that address without NAT, and the node's own agents reach its Pods."
+    nodes:
+      - { id: a, label: "Pod A", sub: "10.244.1.2", icon: pod, col: 0, row: 0, tone: primary }
+      - { id: b, label: "Pod B", sub: "10.244.1.3", icon: pod, col: 0, row: 1 }
+      - { id: kubelet, label: "kubelet", sub: "probes its Pods", icon: process, col: 0, row: 2 }
+      - { id: c, label: "Pod C", sub: "10.244.2.2", icon: pod, col: 2, row: 0, tone: primary }
+    edges:
+      - { from: a, to: b, label: "same node", both: true }
+      - { from: a, to: c, label: "by Pod IP, no NAT", both: true }
+      - { from: kubelet, to: b, label: "node to Pod" }
+    groups:
+      - { id: n1, label: "node01", nodes: [a, b, kubelet] }
+      - { id: n2, label: "node02", nodes: [c] }
+  shared-namespace:
+    title: "One Pod, one network namespace"
+    caption: "The pause container owns the Pod's namespace and its eth0. Every other container of the Pod joins that namespace, so they share one address and reach each other on localhost."
+    nodes:
+      - { id: pause, label: "pause container", sub: "owns the namespace", icon: container, col: 0, row: 0, tone: muted }
+      - { id: app, label: "nginx", sub: "listens on :80", icon: container, col: 1, row: 0, tone: primary }
+      - { id: side, label: "log agent", sub: "curl localhost:80", icon: container, col: 2, row: 0 }
+      - { id: eth, label: "eth0", sub: "10.244.1.2", icon: generic, col: 0, row: 1, tone: success }
+    edges:
+      - { from: app, to: pause, label: "joins" }
+      - { from: side, to: app, label: "calls" }
+      - { from: pause, to: eth, label: "has" }
+    groups:
+      - { id: pod, label: "Pod web", nodes: [pause, app, side, eth] }
+  two-nodes:
+    title: "Two nodes, one Pod network"
+    caption: "Each node has a bridge with its own slice of the Pod range. A route on every node sends the other node's slice to that node's address, so the Pod's packet arrives unchanged."
+    nodes:
+      - { id: pa, label: "Pod A", sub: "10.244.1.2", icon: pod, col: 0, row: 0, tone: primary }
+      - { id: br1, label: "cni0", sub: "10.244.1.1/24", icon: proxy, col: 0, row: 1 }
+      - { id: eth1, label: "eth0", sub: "192.168.1.11", icon: node, col: 0, row: 2 }
+      - { id: lan, label: "Node network", sub: "192.168.1.0/24", icon: internet, col: 1, row: 2 }
+      - { id: eth2, label: "eth0", sub: "192.168.1.12", icon: node, col: 2, row: 2 }
+      - { id: br2, label: "cni0", sub: "10.244.2.1/24", icon: proxy, col: 2, row: 1 }
+      - { id: pc, label: "Pod C", sub: "10.244.2.2", icon: pod, col: 2, row: 0, tone: primary }
+    edges:
+      - { from: pa, to: br1, label: "veth, default route" }
+      - { from: br1, to: eth1, label: "10.244.2.0/24 via .12" }
+      - { from: eth1, to: lan, label: "to .12" }
+      - { from: lan, to: eth2, label: "arrives" }
+      - { from: eth2, to: br2, label: "10.244.2.0/24 is local" }
+      - { from: br2, to: pc, label: "veth" }
+    groups:
+      - { id: n1, label: "node01", nodes: [pa, br1, eth1] }
+      - { id: n2, label: "node02", nodes: [pc, br2, eth2] }
+  two-ways:
+    title: "Two ways to carry Pod traffic between nodes"
+    caption: "Direct routing sends the Pod's packet as it is and needs a network that accepts the routes. An overlay wraps it in a packet between node addresses and works on any network, at the price of a smaller MTU."
+    nodes:
+      - { id: r1, label: "Direct routing", sub: "a route per node", icon: proxy, col: 0, row: 0, tone: primary }
+      - { id: r2, label: "Packet unchanged", sub: "from Pod IP to Pod IP", icon: file, col: 1, row: 0 }
+      - { id: r3, label: "Needs", sub: "routes on the network", icon: policy, col: 2, row: 0, tone: warning }
+      - { id: o1, label: "Overlay", sub: "VXLAN, IP-in-IP", icon: proxy, col: 0, row: 1, tone: primary }
+      - { id: o2, label: "Packet wrapped", sub: "outer: node IPs", icon: file, col: 1, row: 1 }
+      - { id: o3, label: "Works anywhere", sub: "about 50 bytes of MTU", icon: policy, col: 2, row: 1, tone: success }
+    edges:
+      - { from: r1, to: r2, label: "sends" }
+      - { from: r2, to: r3, label: "so" }
+      - { from: o1, to: o2, label: "sends" }
+      - { from: o2, to: o3, label: "so" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Pod Networking"
+      narration: >-
+        The nodes of your cluster can talk to each other. Now the Pods need a network of their own. Kubernetes does
+        not ship one. It only states the rules, and in this lesson you will build a network that follows them, step
+        by step.
+      visual:
+        kind: title
+        heading: "Pod Networking"
+        subheading: "One flat network for every Pod"
+    - id: model
+      title: "The rules"
+      narration: >-
+        Here are the rules. Every Pod gets its own address, unique in the whole cluster. A Pod reaches every other
+        Pod on the same node by that address. A Pod reaches every Pod on other nodes in the same way, with no
+        address translation in between. And the agents of a node, such as the kubelet, reach the Pods on that node.
+      visual:
+        kind: diagram
+        diagram: model
+        steps:
+          - [n1, n2]
+          - [a, b, c]
+          - [a-b]
+          - [a-c]
+          - [kubelet, kubelet-b]
+    - id: shared
+      title: "A Pod shares one namespace"
+      narration: >-
+        First, what gets the address? Not a container, but the Pod. A small pause container owns the Pod's network
+        namespace and its interface. The application container joins that namespace. So does every other container
+        of the Pod, which is why they reach each other on localhost.
+      visual:
+        kind: diagram
+        diagram: shared-namespace
+        steps:
+          - [pod]
+          - [pod]
+          - [pause, eth, pause-eth]
+          - [app, app-pause]
+          - [side, side-app]
+    - id: one-node
+      title: "Step one: a bridge on each node"
+      narration: >-
+        Now build the network. On each node, create a bridge and bring it up. Give each node its own slice of the
+        Pod range, and give the bridge the first address of that slice. For every Pod, create a veth pair and
+        attach one end to the bridge. Move the other end into the Pod's namespace, with an address and a default
+        route. Pods on the same node can now reach each other.
+      visual:
+        kind: code
+        heading: "On node01, for one Pod"
+        lang: bash
+        code: |
+          ip link add cni0 type bridge
+          ip link set cni0 up
+          ip addr add 10.244.1.1/24 dev cni0
+
+          ip link add veth-a type veth peer name veth-a-br
+          ip link set veth-a-br master cni0 up
+
+          ip link set veth-a netns $NETNS name eth0
+          ip -n $NETNS addr add 10.244.1.2/24 dev eth0
+          ip -n $NETNS link set eth0 up
+          ip -n $NETNS route add default via 10.244.1.1
+        steps: ["1-3", "1-2", "3", "5-6", "8-11", "1-11"]
+    - id: two-nodes
+      title: "Step two: routes between nodes"
+      narration: >-
+        Pods on different nodes still cannot talk, because a node knows nothing about the other node's slice. Follow
+        a packet from Pod A to Pod C. It leaves the Pod through its veth and reaches the bridge. A route on the
+        first node says that the second slice lives behind the second node's address. The packet crosses the node
+        network. The second node sees that the destination is on its own bridge. And the packet reaches Pod C
+        unchanged.
+      visual:
+        kind: diagram
+        diagram: two-nodes
+        steps:
+          - [n1, n2]
+          - [pa, pc]
+          - [pa-br1, br1]
+          - [br1-eth1, eth1]
+          - [eth1-lan, lan, lan-eth2, eth2]
+          - [eth2-br2, br2]
+          - [br2-pc, pc]
+    - id: routes-terminal
+      title: "The routes"
+      narration: >-
+        One route per other node is all it takes. Add it on the first node, and the mirror image on the second.
+        Then a Pod on one node reaches a Pod on the other by its address.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "ssh node01 sudo ip route add 10.244.2.0/24 via 192.168.1.12"
+            out: ""
+          - cmd: "ssh node02 sudo ip route add 10.244.1.0/24 via 192.168.1.11"
+            out: ""
+          - cmd: "kubectl exec pod-a -- ping -c 1 10.244.2.2"
+            out: "64 bytes from 10.244.2.2: seq=0 ttl=62 time=0.487 ms\n1 packets transmitted, 1 packets received, 0% packet loss"
+    - id: script
+      title: "From a script to a plugin"
+      narration: >-
+        Nobody types these commands for thousands of Pods. Put them in a script with two sections, one that
+        connects a Pod and one that cleans up. Tell the container runtime where the script is. From then on the
+        runtime runs it with the add command for every new Pod, and with del for every Pod that goes away. A
+        script that follows this contract is a CNI plugin.
+      visual:
+        kind: points
+        heading: "Automating it"
+        items:
+          - "The same steps for every Pod"
+          - "A script with an ADD and a DEL section"
+          - "Configured for the container runtime"
+          - "Run by the runtime for each Pod"
+          - "That contract is CNI"
+    - id: ways
+      title: "Routing or overlay"
+      narration: >-
+        Real plugins connect the nodes in one of two ways. With direct routing, the Pod's packet travels as it is,
+        so the network between the nodes must accept routes for Pod addresses. With an overlay, the plugin wraps
+        the packet inside another packet that travels between node addresses. An overlay works on any network, and
+        it costs a few bytes of every packet.
+      visual:
+        kind: diagram
+        diagram: two-ways
+        steps:
+          - [r1, o1]
+          - [r1, r1-r2, r2, r2-r3, r3]
+          - [o1, o1-o2, o2]
+          - [o2-o3, o3]
+    - id: tricks
+      title: "Tricks"
+      narration: >-
+        First, test Pod networking with Pod addresses, never with Service names, so you test only one layer.
+        Second, compare a Pod on the same node with a Pod on another node, because the difference tells you where
+        the fault is. Third, read the events of a Pod that hangs in container creating, since the network plugin
+        reports its errors there. And last, use a temporary Pod with network tools instead of installing them into
+        application images.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "Test with Pod IPs from kubectl get pods -o wide"
+          - "Same node works, other node fails: routes or tunnel"
+          - "ContainerCreating: kubectl describe pod, read Events"
+          - "kubectl run tmp --rm -it --image=busybox:1.37 -- sh"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Kubernetes sets the rules and a CNI plugin builds the Pod network. Each Pod has one namespace and one
+        address, shared by its containers. Each node has its own slice of the Pod range, with a bridge and a veth
+        pair per Pod. Routes or an overlay carry traffic between the nodes without address translation. Next, you
+        will see how Kubernetes finds and runs the plugin.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Rules from Kubernetes, network from a CNI plugin"
+          - "One namespace and one IP per Pod"
+          - "A slice of the Pod range per node"
+          - "Routes or overlay between nodes, no NAT"
+          - "Next: CNI in Kubernetes"
+---
+
+## What this lesson is about
+
+The Cluster Networking lesson ended with four problems. This lesson solves the second one: **Pod to Pod**. It is
+the layer everything else stands on. Services, DNS, Ingress and network policies all assume that any Pod can
+already reach any other Pod by its address.
+
+Kubernetes has a surprising position here: it does **not** include a Pod network. It defines what the network
+must do and expects you to install something that does it. To understand what that "something" has to achieve,
+this lesson builds a working Pod network from the pieces you already know (namespaces, veth pairs, bridges,
+routes) and then turns the result into a CNI plugin.
+
+<KeyIdea>
+Every Pod gets its own IP address, and every Pod can reach every other Pod on any node by that address, without
+NAT. Kubernetes only states these rules. A CNI plugin implements them: on each node it connects Pods to a local
+network with its own slice of the Pod range, and it makes the slices of all nodes reachable from each other, by
+routes or by an overlay.
+</KeyIdea>
+
+## The model
+
+The documentation calls it the Kubernetes network model:
+
+1. **Each Pod gets its own unique, cluster-wide IP address.** All containers of the Pod share it.
+2. **All Pods can communicate with all other Pods**, on the same node or on different nodes, **directly, without
+   proxies or address translation (NAT)**.
+3. **Agents on a node** (the kubelet, system daemons) **can communicate with all Pods on that node.**
+
+<Diagram id="model" />
+
+Compare this with Docker on a single host, where containers on different hosts needed published ports. The model
+removes all of that. A Pod behaves like a small virtual machine on one big flat network:
+
+- A program can listen on its natural port (80, 5432) in every Pod, because each Pod has its own address.
+- The address a Pod sees as its own is the address others use to reach it. Nothing is rewritten in between.
+- No Pod needs to know which node another Pod runs on.
+
+What the model leaves open is **how** this is built, which address range is used and how nodes are connected.
+Those are the plugin's choices.
+
+### One Pod, one namespace
+
+The unit that gets an address is the Pod, not the container. When a Pod starts, the container runtime first
+creates the Pod **sandbox**: a network namespace, held open by a tiny container that runs the `pause` image. The
+CNI plugin wires that namespace. Then every container of the Pod is started inside it.
+
+<Diagram id="shared-namespace" />
+
+The consequences:
+
+- Containers of one Pod reach each other on `localhost`.
+- They share one set of ports. Two containers in the same Pod cannot both listen on port 80.
+- If an application container crashes and restarts, the Pod keeps its address, because the pause container and
+  the namespace stay. The address only changes when the Pod is replaced.
+
+<Callout kind="note" title="Pods on the host network are the exception">
+A Pod with `hostNetwork: true` gets no namespace of its own. It uses the node's interfaces and shows the node's
+address in `kubectl get pods -o wide`. The static control plane Pods, kube-proxy and most CNI plugin Pods run
+this way, which is how they can work before any Pod network exists.
+</Callout>
+
+## Building a Pod network by hand
+
+Take a cluster with two worker nodes on the node network `192.168.1.0/24` and the Pod range `10.244.0.0/16`:
+
+| Node | Node address | Its slice of the Pod range | Bridge address |
+|------|--------------|----------------------------|----------------|
+| `node01` | `192.168.1.11` | `10.244.1.0/24` | `10.244.1.1` |
+| `node02` | `192.168.1.12` | `10.244.2.0/24` | `10.244.2.1` |
+
+### Step 1: a bridge on each node
+
+Each node gets a bridge, the local network of its Pods. Each bridge gets a **different** subnet, because Pod
+addresses must be unique across the cluster.
+
+```bash
+# on node01
+ip link add cni0 type bridge
+ip link set cni0 up
+ip addr add 10.244.1.1/24 dev cni0
+
+# on node02
+ip link add cni0 type bridge
+ip link set cni0 up
+ip addr add 10.244.2.1/24 dev cni0
+```
+
+### Step 2: connect each Pod
+
+For every new Pod, with its namespace path in `$NETNS`:
+
+```bash
+ip link add veth-a type veth peer name veth-a-br      # a virtual cable
+ip link set veth-a-br master cni0 up                  # one end into the bridge
+
+ip link set veth-a netns "$NETNS" name eth0           # the other end into the Pod, as eth0
+ip -n "$NETNS" addr add 10.244.1.2/24 dev eth0        # a free address from this node's slice
+ip -n "$NETNS" link set eth0 up
+ip -n "$NETNS" route add default via 10.244.1.1       # the bridge is the gateway
+```
+
+After this, all Pods of `node01` reach each other through the bridge, and the node reaches them because it has an
+address on the same bridge. Rules 1 and 3 hold, and rule 2 holds within one node.
+
+### Step 3: connect the nodes
+
+A Pod on `node01` pings `10.244.2.2`. The packet follows the Pod's default route to the bridge, and then
+`node01` must forward it. It has no route for `10.244.2.0/24`, so the packet goes to the default gateway and is
+lost. Each node needs to know where the other slices are:
+
+```bash
+# on node01
+ip route add 10.244.2.0/24 via 192.168.1.12
+
+# on node02
+ip route add 10.244.1.0/24 via 192.168.1.11
+```
+
+<Diagram id="two-nodes" />
+
+Now the packet from Pod A to Pod C travels: veth, bridge on `node01`, route to `192.168.1.12`, across the node
+network, bridge on `node02`, veth, Pod C. Source and destination address are the Pod addresses the whole way.
+That is rule 2.
+
+With more nodes the number of routes grows: every node needs one route per other node. You can put them on each
+node, or put all of them on the router of the node network, if all nodes use it as their gateway. Either way,
+the separate `/24` bridges now act as one network, `10.244.0.0/16`.
+
+<Callout kind="warning" title="Forwarding must be on">
+In step 3 the nodes act as routers for Pod traffic. That only works with `net.ipv4.ip_forward = 1` on every node,
+which is why it is an installation requirement. With forwarding off, Pods on the same node work and Pods on
+different nodes do not.
+</Callout>
+
+### Step 4: automate it
+
+Typing step 2 for every Pod is impossible in a cluster where Pods come and go every minute. Put it in a script:
+
+```bash
+#!/bin/sh
+# net-script.sh <ADD|DEL> <container-id> <netns-path>
+case "$1" in
+  ADD)
+    # create the veth pair
+    # attach one end to cni0
+    # move the other end into the namespace as eth0
+    # choose a free IP from this node's slice and assign it
+    # bring the interfaces up, add the default route
+    ;;
+  DEL)
+    # delete the veth pair
+    # give the IP address back
+    ;;
+esac
+```
+
+This is where the previous lessons meet. A program that connects a namespace on `ADD`, cleans up on `DEL` and
+follows the CNI conventions for parameters and output **is a CNI plugin**. The container runtime is configured
+with the directory of plugin binaries and the directory of network configuration, and for each Pod sandbox it
+creates, it runs the plugin:
+
+<Flow label="A new Pod gets its address" steps={["kubelet asks the runtime for a sandbox", "Runtime creates the network namespace", "Runtime runs the CNI plugin with ADD", "Plugin wires eth0 and returns the IP", "kubelet reports the IP in the Pod status"]} />
+
+The lesson CNI in Kubernetes shows the directories and the configuration on a real node. The lesson after it
+looks at how a plugin chooses free addresses.
+
+## How real plugins connect the nodes
+
+Steps 1, 2 and 4 look much the same in most plugins. Step 3 is where they differ, because static routes typed by
+hand do not scale and do not work on every network.
+
+<Diagram id="two-ways" />
+
+| Approach | How a packet crosses nodes | Needs | Examples |
+|----------|---------------------------|-------|----------|
+| **Direct routing** | Unchanged. Each node has a route per other node's slice, maintained by the plugin | Nodes on the same layer 2 network, or a network that learns the routes (BGP, cloud route tables) | Flannel `host-gw`, Calico with BGP, cloud provider plugins |
+| **Overlay** | Wrapped ("encapsulated") in a packet from node address to node address, unwrapped on arrival | Only that nodes reach each other, plus an open tunnel port | Flannel VXLAN, Calico VXLAN or IP-in-IP, Cilium VXLAN or Geneve |
+
+An overlay does not break rule 2. The wrapping happens between the nodes. The Pods at both ends see the original
+packet with Pod addresses, and no address is translated.
+
+<DeepDive title="What an overlay costs, and how nodes get their slices">
+**MTU.** The wrapper needs space. VXLAN adds 50 bytes, so on a network with an MTU of 1500 the Pod interfaces get
+1450. Plugins set this themselves. When the MTU is wrong, small requests work and large transfers hang, which is
+one of the more confusing network faults.
+
+**Where the slices come from.** With `kubeadm init --pod-network-cidr=10.244.0.0/16`, the controller manager
+runs with `--allocate-node-cidrs=true` and gives each node a slice in `spec.podCIDR`:
+
+```bash
+kubectl get nodes -o custom-columns=NAME:.metadata.name,PODCIDR:.spec.podCIDR
+```
+
+```text
+NAME           PODCIDR
+controlplane   10.244.0.0/24
+node01         10.244.1.0/24
+node02         10.244.2.0/24
+```
+
+Flannel reads these slices. Calico and Cilium by default manage their own address pools and ignore
+`spec.podCIDR`, so in such clusters the Pod addresses on a node need not match that field.
+
+**No bridge at all.** A bridge per node is the classic design, and it is what the reference `bridge` plugin and
+Flannel build. Calico instead gives each Pod a `/32` route on the node and no bridge. Cilium attaches eBPF
+programs to the Pod's veth. The rules of the model are the same. Only the wiring differs.
+</DeepDive>
+
+## Using it
+
+<Example title="Verify the model on a running cluster">
+Start two Pods and force them onto different nodes, then test by Pod address.
+
+```bash
+kubectl run pod-a --image=nginx:1.29-alpine --overrides='{"spec":{"nodeName":"node01"}}'
+kubectl run pod-c --image=nginx:1.29-alpine --overrides='{"spec":{"nodeName":"node02"}}'
+kubectl get pods -o wide
+```
+
+```text
+NAME    READY   STATUS    RESTARTS   AGE   IP           NODE
+pod-a   1/1     Running   0          20s   10.244.1.2   node01
+pod-c   1/1     Running   0          15s   10.244.2.2   node02
+```
+
+```bash
+kubectl exec pod-a -- wget -qO- -T 2 http://10.244.2.2 | head -n 4       # Pod to Pod, across nodes
+ssh node02 curl -s -o /dev/null -w '%{http_code}\n' http://10.244.2.2    # node to its own Pod
+```
+
+```text
+<!DOCTYPE html>
+<html>
+<head>
+<title>Welcome to nginx!</title>
+200
+```
+
+Each Pod has its own address from its node's slice, the Pods reach each other across nodes on port 80 without
+any port mapping, and the node reaches its Pod.
+</Example>
+
+<Example title="Prove that there is no NAT between Pods">
+nginx logs the address of each client. Call `pod-c` from `pod-a` and read the log:
+
+```bash
+kubectl exec pod-a -- wget -qO- http://10.244.2.2 >/dev/null
+kubectl logs pod-c --tail=1
+```
+
+```text
+10.244.1.2 - - [02/Dec/2026:14:31:07 +0000] "GET / HTTP/1.1" 200 615 "-" "Wget" "-"
+```
+
+The server sees `10.244.1.2`, the real address of `pod-a`, not a node address. That is the "without NAT" rule,
+and it is what makes network policies and access logs meaningful.
+</Example>
+
+<Example title="See the shared namespace of a multi-container Pod">
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  containers:
+    - name: nginx
+      image: nginx:1.29-alpine
+    - name: tools
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+```
+
+```bash
+kubectl apply -f web.yaml
+kubectl exec web -c tools -- wget -qO- http://localhost:80 | grep title
+kubectl exec web -c nginx -- hostname -i
+kubectl exec web -c tools -- hostname -i
+```
+
+```text
+<title>Welcome to nginx!</title>
+10.244.1.5
+10.244.1.5
+```
+
+The `tools` container reaches nginx on `localhost`, and both containers report the same address: one namespace,
+one `eth0`.
+</Example>
+
+<Example title="Troubleshoot: Pods on different nodes cannot reach each other">
+`pod-a` reaches Pods on `node01` but times out for `10.244.2.2`. Work along the path of the packet.
+
+```bash
+kubectl get pods -o wide                         # 1. addresses and nodes: is the target Running?
+ssh node01 ip route get 10.244.2.2               # 2. does node01 know the way?
+ssh node01 sysctl net.ipv4.ip_forward            # 3. may node01 forward?
+ssh node02 ip route get 10.244.1.2               # 4. the way back
+kubectl get pods -A -o wide | grep -iE 'flannel|calico|cilium|weave'   # 5. is the plugin running on both nodes?
+```
+
+```text
+10.244.2.2 via 192.168.1.1 dev eth0 src 192.168.1.11 uid 0
+```
+
+Step 2 answers with the **default gateway** instead of `node02` or a tunnel interface: `node01` has no route
+for `node02`'s slice. The plugin's Pod on one of the two nodes is not doing its job. Look at that Pod
+(`kubectl logs`, `kubectl describe`), and check that the plugin's ports are open between the nodes.
+</Example>
+
+<Example title="Troubleshoot: Pods stuck in ContainerCreating">
+```bash
+kubectl describe pod web | tail -n 4
+```
+
+```text
+Events:
+  Type     Reason                  Age   From     Message
+  Warning  FailedCreatePodSandBox  12s   kubelet  Failed to create pod sandbox: rpc error: ... plugin type="flannel" failed (add): failed to find plugin "flannel" in path [/opt/cni/bin]
+```
+
+The scheduler placed the Pod, the runtime created the sandbox and called the plugin, and the `ADD` failed. The
+message names the reason: the binary is missing on that node. Other frequent messages are `network plugin is not
+ready: cni config uninitialized` (no configuration in `/etc/cni/net.d`, the node is also `NotReady`) and
+`failed to allocate for range` (the node's slice has no free address left).
+</Example>
+
+## Tricks
+
+<Trick title="Test one layer at a time">
+For Pod networking, test with the **Pod IP**. A Service name adds DNS and kube-proxy to the path, and a failure
+no longer tells you which layer is broken. Order: Pod IP on the same node, Pod IP on another node, Service IP,
+Service name.
+</Trick>
+
+<Trick title="A throwaway Pod with tools">
+```bash
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- wget -qO- -T 2 http://10.244.2.2
+```
+
+It runs one command from inside the Pod network and deletes itself. Add
+`--overrides='{"spec":{"nodeName":"node01"}}'` to choose the node you test from.
+</Trick>
+
+<Trick title="Same node or other node?">
+This single comparison splits most faults. Same-node traffic only needs the bridge and the veth pairs.
+Cross-node traffic also needs IP forwarding, the routes or the tunnel, and the plugin's ports between nodes. If
+only cross-node fails, do not look at the Pod: look at the nodes.
+</Trick>
+
+<Trick title="Pin a test Pod to a node without YAML">
+`--overrides='{"spec":{"nodeName":"node02"}}'` on `kubectl run` places the Pod directly, without labels or
+affinity. For a quick test it is faster than writing a manifest.
+</Trick>
+
+<Trick title="Find the Pod behind an address">
+```bash
+kubectl get pods -A -o wide | grep -w 10.244.2.2
+```
+
+`-w` matches the whole address, so `10.244.2.2` does not also match `10.244.2.20`.
+</Trick>
+
+## Common mistakes
+
+- **Expecting a Pod network right after `kubeadm init`.** There is none until you install a CNI plugin. Nodes are
+  `NotReady` and CoreDNS is `Pending` until then.
+- **Thinking each container has its own IP.** The Pod has it. Containers of a Pod share the namespace, the address
+  and the port space.
+- **Running two containers of one Pod on the same port.** The second one fails with `address already in use`.
+- **Storing Pod IPs in configuration.** A Pod's address is stable only for the life of that Pod. Use a Service
+  for anything lasting.
+- **Giving all nodes the same Pod subnet.** Addresses repeat and routing between nodes is impossible. Each node
+  needs its own slice.
+- **Blaming the application when only cross-node traffic fails.** Check forwarding, routes and the plugin's ports
+  between nodes.
+- **Believing an overlay means NAT.** Encapsulation keeps the Pod addresses intact. The receiving Pod still sees
+  the sender's Pod IP.
+
+## Recap
+
+- Kubernetes defines the Pod network model and ships no implementation: every Pod has a unique IP, all Pods
+  reach each other on any node without NAT, and node agents reach their Pods.
+- A Pod is one network namespace, held by the pause container and shared by all its containers.
+- On each node a plugin connects Pods with veth pairs, usually to a bridge with the node's own slice of the Pod
+  range.
+- Between nodes, traffic travels by direct routes or through an overlay tunnel. Both keep the Pod addresses.
+- The steps are automated in a CNI plugin, which the container runtime runs with `ADD` and `DEL` for each Pod.
+- Troubleshoot by comparing same-node and cross-node traffic, and read `FailedCreatePodSandBox` events for
+  plugin errors.
