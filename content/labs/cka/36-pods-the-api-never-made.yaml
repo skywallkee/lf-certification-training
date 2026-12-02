@@ -1,0 +1,119 @@
+id: cka-static-pods-pods-the-api-never-made
+title: "Pods the API never made"
+summary: "Run a static pod on a worker whose kubelet reads its manifests from an unusual place, and get rid of a static pod that comes back every time it is deleted."
+lessons: [cka-static-pods]
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+type: build
+level: 2
+minutes: 15
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Create static Pods"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/static-pod/
+  - title: "Kubernetes docs: Kubelet Configuration (v1beta1)"
+    url: https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/
+
+scenario: |
+  Two jobs at Larkspur Outfitters that kubectl alone cannot do. The technicians want a small health page on
+  `node01` that keeps running even when the control plane is down, so it must be the node's own pod. And on
+  `controlplane` an exporter from an old monitoring system is still running: three people have deleted its pod
+  this month, and each time it was back within seconds.
+
+setup: |
+  ssh node01 'mkdir -p /etc/kubelet.d && sed -i "s#^staticPodPath:.*#staticPodPath: /etc/kubelet.d#" /var/lib/kubelet/config.yaml && systemctl restart kubelet'
+  ssh controlplane 'cat > /etc/kubernetes/manifests/old-exporter.yaml' <<MANIFEST
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: old-exporter
+    namespace: default
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: old-exporter
+        image: nginx:1.29-alpine
+  MANIFEST
+  timeout 120 sh -c 'until [ "$(kubectl -n default get pod old-exporter-controlplane -o jsonpath="{.status.phase}" 2>/dev/null)" = Running ]; do sleep 2; done'
+  kubectl wait --for=condition=Ready node/node01 --timeout=90s
+
+tasks:
+  - id: health
+    title: A static pod on node01
+    weight: 50
+    goal: |
+      Run a static pod on `node01`, named `node-health` in its manifest, in the namespace `default`, with the
+      image `nginx:1.29-alpine`. It is right when the API shows it as a running pod whose name ends in the
+      node's name. On this node the kubelet does not use the directory you may expect.
+    hints:
+      - "A static pod is a manifest file in the directory that the node's kubelet watches. Nothing is created with kubectl."
+      - "The kubelet's configuration file names that directory. See 'How it works' in the lesson."
+      - "`ssh node01 sudo grep staticPodPath /var/lib/kubelet/config.yaml` prints the directory. Write an ordinary Pod manifest there, for example with `kubectl run node-health --image=nginx:1.29-alpine --dry-run=client -o yaml` as a start."
+    checks:
+      - id: health-is-static
+        description: A static pod node-health runs on node01
+        failMessage: The API shows no running pod node-health-node01 in default that the kubelet of node01 started from a file with the image nginx:1.29-alpine.
+        wait: 90s
+        script: |
+          kubectl -n default get pod node-health-node01 -o json | jq -e '.status.phase == "Running" and .spec.nodeName == "node01" and .metadata.annotations["kubernetes.io/config.source"] == "file" and any(.metadata.ownerReferences[]?; .kind == "Node" and .name == "node01") and .spec.containers[0].image == "nginx:1.29-alpine"' >/dev/null
+          [ -n "$(ssh node01 'crictl pods --name node-health-node01 --state ready -q')" ]
+
+  - id: exporter
+    title: Remove the exporter for good
+    weight: 50
+    goal: |
+      The pod `old-exporter-controlplane` in `default` must be gone and must not come back. Everything else
+      that runs on `controlplane` stays.
+    hints:
+      - "A pod whose name ends in the node's name and that returns after `kubectl delete` is a copy the kubelet shows to the API, not the pod itself."
+      - "The real thing is a file on the node. See 'What a static Pod is' in the lesson."
+      - "`ssh controlplane sudo rm /etc/kubernetes/manifests/old-exporter.yaml`, then watch the pod disappear."
+    checks:
+      - id: exporter-gone
+        description: The exporter's manifest and container are gone from controlplane
+        failMessage: The exporter still has a manifest in the kubelet's directory on controlplane, or its container still runs.
+        wait: 90s
+        script: |
+          [ -z "$(ssh controlplane 'grep -rls old-exporter /etc/kubernetes/manifests || true')" ]
+          [ -z "$(ssh controlplane 'crictl pods --name old-exporter -q')" ]
+      - id: control-plane-stays
+        guard: true
+        description: The control plane's own static pods are still in place
+        failMessage: A manifest of the control plane is missing from /etc/kubernetes/manifests on controlplane.
+        script: |
+          [ "$(ssh controlplane 'ls /etc/kubernetes/manifests' | grep -cE '^(etcd|kube-apiserver|kube-controller-manager|kube-scheduler)\.yaml$')" = 4 ]
+
+solutions:
+  - title: Write the manifest where this kubelet looks, delete the other
+    script: |
+      dir=$(ssh node01 'sudo grep ^staticPodPath: /var/lib/kubelet/config.yaml' | awk '{print $2}')
+      kubectl run node-health --image=nginx:1.29-alpine --dry-run=client -o yaml | ssh node01 "sudo tee $dir/node-health.yaml >/dev/null"
+      ssh controlplane 'sudo rm /etc/kubernetes/manifests/old-exporter.yaml'
+  - title: Put the kubelet back on the usual directory, move the other manifest away
+    script: |
+      ssh node01 'sudo sed -i "s#^staticPodPath:.*#staticPodPath: /etc/kubernetes/manifests#" /var/lib/kubelet/config.yaml && sudo mkdir -p /etc/kubernetes/manifests'
+      kubectl run node-health --image=nginx:1.29-alpine --dry-run=client -o yaml | ssh node01 'sudo tee /etc/kubernetes/manifests/node-health.yaml >/dev/null'
+      ssh node01 'sudo systemctl restart kubelet'
+      ssh controlplane 'sudo mv /etc/kubernetes/manifests/old-exporter.yaml /root/old-exporter.yaml'
+
+wrong:
+  - title: The manifest in the usual directory, which this kubelet does not read
+    fails: health-is-static
+    script: |
+      ssh node01 'sudo mkdir -p /etc/kubernetes/manifests'
+      kubectl run node-health --image=nginx:1.29-alpine --dry-run=client -o yaml | ssh node01 'sudo tee /etc/kubernetes/manifests/node-health.yaml >/dev/null'
+      ssh controlplane 'sudo rm /etc/kubernetes/manifests/old-exporter.yaml'
+  - title: An ordinary pod with the right name
+    fails: health-is-static
+    script: |
+      kubectl -n default run node-health-node01 --image=nginx:1.29-alpine --overrides='{"spec":{"nodeName":"node01"}}'
+      ssh controlplane 'sudo rm /etc/kubernetes/manifests/old-exporter.yaml'
+  - title: Deleting the exporter's pod with force
+    fails: exporter-gone
+    script: |
+      kubectl -n default delete pod old-exporter-controlplane --force --grace-period=0

@@ -1,0 +1,109 @@
+id: cka-admission-controllers-namespaces-on-demand
+title: "Namespaces on demand"
+summary: "Switch one admission plugin on and another off in the API server of a kubeadm cluster, without losing the plugins that were already active."
+lessons: [cka-admission-controllers]
+competencies:
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+  - cka/troubleshooting/troubleshoot-cluster-components
+type: build
+level: 3
+minutes: 18
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+docs:
+  - title: "Kubernetes docs: Admission Control in Kubernetes"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/
+  - title: "Kubernetes docs: kube-apiserver"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
+
+scenario: |
+  Two decisions of the platform team at Larkspur Outfitters wait to be carried out on this cluster. Teams
+  should be able to deploy into a namespace that does not exist yet, and have it created on the spot. And a
+  volume claim that names no storage class must no longer be given the default class silently, after a team
+  filled the slow disks that way. Both are jobs of admission plugins in the API server.
+
+tasks:
+  - id: enable
+    title: Create namespaces on demand
+    weight: 50
+    goal: |
+      Switch the admission plugin `NamespaceAutoProvision` on in the API server. The plugins that are active
+      today must stay active, and the API server must come back healthy.
+    hints:
+      - "Admission plugins are chosen with flags of the API server, and on a kubeadm cluster those are written in its static pod manifest on controlplane. See 'Finding out which plugins are active' in the lesson."
+      - "The flag `--enable-admission-plugins` is there already, with one plugin. It takes a comma-separated list; a second flag with the same name would replace the first."
+      - "In `/etc/kubernetes/manifests/kube-apiserver.yaml`, change the line to `--enable-admission-plugins=NodeRestriction,NamespaceAutoProvision` and wait for the API server to restart."
+    checks:
+      - id: auto-provision-on
+        description: The API server runs with NamespaceAutoProvision enabled
+        failMessage: The running API server does not have NamespaceAutoProvision among its enabled admission plugins, or it is not healthy.
+        wait: 120s
+        script: |
+          [ "$(kubectl get --raw /readyz)" = ok ]
+          pod=$(kubectl -n kube-system get pod kube-apiserver-controlplane -o json)
+          jq -e '.status.containerStatuses[0].ready' <<<"$pod" >/dev/null
+          enabled=$(jq -r '.spec.containers[0].command[]' <<<"$pod" | grep -- '^--enable-admission-plugins=' | tail -n 1 | cut -d= -f2)
+          grep -qx NamespaceAutoProvision <<<"${enabled//,/$'\n'}"
+      - id: node-restriction-stays
+        guard: true
+        description: NodeRestriction is still enabled
+        failMessage: The plugin NodeRestriction is no longer enabled. The list was replaced instead of extended.
+        wait: 60s
+        script: |
+          enabled=$(kubectl -n kube-system get pod kube-apiserver-controlplane -o json | jq -r '.spec.containers[0].command[]' | grep -- '^--enable-admission-plugins=' | tail -n 1 | cut -d= -f2)
+          grep -qx NodeRestriction <<<"${enabled//,/$'\n'}"
+
+  - id: disable
+    title: No silent default storage class
+    weight: 50
+    goal: |
+      Switch the admission plugin `DefaultStorageClass` off in the API server, so that a claim without a
+      storage class stays without one. The StorageClass `standard` itself stays the cluster's default, and
+      nothing else about it changes.
+    hints:
+      - "This plugin is one of those that are on without being listed. Leaving it out of the enable list does not switch it off."
+      - "There is a second flag for exactly this. See 'Finding out which plugins are active' in the lesson."
+      - "Add the line `- --disable-admission-plugins=DefaultStorageClass` to the command in `/etc/kubernetes/manifests/kube-apiserver.yaml`."
+    checks:
+      - id: no-default-class
+        description: A new claim without a storage class is not given one
+        failMessage: The API server still fills in the default storage class for a claim that names none.
+        wait: 120s
+        script: |
+          [ "$(kubectl get --raw /readyz)" = ok ]
+          claim='{"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":"lfct-admission-probe","namespace":"default"},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}}'
+          [ "$(kubectl create --dry-run=server -o json -f - <<<"$claim" | jq -r '.spec.storageClassName // "none"')" = none ]
+      - id: class-stays-default
+        guard: true
+        description: The StorageClass standard is still marked as the default
+        failMessage: The StorageClass standard is gone or no longer marked as the default. Only the admission plugin was to be switched off.
+        wait: 60s
+        script: |
+          [ "$(kubectl get storageclass standard -o jsonpath='{.metadata.annotations.storageclass\.kubernetes\.io/is-default-class}')" = true ]
+
+solutions:
+  - title: Extend one flag, add the other
+    script: |
+      ssh controlplane 'sudo sed -i "s#^\( *\)- --enable-admission-plugins=NodeRestriction#\1- --enable-admission-plugins=NodeRestriction,NamespaceAutoProvision\n\1- --disable-admission-plugins=DefaultStorageClass#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  - title: Work on a copy outside the directory, then put it back
+    script: |
+      ssh controlplane 'sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml'
+      ssh controlplane 'sudo sed -i "s#^\( *\)- --enable-admission-plugins=.*#\1- --disable-admission-plugins=DefaultStorageClass\n\1- --enable-admission-plugins=NamespaceAutoProvision,NodeRestriction#" /root/kube-apiserver.yaml'
+      ssh controlplane 'sudo cp /root/kube-apiserver.yaml /etc/kubernetes/manifests/kube-apiserver.yaml'
+
+wrong:
+  - title: Replacing the list of enabled plugins
+    fails: node-restriction-stays
+    script: |
+      ssh controlplane 'sudo sed -i "s#^\( *\)- --enable-admission-plugins=NodeRestriction#\1- --enable-admission-plugins=NamespaceAutoProvision\n\1- --disable-admission-plugins=DefaultStorageClass#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  - title: Taking the default mark off the StorageClass instead
+    fails: class-stays-default
+    script: |
+      kubectl annotate storageclass standard storageclass.kubernetes.io/is-default-class=false --overwrite
+      ssh controlplane 'sudo sed -i "s#^\( *\)- --enable-admission-plugins=NodeRestriction#\1- --enable-admission-plugins=NodeRestriction,NamespaceAutoProvision#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  - title: Enabling one plugin and forgetting the other flag
+    fails: no-default-class
+    script: |
+      ssh controlplane 'sudo sed -i "s#^\( *\)- --enable-admission-plugins=NodeRestriction#\1- --enable-admission-plugins=NodeRestriction,NamespaceAutoProvision#" /etc/kubernetes/manifests/kube-apiserver.yaml'

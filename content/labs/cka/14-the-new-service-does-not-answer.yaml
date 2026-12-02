@@ -1,0 +1,109 @@
+id: cka-kube-proxy-the-new-service-does-not-answer
+title: "The new Service does not answer"
+summary: "A Service created today has endpoints and a cluster IP, yet nothing answers on it, while older Services work. Find the missing piece between the Service and the node's packet rules."
+lessons: [cka-kube-proxy]
+competencies:
+  - cka/troubleshooting/troubleshoot-services-networking
+  - cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+type: fix
+level: 2
+minutes: 15
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Virtual IPs and Service Proxies"
+    url: https://kubernetes.io/docs/reference/networking/virtual-ips/
+  - title: "Kubernetes docs: Debug Services"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
+
+scenario: |
+  The price list is the newest service of Larkspur Outfitters, rolled out an hour ago. Its pods run, the
+  Service `price-list` in `shop` lists both of them as endpoints, the name resolves. And still every request
+  to the Service hangs until it times out, while Services that have existed for weeks answer as always. A
+  pod's own IP answers too. Somebody "restricted a system component to labelled nodes" yesterday.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+
+# kube-proxy is tied to a node label that no node has, so its pods are gone. Rules for older Services stay in
+# place on the nodes; the Service that is created afterwards never gets any.
+setup: |
+  kubectl -n kube-system patch daemonset kube-proxy --type merge -p '{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/os":"linux","larkspur.example/proxy":"enabled"}}}}}'
+  timeout 120 sh -c 'until [ -z "$(kubectl -n kube-system get pods -l k8s-app=kube-proxy -o name)" ]; do sleep 2; done'
+  kubectl -n shop create deployment price-list --image=nginx:1.29-alpine --replicas=2
+  kubectl -n shop expose deployment price-list --port=80
+  kubectl -n shop rollout status deployment price-list --timeout=150s
+
+tasks:
+  - id: proxy
+    title: Put the missing piece back on every node
+    weight: 50
+    goal: |
+      Find the cluster component that turns Services into packet rules on the nodes, find out why it is not
+      running, and get it running on every node of the cluster again.
+    hints:
+      - "Endpoints exist and DNS works, so the Service object is fine. What is missing is on the nodes: who programs the rules for a cluster IP? See 'How it works' in the lesson."
+      - "`kubectl -n kube-system get daemonset` shows how many pods each DaemonSet wants. Zero is not a healthy number for one of them."
+      - "`kubectl -n kube-system get daemonset kube-proxy -o yaml` shows a node selector with a label no node has. Remove that line with `kubectl edit`, or roll the DaemonSet back with `kubectl rollout undo`."
+    checks:
+      - id: proxy-everywhere
+        description: kube-proxy runs on every node
+        failMessage: kube-proxy does not have a ready pod on each node of the cluster.
+        wait: 90s
+        script: |
+          nodes=$(kubectl get nodes -o name | wc -l)
+          [ "$(kubectl -n kube-system get daemonset kube-proxy -o jsonpath='{.status.desiredNumberScheduled}/{.status.numberReady}')" = "$nodes/$nodes" ]
+
+  - id: service
+    title: The price list answers
+    weight: 50
+    goal: |
+      Requests to `http://price-list.shop.svc.cluster.local` from a pod in the cluster must be answered.
+      The Service and its Deployment are right as they are.
+    hints:
+      - "Test the way a client would: `kubectl run tmp --rm -it --image=busybox:1.37 --restart=Never -- wget -qO- -T 3 http://price-list.shop.svc.cluster.local`."
+      - "Recreating the Service changes nothing while nobody writes rules for it."
+      - "Once kube-proxy runs on the node, it writes the rules for every Service within seconds, the new one included."
+    checks:
+      - id: price-list-answers
+        description: The Service price-list answers from inside the cluster
+        failMessage: A request to http://price-list.shop.svc.cluster.local from a pod in the cluster gets no answer.
+        wait: 90s
+        script: |
+          kubectl -n default run "probe-$$-$RANDOM" --rm -i --quiet --restart=Never --image=busybox:1.37 -- wget -qO- -T 3 http://price-list.shop.svc.cluster.local | grep -qi nginx
+      - id: service-unchanged
+        guard: true
+        description: price-list is still a ClusterIP Service on port 80 for the Deployment's pods
+        failMessage: The Service price-list was changed or replaced by something else.
+        script: |
+          [ "$(kubectl -n shop get service price-list -o jsonpath='{.spec.type} {.spec.ports[0].port} {.spec.selector.app}')" = "ClusterIP 80 price-list" ]
+          [ "$(kubectl -n shop get deployment price-list -o jsonpath='{.spec.template.spec.hostNetwork}')" = "" ]
+
+solutions:
+  - title: Remove the node selector line
+    script: |
+      kubectl -n kube-system patch daemonset kube-proxy --type json -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector/larkspur.example~1proxy"}]'
+  - title: Roll the DaemonSet back
+    script: |
+      kubectl -n kube-system rollout undo daemonset kube-proxy
+  - title: Give every node the label
+    script: |
+      kubectl label nodes --all larkspur.example/proxy=enabled
+
+wrong:
+  - title: Recreating the Service
+    fails: price-list-answers
+    script: |
+      kubectl -n shop delete service price-list
+      kubectl -n shop expose deployment price-list --port=80
+      kubectl -n shop rollout restart deployment price-list
+  - title: The label on the control plane node only
+    fails: proxy-everywhere
+    script: |
+      kubectl label node controlplane larkspur.example/proxy=enabled

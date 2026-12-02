@@ -1,0 +1,125 @@
+id: cka-kube-controller-manager-scaled-up-nothing-happens
+title: "Scaled up, nothing happens"
+summary: "A Deployment was scaled and no pod appears; nothing is Pending either. Work out which component is not doing its job and repair it on the control plane node."
+lessons: [cka-kube-controller-manager]
+competencies:
+  - cka/troubleshooting/troubleshoot-cluster-components
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: fix
+level: 2
+minutes: 15
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: kube-controller-manager"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/
+  - title: "Kubernetes docs: Controllers"
+    url: https://kubernetes.io/docs/concepts/architecture/controller/
+  - title: "Kubernetes docs: Troubleshooting Clusters"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+
+scenario: |
+  The sale at Larkspur Outfitters starts in an hour. The shop team scaled the storefront from two pods to
+  four, `kubectl` said `scaled`, and that was the last thing that happened. There are still two pods. Nothing
+  is Pending, nothing is crashing in `shop`, and `kubectl describe deployment` shows no new events. kubectl
+  works; something behind it does not.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  ssh controlplane 'sed -i "s#- --kubeconfig=/etc/kubernetes/controller-manager.conf#- --kubeconfig=/etc/kubernetes/controller-manager.config#" /etc/kubernetes/manifests/kube-controller-manager.yaml'
+  timeout 120 sh -c 'until [ "$(kubectl -n kube-system get pod kube-controller-manager-controlplane -o jsonpath="{.status.containerStatuses[0].ready}")" = false ]; do sleep 2; done'
+  kubectl -n shop scale deployment storefront --replicas=4
+
+tasks:
+  - id: controllers
+    title: Get the controllers working again
+    weight: 60
+    goal: |
+      Find the control plane component that should have reacted to the scaling and does not, and repair it on
+      `controlplane` so that it runs and does its work again.
+    hints:
+      - "Who turns a Deployment's replica count into pods? Not the API server, and not the scheduler: the scheduler only places pods that exist. See 'What breaks when it is down' in the lesson."
+      - "`kubectl -n kube-system get pods` shows the state of each control plane pod, and `kubectl -n kube-system logs` on the failing one prints why it stops."
+      - "The controller manager's log names a file it cannot read. Compare the flag in `/etc/kubernetes/manifests/kube-controller-manager.yaml` with `ls /etc/kubernetes` on controlplane."
+    checks:
+      - id: controller-manager-works
+        description: The controller manager runs and holds its leader lease
+        failMessage: The controller manager is not running and ready, or it has not renewed its leader lease in the last 30 seconds.
+        wait: 120s
+        script: |
+          [ "$(kubectl -n kube-system get pod kube-controller-manager-controlplane -o jsonpath='{.status.containerStatuses[0].ready}')" = true ]
+          renewed=$(kubectl -n kube-system get lease kube-controller-manager -o jsonpath='{.spec.renewTime}')
+          [ $(( $(date +%s) - $(date -d "$renewed" +%s) )) -lt 30 ]
+
+  - id: storefront
+    title: Four storefront pods
+    weight: 40
+    goal: |
+      The Deployment `storefront` in `shop` must have its four pods, all of them created by the Deployment
+      itself and ready.
+    hints:
+      - "Nothing has to be done to the Deployment. It already asks for four."
+      - "Once the controller manager works, it notices the difference between four wanted and two existing pods by itself."
+      - "`kubectl -n shop get deployment storefront -w` until READY shows 4/4."
+    checks:
+      - id: storefront-scaled
+        description: The Deployment storefront reports four ready pods
+        failMessage: The Deployment storefront does not report four ready pods of its own.
+        wait: 120s
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.spec.replicas}/{.status.readyReplicas}/{.status.observedGeneration}')" = "4/4/$(kubectl -n shop get deployment storefront -o jsonpath='{.metadata.generation}')" ]
+
+solutions:
+  - title: Correct the file name in the manifest
+    script: |
+      ssh controlplane 'sudo sed -i "s#controller-manager.config#controller-manager.conf#" /etc/kubernetes/manifests/kube-controller-manager.yaml'
+  - title: Give the controller manager the file it asks for, and mount it
+    script: |
+      ssh controlplane 'sudo cp -p /etc/kubernetes/controller-manager.conf /etc/kubernetes/controller-manager.config'
+      ssh controlplane 'sudo sed -i -E "s#controller-manager\.conf\$#controller-manager.config#" /etc/kubernetes/manifests/kube-controller-manager.yaml'
+
+wrong:
+  - title: Making the missing pods by hand
+    fails: storefront-scaled
+    script: |
+      kubectl -n shop run storefront-extra-1 --image=nginx:1.29-alpine --labels=app=storefront
+      kubectl -n shop run storefront-extra-2 --image=nginx:1.29-alpine --labels=app=storefront
+  - title: Deleting the failing pod and scaling again
+    fails: controller-manager-works
+    script: |
+      kubectl -n kube-system delete pod kube-controller-manager-controlplane --wait=false
+      kubectl -n shop scale deployment storefront --replicas=5
+      kubectl -n shop scale deployment storefront --replicas=4
+  - title: Pointing it at the scheduler's credentials
+    fails: storefront-scaled
+    script: |
+      ssh controlplane 'sudo sed -i "s#- --kubeconfig=/etc/kubernetes/controller-manager.config#- --kubeconfig=/etc/kubernetes/scheduler.conf#" /etc/kubernetes/manifests/kube-controller-manager.yaml'
