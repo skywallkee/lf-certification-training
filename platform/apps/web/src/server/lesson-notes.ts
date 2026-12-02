@@ -11,6 +11,7 @@ export function toNoteView(r: Row): LessonNoteView {
   return {
     id: r.id,
     lessonId: r.lessonId,
+    title: r.title,
     body: r.body,
     kind: r.kind,
     block: r.block,

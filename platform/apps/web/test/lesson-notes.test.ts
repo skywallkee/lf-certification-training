@@ -4,6 +4,7 @@ import { formatVideoTime, noteAnchorId, noteHref, noteIdFromHash, noteWhere, ord
 const note = (over: Partial<LessonNoteView>): LessonNoteView => ({
   id: "abc123def456",
   lessonId: "cka-kubelet",
+  title: null,
   body: "x",
   kind: "lesson",
   block: null,

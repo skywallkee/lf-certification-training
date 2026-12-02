@@ -87,4 +87,6 @@ Chosen when the notes panel was added on 2026-12-02 and not yet reviewed.
 |---|---------|-------|
 | H1 | A new note is pinned to the video while it plays, else to the spot on screen once the learner is in the text, else to the whole lesson; the learner can change it before saving | `startNote` in `components/lesson-notes.tsx` |
 | H2 | The panel opens on All (newest first) and remembers the last view in the browser | `VIEW_KEY` |
-| H3 | Up to 200 notes per lesson, 5,000 characters per note, 300 characters of quoted text | `NOTES_PER_LESSON`, `NOTE_MAX`, `QUOTE_MAX` |
+| H3 | Up to 200 notes per lesson, 5,000 characters per note, 300 characters of quoted text, 120 characters of title | `NOTES_PER_LESSON`, `NOTE_MAX`, `QUOTE_MAX`, `TITLE_MAX` |
+| H4 | Notes are folded in the panel and show their optional title, or the start of their text; a new note and a linked one open | `NoteCard` in `components/lesson-notes.tsx` |
+| H5 | The "Add note" button on selected text sits under the selection, lower on touch screens, clear of the browser's own menu | `SelectionNoteButton` |

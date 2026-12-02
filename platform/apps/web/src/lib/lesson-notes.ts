@@ -8,6 +8,8 @@ export type LessonNoteKind = "lesson" | "text" | "video";
 export interface LessonNoteView {
   id: string;
   lessonId: string;
+  /** Optional short name for the note; a folded note shows it instead of the start of its text. */
+  title: string | null;
   body: string;
   kind: LessonNoteKind;
   /** Text notes: index of the block in the lesson body, the heading above it, and the selected words (if any). */
@@ -24,6 +26,7 @@ export interface LessonNoteView {
 
 export const NOTE_MAX = 5000;
 export const QUOTE_MAX = 300;
+export const TITLE_MAX = 120;
 
 /** The element id of a note on its lesson page. */
 export function noteAnchorId(id: string): string {
