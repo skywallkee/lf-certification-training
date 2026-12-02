@@ -18,7 +18,7 @@ See the [plan](https://claude.ai/artifact/99Eiqhkj36HSbaKaLF61Ye) and the
 | [`platform/packages/labs`](platform/packages/labs) | Lab session rules shared by the app and the controller: statuses, scoring, allowance, terminal tokens |
 | [`platform/apps/web`](platform/apps/web) | LF Cert Trainer, the Next.js study app |
 | [`platform/apps/lab-controller`](platform/apps/lab-controller) | Starts, grades and deletes lab clusters (k3s in Docker locally) and relays the terminal |
-| [`platform/lab-image`](platform/lab-image) | The lab tools image: workstation terminal (ttyd, tmux, kubectl, helm) and the grader (Chainsaw) |
+| [`platform/lab-image`](platform/lab-image) | The lab tools image: workstation terminal (ttyd, tmux, kubectl, kubectx, kubens, helm) and the grader (Chainsaw) |
 | [`platform/narrator`](platform/narrator) | Local text to speech (Kokoro) that narrates lesson videos |
 | [`platform/monitor`](platform/monitor) | Optional monitoring: Gatus checks, status page and alerts, plus a server-check agent ([guide](docs/self-hosting.md#monitoring-and-alerts)) |
 | [`infra/`](infra/README.md) | Terraform for the always-on Azure platform and the budgets on both clouds |

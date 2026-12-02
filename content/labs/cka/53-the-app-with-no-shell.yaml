@@ -1,0 +1,194 @@
+id: cka-debug-app-with-no-shell
+title: "The app with no shell"
+summary: "Get answers out of two pods that listen only on their own loopback address, one of them built from an image without a shell, with kubectl debug, port-forward and exec."
+lessons: [cka-multi-container-pods, cka-pods, cka-services-cluster-ip]
+competencies:
+  - cka/troubleshooting/troubleshoot-services-networking
+  - cka/troubleshooting/manage-evaluate-container-output-streams
+type: investigate
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine, busybox:1.37, rancher/mirrored-coredns-coredns:1.14.7]
+docs:
+  - title: "Kubernetes docs: Debug Running Pods (ephemeral containers)"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/#ephemeral-container
+  - title: "Kubernetes docs: Use Port Forwarding to Access Applications in a Cluster"
+    url: https://kubernetes.io/docs/tasks/access-application-cluster/port-forward-access-application-cluster/
+  - title: "kubectl reference: kubectl debug"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_debug/
+
+scenario: |
+  Two of the shop team's applications at Larkspur Outfitters keep their admin side private: each listens on
+  `127.0.0.1` inside its pod, so no Service, no other pod and no pod IP can reach it. The developers are at a
+  conference and support needs two values today. `beacon` is a small name server built from a minimal image:
+  there is no shell in it and no tool to run with `kubectl exec`. `backoffice` is an ordinary nginx. Both
+  create their value when the pod starts, so a new pod or a copy of the pod has a different one.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: beacon
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: beacon }
+    template:
+      metadata:
+        labels: { app: beacon }
+      spec:
+        terminationGracePeriodSeconds: 2
+        volumes:
+          - name: work
+            emptyDir: {}
+        initContainers:
+          - name: seal
+            image: busybox:1.37
+            volumeMounts:
+              - { name: work, mountPath: /work }
+            command:
+              - sh
+              - -c
+              - |
+                t=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+                printf 'larkspur.internal:5300 {\n  bind 127.0.0.1\n  file /work/zone\n}\n' > /work/Corefile
+                {
+                  echo 'larkspur.internal. 3600 IN SOA ns.larkspur.internal. ops.larkspur.internal. 1 7200 3600 1209600 3600'
+                  echo 'larkspur.internal. 3600 IN NS ns.larkspur.internal.'
+                  echo 'ns.larkspur.internal. 3600 IN A 127.0.0.1'
+                  echo "release.larkspur.internal. 60 IN TXT \"$t\""
+                } > /work/zone
+                echo "sealed, checksum of the release value:"
+                printf '%s' "$t" | sha256sum | cut -d' ' -f1
+        containers:
+          - name: beacon
+            image: rancher/mirrored-coredns-coredns:1.14.7
+            args: ["-conf", "/work/Corefile"]
+            volumeMounts:
+              - { name: work, mountPath: /work, readOnly: true }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: backoffice
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: backoffice }
+    template:
+      metadata:
+        labels: { app: backoffice }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            command:
+              - sh
+              - -c
+              - |
+                t=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+                mkdir -p /srv/admin && echo "$t" > /srv/admin/ticket
+                printf 'server {\n  listen 127.0.0.1:9000;\n  root /srv/admin;\n  access_log off;\n}\n' > /etc/nginx/conf.d/default.conf
+                echo "started, checksum of the ticket:"
+                printf '%s' "$t" | sha256sum | cut -d' ' -f1
+                exec nginx -g 'daemon off;'
+
+setup: |
+  kubectl -n shop rollout status deployment/beacon deployment/backoffice --timeout=150s
+
+tasks:
+  - id: release
+    title: Ask the beacon
+    weight: 60
+    goal: |
+      The pod of the Deployment `beacon` in `shop` runs a DNS server on `127.0.0.1`, port `5300` (UDP and
+      TCP), inside the pod. It answers one question: the **TXT** record of `release.larkspur.internal`.
+
+      Save the text of that record, without quotes, to `/opt/answers/release.txt`. It must be the value of
+      the pod that is running now.
+    hints:
+      - "`kubectl exec` starts a program that is already in the container's image, and this image has none you can use. You need to bring your own tools to the pod, or bring the pod's port to your tools."
+      - "All containers of a pod share one network namespace, so `127.0.0.1` is the same place for each of them. `kubectl debug` adds a temporary container with an image of your choice to a running pod. `kubectl port-forward` connects a port on your workstation to a port inside the pod, loopback included, over TCP."
+      - "Either `kubectl debug -it POD --image=busybox:1.37 --target=beacon -- sh` and then `nslookup -type=txt release.larkspur.internal 127.0.0.1:5300`, or `kubectl port-forward POD 5300:5300` in a second pane and `dig +tcp -p 5300 @127.0.0.1 release.larkspur.internal TXT` on the workstation."
+    checks:
+      - id: release-value
+        description: /opt/answers/release.txt holds the TXT value the running beacon pod serves
+        failMessage: The file is missing, or its text is not the TXT record that the beacon pod running now answers with. A copy of the pod or a restarted pod has another value.
+        runIn: workstation
+        script: |
+          pod=$(kubectl -n shop get pods -l app=beacon --sort-by=.metadata.creationTimestamp -o name | tail -n 1)
+          want=$(kubectl -n shop logs "$pod" -c seal | grep -Ex '[0-9a-f]{64}' | head -n 1)
+          got=$(tr -d '[:space:]"' < /opt/answers/release.txt | sha256sum | cut -d' ' -f1)
+          [ "${#want}" = 64 ]
+          [ "$got" = "$want" ]
+
+  - id: ticket
+    title: Read the back office ticket
+    weight: 40
+    goal: |
+      The pod of the Deployment `backoffice` in `shop` serves a web page on `127.0.0.1`, port `9000`, inside
+      the pod. Save what `http://127.0.0.1:9000/ticket` answers there to `/opt/answers/ticket.txt`. It must
+      be the value of the pod that is running now.
+    hints:
+      - "The pod's IP address will not work: the server listens on the loopback address only. The request has to start inside the pod, or be carried there."
+      - "This image has a shell and a small HTTP client, so `kubectl exec` can make the request from inside. `kubectl port-forward` works too and lets you use `curl` on your workstation."
+      - "`kubectl -n shop exec deploy/backoffice -- wget -qO- http://127.0.0.1:9000/ticket`, or forward port 9000 and `curl http://127.0.0.1:9000/ticket`."
+    checks:
+      - id: ticket-value
+        description: /opt/answers/ticket.txt holds the ticket the running backoffice pod serves
+        failMessage: The file is missing, or its text is not what the backoffice pod running now answers on its loopback port 9000.
+        runIn: workstation
+        script: |
+          pod=$(kubectl -n shop get pods -l app=backoffice --sort-by=.metadata.creationTimestamp -o name | tail -n 1)
+          want=$(kubectl -n shop logs "$pod" -c web | grep -Ex '[0-9a-f]{64}' | head -n 1)
+          got=$(tr -d '[:space:]' < /opt/answers/ticket.txt | sha256sum | cut -d' ' -f1)
+          [ "${#want}" = 64 ]
+          [ "$got" = "$want" ]
+
+solutions:
+  - title: An ephemeral container for the beacon, kubectl exec for the back office
+    script: |
+      pod=$(kubectl -n shop get pods -l app=beacon -o jsonpath='{.items[0].metadata.name}')
+      kubectl -n shop debug "$pod" --image=busybox:1.37 --target=beacon -c probe -- \
+        nslookup -type=txt release.larkspur.internal 127.0.0.1:5300
+      timeout 90 sh -c "until kubectl -n shop get pod $pod -o jsonpath='{.status.ephemeralContainerStatuses[0].state.terminated.reason}' | grep -q .; do sleep 1; done"
+      kubectl -n shop logs "$pod" -c probe | sed -n 's/.*text = "\(.*\)".*/\1/p' > /opt/answers/release.txt
+      kubectl -n shop exec deploy/backoffice -- wget -qO- http://127.0.0.1:9000/ticket > /opt/answers/ticket.txt
+  - title: Port-forward both pods and ask from the workstation
+    script: |
+      kubectl -n shop port-forward deployment/beacon 5300:5300 > /dev/null 2>&1 &
+      pf1=$!
+      kubectl -n shop port-forward deployment/backoffice 9000:9000 > /dev/null 2>&1 &
+      pf2=$!
+      timeout 30 sh -c 'until nc -z 127.0.0.1 5300 && nc -z 127.0.0.1 9000; do sleep 1; done'
+      dig +tcp +short -p 5300 @127.0.0.1 release.larkspur.internal TXT | tr -d '"' > /opt/answers/release.txt
+      curl -s http://127.0.0.1:9000/ticket > /opt/answers/ticket.txt
+      kill "$pf1" "$pf2"
+
+wrong:
+  - title: A copy of the pod debugged instead of the running pod, so the value is the copy's own
+    fails: release-value
+    script: |
+      pod=$(kubectl -n shop get pods -l app=beacon -o jsonpath='{.items[0].metadata.name}')
+      kubectl -n shop debug "$pod" --copy-to=beacon-copy --image=busybox:1.37 -c probe -- \
+        nslookup -type=txt release.larkspur.internal 127.0.0.1:5300
+      timeout 90 sh -c "until kubectl -n shop get pod beacon-copy -o jsonpath='{.status.containerStatuses[?(@.name==\"probe\")].state.terminated.reason}' | grep -q .; do sleep 1; done"
+      kubectl -n shop logs beacon-copy -c probe | sed -n 's/.*text = "\(.*\)".*/\1/p' > /opt/answers/release.txt
+  - title: The checksum from the logs saved instead of the value
+    fails: release-value
+    script: |
+      kubectl -n shop logs deployment/beacon -c seal --tail=1 > /opt/answers/release.txt
+  - title: The pod restarted to look at it, then the old pod's ticket saved
+    fails: ticket-value
+    script: |
+      kubectl -n shop exec deploy/backoffice -- wget -qO- http://127.0.0.1:9000/ticket > /opt/answers/ticket.txt
+      kubectl -n shop rollout restart deployment/backoffice
+      kubectl -n shop rollout status deployment/backoffice --timeout=120s

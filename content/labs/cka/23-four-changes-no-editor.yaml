@@ -1,0 +1,278 @@
+id: cka-kubectl-patch-four-changes
+title: "Four changes, no editor"
+summary: "Change four live objects with kubectl patch and its relatives: clear a finalizer, remove one container, add one setting without losing the others, and edit a custom resource."
+lessons: [cka-imperative-vs-declarative, cka-in-place-resize-of-pods]
+competencies:
+  - cka/workloads-scheduling/application-deployments-perform-rolling-update
+  - cka/troubleshooting/troubleshoot-cluster-components
+type: fix
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Update API Objects in Place Using kubectl patch"
+    url: https://kubernetes.io/docs/tasks/manage-kubernetes-objects/update-api-object-kubectl-patch/
+  - title: "kubectl reference: kubectl patch"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_patch/
+  - title: "Kubernetes docs: Finalizers"
+    url: https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers/
+
+scenario: |
+  The change window at Larkspur Outfitters is twenty minutes and the ticket has four small changes on
+  objects that are live. Each one is a single field or a single list entry, and nothing may be deleted and
+  created again to get there. `kubectl patch` sends only the part that changes. It speaks three patch
+  formats, and each of these changes is easy in one of them and awkward or impossible in another.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: release-notes
+    namespace: shop
+    finalizers: [larkspur.example/archive]
+  data:
+    notes: "Autumn sale release"
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: checkout
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: checkout }
+    template:
+      metadata:
+        labels: { app: checkout }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+          - name: debug-shell
+            image: busybox:1.37
+            command: ["sleep", "infinity"]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: storefront }
+    template:
+      metadata:
+        labels: { app: storefront }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            env:
+              - { name: LOG_LEVEL, value: info }
+            readinessProbe:
+              httpGet: { path: /, port: 80 }
+              periodSeconds: 2
+          - name: metrics
+            image: busybox:1.37
+            command: ["sleep", "infinity"]
+  ---
+  apiVersion: apiextensions.k8s.io/v1
+  kind: CustomResourceDefinition
+  metadata:
+    name: reportschedules.larkspur.example
+  spec:
+    group: larkspur.example
+    scope: Namespaced
+    names:
+      kind: ReportSchedule
+      plural: reportschedules
+      singular: reportschedule
+    versions:
+      - name: v1
+        served: true
+        storage: true
+        schema:
+          openAPIV3Schema:
+            type: object
+            properties:
+              spec:
+                type: object
+                properties:
+                  schedule: { type: string }
+                  format: { type: string }
+                  retentionDays: { type: integer }
+
+# The custom resource is created once its type is served, the ConfigMap's deletion is requested (and hangs on its
+# finalizer), and the UIDs of both Deployments are noted so that the guards can tell a changed object from a new one.
+setup: |
+  kubectl wait --for condition=established --timeout=60s crd/reportschedules.larkspur.example
+  kubectl apply -f - <<YAML
+  apiVersion: larkspur.example/v1
+  kind: ReportSchedule
+  metadata:
+    name: nightly
+    namespace: reports
+  spec:
+    schedule: "0 2 * * *"
+    format: pdf
+    retentionDays: 7
+  YAML
+  kubectl -n shop delete configmap release-notes --wait=false
+  kubectl -n shop rollout status deployment/checkout deployment/storefront --timeout=150s
+  kubectl annotate namespace shop \
+    larkspur.example/checkout-uid="$(kubectl -n shop get deployment checkout -o jsonpath='{.metadata.uid}')" \
+    larkspur.example/storefront-uid="$(kubectl -n shop get deployment storefront -o jsonpath='{.metadata.uid}')"
+
+tasks:
+  - id: finalizer
+    title: A deletion that never finishes
+    weight: 25
+    goal: |
+      The ConfigMap `release-notes` in `shop` was deleted last week and is still there. The archive tool that
+      was meant to save a copy first was retired long ago and will never come back. Make the deletion finish.
+    hints:
+      - "Look at the object's `metadata`: it has a `deletionTimestamp`, so the API server did accept the delete. Something else holds it back."
+      - "A finalizer is a name in `metadata.finalizers`. The API server removes an object only when that list is empty, and expects the controller that put the name there to take it out. Deleting again, with or without `--force`, changes nothing."
+      - "Remove the entry yourself: a merge patch that sets `metadata.finalizers` to `null`, or a JSON patch with the operation `remove` on `/metadata/finalizers`."
+    checks:
+      - id: release-notes-gone
+        description: ConfigMap release-notes no longer exists in shop
+        failMessage: The ConfigMap release-notes is still in the namespace shop, waiting to be deleted.
+        wait: 15s
+        script: |
+          [ -z "$(kubectl -n shop get configmap release-notes --ignore-not-found -o name)" ]
+
+  - id: container
+    title: One container too many
+    weight: 25
+    goal: |
+      The Deployment `checkout` in `shop` still carries the container `debug-shell` from an incident. Remove
+      that container. `web` must keep running exactly as it is defined now, and the Deployment must be the
+      same object afterwards, not a new one.
+    hints:
+      - "A patch can remove a list entry as well as add one. How depends on the patch format."
+      - "A JSON patch (`--type=json`) is a list of operations with a path. Entries of a list are addressed by position, counted from 0: `/spec/template/spec/containers/1`."
+      - "The default format, the strategic merge patch, matches containers by `name`, and an entry with `\"$patch\": \"delete\"` next to the name removes that container."
+    checks:
+      - id: checkout-one-container
+        description: Deployment checkout runs only the container web, and its new pod is ready
+        failMessage: The Deployment checkout still has the container debug-shell, lost its container web, or its pod is not ready with the change yet.
+        wait: 60s
+        script: |
+          d=$(kubectl -n shop get deployment checkout -o json)
+          [ "$(echo "$d" | jq -r '[.spec.template.spec.containers[].name] | join(" ")')" = web ]
+          [ "$(echo "$d" | jq -r '.spec.template.spec.containers[0].image')" = nginx:1.29-alpine ]
+          [ "$(echo "$d" | jq -r '(.status.observedGeneration == .metadata.generation) and .status.updatedReplicas == 1 and .status.readyReplicas == 1 and .status.replicas == 1')" = true ]
+      - id: checkout-same-object
+        guard: true
+        description: checkout is still the Deployment that was there at the start
+        failMessage: The Deployment checkout was deleted and created again. The change must be made on the live object.
+        script: |
+          [ "$(kubectl -n shop get deployment checkout -o jsonpath='{.metadata.uid}')" = "$(kubectl get namespace shop -o jsonpath='{.metadata.annotations.larkspur\.example/checkout-uid}')" ]
+
+  - id: env
+    title: One more setting for the storefront
+    weight: 25
+    goal: |
+      The container `web` of the Deployment `storefront` in `shop` needs one more environment variable:
+      `REGION` with the value `eu-west`. Everything else stays: the variable `LOG_LEVEL`, the readiness probe
+      and the second container `metrics`.
+    hints:
+      - "`containers` and `env` are lists. Whether a patch adds to a list or replaces the whole list depends on the patch format."
+      - "A strategic merge patch, kubectl's default for built-in kinds, merges both lists by `name`: you send only the container's name and the new variable. A JSON merge patch (`--type=merge`) replaces a list with the one you send."
+      - "Send `{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"web\",\"env\":[{\"name\":\"REGION\",\"value\":\"eu-west\"}]}]}}}}` without `--type`. `kubectl set env` builds the same change for you."
+    checks:
+      - id: storefront-region
+        description: The container web of storefront has REGION=eu-west and the new pod is ready
+        failMessage: The container web of the Deployment storefront has no variable REGION with the value eu-west, or the pod with the change is not ready yet.
+        wait: 60s
+        script: |
+          d=$(kubectl -n shop get deployment storefront -o json)
+          [ "$(echo "$d" | jq -r '.spec.template.spec.containers[] | select(.name == "web") | .env[]? | select(.name == "REGION") | .value')" = eu-west ]
+          [ "$(echo "$d" | jq -r '(.status.observedGeneration == .metadata.generation) and .status.updatedReplicas == 1 and .status.readyReplicas == 1 and .status.replicas == 1')" = true ]
+      - id: storefront-kept
+        guard: true
+        description: storefront kept LOG_LEVEL, its readiness probe, the container metrics and its identity
+        failMessage: The Deployment storefront lost the variable LOG_LEVEL, the readiness probe of web or the container metrics, or it was deleted and created again.
+        script: |
+          d=$(kubectl -n shop get deployment storefront -o json)
+          [ "$(echo "$d" | jq -r '[.spec.template.spec.containers[].name] | sort | join(" ")')" = "metrics web" ]
+          [ "$(echo "$d" | jq -r '.spec.template.spec.containers[] | select(.name == "web") | .env[] | select(.name == "LOG_LEVEL") | .value')" = info ]
+          [ "$(echo "$d" | jq -r '.spec.template.spec.containers[] | select(.name == "web") | .readinessProbe.httpGet.path')" = / ]
+          [ "$(echo "$d" | jq -r '.metadata.uid')" = "$(kubectl get namespace shop -o jsonpath='{.metadata.annotations.larkspur\.example/storefront-uid}')" ]
+
+  - id: custom
+    title: Keep the nightly reports for two weeks
+    weight: 25
+    goal: |
+      The reports team has a custom resource: the ReportSchedule `nightly` in `reports`. Change its
+      `spec.retentionDays` from 7 to **14**. Its schedule and its format stay as they are.
+    hints:
+      - "Try the patch the way you wrote the others and read the error message. It names the patch type the API server refuses for this kind."
+      - "Strategic merge needs to know how each list of a kind is merged, and only built-in kinds carry that knowledge. Custom resources accept the other two formats."
+      - "Add `--type=merge` and send only `{\"spec\":{\"retentionDays\":14}}`: a merge patch leaves the fields you do not mention alone."
+    checks:
+      - id: retention
+        description: ReportSchedule nightly keeps reports for 14 days
+        failMessage: spec.retentionDays of the ReportSchedule nightly in reports is not 14.
+        script: |
+          [ "$(kubectl -n reports get reportschedule nightly -o jsonpath='{.spec.retentionDays}')" = 14 ]
+      - id: schedule-kept
+        guard: true
+        description: The schedule and the format of nightly are unchanged
+        failMessage: The ReportSchedule nightly lost or changed its schedule or its format.
+        script: |
+          [ "$(kubectl -n reports get reportschedule nightly -o jsonpath='{.spec.schedule}|{.spec.format}')" = "0 2 * * *|pdf" ]
+
+solutions:
+  - title: Merge patch, JSON patch, strategic merge patch, merge patch
+    script: |
+      kubectl -n shop patch configmap release-notes --type=merge -p '{"metadata":{"finalizers":null}}'
+      kubectl -n shop patch deployment checkout --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/1"}]'
+      kubectl -n shop patch deployment storefront -p '{"spec":{"template":{"spec":{"containers":[{"name":"web","env":[{"name":"REGION","value":"eu-west"}]}]}}}}'
+      kubectl -n reports patch reportschedule nightly --type=merge -p '{"spec":{"retentionDays":14}}'
+  - title: A JSON patch on the finalizer, a $patch delete, kubectl set env and kubectl replace
+    script: |
+      kubectl -n shop patch configmap release-notes --type=json -p '[{"op":"remove","path":"/metadata/finalizers"}]'
+      kubectl -n shop patch deployment checkout -p '{"spec":{"template":{"spec":{"containers":[{"name":"debug-shell","$patch":"delete"}]}}}}'
+      kubectl -n shop set env deployment/storefront -c web REGION=eu-west
+      kubectl -n reports get reportschedule nightly -o json | jq '.spec.retentionDays = 14 | del(.metadata.resourceVersion)' | kubectl replace -f -
+
+wrong:
+  - title: The ConfigMap deleted again with --force
+    fails: release-notes-gone
+    script: |
+      kubectl -n shop delete configmap release-notes --force --grace-period=0 --wait=false
+  - title: A JSON merge patch for the variable, which would replace the whole container list and is refused
+    fails: storefront-region
+    script: |
+      kubectl -n shop patch deployment storefront --type=merge -p '{"spec":{"template":{"spec":{"containers":[{"name":"web","env":[{"name":"REGION","value":"eu-west"}]}]}}}}' || true
+  - title: A JSON patch that replaces the env list, so LOG_LEVEL is lost
+    fails: storefront-kept
+    script: |
+      kubectl -n shop patch deployment storefront --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/env","value":[{"name":"REGION","value":"eu-west"}]}]'
+  - title: The checkout Deployment deleted and created again with one container
+    fails: checkout-same-object
+    script: |
+      kubectl -n shop get deployment checkout -o json \
+        | jq 'del(.spec.template.spec.containers[1], .metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .status)' > checkout.json
+      kubectl -n shop delete deployment checkout
+      kubectl -n shop create -f checkout.json
+  - title: A strategic merge patch on the custom resource, which the API server refuses
+    fails: retention
+    script: |
+      kubectl -n reports patch reportschedule nightly -p '{"spec":{"retentionDays":14}}' || true

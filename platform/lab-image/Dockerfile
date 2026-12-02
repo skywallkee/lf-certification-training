@@ -17,6 +17,7 @@ ARG KUBECTL_VERSION=v1.34.13
 ARG CHAINSAW_VERSION=v0.2.15
 ARG TTYD_VERSION=1.7.7
 ARG HELM_VERSION=v3.19.2
+ARG KUBECTX_VERSION=v0.9.5
 ARG INSTALL_HELM=true
 ARG APT_MIRROR=
 RUN --mount=type=bind,source=apt-install.sh,target=/tmp/apt-install.sh \
@@ -41,6 +42,16 @@ get -o "$CS" "https://github.com/kyverno/chainsaw/releases/download/${CHAINSAW_V
 get "https://github.com/kyverno/chainsaw/releases/download/${CHAINSAW_VERSION}/checksums.txt" | grep " ${CS}\$" | sha256sum -c -
 tar -xzf "$CS" chainsaw
 
+# kubectx and kubens: not in the real exams, but the course teaches them (and the kubectl config commands they wrap).
+case "$TARGETARCH" in amd64) KCTX_ARCH=x86_64 ;; *) KCTX_ARCH=$TARGETARCH ;; esac
+get -o kubectx-checksums.txt "https://github.com/ahmetb/kubectx/releases/download/${KUBECTX_VERSION}/checksums.txt"
+for tool in kubectx kubens; do
+  KT="${tool}_${KUBECTX_VERSION}_linux_${KCTX_ARCH}.tar.gz"
+  get -o "$KT" "https://github.com/ahmetb/kubectx/releases/download/${KUBECTX_VERSION}/${KT}"
+  grep " ${KT}\$" kubectx-checksums.txt | sha256sum -c -
+  tar -xzf "$KT" "$tool"
+done
+
 if [ "$INSTALL_HELM" = "true" ]; then
   HT="helm-${HELM_VERSION}-linux-${TARGETARCH}.tar.gz"
   get -o "$HT" "https://get.helm.sh/${HT}"
@@ -48,7 +59,7 @@ if [ "$INSTALL_HELM" = "true" ]; then
   tar -xzf "$HT" --strip-components=1 "linux-${TARGETARCH}/helm"
   mv helm /out/
 fi
-install -m 0755 kubectl ttyd chainsaw /out/
+install -m 0755 kubectl ttyd chainsaw kubectx kubens /out/
 SH
 
 # --- Runtime ----------------------------------------------------------------------------------------------------

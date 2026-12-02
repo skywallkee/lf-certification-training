@@ -1,0 +1,218 @@
+id: cka-openssl-read-certificates
+title: "Six certificates, four problems"
+summary: "Decode the certificates stored in a namespace with openssl and find the one that expired, the one about to expire, the one from the wrong CA and the one whose key does not fit."
+lessons: [cka-view-certificate-details, cka-tls-basics]
+competencies:
+  - cka/troubleshooting/troubleshoot-cluster-components
+  - cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+type: investigate
+level: 2
+minutes: 20
+docs:
+  - title: "Kubernetes docs: Generate Certificates Manually (openssl)"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/certificates/#openssl
+  - title: "Kubernetes docs: TLS Secrets"
+    url: https://kubernetes.io/docs/concepts/configuration/secret/#tls-secrets
+  - title: "Kubernetes docs: PKI certificates and requirements"
+    url: https://kubernetes.io/docs/setup/best-practices/certificates/
+
+scenario: |
+  Larkspur's payments team terminates TLS in its own applications. Each application has a Secret of type
+  `kubernetes.io/tls` in the namespace `payments`, and every certificate should be signed by the company CA,
+  whose certificate is in the ConfigMap `larkspur-ca` (key `ca.crt`) in the same namespace. This morning
+  clients started to report TLS errors from several applications at once. Nobody remembers who issued what.
+  `openssl` can read every certificate and tell you. A Secret holds its data as base64: decode it first.
+
+# A CA, a second CA with the very same subject (the "old" one), and six leaf certificates signed with `openssl ca`,
+# which can set start and end dates in the past. Nothing here is committed: every key is made at lab start.
+setup: |
+  d=$(mktemp -d) && cd "$d"
+  kubectl create namespace payments
+  subj="/O=Larkspur Outfitters/CN=larkspur-internal-ca"
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 3650 -subj "$subj" 2>/dev/null
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout old-ca.key -out old-ca.crt -days 3650 -subj "$subj" 2>/dev/null
+  mkdir db && : > db/index.txt && echo 1000 > db/serial
+  cat > ca.cnf <<CNF
+  [ca]
+  default_ca = larkspur
+  [larkspur]
+  database = $d/db/index.txt
+  new_certs_dir = $d/db
+  serial = $d/db/serial
+  default_md = sha256
+  policy = any
+  unique_subject = no
+  copy_extensions = copy
+  [any]
+  organizationName = optional
+  commonName = supplied
+  CNF
+  day() { date -u -d "$1 days" +%Y%m%d%H%M%SZ; }
+  issue() { # name, CA, first day, last day (relative to today), subjectAltName
+    openssl req -new -newkey rsa:2048 -nodes -keyout "$1.key" -out "$1.csr" \
+      -subj "/O=Larkspur Outfitters/CN=$1.payments.svc" -addext "subjectAltName=$5" 2>/dev/null
+    openssl ca -batch -config ca.cnf -cert "$2.crt" -keyfile "$2.key" -startdate "$(day "$3")" -enddate "$(day "$4")" \
+      -in "$1.csr" -out "$1.crt" -notext 2>/dev/null
+  }
+  issue gateway ca -30 400 "DNS:gateway.payments.svc,DNS:gateway.payments.svc.cluster.local,DNS:pay.larkspur.example,IP:10.43.0.80"
+  issue ledger ca -400 -35 "DNS:ledger.payments.svc,DNS:ledger.payments.svc.cluster.local"
+  issue fraud-check old-ca -30 400 "DNS:fraud-check.payments.svc,DNS:fraud-check.payments.svc.cluster.local"
+  issue vault ca -30 400 "DNS:vault.payments.svc,DNS:vault.payments.svc.cluster.local"
+  issue mailer ca -345 20 "DNS:mailer.payments.svc,DNS:mailer.payments.svc.cluster.local"
+  issue receipts ca -60 300 "DNS:receipts.payments.svc,DNS:receipts.payments.svc.cluster.local"
+  openssl genrsa -out vault.key 2048 2>/dev/null
+  for app in gateway ledger fraud-check vault mailer receipts; do
+    kubectl -n payments create secret generic "$app-tls" --type=kubernetes.io/tls --from-file=tls.crt="$app.crt" --from-file=tls.key="$app.key"
+  done
+  kubectl -n payments create configmap larkspur-ca --from-file=ca.crt=ca.crt
+  cd / && rm -rf "$d"
+
+tasks:
+  - id: dates
+    title: Expired, and about to expire
+    weight: 30
+    goal: |
+      One certificate in `payments` has **expired**. Save the name of its Secret to
+      `/opt/answers/expired.txt`.
+
+      Another one is still valid today but **expires within the next 30 days**. Save the name of its Secret
+      to `/opt/answers/expiring.txt`.
+    hints:
+      - "A certificate carries two dates, the first and the last moment it is valid. openssl prints them, in GMT."
+      - "`kubectl get secret NAME -o jsonpath='{.data.tls\\.crt}' | base64 -d` gives the PEM text. Pipe it into `openssl x509 -noout -enddate`, or `-dates` for both."
+      - "`openssl x509 -noout -checkend SECONDS` does the arithmetic: it says whether the certificate will have expired that many seconds from now. 0 means now, and 30 days are 2592000 seconds. A loop over the six Secrets is quicker than six commands."
+    checks:
+      - id: expired
+        description: /opt/answers/expired.txt names the Secret with the expired certificate
+        failMessage: The file is missing, or the Secret it names does not hold the certificate whose last day of validity has passed.
+        runIn: workstation
+        script: |
+          [ "$(sed 's#^secret/##' /opt/answers/expired.txt | tr -d '[:space:]')" = ledger-tls ]
+      - id: expiring
+        description: /opt/answers/expiring.txt names the Secret whose certificate expires within 30 days
+        failMessage: The file is missing, or the Secret it names does not hold the certificate that is valid today and ends within the next 30 days.
+        runIn: workstation
+        script: |
+          [ "$(sed 's#^secret/##' /opt/answers/expiring.txt | tr -d '[:space:]')" = mailer-tls ]
+
+  - id: issuer
+    title: The certificate from another CA
+    weight: 25
+    goal: |
+      One certificate was **not signed by the company CA** in the ConfigMap `larkspur-ca`, so no client that
+      trusts only that CA will accept it, however long it is still valid. Save the name of its Secret to
+      `/opt/answers/untrusted.txt`.
+    hints:
+      - "Reading the issuer's name is not enough here. A name is only text, and anyone can create a CA with any name."
+      - "What proves the issuer is the signature: it must check out against the public key in the CA's certificate. `openssl verify -CAfile ca.crt FILE` does that check."
+      - "`openssl verify` also fails for an expired certificate, with a different message. Read the message, or add `-no_check_time` so that only the signature counts."
+    checks:
+      - id: untrusted
+        description: /opt/answers/untrusted.txt names the Secret whose certificate the company CA did not sign
+        failMessage: The file is missing, or the certificate in the Secret it names was signed by the CA in the ConfigMap larkspur-ca.
+        runIn: workstation
+        script: |
+          [ "$(sed 's#^secret/##' /opt/answers/untrusted.txt | tr -d '[:space:]')" = fraud-check-tls ]
+
+  - id: key
+    title: The key that does not fit
+    weight: 25
+    goal: |
+      In one Secret, `tls.key` is **not the private key of the certificate** in `tls.crt`, so the application
+      cannot start TLS with it. Save the name of that Secret to `/opt/answers/mismatch.txt`.
+    hints:
+      - "A certificate contains a public key. The private key in the Secret fits only if it belongs to exactly that public key."
+      - "openssl can print the public key of both: `openssl x509 -in tls.crt -noout -pubkey` and `openssl pkey -in tls.key -pubout`."
+      - "Compare the two outputs for each Secret, for example by piping each into `sha256sum`. Five pairs are equal."
+    checks:
+      - id: mismatch
+        description: /opt/answers/mismatch.txt names the Secret whose key does not belong to its certificate
+        failMessage: The file is missing, or in the Secret it names the private key and the certificate belong together.
+        runIn: workstation
+        script: |
+          [ "$(sed 's#^secret/##' /opt/answers/mismatch.txt | tr -d '[:space:]')" = vault-tls ]
+
+  - id: names
+    title: The names the gateway may use
+    weight: 20
+    goal: |
+      Marketing wants to serve the payment page as `checkout.larkspur.example` from the application behind the
+      Secret `gateway-tls`. Before anyone answers, save every **DNS name** that certificate is valid for to
+      `/opt/answers/gateway-names.txt`, one per line, in any order. Leave IP addresses out.
+    hints:
+      - "Clients ignore the common name in the subject. The names that count are in an extension of the certificate."
+      - "The extension is the Subject Alternative Name. `openssl x509 -noout -ext subjectAltName` prints only that, and `-text` prints everything."
+      - "The entries are separated by commas and start with `DNS:` or `IP Address:`. Keep the DNS ones and drop the prefix."
+    checks:
+      - id: gateway-names
+        description: /opt/answers/gateway-names.txt lists the three DNS names of the gateway certificate
+        failMessage: The file is missing, a DNS name of the certificate is missing, or it holds something that is not a DNS name of this certificate.
+        runIn: workstation
+        script: |
+          got=$(sed 's/^[[:space:]]*DNS://' /opt/answers/gateway-names.txt | tr -d ' \t\r,' | grep -v '^$' | sort | tr '\n' ' ')
+          [ "$got" = "gateway.payments.svc gateway.payments.svc.cluster.local pay.larkspur.example " ]
+
+solutions:
+  - title: One loop with openssl x509 -checkend, openssl verify and a public key comparison
+    script: |
+      cd "$(mktemp -d)"
+      kubectl -n payments get configmap larkspur-ca -o jsonpath='{.data.ca\.crt}' > ca.crt
+      for s in $(kubectl -n payments get secrets --field-selector type=kubernetes.io/tls -o jsonpath='{.items[*].metadata.name}'); do
+        kubectl -n payments get secret "$s" -o jsonpath='{.data.tls\.crt}' | base64 -d > "$s.crt"
+        kubectl -n payments get secret "$s" -o jsonpath='{.data.tls\.key}' | base64 -d > "$s.key"
+        if ! openssl x509 -in "$s.crt" -noout -checkend 0 > /dev/null; then
+          echo "$s" > /opt/answers/expired.txt
+        elif ! openssl x509 -in "$s.crt" -noout -checkend 2592000 > /dev/null; then
+          echo "$s" > /opt/answers/expiring.txt
+        fi
+        if ! openssl verify -no_check_time -CAfile ca.crt "$s.crt" > /dev/null 2>&1; then
+          echo "$s" > /opt/answers/untrusted.txt
+        fi
+        if [ "$(openssl x509 -in "$s.crt" -noout -pubkey | sha256sum)" != "$(openssl pkey -in "$s.key" -pubout | sha256sum)" ]; then
+          echo "$s" > /opt/answers/mismatch.txt
+        fi
+      done
+      openssl x509 -in gateway-tls.crt -noout -ext subjectAltName | tr ',' '\n' | sed -n 's/^ *DNS://p' > /opt/answers/gateway-names.txt
+  - title: Read the dates and the verify messages, compare the RSA modulus
+    script: |
+      cd "$(mktemp -d)"
+      kubectl -n payments get cm larkspur-ca -o json | jq -r '.data["ca.crt"]' > ca.crt
+      now=$(date -u +%s)
+      for s in gateway-tls ledger-tls fraud-check-tls vault-tls mailer-tls receipts-tls; do
+        kubectl -n payments get secret "$s" -o json | jq -r '.data["tls.crt"]' | base64 -d > "$s.crt"
+        kubectl -n payments get secret "$s" -o json | jq -r '.data["tls.key"]' | base64 -d > "$s.key"
+        end=$(date -u -d "$(openssl x509 -in "$s.crt" -noout -enddate | cut -d= -f2)" +%s)
+        if [ "$end" -lt "$now" ]; then echo "$s" > /opt/answers/expired.txt
+        elif [ "$end" -lt $((now + 30 * 86400)) ]; then echo "$s" > /opt/answers/expiring.txt; fi
+        if openssl verify -CAfile ca.crt "$s.crt" 2>&1 | grep -q 'unable to get local issuer certificate'; then echo "$s" > /opt/answers/untrusted.txt; fi
+        if [ "$(openssl x509 -in "$s.crt" -noout -modulus)" != "$(openssl rsa -in "$s.key" -noout -modulus)" ]; then echo "$s" > /opt/answers/mismatch.txt; fi
+      done
+      openssl x509 -in gateway-tls.crt -noout -text | grep -A1 'Subject Alternative Name' | tail -1 | tr ',' '\n' | grep DNS: | sed 's/.*DNS://' > /opt/answers/gateway-names.txt
+
+wrong:
+  - title: Any certificate that openssl verify rejects taken as the one from another CA
+    fails: untrusted
+    script: |
+      cd "$(mktemp -d)"
+      kubectl -n payments get configmap larkspur-ca -o jsonpath='{.data.ca\.crt}' > ca.crt
+      for s in fraud-check-tls ledger-tls; do
+        kubectl -n payments get secret "$s" -o jsonpath='{.data.tls\.crt}' | base64 -d > "$s.crt"
+        openssl verify -CAfile ca.crt "$s.crt" > /dev/null 2>&1 || echo "$s" > /opt/answers/untrusted.txt
+      done
+  - title: The certificate that ends soon reported as expired
+    fails: expired
+    script: |
+      echo mailer-tls > /opt/answers/expired.txt
+      echo ledger-tls > /opt/answers/expiring.txt
+  - title: The IP address listed among the DNS names
+    fails: gateway-names
+    script: |
+      kubectl -n payments get secret gateway-tls -o jsonpath='{.data.tls\.crt}' | base64 -d \
+        | openssl x509 -noout -ext subjectAltName | tail -n +2 | tr ',' '\n' | sed 's/^ *[A-Za-z ]*://' > /opt/answers/gateway-names.txt
+  - title: The issuer's name trusted, so the certificate from the other CA goes unnoticed
+    fails: untrusted
+    script: |
+      for s in gateway-tls ledger-tls fraud-check-tls vault-tls mailer-tls receipts-tls; do
+        issuer=$(kubectl -n payments get secret "$s" -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -issuer)
+        case "$issuer" in *larkspur-internal-ca*) ;; *) echo "$s" > /opt/answers/untrusted.txt ;; esac
+      done
