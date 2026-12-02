@@ -320,6 +320,14 @@ export class ContentError extends Error {
 
 const FRONT_MATTER = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/;
 
+/**
+ * File order with numbers compared as numbers, so "100-x.mdx" comes after "99-x.mdx" (plain string order would put
+ * it between "10-" and "11-"). Lessons are numbered in this order.
+ */
+export function compareFileOrder(a: string, b: string): number {
+  return a.localeCompare(b, "en", { numeric: true });
+}
+
 async function walk(dir: string, ext: RegExp): Promise<string[]> {
   let entries;
   try {
@@ -328,7 +336,7 @@ async function walk(dir: string, ext: RegExp): Promise<string[]> {
     return [];
   }
   const files: string[] = [];
-  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const entry of entries.sort((a, b) => compareFileOrder(a.name, b.name))) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) files.push(...(await walk(full, ext)));
     else if (ext.test(entry.name)) files.push(full);
@@ -531,7 +539,7 @@ async function loadLessonSections(files: string[], rel: (full: string) => string
       else position.set(s.key, i);
     });
     const lessonIds = sections.map(() => [] as string[]);
-    const own = lessons.filter((l) => l.cert === cert && !l.mock).sort((a, b) => a.file.localeCompare(b.file));
+    const own = lessons.filter((l) => l.cert === cert && !l.mock).sort((a, b) => compareFileOrder(a.file, b.file));
     let previous: Lesson | undefined;
     for (const l of own) {
       if (l.section === undefined) {
