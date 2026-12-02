@@ -40,7 +40,7 @@ test("the floating bar follows reading, saves it, resumes it and completes the l
   await done;
 
   await page.goto("/certs/cka");
-  await page.locator("#section-core-concepts summary").click();
+  // The section with the lesson to continue (lesson 14) is already open.
   const row = page.locator("#section-core-concepts li").filter({ hasText: "Lesson 13 ·" });
   await expect(row).toContainText("Done");
   await expect(row.getByLabel("Done")).toBeVisible();

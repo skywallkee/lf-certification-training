@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ChevronRight, FlaskConical, ListChecks, Timer } from "lucide-react";
+import { ChevronRight, FlaskConical, ListChecks, Target, Timer } from "lucide-react";
 import { CoverageBadge } from "@/components/coverage-badge";
 import { weakestDomain } from "@/components/domain-weight-bar";
 import { ExamStatusForm } from "@/components/forms/exam-status-form";
@@ -12,12 +12,13 @@ import { formatCourseHours, formatMinutes } from "@/lib/duration";
 import { Card, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { formatLong } from "@/lib/dates";
+import { shownStatus } from "@/lib/cert-status";
 import { pct, evidenceSummary } from "@/lib/readiness";
 import { VALIDITY_SOURCE, validityMonths } from "@/lib/validity";
 import { en } from "@/messages/en";
-import { certRefs, competencyPath, coverageOf, lessonOutline, lessonPath, lessonsFor } from "@/server/catalog";
+import { certRefs, competencyPath, coverageOf, lessonOutline, lessonPath, lessonsFor, numberedTitle } from "@/server/catalog";
 import { loadCert } from "@/server/cert-page";
-import { getLessonCompletion } from "@/server/lesson-progress";
+import { getLastLesson, getLessonCompletion } from "@/server/lesson-progress";
 import { LessonStatusIcon, lessonStatusText } from "@/components/lesson-status";
 import { getReadiness, getReported, getStatusViews } from "@/server/progress";
 import { listLabs } from "@/server/labs";
@@ -59,51 +60,148 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
       ])
     : [0, 0];
 
+  // Where "Continue" leads: the unfinished lesson touched last, else the first unfinished lesson after the one
+  // finished last, else the start of the course. Nothing once every lesson is done.
+  const course = outline.filter((sec) => sec.key !== "related").flatMap((sec) => sec.lessons);
+  const last = user ? await getLastLesson(user.id, course.map((x) => x.lesson.id)) : null;
+  const lastAt = last ? course.findIndex((x) => x.lesson.id === last.id) : -1;
+  const open = (x: (typeof course)[number]) => !completion.get(x.lesson.id)?.done;
+  const resume = last && !last.done ? course[lastAt] : (course.slice(lastAt + 1).find(open) ?? course.find(open));
+  const resumeLabel = !last ? "Start the course" : !last.done ? "Continue where you left off" : "Continue with the next lesson";
+  const lessonsDone = course.filter((x) => completion.get(x.lesson.id)?.done).length;
+  const openSection = outline.find((sec) => sec.lessons.some((x) => x.lesson.id === resume?.lesson.id))?.key ?? outline[0]?.key;
+  const isFocus = profile?.focusCert === cert.code;
+  const held = view?.status === "passed" || view?.status === "expiring" || view?.status === "expired";
+  const twoLine = "h-auto max-w-full flex-col items-start gap-0 whitespace-normal py-2 text-left sm:max-w-72";
+  const jump = [
+    { href: "#lessons", label: "Lessons" },
+    { href: "#practise", label: "Practise" },
+    { href: "#topics", label: "Exam topics" },
+    ...(user ? [{ href: "#status", label: "Your exam" }] : []),
+  ];
+
   return (
     <>
       <nav aria-label="Breadcrumb" className="mb-3 text-[13px] text-muted-foreground">
         <Link href="/certs">Certifications</Link> / <span aria-current="page">{cert.code}</span>
       </nav>
-      <header className="mb-6 flex flex-wrap items-start justify-between gap-6">
-        <div className="flex flex-col gap-2">
-          <h1 className="text-[30px] font-bold">{cert.name}</h1>
+      <header className="mb-6 flex flex-wrap items-start justify-between gap-x-6 gap-y-4">
+        <div className="flex min-w-0 flex-col gap-2">
           <div className="flex flex-wrap items-center gap-2 text-[13px]">
-            {view ? <StatusChip status={view.status} /> : null}
-            {view?.status === "booked" && view.bookedFor ? (
-              <span className="rounded-full bg-primary-soft px-2.5 py-0.5 font-semibold text-primary">Exam {formatLong(view.bookedFor)}</span>
-            ) : null}
-            <span className="rounded-full bg-muted px-2.5 py-0.5">
-              {cert.examStyle === "performance" ? "Performance-based" : "Multiple choice"}
-              {cert.durationMinutes ? ` · ${cert.durationMinutes} min` : ""}
-            </span>
-            {cert.version ? <span className="rounded-full bg-muted px-2.5 py-0.5">Curriculum v{cert.version}</span> : null}
-            {cert.requiredFrom && cert.requiredFrom > today ? (
-              <span className="rounded-full bg-warning-soft px-2.5 py-0.5 font-semibold text-warning">
-                Required for Golden Kubestronaut from {formatLong(cert.requiredFrom)}
-              </span>
-            ) : null}
+            <span className="text-sm font-bold text-primary">{cert.code}</span>
+            {view ? <StatusChip status={shownStatus(view, isFocus)} /> : null}
+            {isFocus ? <span className="text-xs font-semibold uppercase tracking-wide text-primary">Your focus</span> : null}
             {anySample ? <SampleBadge /> : null}
           </div>
+          <h1 className="text-[30px] font-bold leading-tight">{cert.name}</h1>
+          <p className="text-sm text-muted-foreground">
+            {cert.examStyle === "performance" ? "Performance-based exam" : "Multiple-choice exam"}
+            {cert.durationMinutes ? ` · ${cert.durationMinutes} min` : ""}
+            {cert.version ? ` · Curriculum v${cert.version}` : ""}
+            {lessonCount > 0 ? ` · ${lessonCount} lesson${lessonCount === 1 ? "" : "s"}, ${formatCourseHours(courseMinutes)}` : ""}
+          </p>
+          {cert.requiredFrom && cert.requiredFrom > today ? (
+            <p className="text-[13px] font-semibold text-warning">Required for Golden Kubestronaut from {formatLong(cert.requiredFrom)}</p>
+          ) : null}
         </div>
-        {user ? (
-          weakest ? (
-            <Link href={`/practice?cert=${cert.code}&domains=${weakest.key}`} className={cn(buttonVariants(), "h-auto max-w-full whitespace-normal py-2 text-left")}>
-              Practise your weakest domain: {weakest.name}
+        <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-stretch">
+          {resume ? (
+            <Link href={lessonPath(resume.lesson)} className={cn(buttonVariants(), twoLine)}>
+              <span className="text-xs font-normal">{resumeLabel}</span>
+              <span>{numberedTitle(resume.lesson.title, resume.number)}</span>
             </Link>
+          ) : null}
+          {user ? (
+            weakest ? (
+              <Link href={`/practice?cert=${cert.code}&domains=${weakest.key}`} className={cn(buttonVariants({ variant: resume ? "outline" : "default" }), twoLine)}>
+                <span className="text-xs font-normal">Practise your weakest domain</span>
+                <span>{weakest.name}</span>
+              </Link>
+            ) : (
+              <Link href={`/practice?cert=${cert.code}`} className={buttonVariants({ variant: resume ? "outline" : "default" })}>
+                Practise {cert.code}
+              </Link>
+            )
           ) : (
-            <Link href={`/practice?cert=${cert.code}`} className={buttonVariants()}>
-              Practise {cert.code}
+            <Link href={`/sign-in?next=/certs/${lower}`} className={buttonVariants({ variant: resume ? "outline" : "default" })}>
+              Sign in to practise
             </Link>
-          )
-        ) : (
-          <Link href={`/sign-in?next=/certs/${lower}`} className={buttonVariants()}>
-            Sign in to practise
-          </Link>
-        )}
+          )}
+        </div>
       </header>
 
-      <div className="mb-6 grid gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-        <Card aria-labelledby="lessons-title" className="flex flex-col gap-3">
+      {user ? (
+        <dl className="mb-4 grid gap-3 sm:grid-cols-3">
+          <div className="rounded-lg border bg-card p-4">
+            <dt className="text-[13px] text-muted-foreground">Lessons</dt>
+            <dd className="mt-1">
+              <span className="text-[22px] font-bold">
+                {lessonsDone} of {course.length}
+              </span>{" "}
+              <span className="text-[13px] text-muted-foreground">done</span>
+              {course.length > 0 ? <Progress className="mt-2" value={Math.round((lessonsDone / course.length) * 100)} label={`${cert.code} lessons done`} /> : null}
+            </dd>
+          </div>
+          <div className="rounded-lg border bg-card p-4">
+            <dt className="text-[13px] text-muted-foreground">Readiness</dt>
+            <dd className="mt-1">
+              {readiness?.sufficient ? (
+                <>
+                  <span className="text-[22px] font-bold">{pct(readiness.score)}%</span>{" "}
+                  <span className="text-[13px] text-muted-foreground">
+                    likely {pct(readiness.low)} to {pct(readiness.high)}%
+                  </span>
+                  <span className="mt-1 block text-[13px] text-muted-foreground">
+                    From {evidenceSummary(readiness.bySource)} · <Link href={`/certs/${lower}/readiness`}>Details</Link>
+                  </span>
+                </>
+              ) : (
+                <span className="block text-[13px] text-muted-foreground">{readiness ? en.readiness.little(readiness.answersNeeded || 1, readiness.domainsNeeded) : null}</span>
+              )}
+            </dd>
+          </div>
+          <div className="rounded-lg border bg-card p-4">
+            <dt className="text-[13px] text-muted-foreground">Your exam</dt>
+            <dd className="mt-1">
+              {view?.status === "booked" && view.bookedFor ? (
+                <>
+                  <span className="text-[22px] font-bold">{view.daysLeft}</span>{" "}
+                  <span className="text-[13px] text-muted-foreground">day{view.daysLeft === 1 ? "" : "s"} to go</span>
+                  <span className="mt-1 block text-[13px] text-muted-foreground">
+                    Exam on {formatLong(view.bookedFor)} · <Link href="#status">Change</Link>
+                  </span>
+                </>
+              ) : held ? (
+                <>
+                  <span className="text-[22px] font-bold">{view!.status === "expired" ? "Expired" : "Passed"}</span>
+                  <span className={cn("mt-1 block text-[13px]", view!.status === "passed" ? "text-muted-foreground" : "font-medium text-warning")}>
+                    {view!.status === "expired" ? "Expired" : "Expires"} {formatLong(view!.expiresOn!)} · <Link href="#status">Update</Link>
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="text-[22px] font-bold">Not booked</span>
+                  <span className="mt-1 block text-[13px] text-muted-foreground">
+                    <Link href="#status">Set your exam date</Link> when you book.
+                  </span>
+                </>
+              )}
+            </dd>
+          </div>
+        </dl>
+      ) : null}
+
+      <nav aria-label="On this page" className="mb-6 flex flex-wrap items-center gap-x-1 gap-y-1 border-b pb-3 text-sm">
+        <span className="mr-2 text-[13px] text-muted-foreground">On this page</span>
+        {jump.map((j) => (
+          <a key={j.href} href={j.href} className="rounded-md px-2.5 py-1 font-medium text-foreground no-underline hover:bg-muted hover:text-foreground">
+            {j.label}
+          </a>
+        ))}
+      </nav>
+
+      <div className="mb-6 grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,340px)]">
+        <Card id="lessons" aria-labelledby="lessons-title" className="flex scroll-mt-20 flex-col gap-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <CardTitle id="lessons-title">Lessons</CardTitle>
             <span className="text-[13px] text-muted-foreground">
@@ -123,7 +221,7 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
             <p className="text-[15px] text-muted-foreground">No lessons for {cert.code} yet. The domains below list every topic the exam covers.</p>
           ) : (
             <ul className="-mx-1 flex flex-col gap-2">
-              {outline.map((sec, i) => {
+              {outline.map((sec) => {
                 const label = sec.number !== null ? `Section ${sec.number}: ${sec.title}` : sec.title;
                 const done = sec.lessons.filter((x) => completion.get(x.lesson.id)?.done).length;
                 const minutes = sec.lessons.reduce((n, x) => n + x.lesson.minutes, 0);
@@ -131,8 +229,8 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
                 const range = numbers.length === 0 ? "" : numbers.length === 1 ? `Lesson ${numbers[0]}` : `Lessons ${numbers[0]} to ${numbers.at(-1)}`;
                 return (
                   <li key={sec.key} id={`section-${sec.key}`} className="scroll-mt-20 rounded-md border">
-                    {/* The first section starts open so the course is one click away. */}
-                    <details className="group" open={i === 0}>
+                    {/* The section with the lesson to continue starts open, so the course is one click away. */}
+                    <details className="group" open={sec.key === openSection}>
                       <summary className="flex cursor-pointer list-none items-start gap-2 rounded-md px-3 py-2.5 hover:bg-muted/60 [&::-webkit-details-marker]:hidden">
                         <ChevronRight aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
                         <span className="flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
@@ -145,7 +243,7 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
                       </summary>
                       <ol className="flex flex-col divide-y border-t px-3">
                         {sec.lessons.map(({ lesson, number }) => (
-                          <li key={lesson.id} className="flex items-baseline justify-between gap-x-3 py-2">
+                          <li key={lesson.id} className={cn("-mx-3 flex items-baseline justify-between gap-x-3 px-3 py-2", lesson.id === resume?.lesson.id && user ? "bg-primary-soft" : "")}>
                             <span className="flex min-w-0 items-baseline gap-2">
                               <LessonStatusIcon status={completion.get(lesson.id)} />
                               <Link href={lessonPath(lesson)} className="font-medium">
@@ -159,6 +257,7 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
                                   {lessonStatusText(completion.get(lesson.id))} ·{" "}
                                 </span>
                               ) : null}
+                              {lesson.id === resume?.lesson.id && user ? <span className="font-medium text-primary">Up next · </span> : null}
                               {lesson.minutes} min
                             </span>
                           </li>
@@ -171,78 +270,68 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
             </ul>
           )}
         </Card>
-        <Card aria-labelledby="practise-title" className="flex flex-col gap-3">
-          <CardTitle id="practise-title">Practise {cert.code}</CardTitle>
-          <ul className="flex flex-col gap-1">
-            {[
-              { href: user ? `/practice?cert=${cert.code}` : `/sign-in?next=/certs/${lower}`, Icon: ListChecks, label: "Practice quiz", hint: "Short quiz across every domain" },
-              ...(labCount > 0 ? [{ href: `/labs#cert-${cert.code}`, Icon: FlaskConical, label: `Labs (${labCount})`, hint: "Hands-on tasks on a real cluster" }] : []),
-              ...(mockCount > 0 ? [{ href: `/mocks#cert-${cert.code}`, Icon: Timer, label: `Mock exams (${mockCount})`, hint: "Timed, like the real exam" }] : []),
-            ].map(({ href, Icon, label, hint }) => (
-              <li key={label}>
-                <Link href={href} className="flex items-center gap-3 rounded-md px-2 py-2 text-foreground no-underline hover:bg-muted hover:text-foreground">
-                  <Icon aria-hidden="true" className="size-5 shrink-0 text-primary" />
-                  <span className="flex flex-1 flex-col">
-                    <span className="font-medium">{label}</span>
-                    <span className="text-[13px] text-muted-foreground">{hint}</span>
-                  </span>
-                  <ChevronRight aria-hidden="true" className="size-4 text-muted-foreground" />
-                </Link>
-              </li>
-            ))}
-          </ul>
+        <div className="flex flex-col gap-4">
+          <Card id="practise" aria-labelledby="practise-title" className="flex scroll-mt-20 flex-col gap-3">
+            <CardTitle id="practise-title">Practise {cert.code}</CardTitle>
+            <ul className="flex flex-col gap-1">
+              {[
+                { href: user ? `/practice?cert=${cert.code}` : `/sign-in?next=/certs/${lower}`, Icon: ListChecks, label: "Practice quiz", hint: "Short quiz across every domain" },
+                ...(labCount > 0 ? [{ href: `/labs#cert-${cert.code}`, Icon: FlaskConical, label: `Labs (${labCount})`, hint: "Hands-on tasks on a real cluster" }] : []),
+                ...(mockCount > 0 ? [{ href: `/mocks#cert-${cert.code}`, Icon: Timer, label: `Mock exams (${mockCount})`, hint: "Timed, like the real exam" }] : []),
+              ].map(({ href, Icon, label, hint }) => (
+                <li key={label}>
+                  <Link href={href} className="flex items-center gap-3 rounded-md px-2 py-2 text-foreground no-underline hover:bg-muted hover:text-foreground">
+                    <Icon aria-hidden="true" className="size-5 shrink-0 text-primary" />
+                    <span className="flex flex-1 flex-col">
+                      <span className="font-medium">{label}</span>
+                      <span className="text-[13px] text-muted-foreground">{hint}</span>
+                    </span>
+                    <ChevronRight aria-hidden="true" className="size-4 text-muted-foreground" />
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </Card>
           {user ? (
-            <p className="mt-auto text-[13px] text-muted-foreground">
-              Booked the exam? <Link href="#status">Set your exam date</Link> so your plan and expiry dates follow it.
-            </p>
-          ) : null}
-        </Card>
-      </div>
-
-      <div className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {readiness ? (
-          <div className="rounded-lg border bg-card p-4">
-            <p className="text-[13px] text-muted-foreground">Readiness</p>
-            {readiness.sufficient ? (
-              <>
-                <p className="mt-1 text-[26px] font-bold">{pct(readiness.score)}%</p>
-                <p className="text-[13px] text-muted-foreground">
-                  {pct(readiness.low)} to {pct(readiness.high)}%, {evidenceSummary(readiness.bySource)} ·{" "}
-                  <Link href={`/certs/${lower}/readiness`}>Details</Link>
-                </p>
-              </>
-            ) : (
-              <p className="mt-1 text-sm text-muted-foreground">
-                {en.readiness.little(readiness.answersNeeded || 1, readiness.domainsNeeded)}
+            <Card id="status" aria-labelledby="status-title" className="scroll-mt-20">
+              <CardTitle id="status-title">Your {cert.code} exam</CardTitle>
+              <p className="mb-4 mt-1 text-sm text-muted-foreground">
+                {view?.status === "passed" || view?.status === "expiring" || view?.status === "expired"
+                  ? `Passed ${formatLong(view.passedOn!)}. ${view.status === "expired" ? "Expired" : "Expires"} ${formatLong(view.expiresOn!)}.`
+                  : "Tell us when your exam is booked or passed. Expiry dates are worked out for you."}{" "}
+                {cert.code} stays current for {validityMonths(cert.code)} months after you pass{" "}
+                <a href={VALIDITY_SOURCE.url} target="_blank" rel="noreferrer">
+                  (Linux Foundation policy)
+                </a>
+                .
               </p>
-            )}
-          </div>
-        ) : null}
-        {view?.status === "booked" && view.daysLeft !== undefined ? (
-          <div className="rounded-lg border bg-card p-4">
-            <p className="text-[13px] text-muted-foreground">Days to exam</p>
-            <p className="mt-1 text-[26px] font-bold">{view.daysLeft}</p>
-            <p className="text-[13px] text-muted-foreground">
-              {profile?.hoursPerWeek ? `About ${profile.hoursPerWeek} hours a week planned` : "Set your hours a week in onboarding"}
-            </p>
-          </div>
-        ) : null}
-        <div className="rounded-lg border bg-card p-4">
-          <p className="text-[13px] text-muted-foreground">Content coverage</p>
-          <p className="mt-1 text-[26px] font-bold">
-            {coverage.withLessons} of {coverage.competencies}
-          </p>
-          <p className="text-[13px] text-muted-foreground">
-            competencies have lessons; {coverage.withQuestions} have questions
-          </p>
+              <ExamStatusForm cert={cert.code} state={reported?.state ?? null} date={reported?.bookedFor ?? reported?.passedOn ?? null} today={today} />
+              <div className="mt-5 border-t pt-4 text-[15px]">
+                {isFocus ? (
+                  <p className="flex items-start gap-2 text-sm text-muted-foreground">
+                    <Target aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-primary" />
+                    {cert.code} is your focus cert: Today and your study plan follow it.
+                  </p>
+                ) : (
+                  <form action={setFocusAction} className="flex flex-wrap items-center gap-3">
+                    <input type="hidden" name="cert" value={cert.code} />
+                    <button type="submit" className={buttonVariants({ variant: "outline", size: "sm" })}>
+                      Make {cert.code} my focus
+                    </button>
+                    <span className="text-[13px] text-muted-foreground">Today and your study plan follow your focus cert.</span>
+                  </form>
+                )}
+              </div>
+            </Card>
+          ) : null}
         </div>
       </div>
 
-      <Card className="overflow-hidden p-0" aria-labelledby="domains">
+      <Card id="topics" className="scroll-mt-20 overflow-hidden p-0" aria-labelledby="domains">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-4">
           <div>
-            <CardTitle id="domains">Domains, by official weight</CardTitle>
-            <p className="mt-0.5 text-[13px] text-muted-foreground">Open a domain to see every topic the exam covers.</p>
+            <CardTitle id="domains">Exam topics: domains by official weight</CardTitle>
+            <p className="mt-0.5 text-[13px] text-muted-foreground">Open a domain to see every topic the exam covers, with its lessons and questions.</p>
           </div>
           <CoverageBadge coverage={coverage} />
         </div>
@@ -307,37 +396,6 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
         </a>
       </p>
 
-      {user ? (
-        <Card id="status" aria-labelledby="status-title" className="mt-6">
-          <CardTitle id="status-title">Your {cert.code} exam</CardTitle>
-          <p className="mb-4 mt-1 text-[15px] text-muted-foreground">
-            {view?.status === "passed" || view?.status === "expiring" || view?.status === "expired"
-              ? `Passed ${formatLong(view.passedOn!)}. ${view.status === "expired" ? "Expired" : "Expires"} ${formatLong(view.expiresOn!)}.`
-              : "Tell us when your exam is booked or passed. Expiry dates are worked out for you."}{" "}
-            {cert.code} stays current for {validityMonths(cert.code)} months after you pass{" "}
-            <a href={VALIDITY_SOURCE.url} target="_blank" rel="noreferrer">
-              (Linux Foundation policy)
-            </a>
-            .
-          </p>
-          <ExamStatusForm cert={cert.code} state={reported?.state ?? null} date={reported?.bookedFor ?? reported?.passedOn ?? null} today={today} />
-          <div className="mt-5 border-t pt-4 text-[15px]">
-            {profile?.focusCert === cert.code ? (
-              <p className="text-muted-foreground">
-                {cert.code} is your focus cert: Today and your study plan follow it.
-              </p>
-            ) : (
-              <form action={setFocusAction} className="flex flex-wrap items-center gap-3">
-                <input type="hidden" name="cert" value={cert.code} />
-                <button type="submit" className={buttonVariants({ variant: "outline", size: "sm" })}>
-                  Make {cert.code} my focus
-                </button>
-                <span className="text-[13px] text-muted-foreground">Today and your study plan follow your focus cert.</span>
-              </form>
-            )}
-          </div>
-        </Card>
-      ) : null}
     </>
   );
 }
