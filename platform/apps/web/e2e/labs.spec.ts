@@ -209,4 +209,8 @@ test("a lesson lab: found on its lesson, a scenario and goals, several reference
   await expect(page.getByRole("heading", { name: "2. A reusable ClusterRole, bound only in shop" })).toBeVisible();
   await expect(page.getByRole("link", { name: "Review the lesson" })).toBeVisible();
   await expectAccessible(page, "Lesson lab results");
+
+  // Scrolling to the Practise card read the lesson to its end, which finishes it (the page reports reading as it
+  // leaves). Other tests count this learner's finished lessons, so take that reading back.
+  for (const table of ["lesson_progress", "lesson_activity"]) await query(`delete from ${table} where lesson_id = 'cka-role-based-access-controls'`);
 });
