@@ -1,0 +1,511 @@
+id: cka-capstone-scheduling
+title: "Capstone: Three nodes, one busy week"
+summary: "Section capstone on a three-node cluster. Reserve a node for one team, keep a search engine on fast disks, run an agent on every node whatever its taints, set resource defaults for a namespace, and place a Pod no scheduler will take."
+lessons:
+  - cka-validating-and-mutating-admission-controllers
+  - cka-taints-and-tolerations-vs-node-affinity
+  - cka-daemonsets
+  - cka-resource-limits
+  - cka-manual-scheduling
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: build
+level: 3
+minutes: 35
+clusters:
+  - name: k8s
+    workers: 2
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Taints and Tolerations"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
+  - title: "Kubernetes docs: Assigning Pods to Nodes"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/
+  - title: "Kubernetes docs: DaemonSet"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/
+  - title: "Kubernetes docs: Pod Priority and Preemption"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/
+  - title: "Kubernetes docs: Limit Ranges"
+    url: https://kubernetes.io/docs/concepts/policy/limit-range/
+
+scenario: |
+  Larkspur Outfitters' cluster grew to three nodes this week: `controlplane`, `node01` and `node02`. Pods may
+  run on all three. `node02` was bought for the machine learning team, `node01` already carries the label
+  `disk=ssd`, and `controlplane` has a fast disk too but nobody labelled it.
+
+  The teams left you a list. On `node02` a Pod named `legacy-batch` (namespace `default`) is in the middle of
+  a long job: whatever you do to the node, that Pod must keep running there.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: ml
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: ops
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: trainer
+    namespace: ml
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: trainer
+    template:
+      metadata:
+        labels:
+          app: trainer
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: trainer
+            image: busybox:1.37
+            command: ["sleep", "3600000"]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: search
+    namespace: shop
+  spec:
+    replicas: 3
+    selector:
+      matchLabels:
+        app: search
+    template:
+      metadata:
+        labels:
+          app: search
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: search
+            image: nginx:1.29-alpine
+
+# node01 gets its label, node02 its long job, and reports a Pod that asks for a scheduler nobody runs.
+setup: |
+  kubectl wait --for=condition=Ready nodes --all --timeout=120s
+  kubectl label node node01 disk=ssd --overwrite
+  timeout 60 sh -c 'until kubectl -n default get serviceaccount default >/dev/null 2>&1 && kubectl -n reports get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: legacy-batch
+    namespace: default
+  spec:
+    nodeName: node02
+    terminationGracePeriodSeconds: 2
+    containers:
+      - name: batch
+        image: busybox:1.37
+        command: ["sleep", "3600000"]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: audit-snapshot
+    namespace: reports
+    labels:
+      job: audit
+  spec:
+    schedulerName: larkspur-scheduler
+    terminationGracePeriodSeconds: 2
+    containers:
+      - name: snapshot
+        image: busybox:1.37
+        command: ["sleep", "3600000"]
+  YAML
+  kubectl -n default wait --for=condition=Ready pod/legacy-batch --timeout=120s
+  kubectl -n ml rollout status deployment/trainer --timeout=150s
+  kubectl -n shop rollout status deployment/search --timeout=150s
+
+tasks:
+  - id: reserve
+    title: Reserve node02 for the ml team
+    weight: 25
+    goal: |
+      Mark `node02` with the taint `team=ml` so that no new Pod is scheduled there unless it tolerates that
+      taint. Pods that already run on the node must be left alone.
+
+      Then make the Deployment `trainer` in `ml` use the node: both of its Pods must run on `node02`, and the
+      scheduler must never be free to place a `trainer` Pod on another node.
+    hints:
+      - "A taint has an effect. One effect only turns new Pods away, another also throws running Pods out."
+      - "A toleration lets a Pod onto a tainted node but does not send it there. See 'The same goal, three attempts' in the lesson on taints and tolerations versus node affinity."
+      - "Taint the node with the effect NoSchedule, then give the trainer's Pod template a matching toleration and a node selector or a required node affinity for node02."
+    checks:
+      - id: node02-turns-pods-away
+        description: A Pod without a toleration is not scheduled on node02
+        failMessage: A new Pod that asks for node02 and tolerates nothing is still scheduled there, or node02 does not carry the taint team=ml.
+        script: |
+          kubectl get node node02 -o json | jq -e '[.spec.taints[]? | select(.key == "team" and .value == "ml")] | length == 1' >/dev/null
+          name="lfct-probe-$RANDOM"
+          trap 'kubectl -n default delete pod "$name" --ignore-not-found --wait=false >/dev/null 2>&1' EXIT
+          kubectl -n default run "$name" --image=busybox:1.37 --restart=Never \
+            --overrides='{"spec":{"nodeSelector":{"kubernetes.io/hostname":"node02"},"terminationGracePeriodSeconds":0}}' -- sleep 60 >/dev/null
+          sleep 4
+          [ -z "$(kubectl -n default get pod "$name" -o jsonpath='{.spec.nodeName}')" ]
+      - id: trainer-on-node02
+        description: Both trainer Pods run on node02, and only there
+        failMessage: The Pods of trainer do not both run on node02, or their template leaves the scheduler free to use another node.
+        wait: 60s
+        script: |
+          d=$(kubectl -n ml get deployment trainer -o json)
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = "$(jq -r '.status.replicas' <<<"$d")" ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" = 2 ]
+          [ "$(kubectl -n ml get pods -l app=trainer -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort -u)" = node02 ]
+          jq -e '.spec.template.spec | ((.nodeSelector // {}) | length > 0)
+            or ((.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms // []) | length > 0)
+            or ((.nodeName // "") == "node02")' <<<"$d" >/dev/null
+      - id: legacy-batch-stays
+        guard: true
+        description: The long job legacy-batch still runs on node02
+        failMessage: The Pod legacy-batch no longer runs on node02. The reservation was meant for new Pods only.
+        script: |
+          [ "$(kubectl -n default get pod legacy-batch -o jsonpath='{.spec.nodeName} {.status.phase}')" = "node02 Running" ]
+
+  - id: ssd
+    title: Keep search on fast disks
+    weight: 20
+    goal: |
+      The Deployment `search` in `shop` must only run on nodes that carry the label `disk=ssd`: today's, and
+      any node that gets the label later. `controlplane` has a fast disk as well, so make it count as one.
+      `node02` has none and must not get the label.
+
+      The goal is reached when all three `search` Pods are ready on labelled nodes.
+    hints:
+      - "`kubectl get nodes --show-labels` shows which nodes say what about themselves."
+      - "A Pod can ask for nodes by label, with a nodeSelector or a node affinity. Naming a node directly would not follow the label. See 'What a node selector cannot do' and 'Your own labels' in the Node Selectors lesson."
+      - "Label controlplane with disk=ssd, then give the Pod template of search a nodeSelector or a required node affinity on that label and follow the rollout."
+    checks:
+      - id: search-on-ssd
+        description: All three search Pods run on nodes labelled disk=ssd, chosen by that label
+        failMessage: The Pods of search are not all ready on nodes labelled disk=ssd, the label is not on controlplane and node01 only, or the Pod template does not ask for the label.
+        wait: 60s
+        script: |
+          [ "$(kubectl get nodes -l disk=ssd -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sort | xargs)" = "controlplane node01" ]
+          d=$(kubectl -n shop get deployment search -o json)
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = "$(jq -r '.status.replicas' <<<"$d")" ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" = 3 ]
+          [ "$(kubectl -n shop get pods -l app=search -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | grep -c '^node02$' || true)" = 0 ]
+          jq -e '.spec.template.spec | (.nodeSelector.disk == "ssd")
+            or ([.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[]?.matchExpressions[]? | select(.key == "disk")] | length > 0)' <<<"$d" >/dev/null
+
+  - id: agent
+    title: Run the log agent on every node
+    weight: 20
+    goal: |
+      Create a DaemonSet named `log-agent` in `ops`, image `busybox:1.37`, running `sleep 3600000`. It must run
+      one Pod on every node of the cluster, whatever taints the nodes carry now or get later.
+
+      The agent must not be pushed aside by ordinary workloads: create a PriorityClass named `ops-critical`
+      with the value `100000` and run the agent's Pods with it. The class must not become the default for
+      other Pods.
+    hints:
+      - "There is no `kubectl create daemonset`. A Deployment manifest is a close relative."
+      - "DaemonSet Pods obey taints like any other Pod. A toleration with the operator Exists and no key matches every taint. See 'More nodes: tolerations' in the DaemonSets lesson."
+      - "Create the PriorityClass, then write the DaemonSet with priorityClassName and a toleration that matches everything, and compare the number of ready Pods with the number of nodes."
+    checks:
+      - id: agent-everywhere
+        description: log-agent runs one ready Pod on each of the three nodes
+        failMessage: The DaemonSet log-agent in ops does not have a ready Pod on every node.
+        wait: 60s
+        script: |
+          ds=$(kubectl -n ops get daemonset log-agent -o json)
+          nodes=$(kubectl get nodes --no-headers | wc -l)
+          [ "$(jq -r '.status.desiredNumberScheduled' <<<"$ds")" = "$nodes" ]
+          [ "$(jq -r '.status.numberReady' <<<"$ds")" = "$nodes" ]
+          [ "$(jq -r '.spec.template.spec.containers[0].image' <<<"$ds")" = busybox:1.37 ]
+      - id: agent-tolerates-all
+        description: The agent tolerates every taint
+        failMessage: The Pod template of log-agent does not tolerate every taint, so a tainted node can lose its agent.
+        script: |
+          kubectl -n ops get daemonset log-agent -o json | jq -e '
+            [.spec.template.spec.tolerations[]? | select(.operator == "Exists" and ((.key // "") == ""))] as $all
+            | ([$all[] | select((.effect // "") == "")] | length > 0)
+              or (([$all[] | select(.effect == "NoSchedule")] | length > 0) and ([$all[] | select(.effect == "NoExecute")] | length > 0))' >/dev/null
+      - id: agent-priority
+        description: The agent's Pods run with the priority 100000 of the class ops-critical
+        failMessage: The PriorityClass ops-critical with the value 100000 is missing, or the Pods of log-agent do not run with it.
+        wait: 30s
+        script: |
+          [ "$(kubectl get priorityclass ops-critical -o jsonpath='{.value}')" = 100000 ]
+          pods=$(kubectl -n ops get pods -o json | jq '[.items[] | select(.metadata.ownerReferences[]?.name == "log-agent")]')
+          jq -e 'length > 0 and all(.[]; .spec.priorityClassName == "ops-critical" and .spec.priority == 100000)' <<<"$pods" >/dev/null
+      - id: no-new-default
+        guard: true
+        description: No PriorityClass became the default for all Pods
+        failMessage: A PriorityClass is now the global default, so every new Pod without a class gets its priority.
+        script: |
+          [ "$(kubectl get priorityclasses -o json | jq '[.items[] | select(.globalDefault == true)] | length')" = 0 ]
+
+  - id: defaults
+    title: Give the ml namespace resource defaults
+    weight: 20
+    goal: |
+      The ml team's containers often come without any resource settings. In the namespace `ml`, a container
+      that states nothing must get a request of `100m` CPU and `64Mi` memory and a limit of `500m` CPU and
+      `256Mi` memory. No container in `ml` may be created with a CPU limit above `1`.
+
+      You can try it without creating anything: `kubectl -n ml run test --image=busybox:1.37 --dry-run=server -o yaml`.
+    hints:
+      - "This is a rule for a namespace, applied when a Pod is created. It is not a setting of any workload."
+      - "A LimitRange carries defaults for requests and limits and can set a maximum. See 'LimitRange: defaults and bounds per container' in the Resource Limits lesson."
+      - "Create a LimitRange in ml of the type Container with defaultRequest, default and max, then send a Pod through a server-side dry run and read its resources."
+    checks:
+      - id: ml-defaults
+        description: A container without settings gets the requests and limits asked for
+        failMessage: A new container in ml that states no resources does not get requests of 100m and 64Mi with limits of 500m and 256Mi.
+        script: |
+          kubectl -n ml run lfct-probe --image=busybox:1.37 --dry-run=server -o json | jq -e '
+            .spec.containers[0].resources
+            | .requests.cpu == "100m" and .requests.memory == "64Mi" and .limits.cpu == "500m" and .limits.memory == "256Mi"' >/dev/null
+      - id: ml-ceiling
+        description: A container that asks for a CPU limit of 2 is refused in ml
+        failMessage: A container with a CPU limit of 2 can still be created in ml.
+        script: |
+          if kubectl -n ml run lfct-probe --image=busybox:1.37 --dry-run=server \
+            --overrides='{"spec":{"containers":[{"name":"lfct-probe","image":"busybox:1.37","resources":{"requests":{"cpu":"100m"},"limits":{"cpu":"2"}}}]}}' >/dev/null 2>&1; then exit 1; fi
+      - id: ml-one-cpu-allowed
+        guard: true
+        description: A container with a CPU limit of 1 is still accepted in ml
+        failMessage: A container with a CPU limit of 1 is refused in ml. The ceiling is too low.
+        script: |
+          kubectl -n ml run lfct-probe --image=busybox:1.37 --dry-run=server \
+            --overrides='{"spec":{"containers":[{"name":"lfct-probe","image":"busybox:1.37","resources":{"requests":{"cpu":"100m"},"limits":{"cpu":"1"}}}]}}' >/dev/null
+
+  - id: place
+    title: Place the Pod no scheduler takes
+    weight: 15
+    goal: |
+      The Pod `audit-snapshot` in `reports` has been `Pending` since it was created, and no event explains
+      why. The auditors need it running on `node01` today, under the same name, with the same image and
+      command. How it gets there is up to you.
+    hints:
+      - "A Pod without events was never looked at by a scheduler. Which scheduler does its spec ask for?"
+      - "A Pod waits for the scheduler named in `schedulerName`. A node can also be given to a Pod by hand, when the Pod is created or with a Binding. See 'The Binding object: how the scheduler itself does it' in the Manual Scheduling lesson."
+      - "Create a Binding that assigns the Pending Pod to node01, or save the Pod's manifest, delete it and create it again for node01 with the default scheduler or a node name."
+    checks:
+      - id: snapshot-runs
+        description: audit-snapshot runs on node01
+        failMessage: The Pod audit-snapshot in reports is not running on node01 with its original image and command.
+        wait: 45s
+        script: |
+          p=$(kubectl -n reports get pod audit-snapshot -o json)
+          [ "$(jq -r '.spec.nodeName' <<<"$p")" = node01 ]
+          [ "$(jq -r '.status.phase' <<<"$p")" = Running ]
+          jq -e '.spec.containers[0] | .image == "busybox:1.37" and (((.command // []) + (.args // [])) | join(" ") == "sleep 3600000")' <<<"$p" >/dev/null
+
+solutions:
+  - title: Node selectors, a catch-all toleration and a Binding
+    script: |
+      kubectl taint node node02 team=ml:NoSchedule
+      kubectl -n ml patch deployment trainer -p '{"spec":{"template":{"spec":{
+        "nodeSelector":{"kubernetes.io/hostname":"node02"},
+        "tolerations":[{"key":"team","operator":"Equal","value":"ml","effect":"NoSchedule"}]}}}}'
+      kubectl label node controlplane disk=ssd
+      kubectl -n shop patch deployment search -p '{"spec":{"template":{"spec":{"nodeSelector":{"disk":"ssd"}}}}}'
+      kubectl create priorityclass ops-critical --value=100000 --description="Agents every node needs"
+      kubectl apply -f - <<'YAML'
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: log-agent
+        namespace: ops
+      spec:
+        selector:
+          matchLabels:
+            app: log-agent
+        template:
+          metadata:
+            labels:
+              app: log-agent
+          spec:
+            priorityClassName: ops-critical
+            terminationGracePeriodSeconds: 2
+            tolerations:
+              - operator: Exists
+            containers:
+              - name: agent
+                image: busybox:1.37
+                command: ["sleep", "3600000"]
+      ---
+      apiVersion: v1
+      kind: LimitRange
+      metadata:
+        name: container-defaults
+        namespace: ml
+      spec:
+        limits:
+          - type: Container
+            defaultRequest:
+              cpu: 100m
+              memory: 64Mi
+            default:
+              cpu: 500m
+              memory: 256Mi
+            max:
+              cpu: "1"
+      YAML
+      # A Binding can only be created, never applied.
+      kubectl create -f - <<'YAML'
+      apiVersion: v1
+      kind: Binding
+      metadata:
+        name: audit-snapshot
+        namespace: reports
+      target:
+        apiVersion: v1
+        kind: Node
+        name: node01
+      YAML
+      kubectl -n ml rollout status deployment/trainer --timeout=120s
+      kubectl -n shop rollout status deployment/search --timeout=120s
+      kubectl -n ops rollout status daemonset/log-agent --timeout=120s
+  - title: Node affinity, a toleration per effect and the Pod created again
+    script: |
+      kubectl label node node02 reserved-for=ml
+      kubectl taint node node02 team=ml:NoSchedule
+      kubectl -n ml patch deployment trainer -p '{"spec":{"template":{"spec":{
+        "affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[
+          {"matchExpressions":[{"key":"reserved-for","operator":"In","values":["ml"]}]}]}}},
+        "tolerations":[{"key":"team","operator":"Exists"}]}}}}'
+      kubectl label node controlplane disk=ssd
+      kubectl -n shop patch deployment search -p '{"spec":{"template":{"spec":{
+        "affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[
+          {"matchExpressions":[{"key":"disk","operator":"In","values":["ssd"]}]}]}}}}}}}'
+      kubectl apply -f - <<'YAML'
+      apiVersion: scheduling.k8s.io/v1
+      kind: PriorityClass
+      metadata:
+        name: ops-critical
+      value: 100000
+      globalDefault: false
+      ---
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: log-agent
+        namespace: ops
+      spec:
+        selector:
+          matchLabels:
+            name: log-agent
+        template:
+          metadata:
+            labels:
+              name: log-agent
+          spec:
+            priorityClassName: ops-critical
+            terminationGracePeriodSeconds: 2
+            tolerations:
+              - operator: Exists
+                effect: NoSchedule
+              - operator: Exists
+                effect: NoExecute
+            containers:
+              - name: log-agent
+                image: busybox:1.37
+                args: ["sleep", "3600000"]
+      ---
+      apiVersion: v1
+      kind: LimitRange
+      metadata:
+        name: ml-limits
+        namespace: ml
+      spec:
+        limits:
+          - type: Container
+            defaultRequest: { cpu: 100m, memory: 64Mi }
+            default: { cpu: 500m, memory: 256Mi }
+            max: { cpu: 1000m }
+      YAML
+      kubectl -n reports get pod audit-snapshot -o json \
+        | jq 'del(.metadata.resourceVersion, .metadata.uid, .metadata.creationTimestamp, .status, .spec.schedulerName) | .spec.nodeSelector = {"kubernetes.io/hostname": "node01"}' > /tmp/audit-snapshot.json
+      kubectl -n reports delete pod audit-snapshot
+      kubectl apply -f /tmp/audit-snapshot.json
+      kubectl -n ml rollout status deployment/trainer --timeout=120s
+      kubectl -n shop rollout status deployment/search --timeout=120s
+      kubectl -n ops rollout status daemonset/log-agent --timeout=120s
+
+wrong:
+  - title: A taint that also throws out what already runs on the node
+    fails: legacy-batch-stays
+    script: |
+      kubectl taint node node02 team=ml:NoExecute
+  - title: A toleration for the trainer and nothing that sends it to node02
+    fails: trainer-on-node02
+    script: |
+      kubectl taint node node02 team=ml:NoSchedule
+      kubectl -n ml patch deployment trainer -p '{"spec":{"template":{"spec":{
+        "tolerations":[{"key":"team","operator":"Equal","value":"ml","effect":"NoSchedule"}]}}}}'
+      kubectl -n ml rollout status deployment/trainer --timeout=120s
+  - title: search pinned to one node by name
+    fails: search-on-ssd
+    script: |
+      kubectl label node controlplane disk=ssd
+      kubectl -n shop patch deployment search -p '{"spec":{"template":{"spec":{"nodeName":"node01"}}}}'
+      kubectl -n shop rollout status deployment/search --timeout=120s
+  - title: An agent without tolerations, and a class that becomes everyone's default
+    fails: agent-tolerates-all
+    script: |
+      kubectl create priorityclass ops-critical --value=100000 --global-default=true
+      kubectl apply -f - <<'YAML'
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: log-agent
+        namespace: ops
+      spec:
+        selector:
+          matchLabels:
+            app: log-agent
+        template:
+          metadata:
+            labels:
+              app: log-agent
+          spec:
+            priorityClassName: ops-critical
+            terminationGracePeriodSeconds: 2
+            containers:
+              - name: agent
+                image: busybox:1.37
+                command: ["sleep", "3600000"]
+      YAML
+  - title: Defaults without a ceiling
+    fails: ml-ceiling
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: LimitRange
+      metadata:
+        name: container-defaults
+        namespace: ml
+      spec:
+        limits:
+          - type: Container
+            defaultRequest:
+              cpu: 100m
+              memory: 64Mi
+            default:
+              cpu: 500m
+              memory: 256Mi
+      YAML
