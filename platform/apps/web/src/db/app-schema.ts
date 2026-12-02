@@ -208,6 +208,35 @@ export const note = pgTable(
   (t) => [primaryKey({ columns: [t.userId, t.targetType, t.targetId] })],
 );
 
+/** Where a lesson note is pinned: nowhere (the whole lesson), a spot in the written lesson, or a moment of the video. */
+export const lessonNoteKind = pgEnum("lesson_note_kind", ["lesson", "text", "video"]);
+
+/**
+ * Notes a learner takes on a lesson (ADR 0029): as many as they like, each with a short stable id that the lesson
+ * page uses as the element id "note-<id>", so `<lesson path>#note-<id>` opens the note (lib/lesson-notes.ts).
+ * A text note keeps the block it sits on (its index in the lesson body), the heading above it and, when the learner
+ * selected text, the quote. A video note keeps the narrated sentence and its time. `lessonId` is a content id
+ * without a foreign key, like `note.targetId`. Notes on questions stay in `note`.
+ */
+export const lessonNote = pgTable(
+  "lesson_note",
+  {
+    id: text("id").primaryKey(),
+    userId: userRef(),
+    lessonId: text("lesson_id").notNull(),
+    body: text("body").notNull(),
+    kind: lessonNoteKind("kind").notNull().default("lesson"),
+    block: integer("block"),
+    heading: text("heading"),
+    quote: text("quote"),
+    videoSentence: integer("video_sentence"),
+    videoSeconds: integer("video_seconds"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("lesson_note_user_lesson_idx").on(t.userId, t.lessonId), index("lesson_note_user_updated_idx").on(t.userId, t.updatedAt)],
+);
+
 export const bookmark = pgTable(
   "bookmark",
   {
