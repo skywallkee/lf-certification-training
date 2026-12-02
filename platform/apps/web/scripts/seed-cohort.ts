@@ -69,7 +69,11 @@ export async function seedCohort(db: Db, today: string): Promise<number> {
     (q) => !q.knownIssue && q.published,
   );
   const lessons = await db.select({ id: lesson.id, certCode: lesson.certCode }).from(lesson).where(eq(lesson.published, true));
-  const labs = (await db.select().from(lab).where(eq(lab.published, true))).sort((a, b) => a.id.localeCompare(b.id));
+  const published = (await db.select().from(lab).where(eq(lab.published, true))).sort((a, b) => a.id.localeCompare(b.id));
+  // Where the sample labs are loaded (tests, demos), the cohort runs only those: its numbers then stay the same
+  // however many real labs are added, and the three-cluster sample lab keeps its sessions.
+  const sampleLabs = published.filter((l) => l.id.startsWith("sample-"));
+  const labs = sampleLabs.length > 0 ? sampleLabs : published;
   const byCert = (code: string) => questions.filter((q) => q.certCode === code).sort((a, b) => a.id.localeCompare(b.id));
   // The first question of each of the two weakest domains is the one nearly everybody misses.
   const hard = new Set(["cka/storage", "kcna/container-orchestration"].map((d) => questions.filter((q) => domainKey(q.refs[0]) === d).sort((a, b) => a.id.localeCompare(b.id))[0]?.id).filter(Boolean));

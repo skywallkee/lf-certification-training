@@ -1,0 +1,117 @@
+id: cka-the-release-that-never-finishes
+title: "The release that never finishes"
+summary: "A rolling update of the checkout is stuck half-way. Find the cause and bring the Deployment back to health."
+lessons: [cka-deployments]
+competencies:
+  - cka/workloads-scheduling/application-deployments-perform-rolling-update
+type: fix
+level: 2
+minutes: 15
+images: [nginx:1.28-alpine, nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Deployments"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/
+
+scenario: |
+  Friday, late afternoon at Larkspur Outfitters. A developer released a new version of `checkout`, the
+  Deployment in the namespace `shop` that takes the orders, and left for the weekend. The dashboard still
+  shows the rollout "in progress". Customers can pay, because the old copies are still there, but the
+  release will never finish by itself.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: checkout
+    namespace: shop
+  spec:
+    replicas: 3
+    selector:
+      matchLabels:
+        app: checkout
+    template:
+      metadata:
+        labels:
+          app: checkout
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.28-alpine
+
+# The first version rolls out cleanly; the release with the mistake comes second and gets stuck.
+setup: |
+  kubectl -n shop rollout status deployment/checkout --timeout=150s
+  kubectl -n shop set image deployment/checkout web=nginx:1.29-alpnie
+  timeout 60 sh -c "until [ \"\$(kubectl -n shop get rs -l app=checkout -o name | wc -l)\" = 2 ]; do sleep 1; done"
+
+tasks:
+  - id: cause
+    title: Name the cause
+    weight: 30
+    goal: |
+      Find the image the stuck release tries to run, and save its name, exactly as the Deployment has it, to
+      `/opt/answers/broken-image.txt` on your workstation.
+    hints:
+      - "Which Pods of checkout are not Running, and what does their STATUS say?"
+      - "The image is in the Deployment's Pod template, and in the Events of a failing Pod."
+      - "`kubectl -n shop get deployment checkout -o jsonpath='{.spec.template.spec.containers[0].image}'` prints it. Save it before you change anything."
+    checks:
+      - id: broken-image-file
+        description: /opt/answers/broken-image.txt names the image of the stuck release
+        failMessage: The file is missing, or it does not hold exactly the image name the stuck release uses.
+        runIn: workstation
+        script: grep -qx 'nginx:1.29-alpnie' /opt/answers/broken-image.txt
+
+  - id: healthy
+    title: Bring checkout back to health
+    weight: 70
+    goal: |
+      Get `checkout` healthy again: three ready copies, the rollout complete, and no copy of a broken version
+      left. The release was meant to move it to `nginx:1.29-alpine`. You may finish the release on that image,
+      or go back to the version that worked. Both are fine.
+    hints:
+      - "`kubectl -n shop rollout status deployment/checkout` shows where the rollout waits, and `rollout history` lists the revisions."
+      - "There are two ways out: undo the last revision, or correct the image so the release can finish."
+      - "`kubectl -n shop rollout undo deployment/checkout` goes back. `kubectl -n shop set image deployment/checkout web=nginx:1.29-alpine` goes forward."
+    checks:
+      - id: checkout-healthy
+        description: checkout has three ready copies on a working version and its rollout is complete
+        failMessage: The rollout of checkout is not complete yet, a copy is not ready, or a Pod of a broken version is still there.
+        wait: 90s
+        script: |
+          kubectl -n shop rollout status deployment/checkout --timeout=5s
+          [ "$(kubectl -n shop get deployment checkout -o jsonpath='{.status.readyReplicas}')" = 3 ]
+          kubectl -n shop get deployment checkout -o jsonpath='{.spec.template.spec.containers[*].image}' | tr ' ' '\n' | grep -Eqx '(docker\.io/(library/)?)?nginx:1\.(28|29)-alpine'
+          [ -z "$(kubectl -n shop get pods -l app=checkout --field-selector=status.phase!=Running -o name)" ]
+      - id: still-three
+        guard: true
+        description: checkout still asks for three copies
+        failMessage: The Deployment no longer asks for three copies. Scaling it down hides the problem and takes capacity away from customers.
+        script: |
+          [ "$(kubectl -n shop get deployment checkout -o jsonpath='{.spec.replicas}')" = 3 ]
+
+solutions:
+  - title: Roll back to the version that worked
+    script: |
+      kubectl -n shop get deployment checkout -o jsonpath='{.spec.template.spec.containers[0].image}' > /opt/answers/broken-image.txt
+      kubectl -n shop rollout undo deployment/checkout
+  - title: Correct the image and let the release finish
+    script: |
+      kubectl -n shop get deployment checkout -o jsonpath='{.spec.template.spec.containers[0].image}' > /opt/answers/broken-image.txt
+      kubectl -n shop set image deployment/checkout web=nginx:1.29-alpine
+
+wrong:
+  - title: The failing Pod deleted, which the Deployment simply replaces
+    fails: checkout-healthy
+    script: |
+      kubectl -n shop delete pod -l app=checkout --field-selector=status.phase!=Running
+  - title: Scaled to zero and back up, still on the broken image
+    fails: checkout-healthy
+    script: |
+      kubectl -n shop scale deployment checkout --replicas=0
+      kubectl -n shop scale deployment checkout --replicas=3

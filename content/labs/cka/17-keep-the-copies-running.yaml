@@ -1,0 +1,130 @@
+id: cka-keep-the-copies-running
+title: "Keep the copies running"
+summary: "Scale one ReplicaSet for a busy weekend and repair another whose Pods never become ready."
+lessons: [cka-replicasets]
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: fix
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: ReplicaSet"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/
+
+scenario: |
+  A sale starts tomorrow at Larkspur Outfitters. The product catalog runs as the ReplicaSet `catalog` in the
+  namespace `shop`, and two copies will not be enough. The team also asks you to look at the ReplicaSet
+  `search`: it was created this morning and has not served a single request yet.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: ReplicaSet
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: catalog
+    template:
+      metadata:
+        labels:
+          app: catalog
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: ReplicaSet
+  metadata:
+    name: search
+    namespace: shop
+  spec:
+    replicas: 3
+    selector:
+      matchLabels:
+        app: search
+    template:
+      metadata:
+        labels:
+          app: search
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpnie
+
+setup: |
+  timeout 120 sh -c "until [ \"\$(kubectl -n shop get rs catalog -o jsonpath='{.status.readyReplicas}')\" = 2 ]; do sleep 1; done"
+  timeout 60 sh -c "until [ \"\$(kubectl -n shop get rs search -o jsonpath='{.status.replicas}')\" = 3 ]; do sleep 1; done"
+
+tasks:
+  - id: catalog
+    title: Five copies of the catalog
+    weight: 40
+    goal: |
+      The ReplicaSet `catalog` in `shop` must keep five copies running, all of them ready.
+    hints:
+      - "A ReplicaSet keeps as many Pods as its `replicas` field says."
+      - "You can change that number with a command made for it, or by editing the object."
+      - "`kubectl -n shop scale rs catalog --replicas=5`, then watch READY in `kubectl -n shop get rs`."
+    checks:
+      - id: catalog-five
+        description: ReplicaSet catalog has five ready copies
+        failMessage: ReplicaSet catalog in shop does not have five ready copies yet.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n shop get rs catalog -o jsonpath='{.status.readyReplicas}')" = 5 ]
+
+  - id: search
+    title: Repair the search ReplicaSet
+    weight: 60
+    goal: |
+      The ReplicaSet `search` in `shop` wants three copies, and none has ever become ready. It is meant to run
+      `nginx:1.29-alpine`. Repair it: three ready copies, and a copy that is lost later must be replaced by
+      one that works too.
+    hints:
+      - "Look at one of its Pods first: the STATUS column and the Events of `kubectl describe pod` say what is wrong."
+      - "The mistake is in the Pod template of the ReplicaSet. Correct it there, then look at the Pods again. Did anything change?"
+      - "A ReplicaSet only counts Pods. It never replaces a Pod because the template changed, so after correcting the image, delete the old Pods and let it make new ones."
+    checks:
+      - id: search-ready
+        description: ReplicaSet search has three ready copies
+        failMessage: ReplicaSet search in shop does not have three ready copies yet. Look at the Pods it owns now.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get rs search -o jsonpath='{.status.readyReplicas}')" = 3 ]
+      - id: search-heals
+        description: New copies of search start from a template that works
+        failMessage: The Pod template of ReplicaSet search still names an image that cannot be pulled, so the next replacement Pod will fail.
+        script: |
+          kubectl -n shop get rs search -o jsonpath='{.spec.template.spec.containers[*].image}' | tr ' ' '\n' | grep -Eqx '(docker\.io/(library/)?)?nginx:1\.29-alpine'
+
+solutions:
+  - title: Scale, correct the template, delete the old Pods
+    script: |
+      kubectl -n shop scale rs catalog --replicas=5
+      kubectl -n shop set image rs/search web=nginx:1.29-alpine
+      kubectl -n shop delete pod -l app=search
+  - title: Patch the number, and create the search ReplicaSet again from a corrected manifest
+    script: |
+      kubectl -n shop patch rs catalog --type=merge -p '{"spec":{"replicas":5}}'
+      kubectl -n shop get rs search -o yaml | sed 's|nginx:1.29-alpnie|nginx:1.29-alpine|' > search.yaml
+      kubectl replace --force -f search.yaml
+
+wrong:
+  - title: The template corrected, the old Pods left in place
+    fails: search-ready
+    script: |
+      kubectl -n shop set image rs/search web=nginx:1.29-alpine
+  - title: Working Pods made by hand for the ReplicaSet to adopt, the template left broken
+    fails: search-heals
+    script: |
+      for i in 1 2 3; do kubectl -n shop run "search-$i" --image=nginx:1.29-alpine --labels=app=search; done
