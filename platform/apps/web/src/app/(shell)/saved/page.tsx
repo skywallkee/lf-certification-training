@@ -8,6 +8,8 @@ import { Card, CardTitle } from "@/components/ui/card";
 import { getDb } from "@/db";
 import { bookmark, note } from "@/db/schema";
 import { competencyPath, getCatalog, lessonPath } from "@/server/catalog";
+import { noteHref, noteWhere } from "@/lib/lesson-notes";
+import { getAllLessonNotes } from "@/server/lesson-notes";
 import { requireUser } from "@/server/session";
 
 export const metadata: Metadata = { title: "Saved" };
@@ -16,9 +18,11 @@ export default async function SavedPage() {
   const user = await requireUser("/saved");
   const db = getDb();
   const catalog = await getCatalog();
-  const [marks, notes] = await Promise.all([
+  // Lesson notes live in their own table (many per lesson, each with a link to its place); `note` holds question notes.
+  const [marks, notes, lessonNotes] = await Promise.all([
     db.select().from(bookmark).where(eq(bookmark.userId, user.id)).orderBy(desc(bookmark.createdAt)),
     db.select().from(note).where(eq(note.userId, user.id)).orderBy(desc(note.updatedAt)),
+    getAllLessonNotes(user.id),
   ]);
   const qIds = [...marks, ...notes].filter((x) => x.targetType === "question").map((x) => x.targetId);
   const qs = qIds.length ? await db.select({ id: question.id, stem: question.stem, refs: question.competencyRefs }).from(question).where(inArray(question.id, qIds)) : [];
@@ -66,10 +70,23 @@ export default async function SavedPage() {
         </Card>
         <Card aria-labelledby="notes">
           <CardTitle id="notes">Notes</CardTitle>
-          {notes.length === 0 ? (
-            <p className="mt-2 text-[15px] text-muted-foreground">No notes yet. Notes you write under a lesson show up here.</p>
+          {notes.length + lessonNotes.length === 0 ? (
+            <p className="mt-2 text-[15px] text-muted-foreground">No notes yet. Notes you take on a lesson show up here.</p>
           ) : (
             <ul className="mt-3 divide-y">
+              {lessonNotes.map((n) => {
+                const l = catalog.lessonsById.get(n.lessonId);
+                if (!l) return null;
+                return (
+                  <li key={n.id} className="flex flex-col gap-1 py-3">
+                    <Link href={noteHref(lessonPath(l), n.id)}>{l.title}</Link>
+                    <span className="text-sm text-muted-foreground">
+                      {l.certCode} lesson · {noteWhere(n)}
+                    </span>
+                    <p className="whitespace-pre-wrap text-[15px]">{n.body}</p>
+                  </li>
+                );
+              })}
               {notes.map((n) => {
                 const d = describe(n.targetType, n.targetId);
                 if (!d) return null;
