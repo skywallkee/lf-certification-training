@@ -259,13 +259,18 @@ export async function startLessonQuizAction(form: FormData): Promise<void> {
   redirect(`/quiz/${row!.id}`);
 }
 
-/** Starts a review session of up to 20 due questions, across certs or for the cert in the form's "cert" field. */
+/**
+ * Starts a review session of up to 20 due questions: across certs, for the cert in the form's "cert" field, or for
+ * one exam domain of that cert ("domain" field).
+ */
 export async function startReviewAction(formData?: FormData): Promise<void> {
   const user = await requireUser("/review");
   const today = learnerToday(await getProfile(user.id));
   const rawCert = formData?.get("cert");
   const certCode = typeof rawCert === "string" && /^[A-Z0-9-]{2,12}$/.test(rawCert) ? rawCert : undefined;
-  const due = await getReviewDue(user.id, today, certCode);
+  const rawDomain = formData?.get("domain");
+  const domainKey = certCode && typeof rawDomain === "string" && /^[a-z0-9-]{1,80}$/.test(rawDomain) ? rawDomain : undefined;
+  const due = await getReviewDue(user.id, today, certCode, domainKey);
   if (due.count === 0) redirect("/review");
   const [row] = await getDb()
     .insert(quiz)

@@ -87,7 +87,13 @@ test("the mid learner runs a review session from the queue", async ({ page }) =>
   await signIn(page, "mid@example.com");
   await page.goto("/review");
   await expect(page.getByRole("heading", { name: "Due today" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Your queue" })).toBeVisible();
+  // The queue is shown as areas (cert and exam domain), not as a list of questions.
+  await expect(page.getByRole("heading", { name: "Areas to review" })).toBeVisible();
+  const area = page.getByRole("button", { name: /^Review \d+ due in .+, CKA$/ }).first();
+  await area.click();
+  await expect(page).toHaveURL(/\/quiz\//);
+  await expect(page.getByText(/^CKA review/)).toBeVisible();
+  await page.goto("/review");
   // The mid learner has missed CKA and CKNE questions due, so there is a session per cert too.
   await page.getByRole("button", { name: /^Review CKNE, \d+ questions? due$/ }).click();
   await expect(page).toHaveURL(/\/quiz\//);
@@ -119,6 +125,23 @@ test("marking a lesson done, saving it and writing a note show up on Saved", asy
   await page.goto("/saved");
   await expect(page.getByText("Remember: alias k=kubectl and its completion.")).toBeVisible();
   await expect(page.getByRole("link", { name: /Course introduction: how to study for the CKA/ }).first()).toBeVisible();
+  // The note is a sticky note card: lesson on top, the note under it, and it opens the note in its lesson.
+  await page.getByRole("link", { name: /Remember: alias k=kubectl/ }).click();
+  await expect(page).toHaveURL(/\/certs\/cka\/lessons\/cka-course-introduction#note-/);
+});
+
+test("Today keeps to the next step, readiness, this week and the review queue", async ({ page }) => {
+  await signIn(page, "mid@example.com");
+  await expect(page).toHaveURL("/today");
+  const next = page.locator('section[aria-labelledby="next-step"]');
+  // The recommended step, and a lesson and questions to do instead.
+  await expect(next.getByRole("heading", { level: 2 })).toBeVisible();
+  await expect(next.getByRole("link").first()).toBeVisible();
+  await expect(next.getByRole("list", { name: "Or do one of these instead" }).getByRole("link")).not.toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "CKA readiness" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Review queue" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: /^Path to all/ })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Recent activity" })).toHaveCount(0);
 });
 
 test("a learner books an exam and then marks it passed", async ({ page }) => {

@@ -3,10 +3,12 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { question } from "@lfct/curriculum/db";
 import { toggleBookmarkAction } from "@/app/actions/study";
+import { NoteCard } from "@/components/note-card";
 import { PageHeader } from "@/components/page-header";
 import { Card, CardTitle } from "@/components/ui/card";
 import { getDb } from "@/db";
 import { bookmark, note } from "@/db/schema";
+import { formatShort } from "@/lib/dates";
 import { competencyPath, getCatalog, lessonPath } from "@/server/catalog";
 import { requireUser } from "@/server/session";
 
@@ -31,6 +33,13 @@ export default async function SavedPage() {
     const q = qById.get(id);
     return q ? { title: q.stem.replace(/```[\s\S]*?```/g, "").replace(/[`*]/g, "").slice(0, 120), href: competencyPath(q.refs[0]!), kind: "Question" } : null;
   };
+  // One sticky note per saved note, newest change first, each opening the note where it was written.
+  const cards = notes.flatMap((n) => {
+    const d = describe(n.targetType, n.targetId);
+    if (!d) return [];
+    const href = n.targetType === "lesson" ? `${d.href}#note-lesson-${n.targetId}` : d.href;
+    return [{ key: `${n.targetType}-${n.targetId}`, title: d.title, context: d.kind, body: n.body.trim(), href, when: formatShort(n.updatedAt.toISOString().slice(0, 10)) }];
+  });
   return (
     <>
       <PageHeader title="Saved" lead="Lessons and questions you saved, and your private notes." />
@@ -66,21 +75,19 @@ export default async function SavedPage() {
         </Card>
         <Card aria-labelledby="notes">
           <CardTitle id="notes">Notes</CardTitle>
-          {notes.length === 0 ? (
-            <p className="mt-2 text-[15px] text-muted-foreground">No notes yet. Notes you write under a lesson show up here.</p>
+          {cards.length === 0 ? (
+            <p className="mt-2 text-[15px] text-muted-foreground">No notes yet. Notes you write in a lesson show up here.</p>
           ) : (
-            <ul className="mt-3 divide-y">
-              {notes.map((n) => {
-                const d = describe(n.targetType, n.targetId);
-                if (!d) return null;
-                return (
-                  <li key={`${n.targetType}-${n.targetId}`} className="flex flex-col gap-1 py-3">
-                    <Link href={d.href}>{d.title}</Link>
-                    <p className="whitespace-pre-wrap text-[15px]">{n.body}</p>
+            <>
+              <p className="mt-1 text-[13px] text-muted-foreground">Open a note to read or change it in its lesson.</p>
+              <ul className="mt-4 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+                {cards.map((c) => (
+                  <li key={c.key} className="transition-transform duration-150 motion-safe:odd:-rotate-[0.6deg] motion-safe:even:rotate-[0.6deg] motion-safe:hover:rotate-0">
+                    <NoteCard title={c.title} context={c.context} body={c.body} href={c.href} when={c.when} />
                   </li>
-                );
-              })}
-            </ul>
+                ))}
+              </ul>
+            </>
           )}
         </Card>
       </div>
