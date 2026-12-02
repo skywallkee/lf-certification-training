@@ -23,6 +23,7 @@ import { LessonStatusIcon, lessonStatusText } from "@/components/lesson-status";
 import { getReadiness, getReported, getStatusViews } from "@/server/progress";
 import { listLabs } from "@/server/labs";
 import { listMocks } from "@/server/mocks";
+import { getStudyTime, getWorkMinutes } from "@/server/plan";
 import { listQuizMocks } from "@/server/quiz-mocks";
 import { getProfile, getUser } from "@/server/session";
 import { learnerToday } from "@/server/today";
@@ -59,6 +60,10 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
         Promise.all([listMocks(), listQuizMocks()]).then(([a, b]) => [...a, ...b].filter((m) => m.certCode === cert.code).length),
       ])
     : [0, 0];
+  // For the booking form: how achievable an exam date is, from the work left and the learner's study time.
+  const check = user
+    ? await Promise.all([getStudyTime(user.id, today), getWorkMinutes(user.id, catalog, [cert.code], today)]).then(([time, minutes]) => ({ today, time, minutes }))
+    : undefined;
 
   // Where "Continue" leads: the unfinished lesson touched last, else the first unfinished lesson after the one
   // finished last, else the start of the course. Nothing once every lesson is done.
@@ -396,6 +401,37 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
         </a>
       </p>
 
+      {user ? (
+        <Card id="status" aria-labelledby="status-title" className="mt-6">
+          <CardTitle id="status-title">Your {cert.code} exam</CardTitle>
+          <p className="mb-4 mt-1 text-[15px] text-muted-foreground">
+            {view?.status === "passed" || view?.status === "expiring" || view?.status === "expired"
+              ? `Passed ${formatLong(view.passedOn!)}. ${view.status === "expired" ? "Expired" : "Expires"} ${formatLong(view.expiresOn!)}.`
+              : "Tell us when your exam is booked or passed. Expiry dates are worked out for you."}{" "}
+            {cert.code} stays current for {validityMonths(cert.code)} months after you pass{" "}
+            <a href={VALIDITY_SOURCE.url} target="_blank" rel="noreferrer">
+              (Linux Foundation policy)
+            </a>
+            .
+          </p>
+          <ExamStatusForm cert={cert.code} state={reported?.state ?? null} date={reported?.bookedFor ?? reported?.passedOn ?? null} today={today} {...(check ? { check } : {})} />
+          <div className="mt-5 border-t pt-4 text-[15px]">
+            {profile?.focusCert === cert.code ? (
+              <p className="text-muted-foreground">
+                {cert.code} is your focus cert: Today and your study plan follow it.
+              </p>
+            ) : (
+              <form action={setFocusAction} className="flex flex-wrap items-center gap-3">
+                <input type="hidden" name="cert" value={cert.code} />
+                <button type="submit" className={buttonVariants({ variant: "outline", size: "sm" })}>
+                  Make {cert.code} my focus
+                </button>
+                <span className="text-[13px] text-muted-foreground">Today and your study plan follow your focus cert.</span>
+              </form>
+            )}
+          </div>
+        </Card>
+      ) : null}
     </>
   );
 }

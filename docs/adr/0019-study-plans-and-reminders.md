@@ -1,7 +1,7 @@
 # 0019. Weekly study plans from the exam date, and opt-in reminder emails
 
 Date: 2026-11-26
-Status: Accepted
+Status: Accepted (how the plan is worked out was replaced by ADR 0029)
 
 (Numbered 0019 because 0017, 0018 and 0020 went to changes in flight at the same time.)
 

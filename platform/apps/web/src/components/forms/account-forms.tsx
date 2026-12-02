@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useActionState, useState } from "react";
 import { changePasswordAction, deleteAccountAction, updateProfileAction, type PasswordState, type ProfileState } from "@/app/actions/account";
 import { Button } from "@/components/ui/button";
@@ -27,12 +28,15 @@ export function ProfileForm({ name, timeZone, hours, zones }: { name: string; ti
       <div className="flex flex-col gap-1.5">
         <Label htmlFor="hours">Study hours a week</Label>
         <Select id="hours" name="hours" defaultValue={String(hours ?? 4)} className="max-w-40">
-          {[1, 2, 3, 4, 5, 6, 8, 10, 15, 20].map((h) => (
+          {[...new Set([1, 2, 3, 4, 5, 6, 8, 10, 15, 20, hours ?? 4])].sort((a, b) => a - b).map((h) => (
             <option key={h} value={h}>
               {h}
             </option>
           ))}
         </Select>
+        <FieldHint>
+          Spread evenly over the week. Set a time for each day on your <Link href="/plan">study plan</Link>.
+        </FieldHint>
       </div>
       {state.error ? <FieldError>{state.error}</FieldError> : null}
       {state.ok ? (
