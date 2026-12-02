@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { certStatusView, shownStatus } from "../src/lib/cert-status.ts";
+import { shortLessonTitle } from "../src/lib/lesson-title.ts";
 import { groupsFor, KUBESTRONAUT, parsePathView, PATH_GROUPS, pathViewOf } from "../src/lib/path.ts";
 
 describe("the status word on the Certifications list", () => {
@@ -35,5 +36,17 @@ describe("Kubestronaut or Golden Kubestronaut", () => {
     expect(parsePathView("golden")).toBe("golden");
     expect(parsePathView("one")).toBeNull();
     expect(parsePathView(undefined)).toBeNull();
+  });
+});
+
+describe("the lesson title on the Continue button", () => {
+  it("keeps only the part before the colon", () => {
+    expect(shortLessonTitle("Cluster architecture: who does what in a Kubernetes cluster")).toBe("Cluster architecture");
+    expect(shortLessonTitle("kubectl apply: how Kubernetes merges your file into a live object")).toBe("kubectl apply");
+  });
+
+  it("leaves a title with no colon whole", () => {
+    expect(shortLessonTitle("Docker vs containerd")).toBe("Docker vs containerd");
+    expect(shortLessonTitle("Services")).toBe("Services");
   });
 });

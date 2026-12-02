@@ -13,6 +13,7 @@ import { Card, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { formatLong } from "@/lib/dates";
 import { shownStatus } from "@/lib/cert-status";
+import { shortLessonTitle } from "@/lib/lesson-title";
 import { pct, evidenceSummary } from "@/lib/readiness";
 import { VALIDITY_SOURCE, validityMonths } from "@/lib/validity";
 import { en } from "@/messages/en";
@@ -113,7 +114,7 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
           {resume ? (
             <Link href={lessonPath(resume.lesson)} className={cn(buttonVariants(), twoLine)}>
               <span className="text-xs font-normal">{resumeLabel}</span>
-              <span>{numberedTitle(resume.lesson.title, resume.number)}</span>
+              <span title={resume.lesson.title}>{numberedTitle(shortLessonTitle(resume.lesson.title), resume.number)}</span>
             </Link>
           ) : null}
           {user ? (
