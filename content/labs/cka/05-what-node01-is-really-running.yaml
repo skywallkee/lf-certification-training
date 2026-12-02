@@ -1,0 +1,216 @@
+id: cka-crictl-what-node01-runs
+title: "What node01 is really running"
+summary: "Ask the container runtime on a node directly with crictl: find the process behind a container, read the logs of a container that already exited, and remove an image from one node only."
+lessons: [cka-docker-vs-containerd, cka-docker-deprecation]
+competencies:
+  - cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+type: investigate
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+images: [nginx:1.29-alpine, busybox:1.37, rancher/mirrored-pause:3.10.2]
+docs:
+  - title: "Kubernetes docs: Debugging Kubernetes nodes with crictl"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/
+  - title: "Kubernetes docs: Container Runtime Interface (CRI)"
+    url: https://kubernetes.io/docs/concepts/architecture/cri/
+  - title: "Kubernetes docs: Mapping from dockercli to crictl"
+    url: https://kubernetes.io/docs/reference/tools/map-crictl-dockercli/
+
+scenario: |
+  The shop team at Larkspur Outfitters runs on the worker `node01`, and the security team has three requests
+  that are about the node, not about the API: a process to watch, the last words of a container that died,
+  and an image that must leave that machine. There is no Docker on the nodes. The container runtime is
+  containerd, and `crictl` is the tool that asks it what the kubelet asked it to run. Reach the node with
+  `ssh node01` and become root with `sudo -i`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: checkout
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: checkout }
+    template:
+      metadata:
+        labels: { app: checkout }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+          - name: audit
+            image: busybox:1.37
+            command: ["sleep", "infinity"]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: importer
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: importer }
+    template:
+      metadata:
+        labels: { app: importer }
+      spec:
+        terminationGracePeriodSeconds: 2
+        volumes:
+          - name: state
+            emptyDir: {}
+        containers:
+          - name: importer
+            image: busybox:1.37
+            volumeMounts:
+              - { name: state, mountPath: /state }
+            command:
+              - sh
+              - -c
+              - |
+                echo "importer starting"
+                if [ ! -f /state/tried ]; then
+                  touch /state/tried
+                  echo "import failed: supplier feed rejected, reference $(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+                  exit 1
+                fi
+                echo "import finished"
+                exec sleep infinity
+
+# The importer fails once and is restarted, which leaves an exited container on node01.
+setup: |
+  kubectl -n shop rollout status deployment/checkout --timeout=180s
+  timeout 180 sh -c 'until [ "$(kubectl -n shop get pods -l app=importer -o jsonpath="{.items[0].status.containerStatuses[0].restartCount}{.items[0].status.containerStatuses[0].ready}")" = 1true ]; do sleep 2; done'
+
+tasks:
+  - id: pid
+    title: The process behind a container
+    weight: 30
+    goal: |
+      The pod of the Deployment `checkout` in `shop` runs on `node01` with two containers. The security team
+      wants to watch the process of its container `web` with the node's own tools. Save the **process ID on
+      the node** of that container's main process to `/opt/answers/web-pid.txt` on your workstation.
+    hints:
+      - "The API does not know process IDs. The container runtime on node01 does, and inside the container the same process is simply PID 1."
+      - "`crictl ps` lists the running containers of a node with their names and IDs, and `crictl inspect ID` prints everything the runtime knows about one, as JSON."
+      - "The number is at `.info.pid` of the inspect output. Find it by eye, with `grep -m1 '\"pid\"'`, or with `-o go-template --template '{{.info.pid}}'`."
+    checks:
+      - id: web-pid
+        description: /opt/answers/web-pid.txt holds the PID of the container web on node01
+        failMessage: The file is missing, or the number in it is not the process ID that the runtime on node01 reports for the running container web.
+        runIn: workstation
+        script: |
+          id=$(ssh node01 "crictl ps --name '^web\$' -q" | head -n 1)
+          [ -n "$id" ]
+          want=$(ssh node01 "crictl inspect -o go-template --template '{{.info.pid}}' $id")
+          [ -n "$want" ]
+          [ "$(tr -d '[:space:]' < /opt/answers/web-pid.txt)" = "$want" ]
+
+  - id: exited
+    title: What the importer said before it died
+    weight: 35
+    goal: |
+      The container `importer` on `node01` failed once this morning and was restarted. The instance that
+      runs now logs nothing useful. Save the **error line the earlier, exited instance printed** to
+      `/opt/answers/importer-error.txt`. The line ends in a reference the supplier needs.
+    hints:
+      - "The kubelet keeps the last exited container of each container for a while. `crictl ps` shows only running ones by default."
+      - "`crictl ps -a` lists exited containers too, each with its own ID, state and attempt number. `crictl logs ID` works on an exited container."
+      - "Filter with `crictl ps -a --name importer`, take the ID whose state is Exited, and read its logs. The log files are also on disk under `/var/log/pods/`."
+    checks:
+      - id: importer-error
+        description: /opt/answers/importer-error.txt holds the error of the exited importer container, with its reference
+        failMessage: The file is missing, or it does not contain the error line, with its reference, that the exited instance of the container importer printed.
+        runIn: workstation
+        script: |
+          id=$(ssh node01 "crictl ps -a --name '^importer\$' --state exited -q" | tail -n 1)
+          [ -n "$id" ]
+          ref=$(ssh node01 "crictl logs $id 2>&1" | sed -n 's/^import failed: .* reference \([0-9a-f]*\)$/\1/p' | tail -n 1)
+          [ "${#ref}" = 12 ]
+          grep -q "import failed" /opt/answers/importer-error.txt
+          grep -q "$ref" /opt/answers/importer-error.txt
+
+  - id: image
+    title: One image has to leave node01
+    weight: 35
+    goal: |
+      An old copy of the image `rancher/mirrored-pause:3.10.2` is stored on both nodes, and no container uses
+      it. The security team wants it **gone from `node01`**. It must stay on `controlplane`, where another
+      team still needs it, and the workloads on `node01` must keep running.
+    hints:
+      - "Each node has its own image store. Nothing in the Kubernetes API removes an image from one node on request."
+      - "`crictl images` lists what a node's runtime has stored, and `crictl rmi` removes an image by name or ID."
+      - "On node01 only: `crictl images | grep pause` to see how it is named there, then `crictl rmi` with that name and tag. Careful with `crictl rmi --prune`: it removes every image no container uses."
+    checks:
+      - id: image-gone
+        description: rancher/mirrored-pause:3.10.2 is no longer stored on node01
+        failMessage: The image rancher/mirrored-pause:3.10.2 is still in the image store of node01.
+        runIn: workstation
+        script: |
+          [ -z "$(ssh node01 "crictl images | awk '\$1 == \"docker.io/rancher/mirrored-pause\" && \$2 == \"3.10.2\" { print \$3 }'")" ]
+      - id: image-kept-on-controlplane
+        guard: true
+        description: The image is still stored on controlplane
+        failMessage: The image rancher/mirrored-pause:3.10.2 was removed from controlplane as well. It had to leave node01 only.
+        runIn: workstation
+        script: |
+          [ -n "$(ssh controlplane "crictl images | awk '\$1 == \"docker.io/rancher/mirrored-pause\" && \$2 == \"3.10.2\" { print \$3 }'")" ]
+      - id: workloads-run
+        guard: true
+        description: The checkout pod still runs on node01
+        failMessage: The container web of the checkout pod no longer runs on node01.
+        runIn: workstation
+        script: |
+          [ -n "$(ssh node01 "crictl ps --name '^web\$' -q")" ]
+
+solutions:
+  - title: crictl ps, inspect, logs and rmi
+    script: |
+      web=$(ssh node01 "sudo crictl ps --name '^web\$' -q")
+      ssh node01 "sudo crictl inspect -o go-template --template '{{.info.pid}}' $web" > /opt/answers/web-pid.txt
+      old=$(ssh node01 "sudo crictl ps -a --name '^importer\$' --state exited -q" | tail -n 1)
+      ssh node01 "sudo crictl logs $old 2>&1" | grep 'import failed' > /opt/answers/importer-error.txt
+      ssh node01 "sudo crictl rmi docker.io/rancher/mirrored-pause:3.10.2"
+  - title: The pod's containers through crictl pods, the log file on disk, and the image removed by ID
+    script: |
+      pod=$(ssh node01 "sudo crictl pods --namespace shop --label app=checkout -q")
+      web=$(ssh node01 "sudo crictl ps --pod $pod --name web -q")
+      ssh node01 "sudo crictl inspect $web" | jq -r .info.pid > /opt/answers/web-pid.txt
+      ssh node01 "sudo sh -c 'cat /var/log/pods/shop_importer-*/importer/0.log'" | grep 'import failed' | sed 's/^[^ ]* [^ ]* [^ ]* //' > /opt/answers/importer-error.txt
+      image=$(ssh node01 "sudo crictl images | awk '\$1 == \"docker.io/rancher/mirrored-pause\" && \$2 == \"3.10.2\" { print \$3 }'")
+      ssh node01 "sudo crictl rmi $image"
+
+wrong:
+  - title: The PID of the other container of the pod
+    fails: web-pid
+    script: |
+      audit=$(ssh node01 "sudo crictl ps --name '^audit\$' -q")
+      ssh node01 "sudo crictl inspect -o go-template --template '{{.info.pid}}' $audit" > /opt/answers/web-pid.txt
+  - title: The logs of the importer instance that runs now
+    fails: importer-error
+    script: |
+      now=$(ssh node01 "sudo crictl ps --name '^importer\$' -q")
+      ssh node01 "sudo crictl logs $now 2>&1" > /opt/answers/importer-error.txt
+  - title: The image removed on both nodes
+    fails: image-kept-on-controlplane
+    script: |
+      for node in node01 controlplane; do
+        ssh "$node" "sudo crictl rmi docker.io/rancher/mirrored-pause:3.10.2"
+      done
+  - title: The image removed on the wrong node
+    fails: image-gone
+    script: |
+      ssh controlplane "sudo crictl rmi docker.io/rancher/mirrored-pause:3.10.2"

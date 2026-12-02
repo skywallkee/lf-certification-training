@@ -1,0 +1,167 @@
+id: cka-kubeadm-ask-kubeadm
+title: "Ask kubeadm"
+summary: "Use kubeadm on a running cluster: read the configuration it was built with, print a join command that works, and renew the API server's certificate and prove that the new one is served."
+lessons: [cka-certificate-creation, cka-view-certificate-details, cka-tls-in-kubernetes]
+competencies:
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+  - cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+type: build
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+docs:
+  - title: "Kubernetes docs: Certificate Management with kubeadm"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/
+  - title: "Kubernetes docs: kubeadm token"
+    url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-token/
+  - title: "Kubernetes docs: kubeadm config"
+    url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-config/
+
+scenario: |
+  The colleague who built Larkspur's cluster with kubeadm has left, and three things on the handover list are
+  still open: the network team asks which pod network range was chosen, the hardware team needs the command
+  to join the server it is racking tomorrow, and the audit asks for a fresh API server certificate. kubeadm
+  can do all three. It runs on the control plane node as root: `ssh controlplane`, then `sudo -i`.
+
+# The grader keeps the fingerprints of the certificates as they were, outside the cluster, to compare with later.
+setup: |
+  mkdir -p /var/lab
+  ssh controlplane cat /etc/kubernetes/pki/apiserver.crt | openssl x509 -noout -fingerprint -sha256 > /var/lab/apiserver.fp
+  ssh controlplane cat /etc/kubernetes/pki/ca.crt | openssl x509 -noout -fingerprint -sha256 > /var/lab/ca.fp
+
+tasks:
+  - id: config
+    title: The pod network of this cluster
+    weight: 20
+    goal: |
+      Which range of pod IP addresses was this cluster created with? Save it in CIDR form, such as
+      `192.168.0.0/16`, to `/opt/answers/pod-subnet.txt` on your workstation.
+    hints:
+      - "kubeadm stores the configuration it was given at `kubeadm init` in the cluster, so that later commands such as an upgrade can read it."
+      - "It is the ConfigMap `kubeadm-config` in `kube-system`, with a `ClusterConfiguration` inside. Its `networking` section has the answer."
+      - "`kubectl -n kube-system get configmap kubeadm-config -o yaml`, and look for `podSubnet`. Do not confuse it with `serviceSubnet`."
+    checks:
+      - id: pod-subnet
+        description: /opt/answers/pod-subnet.txt holds the cluster's pod subnet
+        failMessage: The file is missing, or it does not hold the pod subnet from the cluster's kubeadm configuration.
+        runIn: workstation
+        script: |
+          want=$(kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' | sed -n 's/^ *podSubnet: *//p' | tr -d '"')
+          [ -n "$want" ]
+          [ "$(tr -d '[:space:]' < /opt/answers/pod-subnet.txt)" = "$want" ]
+
+  - id: join
+    title: A join command for tomorrow
+    weight: 35
+    goal: |
+      Save a complete `kubeadm join` command for a new worker node to `/opt/answers/join-command.txt` on
+      your workstation. It must work when the hardware team runs it tomorrow morning: a real bootstrap token
+      of this cluster that is still valid then, and the hash of this cluster's CA.
+    hints:
+      - "A join command has three parts: the API server's address, a bootstrap token, and a hash that lets the new node check the cluster's CA. The token from `kubeadm init` is long gone."
+      - "`kubeadm token list` shows the tokens that exist and when they expire. `kubeadm token create` makes a new one, valid for 24 hours unless `--ttl` says otherwise."
+      - "`kubeadm token create --print-join-command` prints the whole command, hash included. Run it on controlplane as root and copy the line into the file."
+    checks:
+      - id: join-token
+        description: The command in /opt/answers/join-command.txt carries a bootstrap token that exists and is valid for at least 12 more hours
+        failMessage: The file is missing, has no kubeadm join command, or its token is not a bootstrap token of this cluster that is still valid tomorrow morning.
+        runIn: workstation
+        script: |
+          f=/opt/answers/join-command.txt
+          grep -q 'kubeadm join' "$f"
+          token=$(grep -oE '\b[a-z0-9]{6}\.[a-z0-9]{16}\b' "$f" | head -n 1)
+          [ -n "$token" ]
+          id=${token%%.*}
+          secret=$(kubectl -n kube-system get secret "bootstrap-token-$id" -o json)
+          [ "$(echo "$secret" | jq -r '.data["token-secret"] | @base64d')" = "${token#*.}" ]
+          [ "$(echo "$secret" | jq -r '.data["usage-bootstrap-authentication"] | @base64d')" = true ]
+          expires=$(echo "$secret" | jq -r '.data.expiration // "" | @base64d')
+          [ -z "$expires" ] || [ "$(date -u -d "$expires" +%s)" -gt "$(( $(date -u +%s) + 12 * 3600 ))" ]
+      - id: join-ca-hash
+        description: The command carries the hash of this cluster's CA
+        failMessage: The command has no --discovery-token-ca-cert-hash, or the hash is not the one of this cluster's CA certificate.
+        runIn: workstation
+        script: |
+          hash=$(grep -oE 'sha256:[a-f0-9]{64}' /opt/answers/join-command.txt | head -n 1)
+          want=sha256:$(ssh controlplane cat /etc/kubernetes/pki/ca.crt | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | sha256sum | cut -d' ' -f1)
+          [ "$hash" = "$want" ]
+
+  - id: renew
+    title: A fresh certificate for the API server
+    weight: 45
+    goal: |
+      Renew the **serving certificate of the API server** with kubeadm, and make sure the API server
+      presents the new certificate to its clients. The cluster's CA stays as it is, and `kubectl` keeps
+      working from your workstation.
+    hints:
+      - "`kubeadm certs check-expiration` lists every certificate kubeadm manages, with its name and the time left."
+      - "`kubeadm certs renew NAME` writes a new certificate and key signed by the same CA, with the same names in it. The name of this one in kubeadm's list is `apiserver`, not the file name."
+      - "Check what is served: `openssl s_client -connect k8s:6443 </dev/null | openssl x509 -noout -fingerprint -sha256`, and compare with the same fingerprint of `/etc/kubernetes/pki/apiserver.crt`. The API server re-reads its serving certificate within about a minute. Most other renewed certificates are only read at start, which is why kubeadm tells you to restart the control plane pods: stop the container with `crictl stop`, or move the manifest out of `/etc/kubernetes/manifests` and back."
+    checks:
+      - id: certificate-renewed
+        description: /etc/kubernetes/pki/apiserver.crt is a new certificate, signed by the cluster's CA
+        failMessage: The API server's certificate file on controlplane is still the old one, or the new one is not signed by the cluster's CA.
+        script: |
+          d=$(mktemp -d)
+          ssh controlplane cat /etc/kubernetes/pki/apiserver.crt > "$d/apiserver.crt"
+          ssh controlplane cat /etc/kubernetes/pki/ca.crt > "$d/ca.crt"
+          [ "$(openssl x509 -in "$d/apiserver.crt" -noout -fingerprint -sha256)" != "$(cat /var/lab/apiserver.fp)" ]
+          openssl verify -CAfile "$d/ca.crt" "$d/apiserver.crt" > /dev/null
+      - id: certificate-served
+        description: The API server presents the new certificate
+        failMessage: The API server does not present a renewed certificate yet. What it serves is not the new file in /etc/kubernetes/pki/apiserver.crt.
+        wait: 90s
+        script: |
+          file=$(ssh controlplane cat /etc/kubernetes/pki/apiserver.crt | openssl x509 -noout -fingerprint -sha256)
+          served=$(openssl s_client -connect k8s:6443 < /dev/null 2> /dev/null | openssl x509 -noout -fingerprint -sha256)
+          [ "$file" != "$(cat /var/lab/apiserver.fp)" ]
+          [ "$served" = "$file" ]
+      - id: cluster-works
+        guard: true
+        description: The CA is unchanged and kubectl still works
+        failMessage: The cluster's CA certificate was replaced, or kubectl can no longer reach the API server by its name with the admin login.
+        wait: 90s
+        script: |
+          [ "$(ssh controlplane cat /etc/kubernetes/pki/ca.crt | openssl x509 -noout -fingerprint -sha256)" = "$(cat /var/lab/ca.fp)" ]
+          kubectl get nodes --request-timeout=5s > /dev/null
+
+solutions:
+  - title: kubeadm-config, token create --print-join-command, certs renew and crictl stop
+    script: |
+      kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' | sed -n 's/^ *podSubnet: *//p' > /opt/answers/pod-subnet.txt
+      ssh controlplane "sudo kubeadm token create --print-join-command" > /opt/answers/join-command.txt
+      ssh controlplane "sudo kubeadm certs renew apiserver"
+      ssh controlplane 'sudo crictl stop $(sudo crictl ps --name kube-apiserver -q)'
+      timeout 120 sh -c 'until kubectl get nodes --request-timeout=5s >/dev/null 2>&1; do sleep 3; done'
+  - title: The join command put together by hand, every certificate renewed, the manifest moved out and back
+    script: |
+      ssh controlplane "sudo cat /etc/kubernetes/manifests/kube-controller-manager.yaml" | sed -n 's/.*--cluster-cidr=//p' > /opt/answers/pod-subnet.txt
+      token=$(ssh controlplane "sudo kubeadm token create --ttl 48h")
+      hash=$(ssh controlplane "sudo cat /etc/kubernetes/pki/ca.crt" | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | sha256sum | cut -d' ' -f1)
+      echo "kubeadm join k8s:6443 --token $token --discovery-token-ca-cert-hash sha256:$hash" > /opt/answers/join-command.txt
+      ssh controlplane "sudo kubeadm certs renew all"
+      ssh controlplane "sudo mv /etc/kubernetes/manifests/kube-apiserver.yaml /root/ && sleep 25 && sudo mv /root/kube-apiserver.yaml /etc/kubernetes/manifests/"
+      timeout 180 sh -c 'until kubectl get nodes --request-timeout=5s >/dev/null 2>&1; do sleep 3; done'
+
+wrong:
+  - title: The service subnet saved as the pod subnet
+    fails: pod-subnet
+    script: |
+      kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' | sed -n 's/^ *serviceSubnet: *//p' > /opt/answers/pod-subnet.txt
+  - title: A token that looks right but was only generated, never created in the cluster
+    fails: join-token
+    script: |
+      token=$(ssh controlplane "sudo kubeadm token generate")
+      hash=$(ssh controlplane "sudo cat /etc/kubernetes/pki/ca.crt" | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | sha256sum | cut -d' ' -f1)
+      echo "kubeadm join k8s:6443 --token $token --discovery-token-ca-cert-hash sha256:$hash" > /opt/answers/join-command.txt
+  - title: A token that expires within the hour
+    fails: join-token
+    script: |
+      ssh controlplane "sudo kubeadm token create --ttl 30m --print-join-command" > /opt/answers/join-command.txt
+  - title: Another certificate renewed, the one the API server uses as a client of the kubelets
+    fails: certificate-renewed
+    script: |
+      ssh controlplane "sudo kubeadm certs renew apiserver-kubelet-client"

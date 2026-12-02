@@ -1,0 +1,147 @@
+id: cka-kubeadm-rejoin-node01
+title: "node01 left the cluster"
+summary: "A worker was reset by mistake and is no longer a node. Join it again with kubeadm, and give the new Node object what the old one had so that the waiting workload runs on it."
+lessons: [cka-kubelet, cka-node-selectors]
+competencies:
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+type: fix
+level: 3
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: kubeadm join"
+    url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-join/
+  - title: "Kubernetes docs: kubeadm token"
+    url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-token/
+  - title: "Kubernetes docs: Adding Linux worker nodes"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/adding-linux-nodes/
+
+scenario: |
+  A script meant for a test machine ran `kubeadm reset` on `node01`, the only worker of Larkspur's cluster,
+  and then removed the node from the API. The machine itself is fine: containerd, kubelet and kubeadm are
+  installed as before. The shop's `storefront` has nowhere to run, because the control plane node does not
+  take ordinary workloads. Reach the nodes with `ssh controlplane` and `ssh node01`, and become root with
+  `sudo -i`. The nodes of this lab are containers, so `kubeadm join` needs the extra flag
+  `--ignore-preflight-errors=all` here. On a real server you would read its preflight errors instead.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: storefront }
+    template:
+      metadata:
+        labels: { app: storefront }
+      spec:
+        terminationGracePeriodSeconds: 2
+        nodeSelector:
+          larkspur.example/pool: shop
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+
+# node01 gets its pool label and runs the storefront. Then it is reset and removed, as the stray script did.
+setup: |
+  kubectl label node node01 larkspur.example/pool=shop
+  kubectl -n shop rollout status deployment/storefront --timeout=180s
+  kubectl delete node node01 --wait=false
+  ssh node01 'kubeadm reset -f >/dev/null 2>&1 || true'
+  timeout 60 sh -c 'while kubectl get node node01 >/dev/null 2>&1; do sleep 2; done'
+  kubectl -n shop delete pods -l app=storefront --force --grace-period=0 >/dev/null 2>&1 || true
+
+tasks:
+  - id: join
+    title: Make node01 a node again
+    weight: 60
+    goal: |
+      `node01` must be a worker node of the cluster again, under the name `node01`, and `Ready`.
+    hints:
+      - "Joining takes two sides. The control plane has to hand out a bootstrap token, and the machine that joins has to present it and check that it talks to the right cluster."
+      - "On controlplane, `kubeadm token create --print-join-command` prints a complete `kubeadm join` line with a new token and the hash of the cluster's CA. That line is run as root on the machine that joins."
+      - "Run the printed line on node01 with `--ignore-preflight-errors=all` added (see the scenario). Then watch `kubectl get nodes`: the node is NotReady for a few seconds until the network plugin's pod runs on it. If the join complains, `journalctl -u kubelet` on node01 has the details."
+    checks:
+      - id: node01-ready
+        description: node01 is a node of the cluster and Ready
+        failMessage: The cluster has no node named node01, or that node is not Ready yet.
+        wait: 120s
+        script: |
+          [ "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+      - id: joined-as-worker
+        guard: true
+        description: node01 joined as a worker, and controlplane is still the only control plane node
+        failMessage: node01 must be a worker. The cluster's only control plane node is controlplane.
+        script: |
+          [ "$(kubectl get nodes -l node-role.kubernetes.io/control-plane -o jsonpath='{.items[*].metadata.name}')" = controlplane ]
+
+  - id: storefront
+    title: Get the storefront running again
+    weight: 40
+    goal: |
+      Both pods of the Deployment `storefront` in `shop` must run on `node01` again. The Deployment itself is
+      correct and stays as it is, and the control plane node keeps refusing ordinary workloads.
+    hints:
+      - "After the join the pods may still be Pending. `kubectl -n shop describe pod` says what the scheduler is missing."
+      - "The Node object was deleted and a new one was created by the join. Labels and taints live on the Node object, so everything the old one carried is gone."
+      - "The Deployment's `nodeSelector` names the label it wants. Put that label on the new node with `kubectl label node`."
+    checks:
+      - id: storefront-on-node01
+        description: Both storefront pods are ready on node01
+        failMessage: The Deployment storefront does not have two ready pods on node01 yet.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.readyReplicas}')" = 2 ]
+          [ "$(kubectl -n shop get pods -l app=storefront --field-selector status.phase=Running -o jsonpath='{.items[*].spec.nodeName}')" = "node01 node01" ]
+      - id: rules-kept
+        guard: true
+        description: The Deployment keeps its node selector and controlplane keeps its taint
+        failMessage: The node selector of the Deployment storefront was changed, or the control plane node lost its taint. Both must stay as they were.
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.spec.template.spec.nodeSelector.larkspur\.example/pool}')" = shop ]
+          kubectl get node controlplane -o jsonpath='{.spec.taints[*].key}' | grep -q node-role.kubernetes.io/control-plane
+
+solutions:
+  - title: Print the join command on the control plane, run it on node01, label the new node
+    script: |
+      join=$(ssh controlplane "sudo kubeadm token create --print-join-command")
+      ssh node01 "sudo $join --ignore-preflight-errors=all"
+      kubectl label node node01 larkspur.example/pool=shop
+  - title: A short-lived token and the CA hash worked out with openssl
+    script: |
+      token=$(ssh controlplane "sudo kubeadm token create --ttl 15m")
+      hash=$(ssh controlplane "sudo cat /etc/kubernetes/pki/ca.crt" | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | sha256sum | cut -d' ' -f1)
+      ssh node01 "sudo kubeadm join k8s:6443 --token $token --discovery-token-ca-cert-hash sha256:$hash --ignore-preflight-errors=all"
+      timeout 120 sh -c 'until kubectl get node node01 >/dev/null 2>&1; do sleep 2; done'
+      kubectl patch node node01 --type=merge -p '{"metadata":{"labels":{"larkspur.example/pool":"shop"}}}'
+
+wrong:
+  - title: The node joined, but the new Node object never got its label
+    fails: storefront-on-node01
+    script: |
+      join=$(ssh controlplane "sudo kubeadm token create --print-join-command")
+      ssh node01 "sudo $join --ignore-preflight-errors=all"
+  - title: The node selector taken out of the Deployment instead
+    fails: rules-kept
+    script: |
+      join=$(ssh controlplane "sudo kubeadm token create --print-join-command")
+      ssh node01 "sudo $join --ignore-preflight-errors=all"
+      kubectl -n shop patch deployment storefront --type=json -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector"}]'
+  - title: The storefront moved to the control plane node by removing its taint and labelling it
+    fails: storefront-on-node01
+    script: |
+      kubectl taint node controlplane node-role.kubernetes.io/control-plane:NoSchedule-
+      kubectl label node controlplane larkspur.example/pool=shop
