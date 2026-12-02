@@ -130,6 +130,31 @@ describe("study calendar", () => {
     expect(cal.days.flatMap((d) => d.items)).toHaveLength(12);
   });
 
+  it("adds a moved item to its day without pushing out what the day already holds", () => {
+    const base = buildCalendar({ today: "2026-11-25", examOn: "2026-12-09", items: lessons(12), time: HOUR });
+    expect(base.days[0]!.items.map((i) => i.key)).toEqual(["lesson:l1", "lesson:l2", "lesson:l3"]);
+    // Pull lessons 7, 8 and 9 to today: today keeps its own three and holds all six.
+    const pins = { "lesson:l7": "2026-11-25", "lesson:l8": "2026-11-25", "lesson:l9": "2026-11-25" };
+    const cal = buildCalendar({ today: "2026-11-25", examOn: "2026-12-09", items: lessons(12), time: HOUR, pins });
+    expect(cal.days[0]!.items.map((i) => i.key)).toEqual(["lesson:l7", "lesson:l8", "lesson:l9", "lesson:l1", "lesson:l2", "lesson:l3"]);
+    expect(cal.days[1]!.items.map((i) => i.key)).toEqual(base.days[1]!.items.map((i) => i.key));
+    expect(cal.days.flatMap((d) => d.items)).toHaveLength(12);
+    expect(cal.finishOn! < base.finishOn!).toBe(true);
+  });
+
+  it("keeps moved items on their day when the day's time changes, even to a day off", () => {
+    const pins = { "lesson:l7": "2026-11-26" };
+    const short: StudyTime = { usual: HOUR.usual, days: { "2026-11-26": 15 } };
+    expect(buildCalendar({ today: "2026-11-25", examOn: "2026-12-09", items: lessons(12), time: short, pins }).days[1]!.items[0]).toMatchObject({ key: "lesson:l7", pinned: true });
+    const off: StudyTime = { usual: HOUR.usual, days: { "2026-11-26": 0 } };
+    const cal = buildCalendar({ today: "2026-11-25", examOn: "2026-12-09", items: lessons(12), time: off, pins });
+    // The day off holds only what was put there by hand: nothing is added automatically, and there is no review.
+    expect(cal.days[1]).toMatchObject({ phase: "study", set: 0, review: 0, minutes: 20 });
+    expect(cal.days[1]!.items.map((i) => i.key)).toEqual(["lesson:l7"]);
+    // Without the move the plan goes back to course order.
+    expect(buildCalendar({ today: "2026-11-25", examOn: "2026-12-09", items: lessons(12), time: off }).days[1]!.phase).toBe("off");
+  });
+
   it("scales the days up when the exam date is early, so everything still fits", () => {
     // 40 lessons of 20 minutes is 800 minutes; 5 study days at 50 minutes hold 250.
     const cal = buildCalendar({ today: "2026-11-25", examOn: "2026-12-01", items: lessons(40), time: HOUR });

@@ -30,7 +30,8 @@ The study plan of ADR 0019 was a list of weeks. It estimated the hours needed fr
   (less a short review share: 15%, 5 to 15 minutes) to a running budget and takes the next items while at least
   half of the next one fits, so no day is off by more than half an item. The day before the exam is rest and review
   only. Only the learner's own moves are stored (`study_pin`: cert, item key, day): a moved item goes on its day
-  first and the rest flows around it. A move to a day off, the rest day or a past day does not hold, and a move for
+  on top of what that day already holds, so a move never pushes another item out and a day takes as many items as
+  the learner puts there. A move to a day off, the rest day or a past day does not hold, and a move for
   a finished item no longer matters, so stale rows are harmless.
 - **An early date scales the days up instead of failing.** When the work does not fit the set time before the
   exam, every study day is scaled by the same factor so that it does, and the plan states the study a day the date

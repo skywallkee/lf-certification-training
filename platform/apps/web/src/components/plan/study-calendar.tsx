@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useActionState, useState, useTransition, type DragEvent } from "react";
-import { BookOpen, ChevronLeft, ChevronRight, ClipboardCheck, Flag, FlaskConical, Moon, RotateCcw, Timer } from "lucide-react";
+import { BookOpen, ChevronLeft, ChevronRight, ClipboardCheck, Flag, FlaskConical, ListOrdered, Moon, RotateCcw, Timer } from "lucide-react";
 import { moveItemAction, setStudyDayAction, setStudyTimeAction, type PlanFormState } from "@/app/actions/plan";
 import { Button } from "@/components/ui/button";
 import { FieldError, Input, Label, Select } from "@/components/ui/field";
@@ -15,7 +15,8 @@ const ICON: Record<WorkKind, typeof BookOpen> = { lesson: BookOpen, study: BookO
 const CHIP: Record<WorkKind, string> = { lesson: "bg-primary-soft", study: "bg-primary-soft", practice: "bg-muted", lab: "bg-success-soft", mock: "bg-warning-soft" };
 const KIND: Record<WorkKind, string> = { lesson: "Lesson", study: "Study", practice: "Practice", lab: "Lab", mock: "Mock exam" };
 const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
-const TIME_OPTIONS = [0, 15, 20, 30, 45, 60, 75, 90, 120, 150, 180, 240, 300, 360];
+/** The same choices on every time field; any other number of minutes goes through "Custom". */
+const TIME_OPTIONS = [0, 15, 20, 30, 35, 45, 60, 75, 90, 120, 150, 180, 240, 300, 360];
 /** Items shown in a day's cell before "+N more". */
 const CELL_ITEMS = 2;
 
@@ -32,8 +33,73 @@ function compact(minutes: number): string {
   return minutes % 60 === 0 ? `${minutes / 60}h` : `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}`;
 }
 
-function timeOptions(current: number): number[] {
-  return [...new Set([...TIME_OPTIONS, current])].filter((m) => m <= MAX_DAY_MINUTES).sort((a, b) => a - b);
+/**
+ * A study time: the common choices in a list, and "Custom" for any other number of minutes, typed in a field next
+ * to it. `commit` says when a typed value is passed on: at once ("change", for a form saved with a button) or when
+ * the field is left or Enter is pressed ("leave", when passing it on saves it).
+ */
+function TimeField(props: { id: string; label: string; name?: string; value: number; disabled?: boolean; commit: "change" | "leave"; onChange: (minutes: number) => void }) {
+  const { id, value } = props;
+  const [custom, setCustom] = useState(!TIME_OPTIONS.includes(value));
+  const [draft, setDraft] = useState(String(value));
+  const parse = (text: string) => (/^\d{1,3}$/.test(text.trim()) && Number(text) <= MAX_DAY_MINUTES ? Number(text) : null);
+  const leave = () => {
+    const minutes = parse(draft);
+    if (minutes === null) setDraft(String(value));
+    else if (minutes !== value) props.onChange(minutes);
+  };
+  return (
+    <div className="flex flex-wrap gap-2">
+      <Select
+        id={id}
+        className="min-w-28 flex-1"
+        value={custom ? "custom" : String(value)}
+        disabled={props.disabled}
+        onChange={(e) => {
+          if (e.target.value === "custom") {
+            setCustom(true);
+            setDraft(String(value));
+          } else {
+            setCustom(false);
+            props.onChange(Number(e.target.value));
+          }
+        }}
+      >
+        {TIME_OPTIONS.map((m) => (
+          <option key={m} value={m}>
+            {timeLabel(m)}
+          </option>
+        ))}
+        <option value="custom">Custom…</option>
+      </Select>
+      {custom ? (
+        <Input
+          type="number"
+          inputMode="numeric"
+          min={0}
+          max={MAX_DAY_MINUTES}
+          step={1}
+          className="w-20 flex-1 px-2"
+          aria-label={`${props.label}, minutes`}
+          title="Minutes"
+          value={draft}
+          disabled={props.disabled}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            const minutes = parse(e.target.value);
+            if (props.commit === "change" && minutes !== null) props.onChange(minutes);
+          }}
+          onBlur={leave}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter") return;
+            e.preventDefault();
+            leave();
+          }}
+        />
+      ) : null}
+      {props.name ? <input type="hidden" name={props.name} value={value} /> : null}
+    </div>
+  );
 }
 
 function timeLabel(minutes: number): string {
@@ -79,8 +145,8 @@ export function PlanCalendar({ cert, today, examOn, days, stretched }: { cert: s
 
   function move(key: string, label: string, day: IsoDate) {
     const to = byDate.get(day);
-    if (!to || to.phase !== "study") {
-      setMessage({ error: to?.phase === "off" ? "That is a day off. Give it some study time first, or pick another day." : "Pick a study day before the exam." });
+    if (!to || (to.phase !== "study" && to.phase !== "off")) {
+      setMessage({ error: "Pick a day before the exam and the rest day in front of it." });
       return;
     }
     setMoving(null);
@@ -110,11 +176,18 @@ export function PlanCalendar({ cert, today, examOn, days, stretched }: { cert: s
           {MONTH.format(new Date(`${month}T00:00:00Z`))}
         </h3>
         <div className="flex items-center gap-1">
-          {anyMoved ? (
-            <Button type="button" variant="link" size="sm" disabled={pending} onClick={() => run(moveItemAction, { cert, intent: "reset" }, "Moved items are back in order.")}>
-              Undo my moves
-            </Button>
-          ) : null}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="mr-1"
+            disabled={pending}
+            title="Put every item back in course order, to fit the time set for each day. This undoes your own moves."
+            onClick={() => run(moveItemAction, { cert, intent: "reset" }, anyMoved ? "Reordered: everything is back in course order, and your moves are undone." : "Everything is already in course order.")}
+          >
+            <ListOrdered aria-hidden="true" />
+            Reorder
+          </Button>
           <Button type="button" variant="outline" size="icon" className="size-9" aria-label="Previous month" disabled={month <= firstMonth} onClick={() => setMonth(addMonths(month, -1))}>
             <ChevronLeft aria-hidden="true" />
           </Button>
@@ -146,7 +219,7 @@ export function PlanCalendar({ cert, today, examOn, days, stretched }: { cert: s
             );
           }
           const isPicked = selected?.date === date;
-          const canDrop = d.phase === "study";
+          const canDrop = d.phase === "study" || d.phase === "off";
           const more = d.items.length - CELL_ITEMS;
           return (
             <div
@@ -238,7 +311,7 @@ export function PlanCalendar({ cert, today, examOn, days, stretched }: { cert: s
       </div>
 
       <p className="text-[13px] text-muted-foreground">
-        Drag an item to another study day, or select a day to change its time, take it off or move its items.
+        Drag an item to another day, or select a day to change its time, take it off or move its items. A day keeps what you put there; Reorder puts everything back in course order.
         {stretched ? " Times in orange are above what you set: this exam date takes more study a day." : ""}
       </p>
       {message.error ? <FieldError>{message.error}</FieldError> : null}
@@ -302,19 +375,15 @@ export function PlanCalendar({ cert, today, examOn, days, stretched }: { cert: s
             <div className="mt-3 flex flex-wrap items-end gap-3 border-t pt-3">
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor={`day-time-${cert}`}>Study time on this day</Label>
-                <Select
+                <TimeField
+                  key={`${selected.date}-${selected.set}`}
                   id={`day-time-${cert}`}
-                  className="w-40"
-                  value={String(selected.set)}
+                  label="Study time on this day"
+                  value={selected.set}
                   disabled={pending}
-                  onChange={(e) => run(setStudyDayAction, { day: selected.date, minutes: e.target.value }, `Study time for ${formatWeekday(selected.date)} saved.`)}
-                >
-                  {timeOptions(selected.set).map((m) => (
-                    <option key={m} value={m}>
-                      {timeLabel(m)}
-                    </option>
-                  ))}
-                </Select>
+                  commit="leave"
+                  onChange={(minutes) => run(setStudyDayAction, { day: selected.date, minutes: String(minutes) }, `Study time for ${formatWeekday(selected.date)} saved.`)}
+                />
               </div>
               {selected.set > 0 ? (
                 <Button type="button" variant="outline" disabled={pending} onClick={() => run(setStudyDayAction, { day: selected.date, minutes: "0" }, `${formatWeekday(selected.date)} is a day off.`)}>
@@ -395,17 +464,11 @@ export function StudyTimeForm({ usual }: { usual: number[] }) {
     <form action={action} className="flex flex-col gap-3">
       <fieldset>
         <legend className="sr-only">Study time for each day of a usual week</legend>
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 xl:grid-cols-7">
           {WEEKDAYS.map((w, i) => (
             <div key={w} className="flex flex-col gap-1.5">
               <Label htmlFor={`usual-${i}`}>{w}</Label>
-              <Select id={`usual-${i}`} name={`d${i}`} value={String(values[i])} onChange={(e) => setValues(values.map((v, j) => (j === i ? Number(e.target.value) : v)))}>
-                {timeOptions(values[i] ?? 0).map((m) => (
-                  <option key={m} value={m}>
-                    {timeLabel(m)}
-                  </option>
-                ))}
-              </Select>
+              <TimeField id={`usual-${i}`} label={w} name={`d${i}`} value={values[i] ?? 0} commit="change" onChange={(minutes) => setValues(values.map((v, j) => (j === i ? minutes : v)))} />
             </div>
           ))}
         </div>
