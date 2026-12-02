@@ -44,13 +44,13 @@ export default async function SavedPage() {
     ...lessonNotes.flatMap((n) => {
       const l = catalog.lessonsById.get(n.lessonId);
       if (!l) return [];
-      return [{ key: n.id, title: l.title, context: `${l.certCode} lesson · ${noteWhere(n)}`, body: n.body.trim(), href: noteHref(lessonPath(l), n.id), at: n.updatedAt }];
+      return [{ key: n.id, title: l.title, context: `${l.certCode} lesson · ${noteWhere(n)}`, noteTitle: n.title, body: n.body.trim(), href: noteHref(lessonPath(l), n.id), at: n.updatedAt }];
     }),
     ...notes.flatMap((n) => {
       const d = describe(n.targetType, n.targetId);
       if (!d) return [];
       const at = n.updatedAt.toISOString();
-      return [{ key: `${n.targetType}-${n.targetId}`, title: d.title, context: d.kind, body: n.body.trim(), href: d.href, at }];
+      return [{ key: `${n.targetType}-${n.targetId}`, title: d.title, context: d.kind, noteTitle: null as string | null, body: n.body.trim(), href: d.href, at }];
     }),
   ]
     .sort((a, b) => b.at.localeCompare(a.at))
@@ -98,7 +98,7 @@ export default async function SavedPage() {
               <ul className="mt-4 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
                 {cards.map((c) => (
                   <li key={c.key} className="transition-transform duration-150 motion-safe:odd:-rotate-[0.6deg] motion-safe:even:rotate-[0.6deg] motion-safe:hover:rotate-0">
-                    <NoteCard title={c.title} context={c.context} body={c.body} href={c.href} when={c.when} />
+                    <NoteCard title={c.title} context={c.context} noteTitle={c.noteTitle} body={c.body} href={c.href} when={c.when} />
                   </li>
                 ))}
               </ul>

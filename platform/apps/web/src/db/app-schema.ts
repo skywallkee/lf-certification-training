@@ -256,6 +256,8 @@ export const lessonNote = pgTable(
     id: text("id").primaryKey(),
     userId: userRef(),
     lessonId: text("lesson_id").notNull(),
+    /** Optional: shown instead of the start of the text while the note is folded. */
+    title: text("title"),
     body: text("body").notNull(),
     kind: lessonNoteKind("kind").notNull().default("lesson"),
     block: integer("block"),

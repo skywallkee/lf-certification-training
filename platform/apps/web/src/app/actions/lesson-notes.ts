@@ -5,7 +5,7 @@ import { revalidatePath } from "next/cache";
 import * as z from "zod";
 import { getDb } from "@/db";
 import { bookmark, lessonNote } from "@/db/schema";
-import { NOTE_MAX, QUOTE_MAX, type LessonNoteView } from "@/lib/lesson-notes";
+import { NOTE_MAX, QUOTE_MAX, TITLE_MAX, type LessonNoteView } from "@/lib/lesson-notes";
 import { getCatalog } from "@/server/catalog";
 import { newNoteId, toNoteView } from "@/server/lesson-notes";
 import { getUser } from "@/server/session";
@@ -34,16 +34,23 @@ const Anchor = z.discriminatedUnion("kind", [
 export type NoteAnchor = z.infer<typeof Anchor>;
 
 const Body = z.string().trim().min(1).max(NOTE_MAX);
+/** An empty title is no title. */
+const Title = z
+  .string()
+  .trim()
+  .max(TITLE_MAX)
+  .nullish()
+  .transform((t) => t || null);
 const LessonId = z.string().min(1).max(100);
 
 type Result = { ok: true; note: LessonNoteView } | { ok: false; error: string };
 
-export async function createLessonNoteAction(input: { lessonId: string; body: string; anchor: NoteAnchor }): Promise<Result> {
+export async function createLessonNoteAction(input: { lessonId: string; title?: string | null; body: string; anchor: NoteAnchor }): Promise<Result> {
   const user = await getUser();
   if (!user) return { ok: false, error: "Sign in to take notes." };
-  const parsed = z.object({ lessonId: LessonId, body: Body, anchor: Anchor }).safeParse(input);
+  const parsed = z.object({ lessonId: LessonId, title: Title, body: Body, anchor: Anchor }).safeParse(input);
   if (!parsed.success) return { ok: false, error: "Write something before saving the note." };
-  const { lessonId, body, anchor } = parsed.data;
+  const { lessonId, title, body, anchor } = parsed.data;
   const catalog = await getCatalog();
   if (!catalog.lessonsById.has(lessonId)) return { ok: false, error: "This lesson no longer exists." };
   const db = getDb();
@@ -58,6 +65,7 @@ export async function createLessonNoteAction(input: { lessonId: string; body: st
       id: newNoteId(),
       userId: user.id,
       lessonId,
+      title,
       body,
       kind: anchor.kind,
       block: anchor.kind === "text" ? anchor.block : null,
@@ -71,14 +79,14 @@ export async function createLessonNoteAction(input: { lessonId: string; body: st
   return { ok: true, note: toNoteView(row!) };
 }
 
-export async function updateLessonNoteAction(input: { id: string; body: string }): Promise<Result> {
+export async function updateLessonNoteAction(input: { id: string; title?: string | null; body: string }): Promise<Result> {
   const user = await getUser();
   if (!user) return { ok: false, error: "Sign in to take notes." };
-  const parsed = z.object({ id: z.string().min(1).max(40), body: Body }).safeParse(input);
+  const parsed = z.object({ id: z.string().min(1).max(40), title: Title, body: Body }).safeParse(input);
   if (!parsed.success) return { ok: false, error: "Write something before saving the note." };
   const [row] = await getDb()
     .update(lessonNote)
-    .set({ body: parsed.data.body, updatedAt: new Date() })
+    .set({ title: parsed.data.title, body: parsed.data.body, updatedAt: new Date() })
     .where(and(eq(lessonNote.id, parsed.data.id), eq(lessonNote.userId, user.id)))
     .returning();
   if (!row) return { ok: false, error: "This note no longer exists." };

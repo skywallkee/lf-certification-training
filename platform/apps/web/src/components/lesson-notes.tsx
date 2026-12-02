@@ -1,6 +1,6 @@
 "use client";
 
-import { Bookmark, BookmarkCheck, FileText, NotebookPen, Pencil, PlayCircle, Plus, TextQuote, Trash2 } from "lucide-react";
+import { Bookmark, BookmarkCheck, ChevronDown, FileText, NotebookPen, Pencil, PlayCircle, Plus, TextQuote, Trash2 } from "lucide-react";
 import {
   createContext,
   type FormEvent,
@@ -26,7 +26,7 @@ import {
 import { LocalTime } from "@/components/local-time";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { FieldError, Textarea } from "@/components/ui/field";
+import { FieldError, Input, Textarea } from "@/components/ui/field";
 import {
   formatVideoTime,
   NOTE_MAX,
@@ -37,6 +37,7 @@ import {
   orderNotes,
   QUOTE_MAX,
   stackOffsets,
+  TITLE_MAX,
   type LessonNoteView,
 } from "@/lib/lesson-notes";
 import { lessonVideoBus } from "@/lib/lesson-video-bus";
@@ -72,8 +73,8 @@ interface NotesValue {
   startNote: (text?: TextAnchor) => void;
   setDraftKind: (kind: Draft["kind"]) => void;
   closeComposer: () => void;
-  create: (body: string) => Promise<string | null>;
-  update: (id: string, body: string) => Promise<string | null>;
+  create: (title: string, body: string) => Promise<string | null>;
+  update: (id: string, title: string, body: string) => Promise<string | null>;
   remove: (id: string) => Promise<void>;
   flash: string | null;
   setFlash: (id: string | null) => void;
@@ -202,10 +203,10 @@ export function LessonNotesProvider({
   const closeComposer = useCallback(() => setDraft(null), []);
 
   const create = useCallback(
-    async (body: string) => {
+    async (title: string, body: string) => {
       if (!draft) return "Nothing to save.";
       const anchor: NoteAnchor = draft.kind === "text" && draft.text ? draft.text : draft.kind === "video" && draft.video ? draft.video : { kind: "lesson" };
-      const r = await createLessonNoteAction({ lessonId, body, anchor }).catch(() => null);
+      const r = await createLessonNoteAction({ lessonId, title, body, anchor }).catch(() => null);
       if (!r) return "The note could not be saved. Check your connection and try again.";
       if (!r.ok) return r.error;
       setNotes((all) => [...all, r.note]);
@@ -216,8 +217,8 @@ export function LessonNotesProvider({
     [draft, lessonId, setFlash],
   );
 
-  const update = useCallback(async (id: string, body: string) => {
-    const r = await updateLessonNoteAction({ id, body }).catch(() => null);
+  const update = useCallback(async (id: string, title: string, body: string) => {
+    const r = await updateLessonNoteAction({ id, title, body }).catch(() => null);
     if (!r) return "The note could not be saved. Check your connection and try again.";
     if (!r.ok) return r.error;
     setNotes((all) => all.map((n) => (n.id === id ? r.note : n)));
@@ -259,9 +260,16 @@ function SelectionNoteButton({ onAdd }: { onAdd: (text: TextAnchor) => void }) {
       if (block < 0 || blockIndexOf(range.endContainer, blocks) < 0) return setAt(null);
       const rect = range.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) return setAt(null);
+      // Under the end of the selection, never above it: browsers and phones put their own menu (Copy, Search,
+      // Share) above the selected text. On touch screens the selection handles hang under the text, so the button
+      // sits lower there. Near the bottom it stops above the floating lesson bar and the phone's tab bar.
+      const rects = range.getClientRects();
+      const end = rects.length > 0 ? rects[rects.length - 1]! : rect;
+      const touch = window.matchMedia("(pointer: coarse)").matches;
+      const lowest = window.innerHeight - (window.matchMedia("(min-width: 1024px)").matches ? 136 : 196);
       setAt({
-        top: Math.max(64, rect.top - 44),
-        left: Math.max(8, Math.min(window.innerWidth - 132, rect.left + rect.width / 2 - 60)),
+        top: Math.max(64, Math.min(lowest, end.bottom + (touch ? 40 : 10))),
+        left: Math.max(8, Math.min(window.innerWidth - 132, end.right - 124)),
         anchor: { kind: "text", block, heading: headingAbove(blocks, block), quote: quote.slice(0, QUOTE_MAX) },
       });
     };
@@ -307,6 +315,7 @@ function Composer({ className }: { className?: string }) {
   const ctx = useLessonNotes()!;
   const draft = ctx.draft!;
   const [body, setBody] = useState("");
+  const [title, setTitle] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [pending, start] = useTransition();
   const id = useId();
@@ -316,7 +325,7 @@ function Composer({ className }: { className?: string }) {
   const submit = (e?: FormEvent) => {
     e?.preventDefault();
     if (body.trim() === "") return setError("Write something before saving the note.");
-    start(async () => setError(await ctx.create(body)));
+    start(async () => setError(await ctx.create(title, body)));
   };
 
   const options: { kind: Draft["kind"]; label: string; detail?: string; Icon: typeof FileText }[] = [];
@@ -348,6 +357,12 @@ function Composer({ className }: { className?: string }) {
           if (e.key === "Escape" && body.trim() === "") ctx.closeComposer();
         }}
       />
+      <div className="flex flex-col gap-1.5">
+        <label htmlFor={`${id}-title`} className="text-sm font-medium">
+          Title <span className="font-normal text-muted-foreground">(optional)</span>
+        </label>
+        <Input id={`${id}-title`} value={title} maxLength={TITLE_MAX} placeholder="Shown while the note is folded" onChange={(e) => setTitle(e.target.value)} />
+      </div>
       <fieldset className="flex flex-col gap-1.5">
         <legend className="mb-1.5 text-[13px] font-medium text-muted-foreground">Pin it to</legend>
         {options.map((o) => (
@@ -384,13 +399,37 @@ function Composer({ className }: { className?: string }) {
 
 // ---- One note ---------------------------------------------------------------------------------------------------
 
-function NoteCard({ note, current = false, className, style, cardRef }: { note: LessonNoteView; current?: boolean; className?: string; style?: React.CSSProperties; cardRef?: (el: HTMLLIElement | null) => void }) {
+function NoteCard({
+  note,
+  current = false,
+  className,
+  style,
+  cardRef,
+  onResize,
+}: {
+  note: LessonNoteView;
+  current?: boolean;
+  className?: string;
+  style?: React.CSSProperties;
+  cardRef?: (el: HTMLLIElement | null) => void;
+  /** The card changed height (opened, folded, edited): the beside-the-text layout measures again. */
+  onResize?: () => void;
+}) {
   const ctx = useLessonNotes()!;
+  // Folded by default, so a long note does not push the others away. A new note and a linked one (#note-<id>) open.
+  const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const [title, setTitle] = useState(note.title ?? "");
   const [body, setBody] = useState(note.body);
   const [error, setError] = useState<string | null>(null);
   const [pending, start] = useTransition();
+  const panelId = useId();
+  const flashed = ctx.flash === note.id;
+  useEffect(() => {
+    if (flashed) setOpen(true);
+  }, [flashed]);
+  useEffect(() => onResize?.(), [open, editing, confirming, error, onResize]);
   const Icon = note.kind === "video" ? PlayCircle : note.kind === "text" ? TextQuote : FileText;
   const where = noteWhere(note);
   const jump =
@@ -407,88 +446,109 @@ function NoteCard({ note, current = false, className, style, cardRef }: { note: 
       id={noteAnchorId(note.id)}
       style={style}
       className={cn(
-        "note-card flex scroll-mt-28 flex-col gap-2 rounded-md border border-l-4 bg-card p-3 text-sm shadow-[0_1px_2px_rgb(15_23_42/0.05)] transition-shadow",
-        ctx.flash === note.id || current ? "ring-2 ring-primary" : "",
+        "note-card flex scroll-mt-28 flex-col rounded-md border border-l-4 bg-card text-sm shadow-[0_1px_2px_rgb(15_23_42/0.05)] transition-shadow",
+        flashed || current ? "ring-2 ring-primary" : "",
         className,
       )}
     >
-      {jump ? (
-        <button
-          type="button"
-          onClick={jump}
-          className={cn(chip, "self-start text-left hover:bg-primary-soft hover:text-primary")}
-          title={note.kind === "video" ? "Play the video from here" : "Show this spot in the lesson"}
-        >
-          <Icon aria-hidden="true" className="size-3.5 shrink-0" />
-          <span className="truncate">{where}</span>
-          <span className="sr-only">{note.kind === "video" ? ": play the video from here" : ": show this spot in the lesson"}</span>
-        </button>
-      ) : (
-        <span className={cn(chip, "self-start")}>
-          <Icon aria-hidden="true" className="size-3.5 shrink-0" />
-          {where}
+      {/* The folded note: its title, or the start of its text, and where it is pinned. */}
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={panelId}
+        aria-label={open && !note.title ? `Note, ${where}` : undefined}
+        onClick={() => setOpen((o) => !o)}
+        className="flex w-full min-w-0 items-start gap-2 rounded-md px-3 py-2.5 text-left hover:bg-muted/60"
+      >
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          {/* Open without a title: the text is right below, so the header keeps only where the note is pinned. */}
+          {open && !note.title ? null : (
+            <span className={cn("text-[15px] leading-snug [overflow-wrap:anywhere]", note.title ? "font-semibold" : "", !open && "line-clamp-2")}>{note.title ?? note.body}</span>
+          )}
+          <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <Icon aria-hidden="true" className="size-3.5 shrink-0" />
+            <span className="truncate">{where}</span>
+          </span>
         </span>
-      )}
-      {note.quote ? <blockquote className="line-clamp-3 border-l-2 pl-2 text-[13px] italic text-muted-foreground">“{note.quote}”</blockquote> : null}
-      {editing ? (
-        <form
-          className="flex flex-col gap-2"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (body.trim() === "") return setError("Write something, or delete the note.");
-            start(async () => {
-              const err = await ctx.update(note.id, body);
-              setError(err);
-              if (!err) setEditing(false);
-            });
-          }}
-        >
-          <Textarea aria-label="Edit note" value={body} maxLength={NOTE_MAX} autoFocus onChange={(e) => setBody(e.target.value)} />
-          {error ? <FieldError>{error}</FieldError> : null}
-          <div className="flex justify-end gap-2">
-            <Button
+        <ChevronDown aria-hidden="true" className={cn("mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none", open && "rotate-180")} />
+      </button>
+      {open ? (
+        <div id={panelId} className="flex flex-col gap-2 border-t px-3 pb-3 pt-2.5">
+          {jump ? (
+            <button
               type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => {
-                setBody(note.body);
-                setError(null);
-                setEditing(false);
+              onClick={jump}
+              className={cn(chip, "self-start text-left hover:bg-primary-soft hover:text-primary")}
+              title={note.kind === "video" ? "Play the video from here" : "Show this spot in the lesson"}
+            >
+              <Icon aria-hidden="true" className="size-3.5 shrink-0" />
+              <span className="truncate">{note.kind === "video" ? "Play from here" : "Show in the lesson"}</span>
+            </button>
+          ) : null}
+          {note.quote ? <blockquote className="line-clamp-3 border-l-2 pl-2 text-[13px] italic text-muted-foreground [overflow-wrap:anywhere]">“{note.quote}”</blockquote> : null}
+          {editing ? (
+            <form
+              className="flex flex-col gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (body.trim() === "") return setError("Write something, or delete the note.");
+                start(async () => {
+                  const err = await ctx.update(note.id, title, body);
+                  setError(err);
+                  if (!err) setEditing(false);
+                });
               }}
             >
-              Cancel
-            </Button>
-            <Button type="submit" size="sm" disabled={pending}>
-              Save
-            </Button>
-          </div>
-        </form>
-      ) : (
-        <p className="whitespace-pre-wrap break-words text-[15px] leading-snug">{note.body}</p>
-      )}
-      {!editing ? (
-        <div className="flex flex-wrap items-center justify-between gap-x-2 text-xs text-muted-foreground">
-          <LocalTime value={note.updatedAt} />
-          {confirming ? (
-            <span className="flex items-center gap-1">
-              Delete this note?
-              <button type="button" className="min-h-6 rounded px-1.5 font-medium text-destructive hover:bg-destructive-soft" disabled={pending} onClick={() => start(() => ctx.remove(note.id))}>
-                Delete
-              </button>
-              <button type="button" className="min-h-6 rounded px-1.5 font-medium hover:bg-muted" onClick={() => setConfirming(false)}>
-                Keep
-              </button>
-            </span>
+              <Textarea aria-label="Edit note" value={body} maxLength={NOTE_MAX} autoFocus onChange={(e) => setBody(e.target.value)} />
+              <Input aria-label="Title (optional)" placeholder="Title (optional)" value={title} maxLength={TITLE_MAX} onChange={(e) => setTitle(e.target.value)} />
+              {error ? <FieldError>{error}</FieldError> : null}
+              <div className="flex justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setTitle(note.title ?? "");
+                    setBody(note.body);
+                    setError(null);
+                    setEditing(false);
+                  }}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" size="sm" disabled={pending}>
+                  Save
+                </Button>
+              </div>
+            </form>
           ) : (
-            <span className="flex items-center">
-              <button type="button" className="inline-flex size-7 items-center justify-center rounded hover:bg-muted hover:text-foreground" aria-label="Edit note" title="Edit" onClick={() => setEditing(true)}>
-                <Pencil aria-hidden="true" className="size-3.5" />
-              </button>
-              <button type="button" className="inline-flex size-7 items-center justify-center rounded hover:bg-muted hover:text-destructive" aria-label="Delete note" title="Delete" onClick={() => setConfirming(true)}>
-                <Trash2 aria-hidden="true" className="size-3.5" />
-              </button>
-            </span>
+            <p className="whitespace-pre-wrap text-[15px] leading-snug [overflow-wrap:anywhere]">{note.body}</p>
           )}
+          {!editing ? (
+            <div className="flex flex-wrap items-center justify-between gap-x-2 text-xs text-muted-foreground">
+              <LocalTime value={note.updatedAt} />
+              {confirming ? (
+                <span className="flex items-center gap-1">
+                  Delete this note?
+                  <button type="button" className="min-h-6 rounded px-1.5 font-medium text-destructive hover:bg-destructive-soft" disabled={pending} onClick={() => start(() => ctx.remove(note.id))}>
+                    Delete
+                  </button>
+                  <button type="button" className="min-h-6 rounded px-1.5 font-medium hover:bg-muted" onClick={() => setConfirming(false)}>
+                    Keep
+                  </button>
+                </span>
+              ) : (
+                <span className="flex items-center">
+                  <button type="button" className="inline-flex size-7 items-center justify-center rounded hover:bg-muted hover:text-foreground" aria-label="Edit note" title="Edit" onClick={() => setEditing(true)}>
+                    <Pencil aria-hidden="true" className="size-3.5" />
+                  </button>
+                  <button type="button" className="inline-flex size-7 items-center justify-center rounded hover:bg-muted hover:text-destructive" aria-label="Delete note" title="Delete" onClick={() => setConfirming(true)}>
+                    <Trash2 aria-hidden="true" className="size-3.5" />
+                  </button>
+                </span>
+              )}
+            </div>
+          ) : null}
         </div>
       ) : null}
     </li>
@@ -535,6 +595,7 @@ export function LessonNotesPanel({ className }: { className?: string }) {
   const cards = useRef(new Map<string, HTMLLIElement>());
   const [layout, setLayout] = useState<{ tops: Record<string, number>; height: number }>({ tops: {}, height: 0 });
   const [tick, setTick] = useState(0);
+  const bump = useCallback(() => setTick((t) => t + 1), []);
   const notes = ctx?.notes;
   const setFlash = ctx?.setFlash;
   const sentence = useVideoSentence(Boolean(ctx?.hasVideo) && view === "video");
@@ -579,7 +640,6 @@ export function LessonNotesPanel({ className }: { className?: string }) {
 
   useEffect(() => {
     if (!beside) return;
-    const bump = () => setTick((t) => t + 1);
     const ro = new ResizeObserver(bump);
     const prose = document.querySelector("#lesson-reading .prose-lesson");
     if (prose) ro.observe(prose);
@@ -590,7 +650,7 @@ export function LessonNotesPanel({ className }: { className?: string }) {
       ro.disconnect();
       document.removeEventListener("toggle", bump, true);
     };
-  }, [beside]);
+  }, [beside, bump]);
 
   useLayoutEffect(() => {
     if (!beside || !aside.current) return;
@@ -687,6 +747,7 @@ export function LessonNotesPanel({ className }: { className?: string }) {
               note={n}
               className="absolute inset-x-0"
               style={{ top: layout.tops[n.id] ?? 0, visibility: n.id in layout.tops ? "visible" : "hidden" }}
+              onResize={bump}
               cardRef={(el) => {
                 if (el) cards.current.set(n.id, el);
                 else cards.current.delete(n.id);
