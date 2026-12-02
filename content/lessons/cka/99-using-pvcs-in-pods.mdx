@@ -1,0 +1,679 @@
+---
+id: cka-using-pvcs-in-pods
+section: storage
+title: "Using PVCs in Pods: from a claim to a mounted directory"
+summary: "How a Pod names a PersistentVolumeClaim and mounts it in a container, what the scheduler, the attach controller and the kubelet do before the container starts, how replicas of a Deployment share a claim, and how to read the errors when such a Pod will not start."
+minutes: 17
+competencies:
+  - cka/storage/manage-persistent-volumes-persistent-volume
+  - cka/storage/configure-volume-types-access-modes
+docs:
+  - title: "Kubernetes docs: Claims as volumes"
+    url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#claims-as-volumes
+  - title: "Kubernetes docs: Configure a Pod to use a PersistentVolume for storage"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-persistent-volume-storage/
+  - title: "Kubernetes docs: Volumes"
+    url: https://kubernetes.io/docs/concepts/storage/volumes/
+  - title: "Kubernetes docs: Access modes"
+    url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes
+  - title: "Kubernetes docs: Ephemeral volumes"
+    url: https://kubernetes.io/docs/concepts/storage/ephemeral-volumes/
+mock: false
+diagrams:
+  chain:
+    title: "The chain from a container to the storage"
+    caption: "The container mounts a Pod volume by name. The Pod volume names a claim. The claim is bound to a PersistentVolume, and the volume points to the real storage. Every link must be right for the files to appear."
+    nodes:
+      - { id: ctr, label: "Container", sub: "/usr/share/nginx/html", icon: container, col: 0, row: 0 }
+      - { id: vol, label: "Pod volume", sub: "name: web-data", icon: volume, col: 1, row: 0, tone: primary }
+      - { id: claim, label: "PVC data-claim", sub: "same namespace", icon: file, col: 2, row: 0, tone: warning }
+      - { id: disk, label: "Storage", sub: "disk, NFS, directory", icon: database, col: 1, row: 1 }
+      - { id: pv, label: "PV pv-data", sub: "cluster-wide", icon: volume, col: 2, row: 1, tone: success }
+    edges:
+      - { from: ctr, to: vol, label: "mounts" }
+      - { from: vol, to: claim, label: "names" }
+      - { from: claim, to: pv, label: "bound" }
+      - { from: pv, to: disk, label: "uses" }
+  startup:
+    title: "What happens before the container starts"
+    caption: "The scheduler only places the Pod when its claims can be satisfied. The attach controller connects the disk to the node, and the kubelet mounts it. A problem at each stage leaves the Pod in a different state."
+    nodes:
+      - { id: sched, label: "Scheduler", sub: "checks the claim", icon: control-plane, col: 0, row: 0, tone: primary }
+      - { id: attach, label: "Attach controller", sub: "disk to node", icon: process, col: 1, row: 0, tone: primary }
+      - { id: kubelet, label: "Kubelet", sub: "mounts it", icon: node, col: 2, row: 0, tone: primary }
+      - { id: pending, label: "Pending", sub: "claim not bound", icon: pod, col: 0, row: 1, tone: warning }
+      - { id: creating, label: "ContainerCreating", sub: "attach or mount fails", icon: pod, col: 1, row: 1, tone: warning }
+      - { id: running, label: "Running", sub: "files are there", icon: container, col: 2, row: 1, tone: success }
+    edges:
+      - { from: sched, to: attach, label: "node set" }
+      - { from: attach, to: kubelet, label: "attached" }
+      - { from: kubelet, to: running, label: "starts" }
+      - { from: sched, to: pending, label: "if it cannot", dashed: true }
+      - { from: attach, to: creating, label: "if it fails", dashed: true }
+  shared-claim:
+    title: "A Deployment's replicas share one claim"
+    caption: "Every replica comes from the same template, so every replica names the same claim. With ReadWriteOnce on an attachable disk, Pods on the first node work and a Pod on a second node cannot attach the volume."
+    nodes:
+      - { id: p1, label: "Pod web-1", sub: "Running", icon: pod, col: 0, row: 0, tone: success }
+      - { id: p2, label: "Pod web-2", sub: "Running", icon: pod, col: 1, row: 0, tone: success }
+      - { id: p3, label: "Pod web-3", sub: "ContainerCreating", icon: pod, col: 2, row: 0, tone: warning }
+      - { id: claim, label: "PVC data-claim", sub: "ReadWriteOnce", icon: file, col: 1, row: 1, tone: primary }
+      - { id: pv, label: "PV", sub: "attached to node01", icon: volume, col: 1, row: 2 }
+    edges:
+      - { from: p1, to: claim, label: "mounts" }
+      - { from: p2, to: claim, label: "mounts" }
+      - { from: p3, to: claim, label: "Multi-Attach error", dashed: true }
+      - { from: claim, to: pv, label: "bound" }
+    groups:
+      - { id: node01, label: "node01", nodes: [p1, p2] }
+      - { id: node02, label: "node02", nodes: [p3] }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Using PVCs in Pods"
+      narration: >-
+        You have a claim, and it is bound to a volume. So far that is only two objects in the API. No application
+        can read or write a single file yet. In this lesson you will connect the claim to a Pod, and see what the
+        cluster does to make the files appear inside the container.
+      visual:
+        kind: title
+        heading: "Using PVCs in Pods"
+        subheading: "From a claim to a mounted directory"
+    - id: chain
+      title: "A chain of four links"
+      narration: >-
+        Think of it as a chain. The container mounts a Pod volume, and it finds that volume by name. The Pod volume
+        names a claim, which must be in the same namespace as the Pod. The claim is bound to a persistent volume.
+        And the persistent volume points to the real storage.
+      visual:
+        kind: diagram
+        diagram: chain
+        steps:
+          - [ctr]
+          - [vol, ctr-vol]
+          - [claim, vol-claim]
+          - [pv, claim-pv]
+          - [disk, pv-disk]
+    - id: manifest
+      title: "The Pod manifest"
+      narration: >-
+        Here is the whole Pod. The volumes list belongs to the Pod, not to a container. The entry has a
+        persistent volume claim source, and the claim name is the name of your claim. The container then mounts the
+        volume at a path. The name under volume mounts and the name under volumes must be the same.
+      visual:
+        kind: code
+        heading: "A Pod that uses a claim"
+        lang: yaml
+        code: |
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: webapp
+          spec:
+            containers:
+              - name: nginx
+                image: nginx
+                volumeMounts:
+                  - name: web-data
+                    mountPath: /usr/share/nginx/html
+            volumes:
+              - name: web-data
+                persistentVolumeClaim:
+                  claimName: data-claim
+        steps: ["1-15", "12-15", "14-15", "9-11", "10,13"]
+    - id: startup
+      title: "Before the container starts"
+      narration: >-
+        Three components work before your container runs. The scheduler checks the claim, and only picks a node the
+        volume can be used on. If the claim is not bound, the Pod stays Pending. Next, the attach controller
+        connects the disk to that node. Then the kubelet mounts it. If attaching or mounting fails, the Pod is stuck
+        in container creating. When everything works, the container starts and the files are there.
+      visual:
+        kind: diagram
+        diagram: startup
+        steps:
+          - [sched, attach, kubelet]
+          - [sched]
+          - [pending, sched-pending]
+          - [attach, sched-attach]
+          - [kubelet, attach-kubelet]
+          - [creating, attach-creating]
+          - [running, kubelet-running]
+    - id: persist
+      title: "The data outlives the Pod"
+      narration: >-
+        Now prove that it works. Write a file into the mounted directory. Delete the Pod completely, and create it
+        again. The new Pod is a different container, but the file is still there, because it was never stored in
+        the container.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl exec webapp -- sh -c 'echo hello > /usr/share/nginx/html/index.html'"
+          - cmd: "kubectl delete pod webapp"
+            out: "pod \"webapp\" deleted"
+          - cmd: "kubectl apply -f webapp.yaml"
+            out: "pod/webapp created"
+          - cmd: "kubectl exec webapp -- cat /usr/share/nginx/html/index.html"
+            out: "hello"
+    - id: deployments
+      title: "Deployments and ReplicaSets"
+      narration: >-
+        In a Deployment or a ReplicaSet you write the same two blocks inside the Pod template. That means every
+        replica names the same claim, so all of them share one volume. Two Pods on the same node can share a read
+        write once volume. A Pod on a second node cannot attach it, and it waits with a multi attach error. For
+        replicas on many nodes you need a read write many volume, or one claim per Pod.
+      visual:
+        kind: diagram
+        diagram: shared-claim
+        steps:
+          - [claim, pv, claim-pv]
+          - [p1, p2, p3]
+          - [p1, p2, node01, p1-claim, p2-claim]
+          - [p3, node02, p3-claim]
+          - [claim]
+    - id: symptoms
+      title: "Reading the symptoms"
+      narration: >-
+        When a Pod with a claim does not start, its status tells you where to look. Pending means the scheduler is
+        waiting, usually for a claim that is missing or not bound. Container creating means the node could not
+        attach or mount the volume. In both cases the events at the end of kubectl describe pod name the claim and
+        the reason.
+      visual:
+        kind: points
+        heading: "Where is it stuck?"
+        items:
+          - "Pending: the claim is missing or unbound"
+          - "ContainerCreating: attach or mount failed"
+          - "kubectl describe pod: the events give the reason"
+          - "Then check kubectl get pvc in the same namespace"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        First, generate the Pod with a dry run and add the two volume blocks by hand. Second, check that the claim
+        is Bound before you create the Pod. Third, most of a Pod cannot be edited, so to add a volume use kubectl
+        replace with the force flag. And last, always write a test file and read it back.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "kubectl run --dry-run=client -o yaml, then add volumes"
+          - "kubectl get pvc before you create the Pod"
+          - "kubectl replace --force -f to change a Pod's volumes"
+          - "Test: write a file, read it back"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A Pod uses a claim through an entry in its volumes list, and a container mounts that entry by name. The
+        claim must be in the Pod's namespace. The scheduler, the attach controller and the kubelet prepare the
+        volume before the container starts. Replicas of a Deployment share one claim, so mind the access mode. In
+        the next lesson you will configure the application side of the mount, and now try the practice questions
+        below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "volumes: persistentVolumeClaim.claimName"
+          - "volumeMounts: the same name, plus a mountPath"
+          - "The claim lives in the Pod's namespace"
+          - "Pending or ContainerCreating: read the events"
+          - "Replicas of a Deployment share one claim"
+---
+
+## From a claim to a directory
+
+A bound PersistentVolumeClaim is a promise of storage, nothing more. No file can be read or written until a Pod
+uses the claim. This lesson is about that last step: how you write it, what the cluster does with it, and how to tell
+what went wrong when the Pod does not start.
+
+A Pod never names a PersistentVolume. It names a **claim**, and the claim leads to the volume. That indirection is
+the point of the whole design: the Pod manifest contains no server address, no disk ID and no path on a node, so the
+same manifest works on a laptop cluster with a `hostPath` volume and on a cloud cluster with a network disk.
+
+<KeyIdea>
+A Pod uses a claim in two steps. The Pod's `volumes` list gets an entry with `persistentVolumeClaim.claimName`, and
+a container mounts that entry by name with `volumeMounts`. The claim must exist in the Pod's own namespace.
+</KeyIdea>
+
+<Diagram id="chain" />
+
+## The Pod manifest
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: webapp
+spec:
+  containers:
+    - name: nginx
+      image: nginx
+      volumeMounts:
+        - name: web-data                       # 2. which Pod volume
+          mountPath: /usr/share/nginx/html     #    and where it appears in this container
+  volumes:
+    - name: web-data                           # 1. a Pod volume with a name of your choice
+      persistentVolumeClaim:
+        claimName: data-claim                  #    backed by this claim
+```
+
+There are two blocks, and they live at different levels:
+
+| Block | Level | What it says |
+|-------|-------|--------------|
+| `spec.volumes` | The Pod | "This Pod has a volume called `web-data`, and its content comes from the claim `data-claim`" |
+| `spec.containers[].volumeMounts` | Each container | "Mount the Pod volume `web-data` at this path in my file system" |
+
+The `name` is the only link between the two. It is a name inside this Pod and has nothing to do with the name of
+the claim or of the PV. If the names differ, the API server rejects the Pod:
+`spec.containers[0].volumeMounts[0].name: Not found: "web-data"`.
+
+This is the same structure you used for `emptyDir`, `hostPath`, ConfigMap and Secret volumes. Only the source under
+`volumes` changes. Compare:
+
+```yaml
+volumes:
+  - name: scratch
+    emptyDir: {}                # lives and dies with the Pod
+  - name: web-data
+    persistentVolumeClaim:      # outlives the Pod
+      claimName: data-claim
+```
+
+The `persistentVolumeClaim` source has just two fields:
+
+| Field | Meaning |
+|-------|---------|
+| `claimName` | The claim's name. Required. There is no namespace field: it is always the Pod's namespace |
+| `readOnly` | `true` mounts the volume read-only in every container of this Pod. Default `false` |
+
+## What the cluster does before the container starts
+
+Between `kubectl apply` and a running container, three components each do one job. Knowing which one is responsible
+tells you where a stuck Pod is stuck.
+
+<Diagram id="startup" />
+
+1. **The scheduler** refuses to place a Pod whose claim does not exist or cannot be satisfied. For a bound claim it
+   also reads the volume's **node affinity**: a `local` volume or a zonal cloud disk can only be used on certain
+   nodes, and the scheduler restricts the Pod to those. Until this works the Pod is `Pending`.
+2. **The attach/detach controller** in kube-controller-manager connects the storage to the chosen node, for volume
+   types that need it (cloud disks and most CSI block volumes). It records the result in a `VolumeAttachment`
+   object. NFS and `hostPath` volumes skip this step.
+3. **The kubelet** on the node mounts the volume into a directory of its own, under
+   `/var/lib/kubelet/pods/<pod-uid>/volumes/`, formatting an empty disk first if needed. When the container is
+   created, the container runtime bind-mounts that directory to the `mountPath`. If step 2 or 3 fails, the Pod sits
+   in `ContainerCreating`.
+
+Only then does the container start. From inside, the mount is an ordinary directory.
+
+Two things follow from this sequence:
+
+- **The mount hides what was in the image.** If the image has files at the `mountPath`, the container no longer sees
+  them. A new, empty volume mounted at `/usr/share/nginx/html` gives you an nginx that answers `403 Forbidden`,
+  because its default `index.html` is hidden under the mount.
+- **The data is outside the container.** Delete the Pod, and the claim, the PV and the files stay. A new Pod that
+  names the same claim sees the same files. The claim is released only when someone deletes the claim itself.
+
+<Callout kind="note" title="A Pod protects its claim">
+While a Pod uses a claim, deleting that claim does not remove it. The claim shows `Terminating` and keeps working
+until the last Pod using it is gone. You saw the finalizer behind this, `kubernetes.io/pvc-protection`, in the
+previous lesson.
+</Callout>
+
+## Deployments, ReplicaSets and other controllers
+
+A Deployment, ReplicaSet, DaemonSet or Job contains a Pod **template**. The two blocks go in the same places, one
+level deeper, under `spec.template.spec`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: nginx
+          volumeMounts:
+            - name: web-data
+              mountPath: /usr/share/nginx/html
+      volumes:
+        - name: web-data
+          persistentVolumeClaim:
+            claimName: data-claim
+```
+
+Every replica is stamped from the same template, so **every replica names the same claim**. They all share one
+volume. Whether that works depends on the access mode and on where the Pods land.
+
+<Diagram id="shared-claim" />
+
+| Access mode of the volume | Replicas on one node | Replicas on several nodes |
+|---------------------------|----------------------|---------------------------|
+| `ReadWriteOnce` | Work, and share the files | The Pods on the second node hang in `ContainerCreating` with a `Multi-Attach error` (for attachable disks) |
+| `ReadWriteMany` | Work | Work. This is what shared content needs: NFS, CephFS and similar |
+| `ReadOnlyMany` | Work, read-only | Work, read-only |
+| `ReadWriteOncePod` | Only one Pod runs. The others stay `Pending` | Only one Pod runs |
+
+`ReadWriteOnce` also bites during a **rolling update**, even with one replica. The Deployment starts the new Pod
+before it stops the old one. If the new Pod lands on a different node, it waits for a disk that the old Pod still
+holds, and the rollout stalls. For a single-replica application on an RWO disk, set
+`spec.strategy.type: Recreate`, so the old Pod is gone before the new one starts.
+
+<Callout kind="warning" title="hostPath volumes are not shared between nodes">
+A PV of type `hostPath` is a directory on whichever node the Pod runs on. Nothing is attached, so there is no
+Multi-Attach error, and nothing is copied either. Replicas on two nodes each see their own, different directory, and
+a Pod that moves to another node finds it empty. `hostPath` volumes are for single-node practice clusters only.
+</Callout>
+
+<DeepDive title="One claim per replica: StatefulSets">
+When each replica needs its **own** storage, as a database cluster does, a Deployment is the wrong tool. A
+StatefulSet has `volumeClaimTemplates`: a claim template next to the Pod template. For every replica the controller
+creates a separate claim, named after the template and the Pod, such as `data-db-0`, `data-db-1`, `data-db-2`.
+
+```yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: db
+spec:
+  serviceName: db
+  replicas: 3
+  selector:
+    matchLabels:
+      app: db
+  template:
+    metadata:
+      labels:
+        app: db
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
+```
+
+There is no `volumes` block: the template's name, `data`, is what the container mounts. When the Pod `db-1` is
+recreated it gets the claim `data-db-1` again. Scaling down or deleting the StatefulSet leaves the claims in place
+by default, so the data survives. StatefulSets are not a focus of the CKA exam, but you should recognise the
+mechanism.
+</DeepDive>
+
+<DeepDive title="A claim written inside the Pod: generic ephemeral volumes">
+A Pod can also carry its own claim template, with the `ephemeral` volume source:
+
+```yaml
+volumes:
+  - name: scratch
+    ephemeral:
+      volumeClaimTemplate:
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          storageClassName: fast
+          resources:
+            requests:
+              storage: 1Gi
+```
+
+Kubernetes creates a claim named after the Pod and the volume (`webapp-scratch`), owned by the Pod, and deletes it
+together with the Pod. The storage behaves like `emptyDir` in lifetime, but it comes from a StorageClass, so it can
+be a large or fast disk with a fixed size. It is the opposite of what this lesson is about: storage that is
+deliberately **not** persistent.
+</DeepDive>
+
+## Using it
+
+<Example title="Mount a claim in a Pod and prove the data survives">
+The claim from the last lesson is bound:
+
+```bash
+kubectl get pvc data-claim
+```
+
+```text
+NAME         STATUS   VOLUME    CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+data-claim   Bound    pv-data   1Gi        RWO                           <unset>                 3m
+```
+
+Generate the Pod and add the two blocks:
+
+```bash
+kubectl run webapp --image=nginx --dry-run=client -o yaml > webapp.yaml
+```
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: webapp
+spec:
+  containers:
+    - name: webapp
+      image: nginx
+      volumeMounts:
+        - name: web-data
+          mountPath: /usr/share/nginx/html
+  volumes:
+    - name: web-data
+      persistentVolumeClaim:
+        claimName: data-claim
+```
+
+```bash
+kubectl apply -f webapp.yaml
+kubectl exec webapp -- sh -c 'echo "hello from the volume" > /usr/share/nginx/html/index.html'
+kubectl delete pod webapp
+kubectl apply -f webapp.yaml
+kubectl exec webapp -- cat /usr/share/nginx/html/index.html
+```
+
+```text
+hello from the volume
+```
+
+The second Pod is a new container from a clean image, and the file is there. Confirm where it is mounted from:
+
+```bash
+kubectl describe pod webapp | grep -A 4 '^Volumes:'
+```
+
+```text
+Volumes:
+  web-data:
+    Type:       PersistentVolumeClaim (a reference to a PersistentVolumeClaim in the same namespace)
+    ClaimName:  data-claim
+    ReadOnly:   false
+```
+</Example>
+
+<Example title="A Pod stuck in Pending because of its claim">
+```bash
+kubectl get pod reports
+kubectl describe pod reports | tail -n 3
+```
+
+```text
+NAME      READY   STATUS    RESTARTS   AGE
+reports   0/1     Pending   0          40s
+
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  40s   default-scheduler  0/2 nodes are available: persistentvolumeclaim "report-data" not found. preemption: 0/2 nodes are available: 2 Preemption is not helpful for scheduling.
+```
+
+The scheduler names the claim. Check it in the Pod's namespace:
+
+```bash
+kubectl get pvc
+```
+
+```text
+NAME           STATUS   VOLUME      CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+reports-data   Bound    pv-reports  2Gi        RWO                           <unset>                 10m
+```
+
+The claim is `reports-data`, the Pod asks for `report-data`. A Pod's volumes cannot be edited in place, so fix the
+file and replace the Pod:
+
+```bash
+kubectl get pod reports -o yaml > reports.yaml
+# edit claimName: reports-data
+kubectl replace --force -f reports.yaml
+```
+
+The other message you will meet in this place is
+`pod has unbound immediate PersistentVolumeClaims`. The claim exists but is itself `Pending`. The problem is then
+one level down: go to `kubectl describe pvc` and fix the binding, as in the previous lesson. The Pod is scheduled by
+itself once the claim is bound.
+</Example>
+
+<Example title="A Pod stuck in ContainerCreating">
+```bash
+kubectl get pods -l app=web -o wide
+```
+
+```text
+NAME                   READY   STATUS              RESTARTS   AGE   IP           NODE
+web-6d4b9c7f5d-8kx2p   1/1     Running             0          9m    10.244.1.7   node01
+web-6d4b9c7f5d-tq4mz   0/1     ContainerCreating   0          3m    <none>       node02
+```
+
+The Pod has a node, so scheduling worked. The problem is attaching or mounting:
+
+```bash
+kubectl describe pod web-6d4b9c7f5d-tq4mz | tail -n 3
+```
+
+```text
+  Warning  FailedAttachVolume  3m   attachdetach-controller  Multi-Attach error for volume "pvc-3f1c2a9e" Volume is already used by pod(s) web-6d4b9c7f5d-8kx2p
+```
+
+The volume is `ReadWriteOnce` and already attached to `node01`. The fixes, depending on what the task allows:
+
+- Keep one replica and avoid the overlap during updates: `kubectl patch deployment web -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'`.
+- Keep all replicas on one node, with a `nodeSelector` or Pod affinity.
+- Use storage that supports `ReadWriteMany` and a claim that asks for it.
+
+Other events in this state point at the node instead: `MountVolume.SetUp failed` with a reason such as a missing NFS
+server, a wrong export path, or a `hostPath` with `type: Directory` whose directory does not exist on that node.
+</Example>
+
+<Example title="Share one claim between two Pods, one of them read-only">
+A writer produces files and a web server publishes them. Both use the same claim; the web server may not change
+anything:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: publisher
+spec:
+  containers:
+    - name: nginx
+      image: nginx
+      volumeMounts:
+        - name: site
+          mountPath: /usr/share/nginx/html
+          readOnly: true
+  volumes:
+    - name: site
+      persistentVolumeClaim:
+        claimName: data-claim
+```
+
+```bash
+kubectl apply -f publisher.yaml
+kubectl exec publisher -- touch /usr/share/nginx/html/test
+```
+
+```text
+touch: cannot touch '/usr/share/nginx/html/test': Read-only file system
+```
+
+`readOnly` on the mount affects this container only. The writer Pod mounts the same claim without it and keeps
+writing. With a `ReadWriteOnce` volume both Pods must run on the same node; add `nodeName` or Pod affinity if the
+cluster has several.
+</Example>
+
+## Tricks
+
+<Trick title="Generate the Pod, type only the volume lines">
+`kubectl run webapp --image=nginx --dry-run=client -o yaml > pod.yaml` writes everything except the storage. You add
+six lines: three under the container (`volumeMounts`, `name`, `mountPath`) and three at Pod level (`volumes` with
+`name`, then `persistentVolumeClaim` and `claimName`). For a Deployment, use
+`kubectl create deployment web --image=nginx --dry-run=client -o yaml` and put the same lines under
+`spec.template.spec`.
+</Trick>
+
+<Trick title="Check the claim before the Pod">
+`kubectl get pvc -n` with the Pod's namespace takes two seconds and answers the two questions that cause most
+failures: does a claim with exactly this name exist here, and is it `Bound`? One exception: a claim whose
+StorageClass uses `WaitForFirstConsumer` is supposed to be `Pending` until your Pod is created.
+</Trick>
+
+<Trick title="Find which Pods use a claim">
+`kubectl describe pvc data-claim | grep -A 3 'Used By'` lists the Pods that mount a claim. Use it before deleting a
+claim, and when a Multi-Attach error names a Pod you do not recognise.
+</Trick>
+
+<Trick title="Replace, do not edit">
+`kubectl edit pod` refuses changes to `volumes` and `volumeMounts`, and saves your attempt to a file in `/tmp`.
+Faster: export the Pod, edit the file, then `kubectl replace --force -f pod.yaml`, which deletes and recreates it in
+one command. Deployments have no such limit: `kubectl edit deployment` or `kubectl set volume` rolls out new Pods.
+</Trick>
+
+<Trick title="Add a claim to a Deployment in one command">
+`kubectl set volume deployment/web --add --name=web-data --type=persistentVolumeClaim --claim-name=data-claim --mount-path=/usr/share/nginx/html`
+adds both blocks to the template and starts a rollout. Check the result with
+`kubectl set volume deployment/web` (no other flags), which lists the volumes and mounts.
+</Trick>
+
+## Common mistakes
+
+- **Naming the PV instead of the claim.** `claimName` takes the name of the PersistentVolumeClaim. The Pod stays
+  `Pending` with `persistentvolumeclaim "pv-data" not found`.
+- **Different names in `volumes` and `volumeMounts`.** The API server rejects the Pod. The two `name` values must be
+  identical.
+- **Indenting `volumes` under the container.** `volumes` is a field of the Pod spec, at the same level as
+  `containers`. Under a container, kubectl reports an unknown field.
+- **A claim in another namespace.** There is no way to reference one. Create the claim in the Pod's namespace.
+- **Mounting over a directory the application needs.** The mount hides the image's files at that path. Mount at a
+  dedicated data directory, or use `subPath`, which the next lesson covers.
+- **Scaling a Deployment that uses a `ReadWriteOnce` claim across nodes.** The extra Pods hang in
+  `ContainerCreating`. Use RWX storage, or a StatefulSet with a claim per Pod.
+- **Stopping when the Pod is `Running`.** Running only proves the mount succeeded. Write a file and read it back,
+  ideally from a recreated Pod.
+
+## Recap
+
+- A Pod uses a claim through `spec.volumes[].persistentVolumeClaim.claimName`, and a container mounts it with
+  `volumeMounts` using the same volume `name` and a `mountPath`.
+- The claim must be in the Pod's namespace. The Pod never mentions the PV.
+- The scheduler waits for the claim (`Pending`), the attach/detach controller attaches the disk and the kubelet
+  mounts it (`ContainerCreating` when either fails). `kubectl describe pod` names the claim and the reason.
+- Data written to the mount survives the Pod. It goes away only with the claim, according to the reclaim policy.
+- In a Deployment or ReplicaSet the blocks go under `spec.template.spec`, and all replicas share the one claim, so
+  the access mode decides whether they can run on several nodes.
+- Use `Recreate` for a single replica on a `ReadWriteOnce` disk, and a StatefulSet when each replica needs its own
+  volume.

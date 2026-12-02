@@ -1,0 +1,688 @@
+---
+id: cka-persistent-volume-claims
+section: storage
+title: "Persistent Volume Claims: asking for storage"
+summary: "What a PersistentVolumeClaim is and why it is a separate object from the PersistentVolume, the rules the control plane uses to bind a claim to a volume, why a claim stays Pending, and what happens to the volume and its data when the claim is deleted."
+minutes: 18
+competencies:
+  - cka/storage/manage-persistent-volumes-persistent-volume
+  - cka/storage/configure-volume-types-access-modes
+docs:
+  - title: "Kubernetes docs: Persistent Volumes"
+    url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/
+  - title: "Kubernetes docs: Configure a Pod to use a PersistentVolume for storage"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-persistent-volume-storage/
+  - title: "Kubernetes docs: Change the reclaim policy of a PersistentVolume"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/change-pv-reclaim-policy/
+  - title: "Kubernetes docs: Storage object in use protection"
+    url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#storage-object-in-use-protection
+  - title: "Kubernetes API reference: PersistentVolumeClaim"
+    url: https://kubernetes.io/docs/reference/kubernetes-api/config-and-storage-resources/persistent-volume-claim-v1/
+mock: false
+diagrams:
+  two-objects:
+    title: "Two objects, two people, one binding"
+    caption: "An administrator describes real storage as a PersistentVolume. A user asks for storage with a PersistentVolumeClaim in a namespace. A controller in kube-controller-manager binds the two."
+    nodes:
+      - { id: user, label: "User", sub: "needs 500Mi", icon: user, col: 0, row: 0 }
+      - { id: claim, label: "PVC data-claim", sub: "namespace: default", icon: file, col: 1, row: 0, tone: warning }
+      - { id: ctrl, label: "PV controller", sub: "controller-manager", icon: control-plane, col: 2, row: 0, tone: primary }
+      - { id: admin, label: "Administrator", sub: "knows the storage", icon: user, col: 0, row: 1 }
+      - { id: pv, label: "PV pv-data", sub: "cluster-wide, 1Gi", icon: volume, col: 1, row: 1, tone: success }
+      - { id: disk, label: "NFS export", sub: "the real storage", icon: database, col: 2, row: 1 }
+    edges:
+      - { from: user, to: claim, label: "creates" }
+      - { from: admin, to: pv, label: "creates" }
+      - { from: pv, to: disk, label: "uses" }
+      - { from: ctrl, to: claim, label: "watches", dashed: true }
+      - { from: claim, to: pv, label: "bound", both: true }
+  matching:
+    title: "Which volume a claim gets"
+    caption: "The claim asks for 500Mi with ReadWriteOnce. A volume must be Available, large enough, offer the access mode and have the same storage class. The smallest volume that fits wins, and the claim gets all of it."
+    nodes:
+      - { id: claim, label: "PVC data-claim", sub: "500Mi, RWO", icon: file, col: 0, row: 1, tone: warning }
+      - { id: small, label: "pv-small", sub: "100Mi, RWO", icon: volume, col: 2, row: 0, tone: muted }
+      - { id: fits, label: "pv-data", sub: "1Gi, RWO", icon: volume, col: 2, row: 1, tone: success }
+      - { id: readonly, label: "pv-shared", sub: "5Gi, ROX", icon: volume, col: 2, row: 2, tone: muted }
+    edges:
+      - { from: claim, to: small, label: "too small", dashed: true }
+      - { from: claim, to: fits, label: "bound: gets the whole 1Gi" }
+      - { from: claim, to: readonly, label: "wrong access mode", dashed: true }
+  delete-claim:
+    title: "Deleting a claim"
+    caption: "A claim that a Pod still uses is not removed until the Pod is gone. After that, the volume's reclaim policy decides: Retain keeps the volume and the data, Delete removes both."
+    nodes:
+      - { id: pod, label: "Pod", sub: "still mounts it", icon: pod, col: 0, row: 0 }
+      - { id: claim, label: "PVC deleted", sub: "Terminating, then gone", icon: file, col: 1, row: 0, tone: warning }
+      - { id: pv, label: "PV pv-data", sub: "reclaim policy?", icon: volume, col: 1, row: 1, tone: primary }
+      - { id: retain, label: "Retain", sub: "Released, data kept", icon: database, col: 0, row: 1, tone: success }
+      - { id: delete, label: "Delete", sub: "PV and disk removed", icon: generic, col: 2, row: 1, tone: muted }
+    edges:
+      - { from: pod, to: claim, label: "blocks", dashed: true }
+      - { from: claim, to: pv, label: "frees" }
+      - { from: pv, to: retain, label: "Retain" }
+      - { from: pv, to: delete, label: "Delete" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Persistent Volume Claims"
+      narration: >-
+        In the last lesson an administrator created persistent volumes. A Pod cannot use one of those directly.
+        Somebody has to ask for it first, and that request is a persistent volume claim. In this lesson you will see
+        how a claim finds its volume, and what to do when it does not.
+      visual:
+        kind: title
+        heading: "Persistent Volume Claims"
+        subheading: "Asking for storage"
+    - id: two-objects
+      title: "Two objects, two people"
+      narration: >-
+        Storage in Kubernetes is split between two people. An administrator knows the real storage, here an NFS
+        export. The administrator describes it as a persistent volume, which belongs to the whole cluster. A user
+        only knows what the application needs. The user writes a claim in a namespace. A controller inside the
+        controller manager watches for new claims. When it finds a volume that fits, it binds the two together.
+      visual:
+        kind: diagram
+        diagram: two-objects
+        steps:
+          - [admin, user]
+          - [admin, disk]
+          - [pv, admin-pv, pv-disk]
+          - [user]
+          - [claim, user-claim]
+          - [ctrl, ctrl-claim]
+          - [claim-pv, claim, pv]
+    - id: manifest
+      title: "A claim says what you need"
+      narration: >-
+        A claim is short. It has no path, no server and no disk name. The access mode says how the volume must be
+        mounted. The request says how much space you need at least. That is all a user has to know.
+      visual:
+        kind: code
+        heading: "persistentVolumeClaim"
+        lang: yaml
+        code: |
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: data-claim
+          spec:
+            accessModes:
+              - ReadWriteOnce
+            resources:
+              requests:
+                storage: 500Mi
+        steps: ["1-10", "5-10", "6-7", "8-10", "1-10"]
+    - id: matching
+      title: "How a claim finds a volume"
+      narration: >-
+        The claim asks for five hundred mebibytes with read write once. The controller looks at every available
+        volume. The first one is too small, so it is out. The third one is large, but it only offers read only
+        access. The second one is big enough and has the right mode, so the claim is bound to it. Notice that the
+        claim gets the whole volume, one gibibyte, not the half it asked for.
+      visual:
+        kind: diagram
+        diagram: matching
+        steps:
+          - [claim]
+          - [small, fits, readonly]
+          - [small, claim-small]
+          - [readonly, claim-readonly]
+          - [fits, claim-fits]
+          - [fits, claim]
+    - id: rules
+      title: "The binding rules"
+      narration: >-
+        Five things must agree before a claim binds. The volume must be at least as large as the request. It must
+        offer every access mode the claim lists. The storage class name must be the same on both. The volume mode
+        must match. And if the claim has a label selector, the volume must carry those labels.
+      visual:
+        kind: points
+        heading: "A volume fits a claim when"
+        items:
+          - "Capacity is at least the request"
+          - "It offers every access mode asked for"
+          - "storageClassName is the same on both"
+          - "volumeMode matches (Filesystem or Block)"
+          - "Its labels match the claim's selector, if any"
+    - id: status
+      title: "Bound or Pending"
+      narration: >-
+        Create the claim and look at its status. Bound means it has a volume, and the output names it. The volume
+        shows the claim in turn. A claim with no fitting volume is not an error. It stays Pending and waits, and the
+        events at the end of describe tell you why.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl apply -f data-claim.yaml"
+            out: "persistentvolumeclaim/data-claim created"
+          - cmd: "kubectl get pvc data-claim"
+            out: "NAME         STATUS   VOLUME    CAPACITY   ACCESS MODES\ndata-claim   Bound    pv-data   1Gi        RWO"
+          - cmd: "kubectl get pv pv-data"
+            out: "NAME      CAPACITY   RECLAIM POLICY   STATUS   CLAIM\npv-data   1Gi        Retain           Bound    default/data-claim"
+          - cmd: "kubectl get pvc big-claim"
+            out: "NAME        STATUS    VOLUME   CAPACITY   ACCESS MODES\nbig-claim   Pending"
+          - cmd: "kubectl describe pvc big-claim | tail -n 2"
+            out: "Normal  FailedBinding  persistentvolume-controller\n  no persistent volumes available for this claim and no storage class is set"
+    - id: deleting
+      title: "Deleting a claim"
+      narration: >-
+        Now delete the claim. If a Pod still mounts it, the claim only shows Terminating until that Pod is gone.
+        Then the volume is freed, and its reclaim policy decides the rest. With Retain, the volume stays as
+        Released and the data is kept. With Delete, the volume object and the disk behind it are both removed.
+      visual:
+        kind: diagram
+        diagram: delete-claim
+        steps:
+          - [claim]
+          - [pod, pod-claim]
+          - [pv, claim-pv]
+          - [retain, pv-retain]
+          - [delete, pv-delete]
+    - id: released
+      title: "Released is not Available"
+      narration: >-
+        A retained volume does not go back into the pool. It is Released, and no new claim can bind to it, because it
+        still remembers the old claim and still holds the old data. An administrator decides what to do. To reuse
+        the volume, clear the claim reference, and it becomes Available again.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl delete pvc data-claim"
+            out: "persistentvolumeclaim \"data-claim\" deleted"
+          - cmd: "kubectl get pv pv-data"
+            out: "NAME      CAPACITY   RECLAIM POLICY   STATUS     CLAIM\npv-data   1Gi        Retain           Released   default/data-claim"
+          - cmd: "kubectl patch pv pv-data --type json -p '[{\"op\":\"remove\",\"path\":\"/spec/claimRef\"}]'"
+            out: "persistentvolume/pv-data patched"
+          - cmd: "kubectl get pv pv-data"
+            out: "NAME      CAPACITY   RECLAIM POLICY   STATUS      CLAIM\npv-data   1Gi        Retain           Available"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        First, there is no kubectl create command for claims, so copy the manifest from the documentation. Second,
+        when a claim is Pending, compare four fields on the claim and the volume side by side. Third, set the
+        storage class name to an empty string when you want a volume that was created by hand. And last, a claim
+        that is Pending with a class that waits for the first consumer is healthy, it only needs a Pod.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "No imperative command: copy the YAML from the docs"
+          - "Pending? Compare size, modes, class and volumeMode"
+          - "storageClassName: \"\" for hand-made volumes"
+          - "WaitForFirstConsumer: Pending until a Pod uses it"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A claim is a request for storage in a namespace, and a volume is the storage itself. The control plane binds
+        one claim to one volume when size, access modes, class and volume mode fit. A claim with no match stays
+        Pending. Deleting the claim hands the volume to its reclaim policy, Retain or Delete. In the next lesson
+        you will mount a claim in a Pod, and now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "PVC: a request, in a namespace. PV: the storage, cluster-wide"
+          - "One claim binds to one volume, and gets all of it"
+          - "Size, access modes, class and volumeMode must fit"
+          - "No match: Pending, with the reason in the events"
+          - "Delete the claim: Retain keeps data, Delete removes it"
+---
+
+## Why claims exist
+
+In the last lesson an administrator created **PersistentVolumes** (PVs). Each one describes a piece of real storage:
+an NFS export, a cloud disk, a directory on a node. A PV is full of details that only the person who runs the storage
+knows, such as server addresses, volume IDs and paths.
+
+The people who deploy applications should not need those details. They know something else: "my database needs
+10 gibibytes that one node can write to". A **PersistentVolumeClaim** (PVC) is exactly that sentence written as an
+object. The user creates the claim, Kubernetes finds a volume that satisfies it, and the two are **bound**.
+
+<KeyIdea>
+A PersistentVolume is a piece of storage in the cluster. A PersistentVolumeClaim is a request for storage by a user.
+The control plane binds each claim to one volume that fits it, and a Pod then uses the claim, never the volume
+directly.
+</KeyIdea>
+
+<Diagram id="two-objects" />
+
+The same pattern exists for compute. A Node offers CPU and memory, and a Pod requests some of it. A PV offers
+storage, and a PVC requests some of it. In both cases the request is written without knowing which machine or which
+disk will serve it.
+
+| | PersistentVolume | PersistentVolumeClaim |
+|---|---|---|
+| What it is | The storage itself | A request for storage |
+| Scope | Cluster-wide, no namespace | Lives in a namespace |
+| Usually written by | A cluster administrator, or a provisioner | The person who deploys the application |
+| Holds | Capacity, access modes, where the storage is, reclaim policy | Wanted size, access modes, optionally a class or a selector |
+| Short name | `pv` | `pvc` |
+
+Because a claim is namespaced, a Pod can only use claims from **its own namespace**. The volume behind the claim has
+no namespace, but once it is bound to a claim it belongs to that claim alone.
+
+## What a claim looks like
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-claim
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 500Mi
+```
+
+Two fields are required: `accessModes` and `resources.requests.storage`. The rest is optional and narrows down which
+volume you will accept:
+
+| Field | Meaning | If you leave it out |
+|-------|---------|---------------------|
+| `accessModes` | How the volume must be mountable: `ReadWriteOnce`, `ReadOnlyMany`, `ReadWriteMany`, `ReadWriteOncePod` | Required |
+| `resources.requests.storage` | The least capacity you accept | Required |
+| `storageClassName` | Only volumes of this class. `""` means "only volumes with no class" | The cluster's default StorageClass is filled in, if there is one |
+| `volumeMode` | `Filesystem` (a mounted directory) or `Block` (a raw device) | `Filesystem` |
+| `selector` | Only volumes whose labels match (`matchLabels`, `matchExpressions`) | Any labels |
+| `volumeName` | Bind to exactly this PV | The controller chooses |
+
+The access modes were covered in the Persistent Volumes lesson. As a reminder, they describe how many **nodes** may
+mount the volume, not how many Pods:
+
+| Mode | Short | Meaning |
+|------|-------|---------|
+| `ReadWriteOnce` | RWO | Read-write by one node. Several Pods on that node can share it |
+| `ReadOnlyMany` | ROX | Read-only by many nodes |
+| `ReadWriteMany` | RWX | Read-write by many nodes |
+| `ReadWriteOncePod` | RWOP | Read-write by one single Pod in the whole cluster |
+
+## How binding works
+
+Binding is done by the **PersistentVolume controller**, one of the control loops inside kube-controller-manager. It
+watches claims and volumes. For each unbound claim it searches the volumes whose status is `Available` and keeps
+only those that pass every check:
+
+1. **Capacity.** The volume's `capacity.storage` is equal to or larger than the claim's request.
+2. **Access modes.** The volume lists every mode the claim asks for. A volume with `[ReadWriteOnce, ReadOnlyMany]`
+   satisfies a claim for `[ReadWriteOnce]`.
+3. **Storage class.** `storageClassName` is the same on both. A claim with no class only binds to a volume with no
+   class.
+4. **Volume mode.** Both are `Filesystem`, or both are `Block`.
+5. **Selector.** If the claim has a `selector`, the volume's labels match it.
+
+Of the volumes that remain, the controller picks the **smallest** one, to waste as little as possible. It then
+writes the claim into the volume's `spec.claimRef`, writes the volume's name into the claim's `spec.volumeName`,
+and both become `Bound`.
+
+<Diagram id="matching" />
+
+Three consequences of these rules catch people out:
+
+- **Binding is one to one.** A volume serves one claim. Two claims can never share a PV, and a claim never spans two
+  PVs.
+- **The claim gets the whole volume.** In the diagram the claim asked for 500Mi and is bound to a 1Gi volume. The
+  claim's `status.capacity` says `1Gi`, the Pod can use all of it, and the other 500Mi is not available to anyone
+  else.
+- **No match is not a failure.** The claim stays `Pending` for as long as it takes. The moment a fitting volume
+  appears, the controller binds it. Nothing has to be recreated.
+
+<Callout kind="note" title="Capacity is a label, not a limit">
+For most volume types Kubernetes does not enforce the size. A `hostPath` or NFS volume declared as `1Gi` will happily
+take more data if the directory behind it has room. The number is used for matching claims to volumes. Real limits
+come from the storage system, for example the size of a cloud disk.
+</Callout>
+
+### Phases you will see
+
+| Object | Phase | Meaning |
+|--------|-------|---------|
+| PVC | `Pending` | No volume yet: nothing fits, or the class waits for a Pod, or a provisioner is still working |
+| PVC | `Bound` | Bound to the volume named in the `VOLUME` column |
+| PVC | `Lost` | The volume it was bound to no longer exists |
+| PV | `Available` | Free, not bound to any claim |
+| PV | `Bound` | Bound to the claim in the `CLAIM` column, shown as `namespace/name` |
+| PV | `Released` | Its claim was deleted, but the volume has not been reclaimed yet |
+| PV | `Failed` | Automatic reclamation failed |
+
+### Storage classes change the picture
+
+Everything above is **static provisioning**: an administrator made the volumes in advance. Most real clusters have a
+**StorageClass**, and then a claim does not wait for a matching PV at all. A provisioner creates a new volume of
+exactly the requested size for it. That is the subject of the Storage Class lesson. For this lesson you need one
+rule from it:
+
+<Callout kind="warning" title="A missing storageClassName does not mean 'no class'">
+If the cluster has a default StorageClass and your claim has no `storageClassName`, the API server fills in the
+default class when the claim is created. The claim then ignores every hand-made PV without that class and asks the
+provisioner for a new volume instead. To bind to a hand-made PV with no class, write `storageClassName: ""`
+explicitly.
+</Callout>
+
+## What happens when a claim is deleted
+
+Deleting a claim says "I am done with this storage". Two mechanisms decide what follows.
+
+<Diagram id="delete-claim" />
+
+**Protection while in use.** Every claim carries the finalizer `kubernetes.io/pvc-protection`. If you delete a claim
+that a Pod still uses, the API server only marks it for deletion. The claim shows `Terminating` and keeps working.
+It is really removed when the last Pod that uses it is gone. Volumes have the same guard,
+`kubernetes.io/pv-protection`, for as long as they are bound to a claim.
+
+**The reclaim policy.** Once the claim is gone, the volume's `persistentVolumeReclaimPolicy` applies:
+
+| Policy | What happens to the PV | What happens to the data | Default for |
+|--------|------------------------|--------------------------|-------------|
+| `Retain` | Stays, in phase `Released` | Kept. An administrator cleans up by hand | PVs you create by hand |
+| `Delete` | The PV object is removed | The storage behind it (cloud disk, provisioned directory) is deleted too | PVs created by a StorageClass |
+| `Recycle` | Was wiped with `rm -rf` and made `Available` again | Erased | Nothing. Deprecated, do not use |
+
+A `Released` volume is **not** offered to new claims. It still has the old `claimRef`, and it still holds the
+previous owner's data, which the next user should not see. To use it again an administrator either deletes and
+recreates the PV, or removes the `claimRef` once the data has been dealt with.
+
+<DeepDive title="Pre-binding: reserving a volume for a claim">
+The controller normally chooses the volume. You can make the choice yourself from either side:
+
+- In the **claim**, set `spec.volumeName: pv-data`. The claim binds only to that volume. The class, size and access
+  mode checks still apply, so set `storageClassName: ""` if the volume has no class.
+- In the **volume**, set `spec.claimRef` with the `namespace` and `name` of a claim. The volume refuses every other
+  claim, even before the claim exists.
+
+Setting only `volumeName` does not reserve the volume: another claim can still take it first, and yours is then
+stuck in `Pending`. For a real reservation, set `claimRef` on the PV as well.
+
+```yaml
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: pv-data
+spec:
+  storageClassName: ""
+  claimRef:
+    namespace: default
+    name: data-claim
+  # capacity, accessModes and the volume source as usual
+```
+</DeepDive>
+
+<DeepDive title="Growing a claim">
+A bound claim can be made larger, never smaller. Edit `spec.resources.requests.storage` to a bigger value. This only
+works when the claim's StorageClass has `allowVolumeExpansion: true` and the storage driver supports resizing;
+otherwise the API server rejects the change. The driver grows the disk first and the file system second, and the
+claim's `status.capacity` shows the new size when both are done. Most drivers resize while the Pod keeps running.
+Hand-made `hostPath` and NFS volumes without a class cannot be expanded this way.
+</DeepDive>
+
+## Using it
+
+<Example title="Create a volume and a claim, and watch them bind">
+Start with one volume, made by an administrator:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: pv-data
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  hostPath:
+    path: /srv/pv-data
+```
+
+```bash
+kubectl apply -f pv-data.yaml
+kubectl get pv
+```
+
+```text
+NAME      CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS      CLAIM   STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+pv-data   1Gi        RWO            Retain           Available                          <unset>                          5s
+```
+
+Now the claim, written by a user who only knows the application needs 500Mi:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-claim
+spec:
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 500Mi
+```
+
+```bash
+kubectl apply -f data-claim.yaml
+kubectl get pvc,pv
+```
+
+```text
+NAME                               STATUS   VOLUME    CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+persistentvolumeclaim/data-claim   Bound    pv-data   1Gi        RWO                           <unset>                 4s
+
+NAME                       CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS   CLAIM                STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+persistentvolume/pv-data   1Gi        RWO            Retain           Bound    default/data-claim                  <unset>                          40s
+```
+
+Read the two lines against each other. The claim's `VOLUME` is `pv-data`, and its `CAPACITY` is the volume's 1Gi,
+not the 500Mi it asked for. The volume's `CLAIM` is `default/data-claim`. The binding is recorded on both sides.
+</Example>
+
+<Example title="Find out why a claim is Pending">
+The task: "The claim `logs-claim` in the namespace `web` is not bound. Fix it." Look at the claim's events first:
+
+```bash
+kubectl describe pvc logs-claim -n web | tail -n 4
+```
+
+```text
+Events:
+  Type    Reason         Age               From                         Message
+  ----    ------         ----              ----                         -------
+  Normal  FailedBinding  9s (x3 over 35s)  persistentvolume-controller  no persistent volumes available for this claim and no storage class is set
+```
+
+The message says nothing fits. Put the fields that matter side by side:
+
+```bash
+kubectl get pvc logs-claim -n web -o custom-columns=SIZE:.spec.resources.requests.storage,MODES:.spec.accessModes,CLASS:.spec.storageClassName,MODE:.spec.volumeMode
+kubectl get pv -o custom-columns=NAME:.metadata.name,SIZE:.spec.capacity.storage,MODES:.spec.accessModes,CLASS:.spec.storageClassName,MODE:.spec.volumeMode,PHASE:.status.phase
+```
+
+```text
+SIZE    MODES             CLASS    MODE
+200Mi   [ReadWriteMany]   <none>   Filesystem
+
+NAME      SIZE    MODES             CLASS    MODE         PHASE
+pv-logs   100Mi   [ReadWriteMany]   <none>   Filesystem   Available
+```
+
+The class, the modes and the volume mode agree. The size does not: the claim wants 200Mi and the only volume offers
+100Mi. Which side to change depends on the task. A claim's request cannot be lowered and most of its spec cannot be
+edited at all, so changing the claim means deleting it and creating it again:
+
+```bash
+kubectl get pvc logs-claim -n web -o yaml > logs-claim.yaml
+# edit: storage: 100Mi, and remove the status and the metadata fields the server added
+kubectl delete pvc logs-claim -n web
+kubectl apply -f logs-claim.yaml
+kubectl get pvc logs-claim -n web
+```
+
+```text
+NAME         STATUS   VOLUME    CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+logs-claim   Bound    pv-logs   100Mi      RWX                           <unset>                 3s
+```
+
+If the task says the claim is right and the volume is wrong, raise the volume instead. Capacity on a PV can be
+edited in place: `kubectl patch pv pv-logs -p '{"spec":{"capacity":{"storage":"200Mi"}}}'`.
+</Example>
+
+<Example title="Bind a claim to one specific volume with labels">
+There are several 1Gi volumes and the claim must get the one on fast disks. Label the volume and select it:
+
+```bash
+kubectl label pv pv-fast tier=fast
+```
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fast-claim
+spec:
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+  selector:
+    matchLabels:
+      tier: fast
+```
+
+```bash
+kubectl apply -f fast-claim.yaml
+kubectl get pvc fast-claim -o jsonpath='{.spec.volumeName}{"\n"}'
+```
+
+```text
+pv-fast
+```
+
+A selector is a filter on top of the other rules, not a replacement for them. The volume must still be large enough
+and offer the access mode. A claim with a selector is also never served by dynamic provisioning, because a
+provisioner cannot know in advance which labels to put on a new volume.
+</Example>
+
+<Example title="Delete a claim and reuse the retained volume">
+```bash
+kubectl delete pvc data-claim
+kubectl get pv pv-data
+```
+
+```text
+NAME      CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS     CLAIM                STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+pv-data   1Gi        RWO            Retain           Released   default/data-claim                  <unset>                          12m
+```
+
+The policy is `Retain`, so the volume and the files in `/srv/pv-data` are still there. The volume is `Released`: a
+new claim, even one with the same name, stays `Pending`. Check the old data, then clear the reference to the old
+claim:
+
+```bash
+kubectl patch pv pv-data --type json -p '[{"op":"remove","path":"/spec/claimRef"}]'
+kubectl get pv pv-data
+```
+
+```text
+NAME      CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS      CLAIM   STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+pv-data   1Gi        RWO            Retain           Available                          <unset>                          13m
+```
+
+The volume is `Available` and the next fitting claim binds to it, with the old files still inside. On a real
+cluster, wipe or move the data first.
+</Example>
+
+<Example title="A claim that will not go away">
+```bash
+kubectl delete pvc data-claim
+```
+
+The command prints `persistentvolumeclaim "data-claim" deleted` and then hangs. In a second terminal:
+
+```bash
+kubectl get pvc data-claim
+kubectl describe pvc data-claim | grep -E 'Status|Finalizers|Used By'
+```
+
+```text
+NAME         STATUS        VOLUME    CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+data-claim   Terminating   pv-data   1Gi        RWO                           <unset>                 20m
+
+Status:        Terminating (lasts 15s)
+Finalizers:    [kubernetes.io/pvc-protection]
+Used By:       webapp
+```
+
+`Used By` names the Pod that still mounts the claim. Nothing is broken: the protection finalizer is doing its job.
+Delete the Pod (or scale down its Deployment) and the claim disappears by itself. Do not remove the finalizer by
+hand to speed things up; that takes the storage away from a running application.
+</Example>
+
+## Tricks
+
+<Trick title="There is no kubectl create pvc">
+kubectl has no imperative command for PersistentVolumes or claims, and `--dry-run` cannot generate them. In the
+exam, open the documentation page "Persistent Volumes", search the page for `kind: PersistentVolumeClaim`, copy the
+example and delete the lines you do not need. It is ten lines; typing it from memory is also realistic if you
+practise it a few times.
+</Trick>
+
+<Trick title="Let kubectl explain remind you of the fields">
+`kubectl explain pvc.spec` lists the fields of a claim, and `kubectl explain pv.spec --recursive | less` shows the
+whole volume tree, including every volume source. Useful when you remember that a field exists but not whether it is
+`storageClassName` or `storageClass`.
+</Trick>
+
+<Trick title="Read claims and volumes in one command">
+`kubectl get pv,pvc -A` shows both sides at once. The `CLAIM` column of a volume and the `VOLUME` column of a claim
+must point at each other. A volume that is `Bound` to a claim in another namespace is the usual explanation for
+"there is a free volume but my claim is Pending".
+</Trick>
+
+<Trick title="Pending is explained in the events">
+`kubectl describe pvc` followed by the claim's name ends with the reason. The three you will meet:
+`no persistent volumes available for this claim and no storage class is set` (nothing fits, static provisioning),
+`waiting for first consumer to be created before binding` (healthy, create the Pod), and
+`storageclass.storage.k8s.io "fast" not found` (a typing mistake in the class name).
+</Trick>
+
+<Trick title="Claims are almost immutable">
+After creation you can only change a claim's requested size, and only upwards. To change access modes, the class or
+the selector, save the YAML, delete the claim and create it again. If a Pod uses the claim, the delete waits for the
+Pod, so remove the Pod first.
+</Trick>
+
+## Common mistakes
+
+- **Putting the claim in a different namespace from the Pod.** A Pod can only reference claims in its own
+  namespace. The Pod stays `Pending` with `persistentvolumeclaim "data-claim" not found`.
+- **Leaving out `storageClassName` on a cluster with a default class.** The claim gets the default class, skips your
+  hand-made PV and receives a new, empty volume from the provisioner. Write `storageClassName: ""`.
+- **Expecting two claims to share one volume.** Binding is one to one. Two Pods share storage by using the same
+  claim, not by using two claims on one PV.
+- **Asking for an access mode the volume does not list.** A claim for `ReadWriteMany` never binds to a volume that
+  only offers `ReadWriteOnce`, whatever its size.
+- **Assuming the claim's size is what you get.** You get the whole volume. A 500Mi claim can lock up a 100Gi PV if
+  that is the smallest one that fits.
+- **Expecting a `Released` volume to be reused.** It needs an administrator: clear `claimRef` or recreate the PV.
+- **Deleting a claim whose volume has the policy `Delete`.** The disk and the data go with it. Check with
+  `kubectl get pv` before you delete a claim you did not create.
+
+## Recap
+
+- A **PersistentVolume** is storage in the cluster and has no namespace. A **PersistentVolumeClaim** is a request
+  for storage and lives in a namespace.
+- The PV controller binds one claim to one volume when capacity, access modes, storage class, volume mode and any
+  selector fit. It picks the smallest volume that fits, and the claim gets all of it.
+- A claim with no match stays `Pending` until one appears. `kubectl describe pvc` gives the reason.
+- `storageClassName: ""` means "a volume with no class". Leaving the field out means "the default class, if any".
+- A claim in use is protected: it stays `Terminating` until its Pods are gone.
+- After the claim is deleted, the reclaim policy decides: `Retain` keeps the volume as `Released` with its data,
+  `Delete` removes the volume and the storage behind it.
