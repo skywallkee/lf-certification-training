@@ -1,0 +1,165 @@
+id: cka-payments-cannot-be-reached
+title: "Payments cannot be reached"
+summary: "Two ClusterIP Services in the payments namespace answer nobody. Each has a different mistake."
+lessons: [cka-services-cluster-ip]
+competencies:
+  - cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+  - cka/troubleshooting/troubleshoot-services-networking
+type: fix
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Service"
+    url: https://kubernetes.io/docs/concepts/services-networking/service/
+  - title: "Kubernetes docs: Debug Services"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
+
+scenario: |
+  The checkout at Larkspur Outfitters calls two internal applications in the namespace `payments`: `ledger`
+  at `http://ledger.payments` and `receipts` at `http://receipts.payments:8080`. Since this morning's
+  clean-up of the Service manifests, both calls time out. The Pods of both applications are running and
+  healthy, and they listen on port 80. The checkout itself cannot be changed today.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: ledger
+    template:
+      metadata:
+        labels:
+          app: ledger
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            ports:
+              - containerPort: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: receipts
+    namespace: payments
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: receipts
+    template:
+      metadata:
+        labels:
+          app: receipts
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            ports:
+              - containerPort: 80
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    selector:
+      app: leger
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: receipts
+    namespace: payments
+  spec:
+    selector:
+      app: receipts
+    ports:
+      - port: 8080
+        targetPort: 8080
+
+setup: |
+  kubectl -n payments rollout status deployment/ledger --timeout=150s
+  kubectl -n payments rollout status deployment/receipts --timeout=150s
+
+tasks:
+  - id: ledger
+    title: Make the ledger answer
+    weight: 50
+    goal: |
+      Calls to `http://ledger.payments` from inside the cluster must be answered by the ledger Pods. The
+      Deployment is correct. The mistake is in the Service.
+    hints:
+      - "A Service with no Pods behind it has no endpoints. `kubectl -n payments get endpointslices` shows what each Service found."
+      - "Compare the Service's selector with the labels of the Pods: `kubectl -n payments get pods --show-labels`."
+      - "The selector has a typo. Correct it with `kubectl edit`, `kubectl set selector`, or by creating the Service again."
+    checks:
+      - id: ledger-answers
+        description: http://ledger.payments answers from inside the cluster
+        failMessage: A Pod inside the cluster gets no answer from http://ledger.payments. Look at the endpoints of the Service.
+        wait: 30s
+        script: |
+          kubectl -n default run "probe-ledger-$$" --rm -i --quiet --restart=Never --image=busybox:1.37 -- wget -qO- -T 3 http://ledger.payments.svc.cluster.local | grep -qi 'welcome to nginx'
+      - id: ledger-pods-unchanged
+        guard: true
+        description: The ledger Pods keep their label app=ledger
+        failMessage: Pods in payments were relabelled, or the ledger Deployment no longer labels its Pods app=ledger. Other teams select on that label, so correct the Service, not the Pods.
+        script: |
+          [ "$(kubectl -n payments get deployment ledger -o jsonpath='{.spec.template.metadata.labels.app}')" = ledger ]
+          [ "$(kubectl -n payments get pods -o json | jq '[.items[] | select((.metadata.ownerReferences // []) | length == 0)] | length')" = 0 ]
+
+  - id: receipts
+    title: Make receipts answer on port 8080
+    weight: 50
+    goal: |
+      Calls to `http://receipts.payments:8080` from inside the cluster must be answered by the receipts Pods.
+      The checkout keeps calling port 8080, and the Pods keep listening on port 80.
+    hints:
+      - "This Service has endpoints, so the selector is fine. Look at which port those endpoints point to."
+      - "`port` is where the Service listens. `targetPort` is where the container listens. They do not have to be equal."
+      - "Keep `port: 8080` and set `targetPort: 80`."
+    checks:
+      - id: receipts-answers
+        description: http://receipts.payments:8080 answers from inside the cluster
+        failMessage: A Pod inside the cluster gets no answer from http://receipts.payments:8080. Compare the Service's target port with the port the Pods listen on.
+        wait: 30s
+        script: |
+          kubectl -n default run "probe-receipts-$$" --rm -i --quiet --restart=Never --image=busybox:1.37 -- wget -qO- -T 3 http://receipts.payments.svc.cluster.local:8080 | grep -qi 'welcome to nginx'
+
+solutions:
+  - title: Correct the two Services in place
+    script: |
+      kubectl -n payments set selector service ledger app=ledger
+      kubectl -n payments patch service receipts --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":80}]'
+  - title: Delete the Services and expose the Deployments again
+    script: |
+      kubectl -n payments delete service ledger receipts
+      kubectl -n payments expose deployment ledger --port=80
+      kubectl -n payments expose deployment receipts --port=8080 --target-port=80
+
+wrong:
+  - title: The receipts Service moved to port 80, which the checkout does not call
+    fails: receipts-answers
+    script: |
+      kubectl -n payments set selector service ledger app=ledger
+      kubectl -n payments delete service receipts
+      kubectl -n payments expose deployment receipts --port=80
+  - title: The ledger Pods relabelled to match the typo
+    fails: ledger-pods-unchanged
+    script: |
+      kubectl -n payments label pods -l app=ledger app=leger --overwrite

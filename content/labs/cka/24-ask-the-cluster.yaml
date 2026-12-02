@@ -1,0 +1,132 @@
+id: cka-ask-the-cluster
+title: "Ask the cluster, not the internet"
+summary: "Answer three questions about the API with kubectl explain, then use a field you looked up."
+lessons: [cka-kubectl-explain]
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: investigate
+level: 1
+minutes: 10
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: kubectl explain"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_explain/
+
+scenario: |
+  The internet is down in the Larkspur Outfitters office, and the documentation with it. A new colleague
+  sends you three questions about manifests, and the storefront team needs one Pod with a setting whose
+  field name nobody remembers. The cluster knows every answer: `kubectl explain` and `kubectl api-resources`
+  read them straight from its API.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+
+setup: |
+  timeout 60 sh -c "until kubectl -n shop get serviceaccount default >/dev/null 2>&1; do sleep 1; done"
+
+tasks:
+  - id: cronjob
+    title: The apiVersion of a CronJob
+    weight: 20
+    goal: |
+      "What do I write on the `apiVersion` line of a CronJob?" Save the exact value to
+      `/opt/answers/cronjob-api.txt` on your workstation.
+    hints:
+      - "Only a few kinds use plain `v1`. Most have a group in front of the version."
+      - "The first lines of `kubectl explain cronjob` name GROUP and VERSION."
+      - "The value is the group, a slash, then the version."
+    checks:
+      - id: cronjob-api
+        description: /opt/answers/cronjob-api.txt holds the apiVersion of CronJob
+        failMessage: The file is missing, or the value in it is not what a CronJob manifest needs on its apiVersion line.
+        runIn: workstation
+        script: |
+          tr -d '[:space:]' < /opt/answers/cronjob-api.txt | sed 's/^apiVersion://' | grep -qx 'batch/v1'
+
+  - id: restart
+    title: The values of restartPolicy
+    weight: 20
+    goal: |
+      "Which values may `restartPolicy` of a Pod have?" Save all of them to
+      `/opt/answers/restart-policies.txt`, in any order.
+    hints:
+      - "`kubectl explain` takes a path of field names joined by dots."
+      - "The field sits in the Pod's `spec`: `kubectl explain pod.spec.restartPolicy`."
+      - "The description lists the possible values. There are three."
+    checks:
+      - id: restart-policies
+        description: /opt/answers/restart-policies.txt lists the three restart policies
+        failMessage: The file is missing, or it does not name all three values that restartPolicy accepts.
+        runIn: workstation
+        script: |
+          grep -qw Always /opt/answers/restart-policies.txt
+          grep -qw OnFailure /opt/answers/restart-policies.txt
+          grep -qw Never /opt/answers/restart-policies.txt
+
+  - id: history
+    title: The field that keeps old versions
+    weight: 20
+    goal: |
+      "A Deployment keeps some old ReplicaSets so that it can roll back. Which field of its `spec` sets how
+      many?" Save the field's name to `/opt/answers/history-field.txt`.
+    hints:
+      - "`kubectl explain deployment.spec` lists every field of the spec with a short description."
+      - "Search the output for a word from the question: `kubectl explain deployment.spec | grep -i -B2 'roll'`."
+      - "The name ends in `Limit`."
+    checks:
+      - id: history-field
+        description: /opt/answers/history-field.txt names the field
+        failMessage: The file is missing, or the name in it is not the Deployment field that sets how many old ReplicaSets are kept.
+        runIn: workstation
+        script: |
+          tr -d '[:space:]' < /opt/answers/history-field.txt | grep -Eqx '([A-Za-z]+\.)*revisionHistoryLimit'
+
+  - id: patient
+    title: A Pod that gets ten seconds to stop
+    weight: 40
+    goal: |
+      In `shop`, run a Pod named `patient` with the image `nginx:1.29-alpine`. When it is deleted, the cluster
+      must give it **10 seconds** to shut down cleanly before killing it, not the default 30. A Pod has a
+      field for this. Find its name with `kubectl explain`.
+    hints:
+      - "The field is directly under the Pod's `spec`. Search for a word from the goal: `kubectl explain pod.spec | grep -i -A3 grace`."
+      - "It is `terminationGracePeriodSeconds`, and it takes a whole number."
+      - "`kubectl run` has no flag for it. Let it write the manifest with `--dry-run=client -o yaml`, add the field under `spec`, then apply the file."
+    checks:
+      - id: patient-grace
+        description: Pod patient runs nginx:1.29-alpine in shop and gets 10 seconds to shut down
+        failMessage: Pod patient is missing in shop, is not Running yet, runs another image, or its shutdown time is not 10 seconds.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get pod patient -o jsonpath='{.status.phase}')" = Running ]
+          [ "$(kubectl -n shop get pod patient -o jsonpath='{.spec.terminationGracePeriodSeconds}')" = 10 ]
+          kubectl -n shop get pod patient -o jsonpath='{.spec.containers[*].image}' | tr ' ' '\n' | grep -Eqx '(docker\.io/(library/)?)?nginx:1\.29-alpine'
+
+solutions:
+  - title: Read the answers out of kubectl explain
+    script: |
+      echo "$(kubectl explain cronjob | awk '/^GROUP:/{g=$2} /^VERSION:/{v=$2} END{print g"/"v}')" > /opt/answers/cronjob-api.txt
+      kubectl explain pod.spec.restartPolicy > /opt/answers/restart-policies.txt
+      kubectl explain deployment.spec | grep -o 'revisionHistoryLimit' | head -1 > /opt/answers/history-field.txt
+      kubectl -n shop run patient --image=nginx:1.29-alpine --dry-run=client -o yaml > patient.yaml
+      sed -i 's|^spec:|spec:\n  terminationGracePeriodSeconds: 10|' patient.yaml
+      kubectl apply -f patient.yaml
+  - title: api-resources, typed answers and an override on kubectl run
+    script: |
+      kubectl api-resources | awk '$NF=="CronJob"{print $(NF-2)}' > /opt/answers/cronjob-api.txt
+      echo "Always, OnFailure, Never" > /opt/answers/restart-policies.txt
+      echo "deployment.spec.revisionHistoryLimit" > /opt/answers/history-field.txt
+      kubectl -n shop run patient --image=nginx:1.29-alpine --overrides='{"spec":{"terminationGracePeriodSeconds":10}}'
+
+wrong:
+  - title: The Pod created without the field, so it keeps the default 30 seconds
+    fails: patient-grace
+    script: |
+      kubectl -n shop run patient --image=nginx:1.29-alpine
+  - title: Plain v1 guessed for the CronJob
+    fails: cronjob-api
+    script: |
+      echo v1 > /opt/answers/cronjob-api.txt

@@ -1,0 +1,197 @@
+id: cka-open-the-storefront
+title: "Open the storefront to visitors"
+summary: "Put two Deployments behind NodePort Services: one on a fixed port, one on a port the cluster picks."
+lessons: [cka-services]
+competencies:
+  - cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+type: build
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Service"
+    url: https://kubernetes.io/docs/concepts/services-networking/service/
+
+scenario: |
+  The storefront of Larkspur Outfitters runs as three Pods in the namespace `shop`, and nobody outside the
+  cluster can reach it yet. The firewall team has already opened port 30080 on the node for it. The designers
+  also want to look at `preview`, a second Deployment in `shop`, and they do not care which port it gets, as
+  long as you tell them the number.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 3
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+          tier: web
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            ports:
+              - containerPort: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: preview
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: preview
+    template:
+      metadata:
+        labels:
+          app: preview
+          tier: web
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            ports:
+              - containerPort: 80
+
+setup: |
+  kubectl -n shop rollout status deployment/storefront --timeout=150s
+  kubectl -n shop rollout status deployment/preview --timeout=150s
+
+tasks:
+  - id: storefront
+    title: The storefront on port 30080
+    weight: 45
+    goal: |
+      A Service named `storefront` in `shop` must make the three storefront Pods reachable from outside the
+      cluster on port **30080** of the node. The Pods listen on port 80.
+    hints:
+      - "Which Service type opens a port on every node? And which of its three port fields is the one on the node?"
+      - "`kubectl expose` cannot choose the node port. Write a manifest, or expose first and then set `nodePort` on the Service."
+      - "You need `type: NodePort`, the selector `app: storefront`, and one port with `port: 80`, `targetPort: 80`, `nodePort: 30080`."
+    checks:
+      - id: storefront-reachable
+        description: Port 30080 of the node answers with the storefront
+        failMessage: Nothing answers on port 30080 of the node. Check the Service type, its node port and its target port.
+        wait: 30s
+        script: |
+          node=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+          [ "$(kubectl -n shop get service storefront -o jsonpath='{.spec.ports[0].nodePort}')" = 30080 ]
+          curl -fsS -m 3 "http://$node:30080" | grep -qi 'welcome to nginx'
+      - id: storefront-pods-only
+        description: The Service sends traffic to the three storefront Pods and to nothing else
+        failMessage: The Service storefront does not have exactly the three storefront Pods behind it. Compare its selector with the Pod labels.
+        wait: 30s
+        script: |
+          [ "$(kubectl -n shop get endpointslices -l kubernetes.io/service-name=storefront -o jsonpath='{.items[*].endpoints[*].targetRef.name}' | tr ' ' '\n' | grep -c '^storefront-')" = 3 ]
+          [ "$(kubectl -n shop get endpointslices -l kubernetes.io/service-name=storefront -o jsonpath='{.items[*].endpoints[*].targetRef.name}' | wc -w)" = 3 ]
+
+  - id: preview
+    title: The preview on any node port
+    weight: 30
+    goal: |
+      A Service named `preview` in `shop` must make the preview Pod reachable from outside the cluster on a
+      node port. Let the cluster choose the port.
+    hints:
+      - "If you leave the node port out, the cluster picks a free one between 30000 and 32767."
+      - "`kubectl expose deployment` has a `--type` flag."
+      - "`kubectl -n shop expose deployment preview --type=NodePort --port=80`."
+    checks:
+      - id: preview-reachable
+        description: The node port of Service preview answers with the preview
+        failMessage: Service preview is missing in shop, is not of type NodePort, or its node port does not reach the preview Pod.
+        wait: 30s
+        script: |
+          node=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+          [ "$(kubectl -n shop get service preview -o jsonpath='{.spec.type}')" = NodePort ]
+          port=$(kubectl -n shop get service preview -o jsonpath='{.spec.ports[0].nodePort}')
+          curl -fsS -m 3 "http://$node:$port" | grep -qi 'welcome to nginx'
+          [ "$(kubectl -n shop get endpointslices -l kubernetes.io/service-name=preview -o jsonpath='{.items[*].endpoints[*].targetRef.name}' | tr ' ' '\n' | grep -c '^preview-')" = 1 ]
+
+  - id: port
+    title: Tell the designers the port
+    weight: 25
+    goal: |
+      Save the node port the cluster chose for `preview`, the number alone, to
+      `/opt/answers/preview-port.txt` on your workstation.
+    hints:
+      - "`kubectl -n shop get service preview` shows the ports as `80:<node port>/TCP`."
+      - "A jsonpath of `{.spec.ports[0].nodePort}` prints the number alone."
+      - "`kubectl -n shop get service preview -o jsonpath='{.spec.ports[0].nodePort}' > /opt/answers/preview-port.txt`."
+    checks:
+      - id: port-file
+        description: /opt/answers/preview-port.txt holds the node port of Service preview
+        failMessage: The file is missing, or the number in it is not the node port Service preview has now.
+        runIn: workstation
+        script: |
+          port=$(kubectl -n shop get service preview -o jsonpath='{.spec.ports[0].nodePort}')
+          [ -n "$port" ]
+          [ "$(tr -d '[:space:]' < /opt/answers/preview-port.txt)" = "$port" ]
+
+solutions:
+  - title: Expose both, then set the fixed port with a patch
+    script: |
+      kubectl -n shop expose deployment storefront --type=NodePort --port=80
+      kubectl -n shop patch service storefront --type=json -p '[{"op":"replace","path":"/spec/ports/0/nodePort","value":30080}]'
+      kubectl -n shop expose deployment preview --type=NodePort --port=80
+      kubectl -n shop get service preview -o jsonpath='{.spec.ports[0].nodePort}' > /opt/answers/preview-port.txt
+  - title: Manifests and kubectl create service
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: storefront
+        namespace: shop
+      spec:
+        type: NodePort
+        selector:
+          app: storefront
+        ports:
+          - port: 80
+            targetPort: 80
+            nodePort: 30080
+      YAML
+      kubectl -n shop create service nodeport preview --tcp=80:80
+      kubectl -n shop get service preview -o jsonpath='{.spec.ports[0].nodePort}{"\n"}' > /opt/answers/preview-port.txt
+
+wrong:
+  - title: The storefront exposed inside the cluster only
+    fails: storefront-reachable
+    script: |
+      kubectl -n shop expose deployment storefront --port=80
+  - title: The preview Service pointed at a port the Pod does not listen on
+    fails: preview-reachable
+    script: |
+      kubectl -n shop create service nodeport preview --tcp=80:8080
+  - title: One Service that selects every web Pod in the namespace
+    fails: storefront-pods-only
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: storefront
+        namespace: shop
+      spec:
+        type: NodePort
+        selector:
+          tier: web
+        ports:
+          - port: 80
+            nodePort: 30080
+      YAML
