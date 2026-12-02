@@ -1,0 +1,187 @@
+id: cka-rbac-developer-forbidden
+title: "Why does Ines get Forbidden?"
+summary: "A developer's access to her own namespace is broken in more than one place. Find each fault from the Forbidden messages and repair it without handing out more than she needs."
+lessons: [cka-role-based-access-controls]
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+type: fix
+level: 2
+minutes: 15
+docs:
+  - title: "Kubernetes docs: Using RBAC Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+
+scenario: |
+  Ines develops Larkspur's storefront and logs in as the user `ines`. Last week a colleague set up her access
+  to the namespace `shop`: she should see the Pods, read their logs and delete a Pod that hangs. This morning
+  she opened a ticket: "Everything says Forbidden." Her teammate Jonas, who has had the same access for months,
+  has no problem. Security reminds you that developers do not read Secrets.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: Role
+  metadata:
+    name: shop-developer
+    namespace: shop
+  rules:
+    - apiGroups: [""]
+      resources: ["pods"]
+      verbs: ["get", "list", "watch"]
+    - apiGroups: [""]
+      resources: ["pod/log"]
+      verbs: ["get"]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata:
+    name: shop-developers
+    namespace: shop
+  subjects:
+    - kind: User
+      name: Ines
+      apiGroup: rbac.authorization.k8s.io
+  roleRef:
+    kind: Role
+    name: shop-developer
+    apiGroup: rbac.authorization.k8s.io
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: Role
+  metadata:
+    name: storefront-team
+    namespace: shop
+  rules:
+    - apiGroups: [""]
+      resources: ["pods", "pods/log"]
+      verbs: ["get", "list", "watch"]
+    - apiGroups: [""]
+      resources: ["pods"]
+      verbs: ["delete"]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata:
+    name: jonas-storefront-team
+    namespace: shop
+  subjects:
+    - kind: User
+      name: jonas
+      apiGroup: rbac.authorization.k8s.io
+  roleRef:
+    kind: Role
+    name: storefront-team
+    apiGroup: rbac.authorization.k8s.io
+
+# The built-in roles are filled in a few seconds after a cluster starts. Wait, so that binding one behaves as on a
+# long-running cluster.
+setup: |
+  timeout 90 sh -c "until kubectl get clusterrole edit -o jsonpath='{.rules[*].resources}' | grep -qw secrets; do sleep 1; done"
+
+tasks:
+  - id: access
+    title: Give Ines the access she was promised
+    weight: 100
+    goal: |
+      In the namespace `shop`, the user `ines` must be able to list and get Pods, read their logs, and delete
+      Pods. That is all she needs.
+
+      She must not be able to read Secrets, she must not gain access to the namespace `payments`, and
+      `jonas` must keep the access he has today.
+
+      You can test with `kubectl auth can-i ... -n shop --as=ines`.
+    hints:
+      - "Ask the cluster what ines may do, one verb at a time. Then read the objects that were meant to allow it, letter by letter."
+      - "A binding matches a user name exactly, and a rule matches a resource name exactly. Logs are a subresource of pods with its own name. See 'The rules inside a Role' in the lesson."
+      - "Three things are wrong: who the binding names, how the logs rule is spelled, and a verb that is missing. Fix the existing objects, or give her a working role another way. Then test every verb of the goal with can-i."
+    checks:
+      - id: sees-pods
+        description: ines can list and get Pods in shop
+        failMessage: ines still cannot list and get Pods in shop.
+        script: |
+          [ "$(kubectl auth can-i list pods -n shop --as=ines)" = yes ]
+          [ "$(kubectl auth can-i get pods -n shop --as=ines)" = yes ]
+      - id: reads-logs
+        description: ines can read the logs of Pods in shop
+        failMessage: ines still cannot read Pod logs in shop.
+        script: |
+          [ "$(kubectl auth can-i get pods --subresource=log -n shop --as=ines)" = yes ]
+      - id: deletes-pods
+        description: ines can delete Pods in shop
+        failMessage: ines still cannot delete a Pod in shop.
+        script: |
+          [ "$(kubectl auth can-i delete pods -n shop --as=ines)" = yes ]
+      - id: no-secrets
+        guard: true
+        description: ines cannot read Secrets
+        failMessage: ines can read Secrets. Narrow what you granted.
+        script: |
+          [ "$(kubectl auth can-i get secrets -n shop --as=ines)" = no ]
+          [ "$(kubectl auth can-i list secrets -n shop --as=ines)" = no ]
+      - id: only-shop
+        guard: true
+        description: ines has no access to payments
+        failMessage: ines can now reach the namespace payments too. Her access belongs in shop only.
+        script: |
+          [ "$(kubectl auth can-i list pods -n payments --as=ines)" = no ]
+          [ "$(kubectl auth can-i delete pods -n payments --as=ines)" = no ]
+      - id: jonas-unchanged
+        guard: true
+        description: jonas keeps his access
+        failMessage: jonas lost access he had before. Repair Ines's access without taking his away.
+        script: |
+          [ "$(kubectl auth can-i list pods -n shop --as=jonas)" = yes ]
+          [ "$(kubectl auth can-i get pods --subresource=log -n shop --as=jonas)" = yes ]
+          [ "$(kubectl auth can-i delete pods -n shop --as=jonas)" = yes ]
+
+solutions:
+  - title: Repair the Role and the subject of the binding
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata:
+        name: shop-developer
+        namespace: shop
+      rules:
+        - apiGroups: [""]
+          resources: ["pods"]
+          verbs: ["get", "list", "watch", "delete"]
+        - apiGroups: [""]
+          resources: ["pods/log"]
+          verbs: ["get"]
+      YAML
+      kubectl -n shop patch rolebinding shop-developers --type=json -p '[{"op":"replace","path":"/subjects/0/name","value":"ines"}]'
+  - title: Add Ines to the binding that already works for Jonas
+    script: |
+      kubectl -n shop patch rolebinding jonas-storefront-team --type=json \
+        -p '[{"op":"add","path":"/subjects/-","value":{"kind":"User","name":"ines","apiGroup":"rbac.authorization.k8s.io"}}]'
+  - title: A fresh binding to the working Role, made with kubectl create
+    script: |
+      kubectl -n shop delete rolebinding shop-developers
+      kubectl -n shop delete role shop-developer
+      kubectl -n shop create rolebinding ines-storefront-team --role=storefront-team --user=ines
+
+wrong:
+  - title: Only the name in the binding corrected
+    fails: reads-logs
+    script: |
+      kubectl -n shop patch rolebinding shop-developers --type=json -p '[{"op":"replace","path":"/subjects/0/name","value":"ines"}]'
+  - title: The built-in edit role bound in shop, which reads Secrets
+    fails: no-secrets
+    script: |
+      kubectl -n shop create rolebinding ines-edit --clusterrole=edit --user=ines
+  - title: A working role bound for the whole cluster
+    fails: only-shop
+    script: |
+      kubectl create clusterrole pod-operator --verb=get,list,watch,delete --resource=pods,pods/log
+      kubectl create clusterrolebinding ines-pod-operator --clusterrole=pod-operator --user=ines

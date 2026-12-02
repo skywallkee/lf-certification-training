@@ -1,0 +1,207 @@
+id: cka-cluster-roles-audit-team
+title: "Let the audit team read the cluster"
+summary: "Grant read access to cluster-scoped resources for a group, and use one built-in ClusterRole inside a single namespace only."
+lessons: [cka-cluster-roles]
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+type: build
+level: 2
+minutes: 15
+docs:
+  - title: "Kubernetes docs: Using RBAC Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+  - title: "Kubernetes docs: User-facing roles"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/#user-facing-roles
+
+scenario: |
+  Larkspur's yearly audit starts tomorrow. The auditors log in as members of the group `audit` and need to
+  see the machines the cluster runs on and the storage it uses, in every namespace. They change nothing, ever.
+  Separately, Mara, who leads the reports team, has asked for read access to her own namespace, and the
+  platform team does not want yet another hand-written role for that.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+
+# The built-in view role is aggregated a few seconds after a cluster starts. Wait, so that binding it behaves as on
+# a long-running cluster.
+setup: |
+  timeout 90 sh -c "until kubectl get clusterrole view -o jsonpath='{.rules[*].resources}' | grep -qw pods; do sleep 1; done"
+
+tasks:
+  - id: audit
+    title: Read access for the audit group
+    weight: 60
+    goal: |
+      Members of the group `audit` must be able to get, list and watch Nodes and PersistentVolumes, and
+      PersistentVolumeClaims in every namespace, including namespaces created later.
+
+      They must not be able to change or delete any of these, and they must not be able to read Secrets.
+
+      You can test with `kubectl auth can-i ... --as=auditor --as-group=audit`.
+    hints:
+      - "Two of the three resources do not live in any namespace. What kind of role can talk about them at all?"
+      - "The binding decides where rules apply: in one namespace, or everywhere. See 'The binding decides where the rules apply' in the lesson."
+      - "Write a ClusterRole with the three read verbs on the three resources and bind it to the group with a ClusterRoleBinding. kubectl can create both in one line each."
+    checks:
+      - id: reads-nodes-and-volumes
+        description: The audit group can read Nodes and PersistentVolumes
+        failMessage: A member of audit cannot yet get, list and watch Nodes and PersistentVolumes.
+        script: |
+          for verb in get list watch; do
+            [ "$(kubectl auth can-i $verb nodes --as=auditor --as-group=audit)" = yes ]
+            [ "$(kubectl auth can-i $verb persistentvolumes --as=auditor --as-group=audit)" = yes ]
+          done
+      - id: reads-claims-everywhere
+        description: The audit group can read PersistentVolumeClaims in every namespace
+        failMessage: A member of audit cannot yet read PersistentVolumeClaims across all namespaces.
+        script: |
+          [ "$(kubectl auth can-i list persistentvolumeclaims --all-namespaces --as=auditor --as-group=audit)" = yes ]
+          [ "$(kubectl auth can-i get persistentvolumeclaims -n shop --as=auditor --as-group=audit)" = yes ]
+          [ "$(kubectl auth can-i watch persistentvolumeclaims -n reports --as=auditor --as-group=audit)" = yes ]
+      - id: audit-read-only
+        guard: true
+        description: The audit group cannot change or delete what it reads
+        failMessage: A member of audit can change or delete things. Auditors only read.
+        script: |
+          [ "$(kubectl auth can-i delete nodes --as=auditor --as-group=audit)" = no ]
+          [ "$(kubectl auth can-i patch nodes --as=auditor --as-group=audit)" = no ]
+          [ "$(kubectl auth can-i delete persistentvolumes --as=auditor --as-group=audit)" = no ]
+          [ "$(kubectl auth can-i create persistentvolumeclaims -n shop --as=auditor --as-group=audit)" = no ]
+      - id: audit-no-secrets
+        guard: true
+        description: The audit group cannot read Secrets
+        failMessage: A member of audit can read Secrets. Narrow what you granted.
+        script: |
+          [ "$(kubectl auth can-i get secrets -n shop --as=auditor --as-group=audit)" = no ]
+          [ "$(kubectl auth can-i list secrets --all-namespaces --as=auditor --as-group=audit)" = no ]
+
+  - id: lead
+    title: Read access to reports for Mara
+    weight: 40
+    goal: |
+      The user `mara` must have the read access of the built-in ClusterRole `view` in the namespace `reports`,
+      and nowhere else. Do not write a new role for it.
+    hints:
+      - "The role already exists and it is cluster-wide. The question is only where it is handed out."
+      - "A RoleBinding may point at a ClusterRole. The rules then apply only in the binding's namespace. See 'One ClusterRole, bound in a single namespace' in the lesson."
+      - "Create a RoleBinding in reports that refers to the ClusterRole view and names the user mara. Test one namespace where she should see Pods and one where she should not."
+    checks:
+      - id: views-reports
+        description: mara has the view role's read access in reports
+        failMessage: mara cannot yet read the workloads in reports the way the view role allows.
+        script: |
+          [ "$(kubectl auth can-i list pods -n reports --as=mara)" = yes ]
+          [ "$(kubectl auth can-i get deployments.apps -n reports --as=mara)" = yes ]
+          [ "$(kubectl auth can-i list configmaps -n reports --as=mara)" = yes ]
+      - id: only-reports
+        guard: true
+        description: mara has no access outside reports
+        failMessage: mara can read other namespaces too. Her access belongs in reports only.
+        script: |
+          [ "$(kubectl auth can-i list pods -n shop --as=mara)" = no ]
+          [ "$(kubectl auth can-i list pods --all-namespaces --as=mara)" = no ]
+          [ "$(kubectl auth can-i list nodes --as=mara)" = no ]
+      - id: mara-read-only
+        guard: true
+        description: mara cannot change things or read Secrets in reports
+        failMessage: mara got more than the view role gives. She must not change things or read Secrets.
+        script: |
+          [ "$(kubectl auth can-i delete pods -n reports --as=mara)" = no ]
+          [ "$(kubectl auth can-i get secrets -n reports --as=mara)" = no ]
+
+solutions:
+  - title: Two kubectl create commands and a RoleBinding to view
+    script: |
+      kubectl create clusterrole infrastructure-reader --verb=get,list,watch --resource=nodes,persistentvolumes,persistentvolumeclaims
+      kubectl create clusterrolebinding audit-infrastructure-reader --clusterrole=infrastructure-reader --group=audit
+      kubectl -n reports create rolebinding mara-view --clusterrole=view --user=mara
+  - title: Manifests, with one ClusterRole per kind of resource
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: audit-nodes
+      rules:
+        - apiGroups: [""]
+          resources: ["nodes"]
+          verbs: ["get", "list", "watch"]
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: audit-storage
+      rules:
+        - apiGroups: [""]
+          resources: ["persistentvolumes", "persistentvolumeclaims"]
+          verbs: ["get", "list", "watch"]
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: audit-nodes
+      subjects:
+        - kind: Group
+          name: audit
+          apiGroup: rbac.authorization.k8s.io
+      roleRef:
+        kind: ClusterRole
+        name: audit-nodes
+        apiGroup: rbac.authorization.k8s.io
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: audit-storage
+      subjects:
+        - kind: Group
+          name: audit
+          apiGroup: rbac.authorization.k8s.io
+      roleRef:
+        kind: ClusterRole
+        name: audit-storage
+        apiGroup: rbac.authorization.k8s.io
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: reports-lead
+        namespace: reports
+      subjects:
+        - kind: User
+          name: mara
+          apiGroup: rbac.authorization.k8s.io
+      roleRef:
+        kind: ClusterRole
+        name: view
+        apiGroup: rbac.authorization.k8s.io
+      YAML
+
+wrong:
+  - title: The audit group made cluster-admin
+    fails: audit-read-only
+    script: |
+      kubectl create clusterrolebinding audit-admin --clusterrole=cluster-admin --group=audit
+  - title: The ClusterRole bound with RoleBindings, which cannot reach Nodes
+    fails: reads-nodes-and-volumes
+    script: |
+      kubectl create clusterrole infrastructure-reader --verb=get,list,watch --resource=nodes,persistentvolumes,persistentvolumeclaims
+      kubectl -n shop create rolebinding audit-infrastructure-reader --clusterrole=infrastructure-reader --group=audit
+      kubectl -n reports create rolebinding audit-infrastructure-reader --clusterrole=infrastructure-reader --group=audit
+  - title: The view role bound to mara for the whole cluster
+    fails: only-reports
+    script: |
+      kubectl create clusterrolebinding mara-view --clusterrole=view --user=mara
+  - title: Bound to a user named audit instead of the group
+    fails: reads-claims-everywhere
+    script: |
+      kubectl create clusterrole infrastructure-reader --verb=get,list,watch --resource=nodes,persistentvolumes,persistentvolumeclaims
+      kubectl create clusterrolebinding audit-infrastructure-reader --clusterrole=infrastructure-reader --user=audit

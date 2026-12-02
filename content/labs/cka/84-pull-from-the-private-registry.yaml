@@ -1,0 +1,218 @@
+id: cka-image-security-private-registry
+title: "Pull the catalog from the private registry"
+summary: "A Deployment is stuck because its image lives in a registry that wants a login. Give the Pods the login as a pull secret and get the app running."
+lessons: [cka-image-security]
+competencies:
+  - cka/workloads-scheduling/configmaps-secrets-configure-applications
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: fix
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine, registry:3.1.2]
+docs:
+  - title: "Kubernetes docs: Pull an Image from a Private Registry"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/
+  - title: "Kubernetes docs: Images"
+    url: https://kubernetes.io/docs/concepts/containers/images/
+
+scenario: |
+  Larkspur moved its own images off the public internet into a company registry that answers at
+  `localhost:5000` on the cluster's node and wants a login for every pull. The shop team switched the product
+  catalog to the new image this morning, and since then none of its Pods has started. The registry team sent
+  a pull-only login for the shop: user `shop-puller`, password `trail-mix-42`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: registry
+  ---
+  apiVersion: v1
+  kind: Secret
+  metadata:
+    name: registry-users
+    namespace: registry
+  stringData:
+    htpasswd: |
+      shop-puller:$2b$10$nS.7TInplSGoXsZuRK5I0O.Fg/6AkMIuSAOg8Gp/2IWcGSSgOhpZ2
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: registry
+    namespace: registry
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: registry
+    template:
+      metadata:
+        labels:
+          app: registry
+      spec:
+        hostNetwork: true
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: registry
+            image: registry:3.1.2
+            env:
+              - name: REGISTRY_HTTP_ADDR
+                value: "127.0.0.1:5000"
+              - name: REGISTRY_AUTH
+                value: htpasswd
+              - name: REGISTRY_AUTH_HTPASSWD_REALM
+                value: Larkspur registry
+              - name: REGISTRY_AUTH_HTPASSWD_PATH
+                value: /auth/htpasswd
+              - name: OTEL_TRACES_EXPORTER
+                value: none
+            volumeMounts:
+              - name: users
+                mountPath: /auth
+        volumes:
+          - name: users
+            secret:
+              secretName: registry-users
+
+# The registry starts empty. A short privileged Job uses the node's own containerd to publish the catalog image
+# into it under the company name, then removes the local copy of that name, so that a Pod really has to pull it
+# with a login. The catalog Deployment is created last, so that its first failure is the missing login.
+setup: |
+  kubectl -n registry rollout status deployment/registry --timeout=150s
+  kubectl apply -f - <<'YAML'
+  apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: publish-catalog
+    namespace: registry
+  spec:
+    backoffLimit: 10
+    template:
+      spec:
+        restartPolicy: OnFailure
+        containers:
+          - name: publish
+            image: nginx:1.29-alpine
+            securityContext:
+              privileged: true
+            command:
+              - chroot
+              - /host
+              - /bin/sh
+              - -c
+              - |
+                set -e
+                case "$(uname -m)" in aarch64 | arm64) arch=arm64 ;; *) arch=amd64 ;; esac
+                name=localhost:5000/larkspur/catalog:2.3
+                ctr -n k8s.io images convert --platform "linux/$arch" docker.io/library/nginx:1.29-alpine "$name"
+                ctr -n k8s.io images push --plain-http -u shop-puller:trail-mix-42 "$name"
+                ctr -n k8s.io images rm "$name"
+            volumeMounts:
+              - name: host
+                mountPath: /host
+        volumes:
+          - name: host
+            hostPath:
+              path: /
+  YAML
+  kubectl -n registry wait --for=condition=Complete job/publish-catalog --timeout=150s
+  kubectl -n registry delete job publish-catalog
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: catalog
+    template:
+      metadata:
+        labels:
+          app: catalog
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: catalog
+            image: localhost:5000/larkspur/catalog:2.3
+  YAML
+
+tasks:
+  - id: pull
+    title: Get the catalog running from the private registry
+    weight: 100
+    goal: |
+      The Deployment `catalog` in `shop` must run with two ready replicas of the image
+      `localhost:5000/larkspur/catalog:2.3`, pulled from the company registry with the shop's login.
+
+      Keep the image as it is, and leave the registry and its login requirement alone.
+    hints:
+      - "Ask a failing Pod why it fails. The events at the end of `kubectl describe pod` name the cause."
+      - "A registry login reaches the node as a Secret of a special type, and a Pod has to say that it wants to use it, directly or through its service account. See 'The image pull secret' in the lesson."
+      - "Create a docker-registry Secret in shop with the registry address, the user and the password. Then name it under imagePullSecrets in the Deployment's Pod template, or attach it to the service account and replace the stuck Pods."
+    checks:
+      - id: catalog-running
+        description: The catalog runs with two ready replicas
+        failMessage: The catalog does not have two ready replicas yet. Look at the events of one of its Pods.
+        wait: 90s
+        script: |
+          kubectl -n shop rollout status deployment/catalog --timeout=5s
+          [ "$(kubectl -n shop get deployment catalog -o jsonpath='{.spec.replicas}')" = 2 ]
+          [ "$(kubectl -n shop get deployment catalog -o jsonpath='{.status.readyReplicas}')" = 2 ]
+      - id: company-image
+        guard: true
+        description: The catalog still uses the image from the company registry
+        failMessage: The catalog no longer uses localhost:5000/larkspur/catalog:2.3. Swapping the image is not the fix.
+        script: |
+          [ "$(kubectl -n shop get deployment catalog -o jsonpath='{.spec.template.spec.containers[*].image}')" = "localhost:5000/larkspur/catalog:2.3" ]
+          images=$(kubectl -n shop get pods -l app=catalog -o json | jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .spec.containers[].image' | sort -u)
+          [ -z "$images" ] || [ "$images" = "localhost:5000/larkspur/catalog:2.3" ]
+      - id: registry-wants-login
+        guard: true
+        description: The registry still refuses pulls without a login
+        failMessage: The registry is down or no longer asks for a login. Leave the registry as it was.
+        wait: 20s
+        script: |
+          out=$(kubectl -n registry exec deployment/registry -- wget -q -O /dev/null http://127.0.0.1:5000/v2/ 2>&1 || true)
+          echo "$out" | grep -q '401'
+
+solutions:
+  - title: A pull secret named in the Deployment's Pod template
+    script: |
+      kubectl -n shop create secret docker-registry larkspur-registry \
+        --docker-server=localhost:5000 --docker-username=shop-puller --docker-password=trail-mix-42
+      kubectl -n shop patch deployment catalog -p '{"spec":{"template":{"spec":{"imagePullSecrets":[{"name":"larkspur-registry"}]}}}}'
+      kubectl -n shop rollout status deployment/catalog --timeout=120s
+  - title: The pull secret attached to the namespace's default service account
+    script: |
+      kubectl -n shop create secret docker-registry regcred \
+        --docker-server=localhost:5000 --docker-username=shop-puller --docker-password=trail-mix-42
+      kubectl -n shop patch serviceaccount default -p '{"imagePullSecrets":[{"name":"regcred"}]}'
+      kubectl -n shop delete pods -l app=catalog
+      kubectl -n shop rollout status deployment/catalog --timeout=120s
+
+wrong:
+  - title: A pull secret without the registry's address
+    fails: catalog-running
+    script: |
+      kubectl -n shop create secret docker-registry larkspur-registry --docker-username=shop-puller --docker-password=trail-mix-42
+      kubectl -n shop patch deployment catalog -p '{"spec":{"template":{"spec":{"imagePullSecrets":[{"name":"larkspur-registry"}]}}}}'
+  - title: The public image put back in place of the company one
+    fails: company-image
+    script: |
+      kubectl -n shop set image deployment/catalog catalog=nginx:1.29-alpine
+      kubectl -n shop rollout status deployment/catalog --timeout=120s
+  - title: The right secret, created in another namespace
+    fails: catalog-running
+    script: |
+      kubectl -n default create secret docker-registry larkspur-registry \
+        --docker-server=localhost:5000 --docker-username=shop-puller --docker-password=trail-mix-42
+      kubectl -n shop patch deployment catalog -p '{"spec":{"template":{"spec":{"imagePullSecrets":[{"name":"larkspur-registry"}]}}}}'

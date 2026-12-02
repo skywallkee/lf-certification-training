@@ -1,0 +1,245 @@
+id: cka-service-accounts-app-identity
+title: "An identity for the report builder"
+summary: "Give an app its own service account with just the access it needs, and take the API token away from an app that never calls the API."
+lessons: [cka-service-accounts]
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+type: build
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Configure Service Accounts for Pods"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/
+  - title: "Kubernetes docs: Service Accounts"
+    url: https://kubernetes.io/docs/concepts/security/service-accounts/
+
+scenario: |
+  Larkspur's report builder runs in the namespace `reports` and is about to get a new feature: it will read
+  its settings from the ConfigMaps of its namespace through the Kubernetes API. Today it runs as the
+  namespace's `default` service account, like everything else there, and that account may do nothing. Security
+  used the occasion to ask a second question: why does the storefront in `shop`, which never talks to the API,
+  carry an API token in every Pod?
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: report-settings
+    namespace: reports
+  data:
+    schedule: nightly
+    format: pdf
+  ---
+  apiVersion: v1
+  kind: Secret
+  metadata:
+    name: ledger-password
+    namespace: reports
+  stringData:
+    password: not-for-the-report-builder
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: report-builder
+    namespace: reports
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: report-builder
+    template:
+      metadata:
+        labels:
+          app: report-builder
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: builder
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl -n reports rollout status deployment/report-builder --timeout=150s
+  kubectl -n shop rollout status deployment/storefront --timeout=150s
+
+tasks:
+  - id: identity
+    title: Give the report builder its own identity
+    weight: 60
+    goal: |
+      The Pods of the Deployment `report-builder` in `reports` must run as a service account of their own,
+      named `report-builder`. From inside its Pod, the app must be able to get and list the ConfigMaps of
+      `reports` through the Kubernetes API with the token it was given.
+
+      The account must not be able to read Secrets, and the `default` service account of `reports` must stay
+      without any access.
+
+      You can test with `kubectl auth can-i ... --as=system:serviceaccount:reports:report-builder`.
+    hints:
+      - "Three separate things have to exist: the account, what it may do, and a Deployment that actually uses it."
+      - "A Pod picks its account in its spec, and a running Pod cannot change it, so the Deployment has to roll out new Pods. See 'From the Pod spec to a token file' in the lesson."
+      - "Create the service account, a Role for reading ConfigMaps and a RoleBinding to the account. Then set the account on the Deployment's Pod template and wait for the rollout."
+    checks:
+      - id: own-identity
+        description: The report builder's Pods run as the service account report-builder
+        failMessage: The Pods of report-builder do not run as the service account report-builder yet, or the rollout has not finished.
+        wait: 60s
+        script: |
+          kubectl -n reports rollout status deployment/report-builder --timeout=5s
+          pods=$(kubectl -n reports get pods -l app=report-builder -o json | jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .spec.serviceAccountName')
+          [ -n "$pods" ]
+          [ -z "$(echo "$pods" | grep -vx report-builder || true)" ]
+      - id: app-reads-configmaps
+        description: From inside its Pod, the app can list the ConfigMaps of reports with its own token
+        failMessage: A call from inside the Pod, with the Pod's own token, cannot list the ConfigMaps of reports.
+        wait: 10s
+        script: |
+          pod=$(kubectl -n reports get pods -l app=report-builder -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp == null)][0].metadata.name')
+          kubectl -n reports exec "$pod" -- sh -c 'd=/var/run/secrets/kubernetes.io/serviceaccount; curl -sf -m 5 --cacert $d/ca.crt -H "Authorization: Bearer $(cat $d/token)" https://kubernetes.default.svc/api/v1/namespaces/reports/configmaps' | grep -q report-settings
+          [ "$(kubectl auth can-i get configmaps -n reports --as=system:serviceaccount:reports:report-builder)" = yes ]
+      - id: no-secrets
+        guard: true
+        description: The report builder's account cannot read Secrets
+        failMessage: The account report-builder can read Secrets. Narrow what you granted.
+        script: |
+          [ "$(kubectl auth can-i get secrets -n reports --as=system:serviceaccount:reports:report-builder)" = no ]
+          [ "$(kubectl auth can-i list secrets -n reports --as=system:serviceaccount:reports:report-builder)" = no ]
+      - id: default-stays-empty
+        guard: true
+        description: The default service account of reports has no access
+        failMessage: The default service account of reports can now read ConfigMaps. Every Pod without an account of its own would inherit that.
+        script: |
+          [ "$(kubectl auth can-i list configmaps -n reports --as=system:serviceaccount:reports:default)" = no ]
+          [ "$(kubectl auth can-i get configmaps -n reports --as=system:serviceaccount:reports:default)" = no ]
+
+  - id: no-token
+    title: Take the token away from the storefront
+    weight: 40
+    goal: |
+      The storefront in `shop` never calls the Kubernetes API. Its running Pods must no longer carry a service
+      account token: nothing may be mounted under `/var/run/secrets/kubernetes.io/serviceaccount`. The
+      storefront must keep running with two ready replicas.
+    hints:
+      - "The token is put into a Pod when the Pod is created. Look at one of the storefront's Pods to see where it comes from."
+      - "Mounting the token can be switched off in two places, and Pods that already run keep what they have. See 'Turn the token off for a Pod that never calls the API' in the lesson."
+      - "Set `automountServiceAccountToken: false` on the Deployment's Pod template, or on the service account the Pods use and then restart the rollout. Check inside a new Pod that the directory is gone."
+    checks:
+      - id: token-gone
+        description: No running storefront Pod has a service account token mounted
+        failMessage: A running storefront Pod still has a token under /var/run/secrets/kubernetes.io/serviceaccount.
+        wait: 60s
+        script: |
+          kubectl -n shop rollout status deployment/storefront --timeout=5s
+          pods=$(kubectl -n shop get pods -l app=storefront -o json | jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name')
+          [ -n "$pods" ]
+          for pod in $pods; do
+            [ "$(kubectl -n shop exec "$pod" -- sh -c 'test -e /var/run/secrets/kubernetes.io/serviceaccount/token && echo mounted || echo gone')" = gone ]
+          done
+      - id: storefront-up
+        guard: true
+        description: The storefront runs with two ready replicas
+        failMessage: The storefront no longer has two ready replicas.
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.spec.replicas}')" = 2 ]
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.readyReplicas}')" = 2 ]
+
+solutions:
+  - title: kubectl create and set, and the switch on the Pod template
+    script: |
+      kubectl -n reports create serviceaccount report-builder
+      kubectl -n reports create role configmap-reader --verb=get,list --resource=configmaps
+      kubectl -n reports create rolebinding report-builder-configmaps --role=configmap-reader --serviceaccount=reports:report-builder
+      kubectl -n reports set serviceaccount deployment report-builder report-builder
+      kubectl -n shop patch deployment storefront -p '{"spec":{"template":{"spec":{"automountServiceAccountToken":false}}}}'
+      kubectl -n reports rollout status deployment/report-builder --timeout=120s
+      kubectl -n shop rollout status deployment/storefront --timeout=120s
+  - title: Manifests, and the switch on the storefront's service account
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: report-builder
+        namespace: reports
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata:
+        name: settings-reader
+        namespace: reports
+      rules:
+        - apiGroups: [""]
+          resources: ["configmaps"]
+          verbs: ["get", "list", "watch"]
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: settings-reader
+        namespace: reports
+      subjects:
+        - kind: ServiceAccount
+          name: report-builder
+          namespace: reports
+      roleRef:
+        kind: Role
+        name: settings-reader
+        apiGroup: rbac.authorization.k8s.io
+      YAML
+      kubectl -n reports patch deployment report-builder -p '{"spec":{"template":{"spec":{"serviceAccountName":"report-builder"}}}}'
+      kubectl -n shop patch serviceaccount default -p '{"automountServiceAccountToken":false}'
+      kubectl -n shop rollout restart deployment storefront
+
+wrong:
+  - title: The access given to the default account instead of a new one
+    fails: default-stays-empty
+    script: |
+      kubectl -n reports create role configmap-reader --verb=get,list --resource=configmaps
+      kubectl -n reports create rolebinding default-configmaps --role=configmap-reader --serviceaccount=reports:default
+  - title: Account and access created, but the Deployment never switched over
+    fails: own-identity
+    script: |
+      kubectl -n reports create serviceaccount report-builder
+      kubectl -n reports create role configmap-reader --verb=get,list --resource=configmaps
+      kubectl -n reports create rolebinding report-builder-configmaps --role=configmap-reader --serviceaccount=reports:report-builder
+  - title: The access bound in the wrong namespace
+    fails: app-reads-configmaps
+    script: |
+      kubectl -n reports create serviceaccount report-builder
+      kubectl -n reports set serviceaccount deployment report-builder report-builder
+      kubectl -n shop create rolebinding report-builder-view --clusterrole=view --serviceaccount=reports:report-builder
+  - title: The switch set on the service account, with the old Pods left running
+    fails: token-gone
+    script: |
+      kubectl -n shop patch serviceaccount default -p '{"automountServiceAccountToken":false}'
