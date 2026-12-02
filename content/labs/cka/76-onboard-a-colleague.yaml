@@ -1,0 +1,200 @@
+id: cka-certificates-api-onboard-colleague
+title: "Onboard a colleague through the Certificates API"
+summary: "Get a client certificate issued by the cluster without ever touching the CA key, and decide which waiting requests deserve a signature."
+lessons: [cka-certificates-api]
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+  - cka/troubleshooting/troubleshoot-cluster-components
+type: build
+level: 2
+minutes: 20
+docs:
+  - title: "Kubernetes docs: Certificates and Certificate Signing Requests"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/certificate-signing-requests/
+  - title: "Kubernetes docs: Issue a Certificate for a Kubernetes API Client"
+    url: https://kubernetes.io/docs/tasks/tls/certificate-issue-client-csr/
+
+scenario: |
+  Mara starts in Larkspur's reports team on Monday and needs a login for the cluster. Nobody at Larkspur can
+  reach the key of the cluster's certificate authority, and that is on purpose: certificates are requested
+  through the API and signed by the cluster itself. Security adds one rule for first logins: the certificate
+  must stop working after a week at the latest. Two more requests have been waiting in the queue since Friday.
+
+# Two requests wait in the queue: an ordinary one, and one that asks for a group that is bound to cluster-admin in
+# this cluster. (The API server itself refuses requests for system:masters, so that group cannot be used here.)
+setup: |
+  d=$(mktemp -d) && cd "$d"
+  request() {
+    openssl req -new -newkey rsa:2048 -nodes -keyout "$1.key" -out "$1.csr" -subj "$2" 2>/dev/null
+    kubectl apply -f - <<YAML
+  apiVersion: certificates.k8s.io/v1
+  kind: CertificateSigningRequest
+  metadata:
+    name: $1
+  spec:
+    request: $(base64 -w 0 < "$1.csr")
+    signerName: kubernetes.io/kube-apiserver-client
+    usages: ["client auth"]
+  YAML
+  }
+  request jonas "/CN=jonas/O=shop-team"
+  request niko "/CN=niko/O=platform-admins"
+  kubectl create clusterrolebinding platform-admins --clusterrole=cluster-admin --group=platform-admins
+  kubectl create namespace reports
+  cd / && rm -rf "$d"
+
+tasks:
+  - id: login
+    title: Get Mara a certificate from the cluster
+    weight: 60
+    goal: |
+      Mara needs a client certificate that the API server accepts as the user `mara`, a member of the group
+      `reports-team`. It must be issued by the cluster, and it must expire no later than 7 days from now.
+
+      Save her private key as `/opt/answers/mara.key` and the issued certificate as `/opt/answers/mara.crt`,
+      both in PEM format.
+
+      Mara does not need any permissions yet. A login that the API server recognises is the whole job.
+    hints:
+      - "The cluster signs requests, not wishes: you still make the key and the signing request yourself, then hand the request to the API."
+      - "A request waits until somebody approves it, and the requester may ask for a lifetime. See 'The life of a CSR object' in the lesson."
+      - "Make a key and a request whose subject carries the user and the group. Wrap the request, base64 on one line, in a CertificateSigningRequest for the API client signer with a lifetime in seconds. Approve it, then decode the certificate out of its status."
+    checks:
+      - id: logs-in-as-mara
+        description: The API server accepts the certificate and key as the user mara
+        failMessage: With mara.crt and mara.key the API server does not see the user mara. Was the certificate issued by this cluster, and does the key belong to it?
+        runIn: workstation
+        script: |
+          k=$(mktemp)
+          kubectl config view --raw --minify > "$k"
+          kubectl --kubeconfig "$k" config set-credentials probe --client-certificate=/opt/answers/mara.crt --client-key=/opt/answers/mara.key --embed-certs=true > /dev/null
+          [ "$(kubectl --kubeconfig "$k" --user probe auth whoami -o jsonpath='{.status.userInfo.username}')" = mara ]
+      - id: in-her-team
+        description: The API server sees mara as a member of reports-team
+        failMessage: The login works, but the API server does not see the group reports-team on it.
+        runIn: workstation
+        script: |
+          k=$(mktemp)
+          kubectl config view --raw --minify > "$k"
+          kubectl --kubeconfig "$k" config set-credentials probe --client-certificate=/opt/answers/mara.crt --client-key=/opt/answers/mara.key --embed-certs=true > /dev/null
+          kubectl --kubeconfig "$k" --user probe auth whoami -o jsonpath='{range .status.userInfo.groups[*]}{@}{"\n"}{end}' | grep -qx reports-team
+      - id: one-week
+        description: The certificate expires within 7 days
+        failMessage: The certificate is missing or lives longer than the week security allows.
+        runIn: workstation
+        script: |
+          openssl x509 -in /opt/answers/mara.crt -noout -checkend 60
+          [ "$(openssl x509 -in /opt/answers/mara.crt -noout -checkend $((7 * 86400 + 3600)) || true)" = "Certificate will expire" ]
+
+  - id: queue
+    title: Clear the queue
+    weight: 40
+    goal: |
+      The requests `jonas` and `niko` are waiting for a decision. Both are new colleagues in the shop team,
+      and neither is meant to administer the cluster. Read what each request asks for. Approve what an ordinary
+      colleague may have. Deny a request that would make its holder a cluster administrator, so that the
+      record shows the decision.
+    hints:
+      - "The name of a request object says nothing. What it would let its holder be is inside the request itself."
+      - "A certificate's organisation becomes the user's group, and a group is as powerful as the roles bound to it in this cluster. See 'Review before you approve' in the lesson."
+      - "Read the subject of each request with `kubectl describe csr`. Look at which groups the cluster-wide bindings give cluster-admin to. Then use `kubectl certificate` to approve one request and deny the other."
+    checks:
+      - id: ordinary-request-approved
+        description: The request jonas is approved
+        failMessage: The request jonas is still waiting or was denied. It asks for nothing unusual.
+        script: |
+          [ "$(kubectl get csr jonas -o jsonpath='{.status.conditions[?(@.type=="Approved")].status}')" = True ]
+      - id: risky-request-denied
+        description: The request niko is denied
+        failMessage: The request niko is not denied. Look at the group it asks for, and at what that group may do in this cluster.
+        script: |
+          [ "$(kubectl get csr niko -o jsonpath='{.status.conditions[?(@.type=="Denied")].status}')" = True ]
+
+solutions:
+  - title: A manifest with the request pasted in
+    script: |
+      cd /opt/answers
+      openssl genrsa -out mara.key 2048
+      openssl req -new -key mara.key -subj "/CN=mara/O=reports-team" -out /tmp/mara.csr
+      cat > /tmp/mara-csr.yaml <<YAML
+      apiVersion: certificates.k8s.io/v1
+      kind: CertificateSigningRequest
+      metadata:
+        name: mara
+      spec:
+        request: $(base64 -w 0 < /tmp/mara.csr)
+        signerName: kubernetes.io/kube-apiserver-client
+        expirationSeconds: 604800
+        usages:
+          - client auth
+      YAML
+      kubectl apply -f /tmp/mara-csr.yaml
+      kubectl certificate approve mara
+      timeout 60 sh -c "until kubectl get csr mara -o jsonpath='{.status.certificate}' | grep -q .; do sleep 1; done"
+      kubectl get csr mara -o jsonpath='{.status.certificate}' | base64 -d > mara.crt
+      kubectl certificate approve jonas
+      kubectl certificate deny niko
+  - title: An elliptic curve key, a one-day certificate and a request under another name
+    script: |
+      cd /opt/answers
+      openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout mara.key -out /tmp/mara.csr -subj "/O=reports-team/CN=mara"
+      kubectl create -f - <<YAML
+      apiVersion: certificates.k8s.io/v1
+      kind: CertificateSigningRequest
+      metadata:
+        name: reports-team-mara-first-login
+      spec:
+        request: $(cat /tmp/mara.csr | base64 | tr -d '\n')
+        signerName: kubernetes.io/kube-apiserver-client
+        expirationSeconds: 86400
+        usages: ["client auth"]
+      YAML
+      kubectl certificate deny niko
+      kubectl certificate approve jonas reports-team-mara-first-login
+      timeout 60 sh -c "until kubectl get csr reports-team-mara-first-login -o jsonpath='{.status.certificate}' | grep -q .; do sleep 1; done"
+      kubectl get csr reports-team-mara-first-login -o json | jq -r .status.certificate | base64 -d > mara.crt
+
+wrong:
+  - title: Everything in the queue approved without reading it
+    fails: risky-request-denied
+    script: |
+      kubectl certificate approve jonas niko
+  - title: A certificate with the signer's default lifetime
+    fails: one-week
+    script: |
+      cd /opt/answers
+      openssl genrsa -out mara.key 2048
+      openssl req -new -key mara.key -subj "/CN=mara/O=reports-team" -out /tmp/mara.csr
+      kubectl apply -f - <<YAML
+      apiVersion: certificates.k8s.io/v1
+      kind: CertificateSigningRequest
+      metadata:
+        name: mara
+      spec:
+        request: $(base64 -w 0 < /tmp/mara.csr)
+        signerName: kubernetes.io/kube-apiserver-client
+        usages: ["client auth"]
+      YAML
+      kubectl certificate approve mara
+      timeout 60 sh -c "until kubectl get csr mara -o jsonpath='{.status.certificate}' | grep -q .; do sleep 1; done"
+      kubectl get csr mara -o jsonpath='{.status.certificate}' | base64 -d > mara.crt
+  - title: A request without the team in its subject
+    fails: in-her-team
+    script: |
+      cd /opt/answers
+      openssl genrsa -out mara.key 2048
+      openssl req -new -key mara.key -subj "/CN=mara" -out /tmp/mara.csr
+      kubectl apply -f - <<YAML
+      apiVersion: certificates.k8s.io/v1
+      kind: CertificateSigningRequest
+      metadata:
+        name: mara
+      spec:
+        request: $(base64 -w 0 < /tmp/mara.csr)
+        signerName: kubernetes.io/kube-apiserver-client
+        expirationSeconds: 604800
+        usages: ["client auth"]
+      YAML
+      kubectl certificate approve mara
+      timeout 60 sh -c "until kubectl get csr mara -o jsonpath='{.status.certificate}' | grep -q .; do sleep 1; done"
+      kubectl get csr mara -o jsonpath='{.status.certificate}' | base64 -d > mara.crt

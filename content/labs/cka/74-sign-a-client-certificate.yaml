@@ -1,0 +1,172 @@
+id: cka-sign-client-certificate
+title: "Sign a client certificate with the company CA"
+summary: "Use a certificate authority's key and openssl to issue a short-lived client certificate, then hand it to the app as a Secret."
+lessons: [cka-certificate-creation]
+competencies:
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+  - cka/troubleshooting/troubleshoot-cluster-components
+type: build
+level: 2
+minutes: 20
+docs:
+  - title: "Kubernetes docs: Generate Certificates Manually"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/certificates/
+  - title: "Kubernetes docs: TLS Secrets"
+    url: https://kubernetes.io/docs/concepts/configuration/secret/#tls-secrets
+
+scenario: |
+  The reports team is building a nightly exporter that reads from the ledger database. The database only talks
+  to clients that show a certificate signed by Larkspur's internal certificate authority. The security team is
+  out of office and has trusted you with the CA for one job: its certificate and key are in the Secret
+  `internal-ca` in the namespace `pki`. Their rule for client certificates is strict: none may live longer than
+  90 days.
+
+# The CA is made fresh for every session, so no private key is stored in the repository.
+setup: |
+  d=$(mktemp -d) && cd "$d"
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 3650 \
+    -subj "/O=Larkspur Outfitters/CN=Larkspur Internal CA" 2>/dev/null
+  kubectl create namespace pki
+  kubectl create namespace reports
+  kubectl -n pki create secret tls internal-ca --cert=ca.crt --key=ca.key
+  cd / && rm -rf "$d"
+
+tasks:
+  - id: issue
+    title: Issue the exporter's client certificate
+    weight: 70
+    goal: |
+      Issue a client certificate for the exporter, signed by the CA in the Secret `internal-ca` (namespace
+      `pki`). The database reads the client's name and team from the certificate, so its subject must carry the
+      common name `reports-exporter` and the organisation `reports`. It must be valid now and for no longer
+      than 90 days.
+
+      Save the exporter's private key as `/opt/answers/reports-exporter.key` and its certificate as
+      `/opt/answers/reports-exporter.crt`, both in PEM format, the key without a passphrase.
+    hints:
+      - "You need three things on your workstation before you can sign: the CA's certificate, the CA's key, and a signing request from the exporter's own new key."
+      - "Signing turns a request into a certificate, and the signer decides the lifetime. See 'Steps 1 to 3: a client certificate' in the lesson."
+      - "Decode the two entries of the Secret into files. Make a key and a request with the subject from the goal, then sign the request with `openssl x509 -req` and the CA files, passing the number of days yourself."
+    checks:
+      - id: signed-by-ca
+        description: The certificate was signed by Larkspur's internal CA
+        failMessage: The certificate is missing, or the internal CA did not sign it.
+        runIn: workstation
+        script: |
+          ca=$(mktemp)
+          kubectl -n pki get secret internal-ca -o jsonpath='{.data.tls\.crt}' | base64 -d > "$ca"
+          openssl verify -CAfile "$ca" /opt/answers/reports-exporter.crt
+      - id: subject
+        description: The certificate names the client reports-exporter of the organisation reports
+        failMessage: The subject of the certificate does not carry the common name and the organisation the goal names.
+        runIn: workstation
+        script: |
+          subject=$(openssl x509 -in /opt/answers/reports-exporter.crt -noout -subject -nameopt RFC2253 | sed 's/^subject=//' | tr ',' '\n')
+          echo "$subject" | grep -qx 'CN=reports-exporter'
+          echo "$subject" | grep -qx 'O=reports'
+      - id: key-fits
+        description: reports-exporter.key is the private key of the certificate
+        failMessage: The key file is missing, asks for a passphrase, or does not belong to the certificate.
+        runIn: workstation
+        script: |
+          a=$(openssl pkey -in /opt/answers/reports-exporter.key -passin pass: -pubout | sha256sum)
+          b=$(openssl x509 -in /opt/answers/reports-exporter.crt -noout -pubkey | sha256sum)
+          [ "$a" = "$b" ]
+      - id: lifetime
+        description: The certificate is valid now and expires within 90 days
+        failMessage: The certificate is not valid yet, has already expired, or lives longer than the 90 days security allows.
+        runIn: workstation
+        script: |
+          openssl x509 -in /opt/answers/reports-exporter.crt -noout -checkend 60
+          [ "$(openssl x509 -in /opt/answers/reports-exporter.crt -noout -checkend $((90 * 86400 + 3600)) || true)" = "Certificate will expire" ]
+
+  - id: deliver
+    title: Hand the certificate to the exporter
+    weight: 30
+    goal: |
+      The exporter will run in the namespace `reports` and mount its login from a Secret. Store the new
+      certificate and its key there as a Secret of the type `kubernetes.io/tls` named `reports-exporter-tls`.
+    hints:
+      - "Kubernetes has a Secret type made for exactly one certificate and its key."
+      - "A TLS Secret always has the same two entries, `tls.crt` and `tls.key`. kubectl can build it from your two files."
+      - "Create the Secret in the namespace reports from the certificate and key files you saved, then read it back and compare."
+    checks:
+      - id: secret-type
+        description: The Secret reports-exporter-tls in reports is a TLS Secret
+        failMessage: The Secret reports-exporter-tls is missing in reports, or it is not of the type kubernetes.io/tls.
+        assert:
+          apiVersion: v1
+          kind: Secret
+          type: kubernetes.io/tls
+          metadata:
+            name: reports-exporter-tls
+            namespace: reports
+      - id: secret-content
+        description: The Secret holds the exporter's CA-signed certificate and the key that fits it
+        failMessage: The certificate in the Secret is not the exporter's certificate signed by the internal CA, or the key in it does not fit.
+        script: |
+          d=$(mktemp -d)
+          kubectl -n pki get secret internal-ca -o jsonpath='{.data.tls\.crt}' | base64 -d > "$d/ca.crt"
+          kubectl -n reports get secret reports-exporter-tls -o jsonpath='{.data.tls\.crt}' | base64 -d > "$d/tls.crt"
+          kubectl -n reports get secret reports-exporter-tls -o jsonpath='{.data.tls\.key}' | base64 -d > "$d/tls.key"
+          openssl verify -CAfile "$d/ca.crt" "$d/tls.crt"
+          openssl x509 -in "$d/tls.crt" -noout -subject -nameopt RFC2253 | sed 's/^subject=//' | tr ',' '\n' | grep -qx 'CN=reports-exporter'
+          [ "$(openssl pkey -in "$d/tls.key" -passin pass: -pubout | sha256sum)" = "$(openssl x509 -in "$d/tls.crt" -noout -pubkey | sha256sum)" ]
+
+solutions:
+  - title: Key, request, then sign with the CA files
+    script: |
+      cd /opt/answers
+      kubectl -n pki get secret internal-ca -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/ca.crt
+      kubectl -n pki get secret internal-ca -o jsonpath='{.data.tls\.key}' | base64 -d > /tmp/ca.key
+      openssl genrsa -out reports-exporter.key 2048
+      openssl req -new -key reports-exporter.key -subj "/CN=reports-exporter/O=reports" -out /tmp/reports-exporter.csr
+      openssl x509 -req -in /tmp/reports-exporter.csr -CA /tmp/ca.crt -CAkey /tmp/ca.key -CAcreateserial \
+        -out reports-exporter.crt -days 90
+      kubectl -n reports create secret tls reports-exporter-tls --cert=reports-exporter.crt --key=reports-exporter.key
+      rm -f /tmp/ca.key
+  - title: An elliptic curve key, a 30-day certificate and a Secret written as a manifest
+    script: |
+      cd /opt/answers
+      kubectl -n pki get secret internal-ca -o json | jq -r '.data["tls.crt"]' | base64 -d > /tmp/ca.crt
+      kubectl -n pki get secret internal-ca -o json | jq -r '.data["tls.key"]' | base64 -d > /tmp/ca.key
+      openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -keyout reports-exporter.key -out /tmp/reports-exporter.csr -subj "/O=reports/CN=reports-exporter"
+      openssl x509 -req -in /tmp/reports-exporter.csr -CA /tmp/ca.crt -CAkey /tmp/ca.key -set_serial 1001 \
+        -out reports-exporter.crt -days 30
+      kubectl apply -f - <<YAML
+      apiVersion: v1
+      kind: Secret
+      type: kubernetes.io/tls
+      metadata:
+        name: reports-exporter-tls
+        namespace: reports
+      data:
+        tls.crt: $(base64 -w 0 < reports-exporter.crt)
+        tls.key: $(base64 -w 0 < reports-exporter.key)
+      YAML
+      rm -f /tmp/ca.key
+
+wrong:
+  - title: A self-signed certificate that no CA ever saw
+    fails: signed-by-ca
+    script: |
+      cd /opt/answers
+      openssl req -x509 -newkey rsa:2048 -nodes -keyout reports-exporter.key -out reports-exporter.crt \
+        -days 90 -subj "/CN=reports-exporter/O=reports"
+  - title: Signed by the CA, but for a whole year
+    fails: lifetime
+    script: |
+      cd /opt/answers
+      kubectl -n pki get secret internal-ca -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/ca.crt
+      kubectl -n pki get secret internal-ca -o jsonpath='{.data.tls\.key}' | base64 -d > /tmp/ca.key
+      openssl genrsa -out reports-exporter.key 2048
+      openssl req -new -key reports-exporter.key -subj "/CN=reports-exporter/O=reports" -out /tmp/reports-exporter.csr
+      openssl x509 -req -in /tmp/reports-exporter.csr -CA /tmp/ca.crt -CAkey /tmp/ca.key -CAcreateserial \
+        -out reports-exporter.crt -days 365
+  - title: The CA's own certificate and key stored as the exporter's Secret
+    fails: secret-content
+    script: |
+      kubectl -n pki get secret internal-ca -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/ca.crt
+      kubectl -n pki get secret internal-ca -o jsonpath='{.data.tls\.key}' | base64 -d > /tmp/ca.key
+      kubectl -n reports create secret tls reports-exporter-tls --cert=/tmp/ca.crt --key=/tmp/ca.key

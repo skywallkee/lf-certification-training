@@ -1,0 +1,229 @@
+id: cka-api-groups-map-the-api
+title: "Map the API before you write the rules"
+summary: "Find the group, version and scope of built-in and custom resources, then repair a Role that was written with the wrong API group."
+lessons: [cka-api-groups]
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+  - cka/cluster-architecture-installation-configuration/crds-install-configure-operators
+type: investigate
+level: 2
+minutes: 15
+docs:
+  - title: "Kubernetes docs: API Overview"
+    url: https://kubernetes.io/docs/reference/using-api/
+  - title: "Kubernetes docs: Using RBAC Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+
+scenario: |
+  Larkspur's platform team keeps writing access rules that grant nothing, because the rules name the wrong API
+  group. The gear rental team made it harder by installing resource types of its own. Before anyone writes
+  another rule, the team lead wants facts taken from this cluster, not from memory. Then there is Ines, a shop
+  developer, whose read-only role has never worked.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apiextensions.k8s.io/v1
+  kind: CustomResourceDefinition
+  metadata:
+    name: rentals.gear.larkspur.example
+  spec:
+    group: gear.larkspur.example
+    scope: Namespaced
+    names:
+      plural: rentals
+      singular: rental
+      kind: Rental
+    versions:
+      - name: v1
+        served: true
+        storage: true
+        schema:
+          openAPIV3Schema:
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+  ---
+  apiVersion: apiextensions.k8s.io/v1
+  kind: CustomResourceDefinition
+  metadata:
+    name: warehouses.logistics.larkspur.example
+  spec:
+    group: logistics.larkspur.example
+    scope: Cluster
+    names:
+      plural: warehouses
+      singular: warehouse
+      kind: Warehouse
+    versions:
+      - name: v1beta1
+        served: true
+        storage: true
+        schema:
+          openAPIV3Schema:
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: Role
+  metadata:
+    name: shop-viewer
+    namespace: shop
+  rules:
+    - apiGroups: [""]
+      resources: ["deployments", "rentals"]
+      verbs: ["get", "list", "watch"]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata:
+    name: ines-shop-viewer
+    namespace: shop
+  subjects:
+    - kind: User
+      name: ines
+      apiGroup: rbac.authorization.k8s.io
+  roleRef:
+    kind: Role
+    name: shop-viewer
+    apiGroup: rbac.authorization.k8s.io
+
+setup: |
+  kubectl wait --for=condition=Established crd/rentals.gear.larkspur.example crd/warehouses.logistics.larkspur.example --timeout=60s
+
+tasks:
+  - id: facts
+    title: Collect the facts
+    weight: 50
+    goal: |
+      Answer three questions from this cluster and save each answer to a file on your workstation:
+
+      - What must `apiVersion` say in a manifest for a `Warehouse`? Save the value, on one line, to
+        `/opt/answers/warehouse-apiversion.txt`.
+      - Which API group do `rentals` belong to? Save the group, on one line, to `/opt/answers/rentals-group.txt`.
+      - Which of these resources are cluster-scoped, which means they live outside any namespace?
+        `persistentvolumes`, `persistentvolumeclaims`, `storageclasses`, `networkpolicies`, `nodes`, `roles`,
+        `clusterroles`, `rentals`, `warehouses`. Save their names to `/opt/answers/cluster-scoped.txt`, one per
+        line, in any order, spelled as in this list.
+    hints:
+      - "The cluster can list every resource type it serves, built in or added later. You do not need to open a single manifest."
+      - "Group, version and scope are properties of a resource type, and an apiVersion is put together from two of them. See 'From apiVersion and kind to a URL' in the lesson."
+      - "`kubectl api-resources` prints name, API version, scope and kind for every type, and it can filter by scope or by group. Read the answers off its output."
+    checks:
+      - id: warehouse-apiversion
+        description: warehouse-apiversion.txt holds the apiVersion of a Warehouse
+        failMessage: The file is missing or does not hold the group and version this cluster serves Warehouses under.
+        runIn: workstation
+        script: |
+          got=$(tr -d '\r' < /opt/answers/warehouse-apiversion.txt | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$')
+          [ "$got" = "logistics.larkspur.example/v1beta1" ]
+      - id: rentals-group
+        description: rentals-group.txt holds the API group of rentals
+        failMessage: The file is missing or does not hold the API group of rentals, just the group.
+        runIn: workstation
+        script: |
+          got=$(tr -d '\r' < /opt/answers/rentals-group.txt | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$')
+          [ "$got" = "gear.larkspur.example" ]
+      - id: cluster-scoped
+        description: cluster-scoped.txt lists exactly the cluster-scoped resources of the list
+        failMessage: The file is missing, misses a cluster-scoped resource, or lists one that lives in a namespace.
+        runIn: workstation
+        script: |
+          got=$(tr -d '\r' < /opt/answers/cluster-scoped.txt | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | sort | tr '\n' ' ')
+          [ "$got" = "clusterroles nodes persistentvolumes storageclasses warehouses " ]
+
+  - id: role
+    title: Make Ines's read-only access work
+    weight: 50
+    goal: |
+      The user `ines` is meant to have read-only access to two things in the namespace `shop`: Deployments and
+      Rentals. A Role and a RoleBinding for her exist, yet she gets `Forbidden` for both.
+
+      Make it work: `ines` must be able to get and list Deployments and Rentals in `shop`. She must not gain
+      the right to change them, and she must not be able to read Secrets.
+
+      You can test with `kubectl auth can-i ... --as=ines`.
+    hints:
+      - "The binding is fine and so are the verbs. Read the rule and ask where the cluster keeps those two resources."
+      - "A rule matches a resource only inside the API groups it lists, and the empty string is one specific group. See 'Why groups matter for access' in the lesson."
+      - "Look up the group of each resource with `kubectl api-resources`, then give the Role one rule per group, each with the right resource."
+    checks:
+      - id: reads-deployments
+        description: ines can get and list Deployments in shop
+        failMessage: ines still cannot get and list Deployments in shop.
+        script: |
+          [ "$(kubectl auth can-i get deployments.apps -n shop --as=ines)" = yes ]
+          [ "$(kubectl auth can-i list deployments.apps -n shop --as=ines)" = yes ]
+      - id: reads-rentals
+        description: ines can get and list Rentals in shop
+        failMessage: ines still cannot get and list Rentals in shop.
+        script: |
+          [ "$(kubectl auth can-i get rentals.gear.larkspur.example -n shop --as=ines)" = yes ]
+          [ "$(kubectl auth can-i list rentals.gear.larkspur.example -n shop --as=ines)" = yes ]
+      - id: read-only
+        guard: true
+        description: ines cannot change Deployments or Rentals
+        failMessage: ines can now change things in shop. Her access is meant to be read-only.
+        script: |
+          [ "$(kubectl auth can-i delete deployments.apps -n shop --as=ines)" = no ]
+          [ "$(kubectl auth can-i patch deployments.apps -n shop --as=ines)" = no ]
+          [ "$(kubectl auth can-i create rentals.gear.larkspur.example -n shop --as=ines)" = no ]
+      - id: no-secrets
+        guard: true
+        description: ines cannot read Secrets
+        failMessage: ines can read Secrets. Narrow what you granted.
+        script: |
+          [ "$(kubectl auth can-i get secrets -n shop --as=ines)" = no ]
+          [ "$(kubectl auth can-i list secrets -n shop --as=ines)" = no ]
+
+solutions:
+  - title: Read api-resources, then give the Role one rule per group
+    script: |
+      cd /opt/answers
+      kubectl api-resources | awk '$NF == "Warehouse" { print $(NF-2) }' > warehouse-apiversion.txt
+      kubectl api-resources -o name | sed -n 's/^rentals\.//p' > rentals-group.txt
+      kubectl api-resources --namespaced=false -o name | cut -d. -f1 \
+        | grep -x -e persistentvolumes -e persistentvolumeclaims -e storageclasses -e networkpolicies -e nodes -e roles -e clusterroles -e rentals -e warehouses \
+        > cluster-scoped.txt
+      kubectl apply -f - <<'YAML'
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata:
+        name: shop-viewer
+        namespace: shop
+      rules:
+        - apiGroups: ["apps"]
+          resources: ["deployments"]
+          verbs: ["get", "list", "watch"]
+        - apiGroups: ["gear.larkspur.example"]
+          resources: ["rentals"]
+          verbs: ["get", "list", "watch"]
+      YAML
+  - title: Answers typed by hand, and a new Role and RoleBinding next to the broken ones
+    script: |
+      cd /opt/answers
+      echo logistics.larkspur.example/v1beta1 > warehouse-apiversion.txt
+      echo gear.larkspur.example > rentals-group.txt
+      printf '%s\n' nodes persistentvolumes storageclasses clusterroles warehouses > cluster-scoped.txt
+      kubectl -n shop create role shop-reader --verb=get,list --resource=deployments.apps --resource=rentals.gear.larkspur.example
+      kubectl -n shop create rolebinding ines-shop-reader --role=shop-reader --user=ines
+
+wrong:
+  - title: Every group and every resource, to be on the safe side
+    fails: no-secrets
+    script: |
+      kubectl -n shop patch role shop-viewer --type=json -p '[{"op":"replace","path":"/rules","value":[{"apiGroups":["*"],"resources":["*"],"verbs":["get","list","watch"]}]}]'
+  - title: Only the group of Deployments corrected
+    fails: reads-rentals
+    script: |
+      kubectl -n shop patch role shop-viewer --type=json -p '[{"op":"replace","path":"/rules/0/apiGroups","value":["apps"]}]'
+  - title: The group without its version
+    fails: warehouse-apiversion
+    script: |
+      echo logistics.larkspur.example > /opt/answers/warehouse-apiversion.txt
+  - title: Namespaced resources mixed into the cluster-scoped list
+    fails: cluster-scoped
+    script: |
+      printf '%s\n' nodes persistentvolumes persistentvolumeclaims storageclasses clusterroles warehouses > /opt/answers/cluster-scoped.txt
