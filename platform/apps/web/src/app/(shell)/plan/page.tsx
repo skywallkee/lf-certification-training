@@ -3,24 +3,18 @@ import Link from "next/link";
 import { BookOpen, CalendarClock, ClipboardCheck, FlaskConical, Flag, Moon, RotateCcw, Timer } from "lucide-react";
 import { ExamDateForm, SendPlanNow } from "@/components/forms/plan-forms";
 import { PageHeader } from "@/components/page-header";
+import { LevelChip, type FeasibilityCheck } from "@/components/plan/date-feasibility";
+import { PlanCalendar, StudyTimeForm } from "@/components/plan/study-calendar";
 import { Card, CardTitle } from "@/components/ui/card";
 import { addDays, formatLong, formatShort } from "@/lib/dates";
 import { WEEKDAYS } from "@/lib/reminders";
-import { formatMinutes, type Pace, type PlanTask, type PlanWeek } from "@/lib/study-plan";
-import { cn } from "@/lib/utils";
+import { formatMinutes, type PlanTask, type PlanWeek } from "@/lib/study-plan";
 import { getCatalog } from "@/server/catalog";
-import { getPlans, getStudyActivity, type CertPlan } from "@/server/plan";
+import { getPlans, getStudyActivity, getStudyTime, getWorkMinutes, type CertPlan } from "@/server/plan";
 import { requireOnboarded } from "@/server/session";
 import { learnerToday } from "@/server/today";
 
 export const metadata: Metadata = { title: "Study plan" };
-
-const PACE: Record<Pace, { label: string; className: string }> = {
-  ready: { label: "Ready", className: "bg-success-soft text-success" },
-  "on-track": { label: "On track", className: "bg-success-soft text-success" },
-  tight: { label: "Tight", className: "bg-warning-soft text-warning" },
-  behind: { label: "Behind", className: "bg-destructive-soft text-destructive" },
-};
 
 const TASK_ICON: Record<PlanTask["kind"], typeof BookOpen> = {
   study: BookOpen,
@@ -32,7 +26,7 @@ const TASK_ICON: Record<PlanTask["kind"], typeof BookOpen> = {
   exam: Flag,
 };
 
-const PHASE: Record<PlanWeek["phase"], string> = { learn: "Learn and practise", prepare: "Mock exam and weak spots", exam: "Exam week" };
+const PHASE: Record<PlanWeek["phase"], string> = { learn: "Learn and practise", prepare: "Mock exam and weak spots", review: "Review and keep fresh", exam: "Exam week" };
 
 function TaskList({ tasks }: { tasks: PlanTask[] }) {
   return (
@@ -53,7 +47,7 @@ function TaskList({ tasks }: { tasks: PlanTask[] }) {
   );
 }
 
-function PlanCard({ p, today, max }: { p: CertPlan; today: string; max: string }) {
+function PlanCard({ p, today, max, check }: { p: CertPlan; today: string; max: string; check: FeasibilityCheck }) {
   const code = p.cert.code;
   const id = `plan-${code.toLowerCase()}`;
   if (!p.plan || !p.date) {
@@ -64,91 +58,94 @@ function PlanCard({ p, today, max }: { p: CertPlan; today: string; max: string }
             {code} <span className="ml-1 text-sm font-normal text-muted-foreground">{p.cert.name}</span>
           </CardTitle>
           <p className="mt-1 text-[15px] text-muted-foreground">
-            {p.focus ? "Your focus cert has no exam date yet. " : ""}Pick a date, booked or just a target, and you get a week-by-week plan to it.
+            {p.focus ? "Your focus cert has no exam date yet. " : ""}Pick a date, booked or just a target, and you get a day-by-day plan to it.
           </p>
         </div>
-        <ExamDateForm cert={code} date={null} booked={false} today={today} max={max} />
+        <ExamDateForm cert={code} date={null} booked={false} today={today} max={max} check={check} />
       </Card>
     );
   }
   const plan = p.plan;
   const [thisWeek, ...later] = plan.weeks;
-  const pace = PACE[plan.pace];
   return (
-    <Card aria-labelledby={id} className="flex flex-col gap-5">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <CardTitle id={id} className="text-lg">
-            <Link href={`/certs/${code.toLowerCase()}`} className="text-foreground">
-              {code}
-            </Link>{" "}
-            <span className="ml-1 text-sm font-normal text-muted-foreground">{p.cert.name}</span>
-          </CardTitle>
-          <p className="mt-1 flex flex-wrap items-center gap-x-2 text-[13px] text-muted-foreground">
-            <CalendarClock aria-hidden="true" className="size-4" />
-            <span>
-              Exam on {formatLong(p.date.examOn)} ({p.date.booked ? "booked" : "target date"})
-            </span>
-            <span>
-              · {plan.daysLeft === 0 ? "today" : `${plan.daysLeft} day${plan.daysLeft === 1 ? "" : "s"} left`}
-            </span>
-          </p>
+    <Card aria-labelledby={id} className="grid gap-x-8 gap-y-6 xl:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+      <div className="flex min-w-0 flex-col gap-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <CardTitle id={id} className="text-lg">
+              <Link href={`/certs/${code.toLowerCase()}`} className="text-foreground">
+                {code}
+              </Link>{" "}
+              <span className="ml-1 text-sm font-normal text-muted-foreground">{p.cert.name}</span>
+            </CardTitle>
+            <p className="mt-1 flex flex-wrap items-center gap-x-2 text-[13px] text-muted-foreground">
+              <CalendarClock aria-hidden="true" className="size-4" />
+              <span>
+                Exam on {formatLong(p.date.examOn)} ({p.date.booked ? "booked" : "target date"})
+              </span>
+              <span>· {plan.daysLeft === 0 ? "today" : `${plan.daysLeft} day${plan.daysLeft === 1 ? "" : "s"} left`}</span>
+            </p>
+          </div>
+          <LevelChip level={plan.level} />
         </div>
-        <span className={cn("rounded-full px-3 py-1 text-sm font-semibold", pace.className)}>{pace.label}</span>
-      </div>
-      <p className="text-[15px]">{plan.paceNote}</p>
+        <p className="text-[15px]">{plan.note}</p>
 
-      {thisWeek ? (
-        <section aria-labelledby={`${id}-week`}>
-          <h3 id={`${id}-week`} className="text-sm font-semibold">
-            This week{thisWeek.minutes > 0 ? `, about ${formatMinutes(thisWeek.minutes)}` : ""}
-            <span className="ml-2 font-normal text-muted-foreground">{PHASE[thisWeek.phase]}</span>
-          </h3>
-          <TaskList tasks={thisWeek.tasks} />
-        </section>
-      ) : null}
+        {thisWeek ? (
+          <section aria-labelledby={`${id}-week`}>
+            <h3 id={`${id}-week`} className="text-sm font-semibold">
+              This week{thisWeek.minutes > 0 ? `, about ${formatMinutes(thisWeek.minutes)}` : ""}
+              <span className="ml-2 font-normal text-muted-foreground">{PHASE[thisWeek.phase]}</span>
+            </h3>
+            <TaskList tasks={thisWeek.tasks} />
+          </section>
+        ) : null}
 
-      {later.length > 0 ? (
-        <details className="group" open={later.length <= 4}>
-          <summary className="cursor-pointer text-sm font-semibold">
-            Weeks ahead ({later.length})
-          </summary>
-          <div className="mt-2 overflow-x-auto">
-            <table className="w-full min-w-[480px] text-sm">
-              <caption className="sr-only">{code} plan, week by week</caption>
-              <thead>
-                <tr className="border-b text-left text-muted-foreground">
-                  <th scope="col" className="py-2 pr-3 font-medium">Week of</th>
-                  <th scope="col" className="py-2 pr-3 font-medium">Focus</th>
-                  <th scope="col" className="py-2 text-right font-medium">Time</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y">
-                {later.map((w) => (
-                  <tr key={w.start}>
-                    <td className="py-2 pr-3 whitespace-nowrap">{formatShort(w.start).replace(/ \d{4}$/, "")}</td>
-                    <td className="py-2 pr-3">
-                      <span className="font-medium">{PHASE[w.phase]}</span>
-                      {w.focus.length > 0 ? <span className="text-muted-foreground">: {w.focus.join(" and ")}</span> : null}
-                      {w.tasks.some((t) => t.kind === "mock") ? <span className="text-muted-foreground"> · timed mock exam</span> : null}
-                      {w.tasks.some((t) => t.kind === "lab") ? <span className="text-muted-foreground"> · a lab</span> : null}
-                      {w.phase === "exam" ? <span className="text-muted-foreground"> · exam {formatShort(w.end).replace(/ \d{4}$/, "")}</span> : null}
-                    </td>
-                    <td className="py-2 text-right whitespace-nowrap text-muted-foreground">{w.minutes > 0 ? formatMinutes(w.minutes) : "-"}</td>
+        {later.length > 0 ? (
+          <details className="group" open={later.length <= 4}>
+            <summary className="cursor-pointer text-sm font-semibold">Weeks ahead ({later.length})</summary>
+            <div className="mt-2 overflow-x-auto">
+              <table className="w-full min-w-[360px] text-sm">
+                <caption className="sr-only">{code} plan, week by week</caption>
+                <thead>
+                  <tr className="border-b text-left text-muted-foreground">
+                    <th scope="col" className="py-2 pr-3 font-medium">Week of</th>
+                    <th scope="col" className="py-2 pr-3 font-medium">Focus</th>
+                    <th scope="col" className="py-2 text-right font-medium">Time</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y">
+                  {later.map((w) => (
+                    <tr key={w.start}>
+                      <td className="py-2 pr-3 align-top whitespace-nowrap">{formatShort(w.start).replace(/ \d{4}$/, "")}</td>
+                      <td className="py-2 pr-3">
+                        <span className="font-medium">{PHASE[w.phase]}</span>
+                        {w.focus.length > 0 ? <span className="text-muted-foreground">: {w.focus.join(", ")}</span> : null}
+                        {w.tasks.some((t) => t.kind === "mock") ? <span className="text-muted-foreground"> · timed mock exam</span> : null}
+                        {w.tasks.some((t) => t.kind === "lab") ? <span className="text-muted-foreground"> · {w.tasks.filter((t) => t.kind === "lab").length === 1 ? "a lab" : `${w.tasks.filter((t) => t.kind === "lab").length} labs`}</span> : null}
+                        {w.phase === "exam" ? <span className="text-muted-foreground"> · exam {formatShort(w.end).replace(/ \d{4}$/, "")}</span> : null}
+                      </td>
+                      <td className="py-2 text-right align-top whitespace-nowrap text-muted-foreground">{w.minutes > 0 ? formatMinutes(w.minutes) : "-"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </details>
+        ) : null}
+
+        <details className="border-t pt-4">
+          <summary className="cursor-pointer text-sm font-semibold">Change the exam date</summary>
+          <div className="mt-3">
+            <ExamDateForm cert={code} date={p.date.examOn} booked={p.date.booked} today={today} max={max} check={check} />
           </div>
         </details>
-      ) : null}
+      </div>
 
-      <details className="border-t pt-4">
-        <summary className="cursor-pointer text-sm font-semibold">Change the exam date</summary>
-        <div className="mt-3">
-          <ExamDateForm cert={code} date={p.date.examOn} booked={p.date.booked} today={today} max={max} />
+      {plan.calendar.days.length > 0 ? (
+        <div className="min-w-0 border-t pt-5 xl:border-t-0 xl:border-l xl:pt-0 xl:pl-8">
+          <PlanCalendar key={`${code}-${p.date.examOn}`} cert={code} today={today} examOn={p.date.examOn} days={plan.calendar.days} stretched={plan.feasibility.factor > 1} />
         </div>
-      </details>
+      ) : null}
     </Card>
   );
 }
@@ -157,16 +154,25 @@ export default async function PlanPage() {
   const { user, profile } = await requireOnboarded("/plan");
   const today = learnerToday(profile);
   const catalog = await getCatalog();
+  const time = await getStudyTime(user.id, today);
   const [plans, activity] = await Promise.all([
-    getPlans(user.id, catalog, { today, hoursPerWeek: profile.hoursPerWeek, focusCert: profile.focusCert }),
+    getPlans(user.id, catalog, { today, hoursPerWeek: profile.hoursPerWeek, focusCert: profile.focusCert, time }),
     getStudyActivity(user.id, catalog, profile.timeZone, today),
   ]);
-  const hours = profile.hoursPerWeek ?? 4;
   const max = addDays(today, 730);
   const dated = plans.filter((p) => p.plan);
   const planned = dated[0]?.plan?.weeks[0]?.minutes ?? 0;
   const reminders = [profile.remindWeekly && `weekly plan on ${WEEKDAYS[profile.remindDay]}s`, profile.remindNudge && "nudges", profile.remindExam && "exam countdown"].filter(Boolean);
   const others = [...catalog.certs.values()].filter((c) => !plans.some((p) => p.cert.code === c.code));
+  // Work left per cert, so every date form can say how achievable a date is while it is picked.
+  const check: FeasibilityCheck = {
+    today,
+    time,
+    minutes: {
+      ...(await getWorkMinutes(user.id, catalog, others.map((c) => c.code), today)),
+      ...Object.fromEntries(plans.map((p) => [p.cert.code, p.work.items.reduce((sum, i) => sum + i.minutes, 0)])),
+    },
+  };
 
   return (
     <>
@@ -174,8 +180,7 @@ export default async function PlanPage() {
         title="Study plan"
         lead={
           <>
-            Week by week to your exam date, built from your readiness and your {hours} study hour{hours === 1 ? "" : "s"} a week (
-            <Link href="/account">change</Link>).
+            Day by day to your exam date, built from the lessons, labs and practice you have left and the study time you set for each day.
           </>
         }
         actions={dated.length > 0 ? <SendPlanNow /> : undefined}
@@ -204,6 +209,14 @@ export default async function PlanPage() {
         Study time is estimated from what you do here: about 1.5 minutes a question, each lesson&apos;s length, and the time spent in labs and mock exams.
       </p>
 
+      <Card aria-labelledby="study-time" className="mb-6">
+        <CardTitle id="study-time">Your usual study time</CardTitle>
+        <p className="mt-1 mb-4 text-[15px] text-muted-foreground">
+          How long you usually study on each day of the week. For one day that is different, such as a day off, select it on the calendar.
+        </p>
+        <StudyTimeForm usual={time.usual} />
+      </Card>
+
       <div className="flex flex-col gap-6">
         {plans.length === 0 ? (
           <Card>
@@ -212,7 +225,7 @@ export default async function PlanPage() {
             </p>
           </Card>
         ) : (
-          plans.map((p) => <PlanCard key={p.cert.code} p={p} today={today} max={max} />)
+          plans.map((p) => <PlanCard key={p.cert.code} p={p} today={today} max={max} check={check} />)
         )}
 
         {others.length > 0 ? (
@@ -220,7 +233,7 @@ export default async function PlanPage() {
             <summary className="cursor-pointer text-base font-semibold">Plan another cert</summary>
             <p className="mt-2 text-[15px] text-muted-foreground">Add an exam date to any cert to get a plan for it too.</p>
             <div className="mt-4">
-              <ExamDateForm cert={others[0]!.code} date={null} booked={false} today={today} max={max} choices={others.map((c) => ({ code: c.code, name: c.name }))} />
+              <ExamDateForm cert={others[0]!.code} date={null} booked={false} today={today} max={max} choices={others.map((c) => ({ code: c.code, name: c.name }))} check={check} />
             </div>
           </details>
         ) : null}

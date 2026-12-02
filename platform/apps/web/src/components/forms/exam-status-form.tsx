@@ -4,6 +4,7 @@ import { useActionState, useState } from "react";
 import { setExamStatusAction, type StatusFormState } from "@/app/actions/study";
 import { Button } from "@/components/ui/button";
 import { FieldError, Input, Label } from "@/components/ui/field";
+import { DateFeasibility, type FeasibilityCheck } from "@/components/plan/date-feasibility";
 
 /** Mark a cert booked (with the exam date) or passed (with the pass date), or clear it. */
 export function ExamStatusForm({
@@ -11,14 +12,18 @@ export function ExamStatusForm({
   state,
   date,
   today,
+  check,
 }: {
   cert: string;
   state: "booked" | "passed" | null;
   date: string | null;
   today: string;
+  /** When set, booking says how achievable the exam date is while it is picked. */
+  check?: FeasibilityCheck;
 }) {
   const [result, action, pending] = useActionState<StatusFormState, FormData>(setExamStatusAction, {});
   const [choice, setChoice] = useState<"booked" | "passed">(state ?? "booked");
+  const [value, setValue] = useState(date ?? "");
   return (
     <div className="flex flex-col gap-3">
     <form action={action} className="flex flex-col gap-4">
@@ -39,11 +44,13 @@ export function ExamStatusForm({
           name="date"
           type="date"
           required
-          defaultValue={date ?? ""}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
           {...(choice === "booked" ? { min: today } : { max: today })}
           className="max-w-56"
         />
       </div>
+      {check && choice === "booked" ? <DateFeasibility cert={cert} date={value} check={check} onUse={setValue} /> : null}
       {result.error ? <FieldError>{result.error}</FieldError> : null}
       {result.ok ? (
         <p role="status" className="text-sm font-medium text-success">

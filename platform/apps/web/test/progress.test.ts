@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { bookingChecks, bookReady } from "../src/lib/booking.ts";
 import { domainOf, evidenceAsOf, sessionSource, taskEvidence } from "../src/lib/evidence.ts";
 import { computeReadiness, evidenceSummary, MIN_ANSWERS, type Evidence } from "../src/lib/readiness.ts";
-import { isHard, pickSession, stepLabel, type QueueItem } from "../src/lib/review.ts";
+import { isHard, pickSession, reviewAreas, type QueueItem } from "../src/lib/review.ts";
 
 const CKA = [
   { key: "cluster", name: "Cluster architecture", weight: 25 },
@@ -125,10 +125,33 @@ describe("review sessions", () => {
     const due = [item("k1", "KCNA", "2026-11-20"), item("k2", "KCNA", "2026-11-21"), item("k3", "KCNA", "2026-11-22"), item("c1", "CKA", "2026-11-23"), item("c2", "CKA", "2026-11-24")];
     expect(pickSession(due).map((p) => p.questionId)).toEqual(["k1", "c1", "k2", "c2", "k3"]);
   });
-  it("labels steps and hard questions", () => {
-    expect(stepLabel(0)).toBe("Step 1 of 5");
-    expect(stepLabel(4)).toBe("Step 5 of 5");
+  it("marks hard questions", () => {
     expect(isHard({ lapses: 2 })).toBe(false);
     expect(isHard({ lapses: 3 })).toBe(true);
+  });
+  it("groups the queue into areas by cert and domain, most due first", () => {
+    const q = (certCode: string, ref: string, dueOn: string, lapses = 1) => ({ certCode, competencyRefs: [ref], dueOn, box: 0, lapses });
+    const areas = reviewAreas(
+      [
+        q("CKA", "cka/storage/classes", "2026-12-05"),
+        q("CKA", "cka/storage/classes", "2026-12-01", 3),
+        q("CKA", "cka/storage/volumes", "2026-12-09"),
+        q("CKA", "cka/networking/services", "2026-11-30"),
+        q("CKA", "cka/networking/dns", "2026-12-02"),
+        q("KCNA", "cka/storage/classes", "2026-12-20"),
+      ],
+      "2026-12-02",
+    );
+    expect(areas.map((a) => [a.certCode, a.domainKey, a.total, a.due, a.hard, a.nextDueOn])).toEqual([
+      ["CKA", "networking", 2, 2, 0, "2026-11-30"],
+      ["CKA", "storage", 3, 1, 1, "2026-12-01"],
+      // A question with no competency in its own cert has no domain.
+      ["KCNA", null, 1, 0, 0, "2026-12-20"],
+    ]);
+    expect(areas[1]!.topics).toEqual([
+      { ref: "cka/storage/classes", count: 2 },
+      { ref: "cka/storage/volumes", count: 1 },
+    ]);
+    expect(reviewAreas([], "2026-12-02")).toEqual([]);
   });
 });

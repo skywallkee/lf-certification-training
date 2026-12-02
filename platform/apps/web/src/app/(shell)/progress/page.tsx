@@ -8,6 +8,7 @@ import { ReadinessRing } from "@/components/readiness-ring";
 import { StatusChip } from "@/components/status-chip";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
+import { shownStatus } from "@/lib/cert-status";
 import { formatLong } from "@/lib/dates";
 import { evidenceSummary, pct, READY_AT } from "@/lib/readiness";
 import { en } from "@/messages/en";
@@ -102,7 +103,7 @@ function CertCard({ p }: { p: CertProgress }) {
           </CardTitle>
           <p className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-muted-foreground">
             {/* A booked cert in focus is being studied: it reads "Studying", as on Certifications; the exam date follows. */}
-            <StatusChip status={p.focus && p.view.status === "booked" ? "studying" : p.view.status} />
+            <StatusChip status={shownStatus(p.view, p.focus)} />
             {p.focus ? (
               <span className="inline-flex items-center gap-1 font-semibold text-primary">
                 <Target aria-hidden="true" className="size-3.5" />

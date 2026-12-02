@@ -41,11 +41,6 @@ export function isHard(state: Pick<ReviewState, "lapses">): boolean {
   return state.lapses >= HARD_AFTER_LAPSES;
 }
 
-/** "Step 2 of 5": how far a question is through the intervals before it leaves the queue. */
-export function stepLabel(box: number): string {
-  return `Step ${Math.min(box, LAST_BOX) + 1} of ${INTERVAL_DAYS.length}`;
-}
-
 export interface QueueItem extends ReviewState {
   questionId: string;
   certCode: string;
@@ -67,4 +62,58 @@ export function pickSession<T extends QueueItem>(due: readonly T[], limit = 20):
     for (const lane of lanes) if (lane[i]) out.push(lane[i]!);
   }
   return out;
+}
+
+export interface AreaItem extends ReviewState {
+  certCode: string;
+  /** The question's competency refs ("cka/storage/classes"). */
+  competencyRefs: readonly string[];
+}
+
+export interface ReviewArea {
+  certCode: string;
+  /** The exam domain the questions belong to, or null when a question has no competency in its cert. */
+  domainKey: string | null;
+  /** Questions of the area in the queue, and how many of them are due today or earlier. */
+  total: number;
+  due: number;
+  hard: number;
+  /** The earliest date a question of the area is due. */
+  nextDueOn: IsoDate;
+  /** The topics (competency refs) behind those questions, the one with the most questions first. */
+  topics: { ref: string; count: number }[];
+}
+
+/**
+ * The review queue as areas to work on instead of single questions: one area per cert and exam domain, with the
+ * topics its questions are about. Areas with the most due come first, then the ones with the most hard questions.
+ */
+export function reviewAreas(queue: readonly AreaItem[], today: IsoDate): ReviewArea[] {
+  const areas = new Map<string, ReviewArea & { byTopic: Map<string, number> }>();
+  for (const q of queue) {
+    const prefix = `${q.certCode.toLowerCase()}/`;
+    const ref = q.competencyRefs.find((r) => r.startsWith(prefix));
+    const domainKey = ref?.split("/")[1] ?? null;
+    const key = `${q.certCode}/${domainKey ?? ""}`;
+    const area = areas.get(key) ?? { certCode: q.certCode, domainKey, total: 0, due: 0, hard: 0, nextDueOn: q.dueOn, topics: [], byTopic: new Map<string, number>() };
+    area.total += 1;
+    if (isDue(q, today)) area.due += 1;
+    if (isHard(q)) area.hard += 1;
+    if (q.dueOn < area.nextDueOn) area.nextDueOn = q.dueOn;
+    if (ref) area.byTopic.set(ref, (area.byTopic.get(ref) ?? 0) + 1);
+    areas.set(key, area);
+  }
+  return [...areas.values()]
+    .map(({ byTopic, ...area }) => ({
+      ...area,
+      topics: [...byTopic].map(([ref, count]) => ({ ref, count })).sort((a, b) => b.count - a.count || a.ref.localeCompare(b.ref)),
+    }))
+    .sort(
+      (a, b) =>
+        b.due - a.due ||
+        b.hard - a.hard ||
+        b.total - a.total ||
+        a.certCode.localeCompare(b.certCode) ||
+        (a.domainKey ?? "").localeCompare(b.domainKey ?? ""),
+    );
 }

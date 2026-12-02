@@ -37,7 +37,7 @@ export const en = {
       saved: "Bookmarked lessons, questions and notes",
       labs: "Hands-on tasks on a real cluster",
       mocks: "Timed practice exams",
-      plan: "Week-by-week plan to your exam date",
+      plan: "Day-by-day plan to your exam date",
       progress: "Readiness per cert and what it's built from",
     },
   },

@@ -58,7 +58,7 @@ function planBlock(p: CertPlan): string[] {
   const week = p.plan.weeks[0];
   const lines = [
     `${p.cert.code} exam on ${formatLong(p.date.examOn)} (${p.date.booked ? "booked" : "target date"}), ${p.plan.daysLeft} day${p.plan.daysLeft === 1 ? "" : "s"} left`,
-    p.plan.paceNote,
+    p.plan.note,
   ];
   if (week) {
     lines.push("", `This week${week.minutes > 0 ? `, about ${formatMinutes(week.minutes)}` : ""}:`, ...weekLines(week));
@@ -123,7 +123,7 @@ export function examEmail(learner: Learner, r: Extract<DueReminder, { kind: "exa
       ]
     : [
         `Your ${r.cert} exam is in one week, on ${formatLong(r.examOn)}.`,
-        ...(plan?.plan ? ["", plan.plan.paceNote] : []),
+        ...(plan?.plan ? ["", plan.plan.note] : []),
         "",
         "For this last week:",
         ...(plan?.plan?.weeks[0] ? weekLines(plan.plan.weeks[0]) : [`- Review and light practice: ${url("/review")}`]),

@@ -22,14 +22,21 @@ test("a learner sees a weekly plan to their booked exam and adds a target date f
   await expect(cka.getByText(/\(booked\)/)).toBeVisible();
   await expect(cka.getByRole("heading", { name: /^This week/ })).toBeVisible();
   await expect(cka.getByRole("link", { name: "Clear your review queue, a few minutes a day" })).toBeVisible();
-  await expect(cka.getByText(/On track|Tight|Behind|Ready/).first()).toBeVisible();
+  await expect(cka.getByText(/^(Ready|Comfortable|On track|Doable with more time|Very demanding|Not realistic)$/).first()).toBeVisible();
   await cka.getByText(/^Weeks ahead/).click();
   await expect(cka.getByRole("table", { name: "CKA plan, week by week" })).toBeVisible();
+  // The calendar opens on today, with what to study and the day's time.
+  await expect(cka.getByRole("heading", { name: /^Today, / })).toBeVisible();
+  await expect(cka.getByLabel("Study time on this day")).toBeVisible();
   await expectAccessible(page, "plan page");
 
   // A target date (not booked) for a cert with no plan yet.
   await page.getByText("Plan another cert").click();
   await page.getByLabel("Cert", { exact: true }).selectOption("CKS");
+  // The form says how achievable a date is before it is saved.
+  await expect(page.getByText(/of study left for CKS\. At the study time you set, the earliest realistic exam date is/)).toBeVisible();
+  await page.getByLabel("Exam date", { exact: true }).fill(isoIn(3));
+  await expect(page.getByText("Not realistic")).toBeVisible();
   await page.getByLabel("Exam date", { exact: true }).fill(isoIn(70));
   await page.getByRole("button", { name: "Build my plan" }).click();
   await expect(page.getByText("CKS target date saved. Your plan is updated.")).toBeVisible();
@@ -47,6 +54,58 @@ test("a learner sees a weekly plan to their booked exam and adds a target date f
   await cks.getByText("Change the exam date").click();
   await cks.getByRole("button", { name: "Remove the CKS exam date" }).click();
   await expect(page.getByRole("region", { name: /^CKS/ })).toHaveCount(0);
+});
+
+test("a learner sets study time, takes a day off and moves an item on the calendar", async ({ page }) => {
+  const id = await midId();
+  await signIn(page, "mid@example.com");
+  await page.goto("/plan");
+  const cka = page.getByRole("region", { name: /^CKA/ });
+
+  // Usual week: an hour a day, weekends off. Hours a week follows.
+  for (const day of ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]) await page.getByLabel(day, { exact: true }).selectOption("60");
+  for (const day of ["Saturday", "Sunday"]) await page.getByLabel(day, { exact: true }).selectOption("0");
+  await expect(page.getByText("5 h a week over 5 days.")).toBeVisible();
+  await page.getByRole("button", { name: "Save study time" }).click();
+  await expect(page.getByText("Study time saved. Your plan is updated.")).toBeVisible();
+  const [prefs] = await query<{ m: number[]; h: number }>("select study_minutes m, hours_per_week h from profile where user_id = $1", [id]);
+  expect(prefs).toEqual({ m: [60, 60, 60, 60, 60, 0, 0], h: 5 });
+
+  // A day off: the first study day after today that still has items.
+  const cells = cka.locator("[data-day]");
+  const days = await cells.evaluateAll((els) => els.map((e) => ({ day: e.getAttribute("data-day")!, items: [...e.querySelectorAll("[data-item]")].map((i) => i.getAttribute("data-item")!) })));
+  const busy = days.filter((d) => d.items.length > 0);
+  expect(busy.length).toBeGreaterThan(3);
+  const [, off, from, to] = busy as [unknown, (typeof busy)[number], (typeof busy)[number], (typeof busy)[number]];
+  await cka.locator(`[data-day="${off.day}"]`).click({ position: { x: 12, y: 12 } });
+  await cka.getByRole("button", { name: "Take this day off" }).click();
+  await expect(cka.getByText(/is a day off\.$/)).toBeVisible();
+  await expect(cka.locator(`[data-day="${off.day}"] [data-item]`)).toHaveCount(0);
+  expect(await query("select minutes from study_day where user_id = $1 and day = $2", [id, off.day])).toEqual([{ minutes: 0 }]);
+
+  // Drag an item to another day.
+  const key = await cka.locator(`[data-day="${from.day}"] [data-item]`).first().getAttribute("data-item");
+  await cka.locator(`[data-day="${from.day}"] [data-item]`).first().dragTo(cka.locator(`[data-day="${to.day}"]`));
+  await expect(cka.getByText(/^Moved /)).toBeVisible();
+  await expect(cka.locator(`[data-day="${to.day}"] [data-item="${key}"]`)).toBeVisible();
+  expect(await query("select day::text from study_pin where user_id = $1 and item_key = $2", [id, key])).toEqual([{ day: to.day }]);
+
+  // The same move without dragging: open the day, move its first item back by date.
+  await cka.locator(`[data-day="${to.day}"]`).click({ position: { x: 12, y: 12 } });
+  await cka.getByRole("button", { name: /^Move / }).first().click();
+  await cka.getByLabel("Move to").fill(from.day);
+  await cka.getByRole("button", { name: /^Move to / }).click();
+  await expect(cka.locator(`[data-day="${from.day}"] [data-item="${key}"]`)).toBeVisible();
+  await expectAccessible(page, "plan page with an open day");
+
+  // Undo everything, so later tests see the seeded plan.
+  await cka.getByRole("button", { name: "Undo my moves" }).click();
+  await expect(cka.getByRole("button", { name: "Undo my moves" })).toHaveCount(0);
+  await cka.locator(`[data-day="${off.day}"]`).click({ position: { x: 12, y: 12 } });
+  await cka.getByRole("button", { name: "Back to my usual time" }).click();
+  await expect(cka.getByText(/is back to your usual time\.$/)).toBeVisible();
+  await query("update profile set study_minutes = null, hours_per_week = 4 where user_id = $1", [id]);
+  await query("delete from study_day where user_id = $1", [id]);
 });
 
 test("a learner turns on reminders, gets the weekly plan once, and unsubscribes from the email link", async ({ page, request }) => {

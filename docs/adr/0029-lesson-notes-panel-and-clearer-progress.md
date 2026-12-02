@@ -14,7 +14,7 @@ page hard to follow.
 
 ## Decision
 
-1. **Many notes per lesson, in a new `lesson_note` table** (web migration 0011): a short random text id, the body,
+1. **Many notes per lesson, in a new `lesson_note` table** (web migration 0012): a short random text id, the body,
    and a `kind`: `lesson` (the whole lesson), `text` (with the index of the block in the lesson body, the heading
    above it and, when words were selected, the quote) or `video` (the narrated sentence and its time in seconds).
    The migration moves each existing lesson note into the table as a whole-lesson note. Notes on questions stay in

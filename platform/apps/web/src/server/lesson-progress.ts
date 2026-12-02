@@ -1,5 +1,5 @@
 import "server-only";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { getDb } from "@/db";
 import { lessonActivity, lessonProgress } from "@/db/schema";
 import { completionPct, EMPTY_ACTIVITY, isFinished, mergeActivity, type ActivityPatch, type LessonActivity } from "@/lib/lesson-progress";
@@ -37,6 +37,28 @@ export async function getLessonCompletion(userId: string): Promise<Map<string, L
   }
   for (const id of finished) if (!out.has(id)) out.set(id, { pct: 100, done: true, started: true });
   return out;
+}
+
+/**
+ * The lesson the learner touched last among `lessonIds` (read, watched or finished), and whether it is finished.
+ * The cert page's "Continue" button starts from it.
+ */
+export async function getLastLesson(userId: string, lessonIds: string[]): Promise<{ id: string; done: boolean } | null> {
+  if (lessonIds.length === 0) return null;
+  const db = getDb();
+  const [done, activity] = await Promise.all([
+    db
+      .select({ id: lessonProgress.lessonId, at: lessonProgress.completedAt })
+      .from(lessonProgress)
+      .where(and(eq(lessonProgress.userId, userId), inArray(lessonProgress.lessonId, lessonIds))),
+    db
+      .select({ id: lessonActivity.lessonId, at: lessonActivity.updatedAt })
+      .from(lessonActivity)
+      .where(and(eq(lessonActivity.userId, userId), inArray(lessonActivity.lessonId, lessonIds))),
+  ]);
+  const finished = new Set(done.map((r) => r.id));
+  const last = [...done, ...activity].sort((a, b) => b.at.getTime() - a.at.getTime())[0];
+  return last ? { id: last.id, done: finished.has(last.id) } : null;
 }
 
 /**
