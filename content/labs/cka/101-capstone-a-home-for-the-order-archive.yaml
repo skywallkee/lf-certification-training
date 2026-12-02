@@ -1,0 +1,509 @@
+id: cka-capstone-storage
+title: "Capstone: A home for the order archive"
+summary: "Section capstone. Put existing data on the node behind a volume and a claim, move a running app onto it, give a second app its own corner of the same volume, and get a third one its storage on demand."
+lessons:
+  - cka-storage-class
+  - cka-persistent-volumes
+  - cka-persistent-volume-claims
+  - cka-using-pvcs-in-pods
+  - cka-application-configuration
+competencies:
+  - cka/storage/manage-persistent-volumes-persistent-volume
+  - cka/storage/configure-volume-types-access-modes
+  - cka/storage/implement-storage-classes-dynamic-volume
+type: build
+level: 3
+minutes: 30
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+docs:
+  - title: "Kubernetes docs: Persistent Volumes"
+    url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/
+  - title: "Kubernetes docs: Configure a Pod to Use a PersistentVolume for Storage"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-persistent-volume-storage/
+  - title: "Kubernetes docs: Volumes, using subPath"
+    url: https://kubernetes.io/docs/concepts/storage/volumes/#using-subpath
+  - title: "Kubernetes docs: Storage Classes"
+    url: https://kubernetes.io/docs/concepts/storage/storage-classes/
+
+scenario: |
+  The reports team at Larkspur Outfitters keeps every order ever placed in an archive. The app that writes it,
+  `order-archive` in the namespace `reports`, was deployed in a hurry: its data directory is an `emptyDir`, so
+  each new pod starts with an empty archive. The real archive of the past years still lies on the node, in
+  `/srv/larkspur/order-archive`, as the file `orders.log`.
+
+  Two more apps in `reports` wait for storage: `invoice-export`, which should write next to the archive, and
+  `report-builder`, which has never started.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: order-archive
+    namespace: reports
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: order-archive
+    template:
+      metadata:
+        labels:
+          app: order-archive
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: archive
+            image: busybox:1.37
+            command: ["sh", "-c", "echo \"$HOSTNAME started\" >> /data/orders.log; exec sleep 3600000"]
+            volumeMounts:
+              - name: data
+                mountPath: /data
+        volumes:
+          - name: data
+            emptyDir: {}
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: invoice-export
+    namespace: reports
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: invoice-export
+    template:
+      metadata:
+        labels:
+          app: invoice-export
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: export
+            image: busybox:1.37
+            command: ["sh", "-c", "echo \"$HOSTNAME exported\" >> /out/invoices.csv; exec sleep 3600000"]
+            volumeMounts:
+              - name: out
+                mountPath: /out
+        volumes:
+          - name: out
+            emptyDir: {}
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: report-cache
+    namespace: reports
+  spec:
+    storageClassName: fast-ssd
+    accessModes: [ReadWriteOnce]
+    resources:
+      requests:
+        storage: 1Gi
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: report-builder
+    namespace: reports
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: report-builder
+    template:
+      metadata:
+        labels:
+          app: report-builder
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: builder
+            image: busybox:1.37
+            command: ["sh", "-c", "echo warm > /cache/state; exec sleep 3600000"]
+            volumeMounts:
+              - name: cache
+                mountPath: /cache
+        volumes:
+          - name: cache
+            persistentVolumeClaim:
+              claimName: report-cache
+
+# The archive of the past years, written to the node before the learner arrives.
+setup: |
+  timeout 60 sh -c "until kubectl -n kube-system get serviceaccount default > /dev/null 2>&1; do sleep 1; done"
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: lfct-seed-archive
+    namespace: kube-system
+  spec:
+    restartPolicy: Never
+    volumes:
+      - name: archive
+        hostPath:
+          path: /srv/larkspur/order-archive
+          type: DirectoryOrCreate
+    containers:
+      - name: seed
+        image: busybox:1.37
+        command: ["sh", "-c", "echo '2025 archive: 18230 orders' > /archive/orders.log"]
+        volumeMounts:
+          - name: archive
+            mountPath: /archive
+  YAML
+  kubectl -n kube-system wait --for=jsonpath='{.status.phase}'=Succeeded pod/lfct-seed-archive --timeout=150s
+  kubectl -n kube-system delete pod lfct-seed-archive
+  kubectl -n reports rollout status deployment/order-archive --timeout=150s
+  kubectl -n reports rollout status deployment/invoice-export --timeout=150s
+
+tasks:
+  - id: volume
+    title: Put the archive behind a volume and a claim
+    weight: 25
+    goal: |
+      Offer the node's directory `/srv/larkspur/order-archive` as a PersistentVolume named `pv-order-archive`:
+      5Gi, mountable read-write by a single node. Its data must stay on the node if its claim is ever deleted.
+
+      Then create a claim named `order-archive` in `reports` that asks for 2Gi and binds to exactly this
+      volume. The cluster also hands out new, empty volumes on demand: the claim must not end up with one of
+      those. The goal is reached when the claim shows `Bound`.
+    hints:
+      - "A claim and a volume find each other by size, access mode and storage class. What class does a claim get when it names none?"
+      - "With a default StorageClass in the cluster, a claim without a class asks for a new volume. A hand-made volume is only considered when the classes of both sides are the same, and the empty string is a class too. See 'The default class and the empty string' in the Storage Class lesson."
+      - "Write a hostPath PersistentVolume with the reclaim policy Retain, and a claim with the same storageClassName as the volume (a made-up name on both, or the empty string on the claim). Naming the volume in the claim makes the match certain."
+    checks:
+      - id: claim-bound
+        description: The claim order-archive is bound to pv-order-archive
+        failMessage: The claim order-archive in reports is not bound to the volume pv-order-archive.
+        wait: 30s
+        script: |
+          c=$(kubectl -n reports get persistentvolumeclaim order-archive -o json)
+          [ "$(jq -r '.status.phase' <<<"$c")" = Bound ]
+          [ "$(jq -r '.spec.volumeName' <<<"$c")" = pv-order-archive ]
+      - id: volume-as-asked
+        description: pv-order-archive offers the node directory with the size, access mode and reclaim policy asked for
+        failMessage: pv-order-archive is missing, or it is not 5Gi of /srv/larkspur/order-archive, read-write for a single node, with data that stays when the claim goes.
+        script: |
+          kubectl get persistentvolume pv-order-archive -o json | jq -e '
+            ((.spec.hostPath.path // .spec.local.path // "") | sub("/+$"; "")) == "/srv/larkspur/order-archive"
+            and .spec.capacity.storage == "5Gi"
+            and .spec.accessModes == ["ReadWriteOnce"]
+            and .spec.persistentVolumeReclaimPolicy == "Retain"' >/dev/null
+
+  - id: mount
+    title: Move order-archive onto the claim
+    weight: 25
+    goal: |
+      The Deployment `order-archive` must keep its directory `/data` on the claim `order-archive`. Its pod must
+      then see the archive of the past years in `/data/orders.log` and add its own start line to that same
+      file.
+
+      Do not change what the app runs.
+    hints:
+      - "Two places in the pod template are involved: one says which storage the pod uses, the other where a container sees it."
+      - "A pod uses a claim through a volume of the type persistentVolumeClaim. See 'The Pod manifest' in the lesson on using claims in pods."
+      - "Replace the emptyDir volume of the Deployment with one that names the claim, keep the mount at /data, and read the file in the new pod."
+    checks:
+      - id: archive-on-claim
+        description: order-archive writes to the old archive through its claim
+        failMessage: The pod of order-archive does not mount the claim order-archive at /data, or it does not see the old archive and its own start line in /data/orders.log.
+        wait: 60s
+        script: |
+          d=$(kubectl -n reports get deployment order-archive -o json)
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = "$(jq -r '.status.replicas' <<<"$d")" ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" = 1 ]
+          jq -e '.spec.template.spec as $pod
+            | [$pod.containers[].volumeMounts[]? | select((.mountPath | sub("/+$"; "")) == "/data" and (.subPath // "") == "") | .name] as $names
+            | [$pod.volumes[] | select(.name as $n | $names | index($n)) | select(.persistentVolumeClaim.claimName == "order-archive")]
+            | length == 1' <<<"$d" >/dev/null
+          kubectl -n reports exec deploy/order-archive -- sh -c 'grep -q "^2025 archive" /data/orders.log && grep -q "^$HOSTNAME started" /data/orders.log'
+      - id: same-app
+        guard: true
+        description: order-archive still runs what it ran before
+        failMessage: The container of order-archive no longer runs its original command.
+        script: |
+          kubectl -n reports get deployment order-archive -o json \
+            | jq -e '.spec.template.spec.containers[0] | .image == "busybox:1.37" and (((.command // []) + (.args // [])) | join(" ") | test(">> /data/orders.log; exec sleep"))' >/dev/null
+
+  - id: corner
+    title: Give invoice-export its own corner
+    weight: 20
+    goal: |
+      `invoice-export` writes the file `/out/invoices.csv`. Its files must land on the same volume as the
+      archive, in the directory `invoices`: the pod of `order-archive` must see the export as
+      `/data/invoices/invoices.csv`.
+
+      `invoice-export` must see nothing but its own directory: `orders.log` must not show up anywhere under
+      `/out`. Do not change what the app runs.
+    hints:
+      - "Both pods can mount the same claim here, because they run on the same node. The question is how much of the volume a container gets to see."
+      - "A volume mount can point at a directory inside the volume instead of its root. See 'subPath: mount less than the whole volume' in the application configuration lesson."
+      - "Give invoice-export a volume for the claim order-archive and mount it at /out with the subPath invoices. Then list /data in the archive pod."
+    checks:
+      - id: export-on-the-volume
+        description: The export lands in the directory invoices of the archive's volume
+        failMessage: The pod of order-archive does not see a file /data/invoices/invoices.csv written by the running pod of invoice-export.
+        wait: 60s
+        script: |
+          d=$(kubectl -n reports get deployment invoice-export -o json)
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = "$(jq -r '.status.replicas' <<<"$d")" ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" = 1 ]
+          pod=$(kubectl -n reports exec deploy/invoice-export -- sh -c 'echo $HOSTNAME')
+          kubectl -n reports exec deploy/order-archive -- grep -q "^$pod exported" /data/invoices/invoices.csv
+      - id: only-its-corner
+        guard: true
+        description: invoice-export sees its own file and not the archive
+        failMessage: invoice-export can see orders.log under /out, or it no longer writes /out/invoices.csv.
+        wait: 15s
+        script: |
+          kubectl -n reports exec deploy/invoice-export -- sh -c '[ -s /out/invoices.csv ] && [ -z "$(find /out -name orders.log)" ]'
+
+  - id: on-demand
+    title: Get report-builder its cache
+    weight: 20
+    goal: |
+      The Deployment `report-builder` has never started. It waits for the claim `report-cache`. Get it running
+      with a claim of that name, 1Gi, bound to a volume that the cluster created on demand. Do not make that
+      volume by hand.
+
+      How you get there is up to you. The goal is reached when the claim is `Bound` and `report-builder` is
+      available.
+    hints:
+      - "Describe the claim. Its events say what it is waiting for."
+      - "A claim names a class, and a class names a provisioner. `kubectl get storageclass` shows what this cluster has. The class of an existing claim cannot be changed. See 'How a claim becomes a volume' in the Storage Class lesson."
+      - "Either create the class the claim asks for, with the provisioner the cluster already uses, or delete the claim and create it again with a class that exists. Then watch the pod start."
+    checks:
+      - id: cache-bound
+        description: report-cache is bound to a volume the cluster created, and report-builder runs
+        failMessage: The claim report-cache is not bound to a volume created on demand, or report-builder is not available yet.
+        wait: 60s
+        script: |
+          c=$(kubectl -n reports get persistentvolumeclaim report-cache -o json)
+          [ "$(jq -r '.status.phase' <<<"$c")" = Bound ]
+          pv=$(jq -r '.spec.volumeName' <<<"$c")
+          [ -n "$(kubectl get persistentvolume "$pv" -o jsonpath='{.metadata.annotations.pv\.kubernetes\.io/provisioned-by}')" ]
+          [ "$(kubectl -n reports get deployment report-builder -o jsonpath='{.status.availableReplicas}')" = 1 ]
+          kubectl -n reports exec deploy/report-builder -- grep -q warm /cache/state
+
+  - id: where
+    title: Find the cache on the node
+    weight: 10
+    goal: |
+      The backup team asks where the data of `report-cache` really lies. Save the directory on the node that
+      holds the claim's data, the path alone, to `/opt/answers/report-cache-path.txt` on your workstation.
+    hints:
+      - "A claim points at a volume, and the volume knows where its data is."
+      - "`kubectl get pv <name> -o yaml` shows the source of a volume in its spec. A volume made on demand has one too."
+      - "Read the volume name from the claim, then the path from the volume's spec, and write it to the file."
+    checks:
+      - id: cache-path
+        description: The file holds the node directory of the volume behind report-cache
+        failMessage: /opt/answers/report-cache-path.txt is missing, or it does not hold the node directory of the volume bound to report-cache.
+        runIn: workstation
+        script: |
+          pv=$(kubectl -n reports get persistentvolumeclaim report-cache -o jsonpath='{.spec.volumeName}')
+          [ -n "$pv" ]
+          want=$(kubectl get persistentvolume "$pv" -o json | jq -r '.spec.local.path // .spec.hostPath.path')
+          [ "$(tr -d '[:space:]' < /opt/answers/report-cache-path.txt | sed 's:/*$::')" = "${want%/}" ]
+
+solutions:
+  - title: A class name of your own for the hand-made volume, and the missing class for the cache
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolume
+      metadata:
+        name: pv-order-archive
+      spec:
+        capacity:
+          storage: 5Gi
+        accessModes: [ReadWriteOnce]
+        persistentVolumeReclaimPolicy: Retain
+        storageClassName: manual
+        hostPath:
+          path: /srv/larkspur/order-archive
+      ---
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: order-archive
+        namespace: reports
+      spec:
+        storageClassName: manual
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 2Gi
+      ---
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: fast-ssd
+      provisioner: rancher.io/local-path
+      reclaimPolicy: Delete
+      volumeBindingMode: WaitForFirstConsumer
+      YAML
+      kubectl -n reports patch deployment order-archive --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/volumes/0","value":{"name":"data","persistentVolumeClaim":{"claimName":"order-archive"}}}]'
+      kubectl -n reports patch deployment invoice-export --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/volumes/0","value":{"name":"out","persistentVolumeClaim":{"claimName":"order-archive"}}},
+        {"op":"add","path":"/spec/template/spec/containers/0/volumeMounts/0/subPath","value":"invoices"}]'
+      kubectl -n reports rollout status deployment/order-archive --timeout=120s
+      kubectl -n reports rollout status deployment/invoice-export --timeout=120s
+      kubectl -n reports rollout status deployment/report-builder --timeout=120s
+      pv=$(kubectl -n reports get pvc report-cache -o jsonpath='{.spec.volumeName}')
+      kubectl get pv "$pv" -o json | jq -r '.spec.local.path // .spec.hostPath.path' > /opt/answers/report-cache-path.txt
+  - title: The empty class with the volume named in the claim, and a new claim for the cache
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolume
+      metadata:
+        name: pv-order-archive
+      spec:
+        capacity:
+          storage: 5Gi
+        accessModes:
+          - ReadWriteOnce
+        persistentVolumeReclaimPolicy: Retain
+        hostPath:
+          path: /srv/larkspur/order-archive
+          type: Directory
+      ---
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: order-archive
+        namespace: reports
+      spec:
+        storageClassName: ""
+        volumeName: pv-order-archive
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 2Gi
+      YAML
+      kubectl -n reports delete persistentvolumeclaim report-cache
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: report-cache
+        namespace: reports
+      spec:
+        storageClassName: local-path
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi
+      YAML
+      kubectl -n reports patch deployment order-archive -p '{"spec":{"template":{"spec":{
+        "volumes":[{"name":"data","emptyDir":null,"persistentVolumeClaim":{"claimName":"order-archive"}}]}}}}'
+      kubectl -n reports rollout status deployment/order-archive --timeout=120s
+      kubectl -n reports patch deployment invoice-export -p '{"spec":{"template":{"spec":{
+        "volumes":[{"name":"archive","persistentVolumeClaim":{"claimName":"order-archive"}}],
+        "containers":[{"name":"export","volumeMounts":[{"name":"archive","mountPath":"/out","subPath":"invoices"}]}]}}}}'
+      kubectl -n reports rollout status deployment/invoice-export --timeout=120s
+      kubectl -n reports rollout restart deployment/report-builder
+      kubectl -n reports rollout status deployment/report-builder --timeout=120s
+      kubectl get pv -o json | jq -r '.items[] | select(.spec.claimRef.name == "report-cache") | .spec.local.path // .spec.hostPath.path' > /opt/answers/report-cache-path.txt
+
+wrong:
+  - title: A claim without a class, which asks for a new volume
+    fails: claim-bound
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolume
+      metadata:
+        name: pv-order-archive
+      spec:
+        capacity:
+          storage: 5Gi
+        accessModes: [ReadWriteOnce]
+        persistentVolumeReclaimPolicy: Retain
+        hostPath:
+          path: /srv/larkspur/order-archive
+      ---
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: order-archive
+        namespace: reports
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 2Gi
+      YAML
+  - title: The node directory mounted straight into the pod, without the claim
+    fails: archive-on-claim
+    script: |
+      kubectl -n reports patch deployment order-archive --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/volumes/0","value":{"name":"data","hostPath":{"path":"/srv/larkspur/order-archive"}}}]'
+      kubectl -n reports rollout status deployment/order-archive --timeout=120s
+  - title: The whole volume mounted in invoice-export
+    fails: export-on-the-volume
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolume
+      metadata:
+        name: pv-order-archive
+      spec:
+        capacity:
+          storage: 5Gi
+        accessModes: [ReadWriteOnce]
+        persistentVolumeReclaimPolicy: Retain
+        storageClassName: manual
+        hostPath:
+          path: /srv/larkspur/order-archive
+      ---
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: order-archive
+        namespace: reports
+      spec:
+        storageClassName: manual
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 2Gi
+      YAML
+      kubectl -n reports patch deployment order-archive --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/volumes/0","value":{"name":"data","persistentVolumeClaim":{"claimName":"order-archive"}}}]'
+      kubectl -n reports patch deployment invoice-export --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/volumes/0","value":{"name":"out","persistentVolumeClaim":{"claimName":"order-archive"}}}]'
+      kubectl -n reports rollout status deployment/order-archive --timeout=120s
+      kubectl -n reports rollout status deployment/invoice-export --timeout=120s
+  - title: A hand-made volume in the class the claim asks for
+    fails: cache-bound
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolume
+      metadata:
+        name: pv-report-cache
+      spec:
+        capacity:
+          storage: 1Gi
+        accessModes: [ReadWriteOnce]
+        storageClassName: fast-ssd
+        hostPath:
+          path: /srv/larkspur/report-cache
+      YAML
+      kubectl -n reports rollout status deployment/report-builder --timeout=120s
+  - title: The path inside the container instead of the one on the node
+    fails: cache-path
+    script: |
+      echo /cache > /opt/answers/report-cache-path.txt
