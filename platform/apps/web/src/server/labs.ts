@@ -1,6 +1,7 @@
 import "server-only";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import {
+  type CheckProgress,
   ACTIVE_STATUSES,
   labSessionMinutes,
   minutesUsed,
@@ -277,6 +278,17 @@ export async function callController<T>(path: string, init: { method?: string; t
   const body = (await res.json().catch(() => ({}))) as T & { error?: string };
   if (!res.ok) throw new ControllerError(body.error ?? `The lab controller answered ${res.status}.`, res.status);
   return body;
+}
+
+/** The check results a learner may see: the grader's raw output (`detail`) stays on the server. */
+export function publicProgress(progress: CheckProgress): CheckProgress {
+  return { ...progress, results: progress.results.map(({ detail: _detail, ...r }) => r) };
+}
+
+/** Where the controller's newest grading run of a session stands; null when it has none. */
+export async function getCheckProgress(sessionId: string): Promise<CheckProgress | null> {
+  const out = await callController<{ progress: CheckProgress | null }>(`/sessions/${sessionId}/check`, { method: "GET", timeoutMs: 5000 });
+  return out.progress ? publicProgress(out.progress) : null;
 }
 
 export class ControllerError extends Error {

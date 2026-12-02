@@ -13,6 +13,7 @@ import { ExercisePanel } from "@/components/labs/exercise-panel";
 import type { PlayerTask } from "@/components/labs/lab-player";
 import { SessionTimer } from "@/components/labs/session-timer";
 import { TerminalPane } from "@/components/labs/terminal-pane";
+import { useCheckRun } from "@/components/labs/use-check-run";
 import { usePlayerState } from "@/components/labs/use-player-state";
 import { TabTitle } from "@/components/labs/tab-title";
 import { SampleBadge } from "@/components/status-chip";
@@ -71,7 +72,6 @@ export function MockPlayer(props: MockPlayerProps) {
   const setTab = (t: "tasks" | "docs") => save({ tab: t });
   const flags = saved.flags;
   const [results, setResults] = useState<CheckResult[]>(props.lastResults);
-  const [checkingTask, setCheckingTask] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [starting, startStarting] = useTransition();
   const [grading, setGrading] = useState<null | "submit" | "time">(props.initial.ending ? "submit" : null);
@@ -191,14 +191,22 @@ export function MockPlayer(props: MockPlayerProps) {
     });
   };
 
-  const checkTask = async (taskId: string) => {
-    setCheckingTask(taskId);
+  // Practice mode: a task's check runs in the background on the lab controller and is followed here.
+  const { progress: run, error: checkError, start: startCheck, checking } = useCheckRun(props.sessionId, {
+    watch: grading !== null,
+    onDone: (p) => setResults((r) => [...r.filter((x) => x.taskId !== p.taskId), ...p.results]),
+  });
+  const [askedTask, setAskedTask] = useState<string | null>(null);
+  const checkingTask = checking ? (run?.state === "running" && run.taskId ? run.taskId : askedTask) : null;
+  const checkTask = (taskId: string) => {
     setNotice(null);
-    const out = await checkMockTaskAction(props.sessionId, taskId);
-    setCheckingTask(null);
-    if (out.ok) setResults((r) => [...r.filter((x) => x.taskId !== taskId), ...out.results]);
-    else setNotice(out.error);
+    setAskedTask(taskId);
+    void startCheck(() => checkMockTaskAction(props.sessionId, taskId));
   };
+  useEffect(() => {
+    if (checkError) setNotice(checkError);
+  }, [checkError]);
+  const waiting = checking && run?.kind === "check" && run.state === "running" ? run.waiting : [];
 
   const states: Record<string, "passed" | "failed" | "unchecked" | "checking"> = { ...taskStates(props.tasks, results) };
   if (checkingTask) states[checkingTask] = "checking";
@@ -300,7 +308,10 @@ export function MockPlayer(props: MockPlayerProps) {
           <section aria-live="polite" className="flex max-w-md flex-col items-center gap-3 rounded-lg border bg-card p-8 text-center">
             <Loader2 aria-hidden="true" className="size-8 animate-spin text-primary motion-reduce:animate-none" />
             <h2 className="text-lg font-semibold">{started ? (grading === "time" ? en.mocks.timeUp : en.mocks.grading) : "Removing your clusters…"}</h2>
-            <p className="text-sm text-muted-foreground">You will see your results here when it is done.</p>
+            <p className="text-sm text-muted-foreground">
+              {started && run?.kind === "final" && run.state === "running" ? `${en.labs.checkProgress(run.done, run.total)} ` : null}
+              You will see your results here when it is done.
+            </p>
           </section>
         </div>
       ) : !started ? (
@@ -362,6 +373,7 @@ export function MockPlayer(props: MockPlayerProps) {
                   onCurrentChange={(current) => save({ current })}
                   onFlagsChange={(next) => save({ flags: next })}
                   hideStates={props.mode === "exam"}
+                  waiting={waiting}
                   noun="Task"
                   renderActions={
                     props.mode === "practice"

@@ -96,6 +96,11 @@ export const en = {
     keepWorking: "Keep working",
     check: "Check my work",
     checking: "Checking…",
+    checkProgress: (done: number, total: number) => `Checked ${done} of ${total}…`,
+    checkWaiting: (count: number) =>
+      `${count === 1 ? "One check is" : `${count} checks are`} not true yet. Still trying for a little while, in case your changes need a moment. You can keep working meanwhile.`,
+    checkTaskRunning: "Checking this exercise…",
+    checkStillTrying: (seconds: number) => `Not true yet. Trying again for up to ${seconds} s.`,
     noChecksYet: "No checks run yet. Press Check my work whenever you want feedback; it does not end the lab.",
     checkSummary: (passed: number, total: number) => `${passed} of ${total} check${total === 1 ? "" : "s"} passed.`,
     extend: (minutes: number) => `Extend ${minutes} min`,
