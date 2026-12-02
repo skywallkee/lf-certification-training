@@ -1,0 +1,306 @@
+id: cka-gateway-storefront-through-a-gateway
+title: "The storefront through a Gateway"
+summary: "Create a Gateway in the platform team's namespace and attach a route from the shop team's namespace to it."
+lessons: [cka-gateway-api]
+competencies:
+  - cka/servicing-networking/gateway-api-manage-ingress-traffic
+type: build
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+docs:
+  - title: "Kubernetes docs: Gateway API"
+    url: https://kubernetes.io/docs/concepts/services-networking/gateway/
+  - title: "Gateway API docs: HTTP routing"
+    url: https://gateway-api.sigs.k8s.io/guides/http-routing/
+
+scenario: |
+  Larkspur Outfitters moves from Ingress to Gateway API. The platform team will own the entrance to the
+  cluster, in the namespace `gateways`. Each application team writes its own routes in its own namespace.
+  The shop team goes first, with the Service `storefront` in `shop`. No Gateway exists yet.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: gateways
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: echo
+    namespace: shop
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=${APP} path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            env:
+              - name: APP
+                value: storefront
+            volumeMounts:
+              - name: echo
+                mountPath: /etc/nginx/templates
+        volumes:
+          - name: echo
+            configMap:
+              name: echo
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    selector:
+      app: storefront
+    ports:
+      - port: 80
+        targetPort: 80
+
+setup: |
+  kubectl -n shop rollout status deployment/storefront --timeout=150s
+
+tasks:
+  - id: gateway
+    title: Open the entrance
+    weight: 40
+    goal: |
+      Create a Gateway named `larkspur` in the namespace `gateways` that accepts HTTP on port 80, using the
+      Gateway class this cluster offers. The job is done when the Gateway reports that it is programmed.
+    hints:
+      - "Find out what the cluster offers before you write anything: which Gateway classes exist?"
+      - "A Gateway names its class and lists listeners, each with a name, a protocol and a port."
+      - "Write the Gateway with one HTTP listener on port 80, then read its status conditions with `kubectl describe`."
+    checks:
+      - id: gateway-programmed
+        description: The Gateway larkspur in gateways is programmed
+        failMessage: The Gateway larkspur is missing in gateways, or its status does not say Programmed yet. Read its conditions.
+        wait: 30s
+        script: |
+          [ "$(kubectl -n gateways get gateway larkspur -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}')" = True ]
+      - id: http-80
+        description: The Gateway listens for HTTP on port 80
+        failMessage: The Gateway larkspur has no HTTP listener on port 80.
+        script: |
+          kubectl -n gateways get gateway larkspur -o jsonpath='{range .spec.listeners[*]}{.protocol}:{.port}{"\n"}{end}' | grep -qx 'HTTP:80'
+
+  - id: route
+    title: Route the shop's host name
+    weight: 60
+    goal: |
+      Requests for `shop.larkspur.example` that arrive at the Gateway `larkspur` must reach the Service
+      `storefront`. The route belongs to the shop team: it must live in the namespace `shop`. Requests for
+      other host names must not reach the storefront, and no Ingress may be used.
+
+      The Gateway answers on the cluster's own address, so you can test from your terminal without DNS:
+      `curl -H 'Host: shop.larkspur.example' http://k8s/`.
+    hints:
+      - "Create the route, then read its status. Does it say which Gateway accepted it?"
+      - "A route attaches only when both sides agree: the route names the Gateway, and the Gateway's listener allows routes from that namespace."
+      - "Name the Gateway's namespace in the route's parent reference, and let the listener allow routes from the namespace shop."
+    checks:
+      - id: storefront-answers
+        description: shop.larkspur.example reaches the storefront through the Gateway
+        failMessage: A request for shop.larkspur.example does not reach the storefront yet. Read the status of the route and of the Gateway.
+        wait: 30s
+        script: |
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://k8s/tents/3 | grep -qx 'app=storefront path=/tents/3'
+      - id: route-in-shop
+        description: A route in the namespace shop is accepted by the Gateway
+        failMessage: No HTTPRoute in the namespace shop is accepted by the Gateway larkspur.
+        wait: 20s
+        script: |
+          kubectl -n shop get httproute -o jsonpath='{range .items[*]}{range .status.parents[*]}{.parentRef.name}={.conditions[?(@.type=="Accepted")].status}{"\n"}{end}{end}' | grep -qx 'larkspur=True'
+      - id: no-ingress
+        guard: true
+        description: No Ingress is used
+        failMessage: There is an Ingress in the cluster. Larkspur is moving to Gateway API, so use a Gateway and a route.
+        script: |
+          [ -z "$(kubectl get ingress --all-namespaces -o name)" ]
+      - id: other-hosts
+        guard: true
+        description: Other host names do not reach the storefront
+        failMessage: A request for another host name reaches the storefront. Name the host in the route.
+        script: |
+          if curl -s -m 5 -H 'Host: blog.larkspur.example' http://k8s/ | grep -q 'app='; then exit 1; fi
+
+solutions:
+  - title: A listener that allows routes from every namespace
+    script: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      metadata:
+        name: larkspur
+        namespace: gateways
+      spec:
+        gatewayClassName: traefik
+        listeners:
+          - name: http
+            protocol: HTTP
+            port: 80
+            allowedRoutes:
+              namespaces:
+                from: All
+      ---
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: storefront
+        namespace: shop
+      spec:
+        parentRefs:
+          - name: larkspur
+            namespace: gateways
+        hostnames:
+          - shop.larkspur.example
+        rules:
+          - backendRefs:
+              - name: storefront
+                port: 80
+      EOF
+  - title: A listener that allows only labelled namespaces
+    script: |
+      kubectl label namespace shop gateway-access=larkspur
+      kubectl apply -f - <<'EOF'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      metadata:
+        name: larkspur
+        namespace: gateways
+      spec:
+        gatewayClassName: traefik
+        listeners:
+          - name: web
+            protocol: HTTP
+            port: 80
+            allowedRoutes:
+              namespaces:
+                from: Selector
+                selector:
+                  matchLabels:
+                    gateway-access: larkspur
+      ---
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: shop-web
+        namespace: shop
+      spec:
+        parentRefs:
+          - name: larkspur
+            namespace: gateways
+            sectionName: web
+        hostnames:
+          - shop.larkspur.example
+        rules:
+          - matches:
+              - path:
+                  type: PathPrefix
+                  value: /
+            backendRefs:
+              - name: storefront
+                port: 80
+      EOF
+
+wrong:
+  - title: A Gateway that only allows routes from its own namespace
+    fails: storefront-answers
+    script: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      metadata:
+        name: larkspur
+        namespace: gateways
+      spec:
+        gatewayClassName: traefik
+        listeners:
+          - name: http
+            protocol: HTTP
+            port: 80
+      ---
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: storefront
+        namespace: shop
+      spec:
+        parentRefs:
+          - name: larkspur
+            namespace: gateways
+        hostnames:
+          - shop.larkspur.example
+        rules:
+          - backendRefs:
+              - name: storefront
+                port: 80
+      EOF
+  - title: A route that does not say in which namespace its Gateway lives
+    fails: route-in-shop
+    script: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      metadata:
+        name: larkspur
+        namespace: gateways
+      spec:
+        gatewayClassName: traefik
+        listeners:
+          - name: http
+            protocol: HTTP
+            port: 80
+            allowedRoutes:
+              namespaces:
+                from: All
+      ---
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: storefront
+        namespace: shop
+      spec:
+        parentRefs:
+          - name: larkspur
+        hostnames:
+          - shop.larkspur.example
+        rules:
+          - backendRefs:
+              - name: storefront
+                port: 80
+      EOF
+  - title: An Ingress instead of a Gateway
+    fails: no-ingress
+    script: |
+      kubectl -n shop create ingress storefront --class=traefik --rule="shop.larkspur.example/*=storefront:80"

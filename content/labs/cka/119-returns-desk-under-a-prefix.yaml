@@ -1,0 +1,265 @@
+id: cka-ingress-returns-under-a-prefix
+title: "The returns desk under a prefix"
+summary: "Publish an application under a path prefix it does not know about, so that the prefix is removed before the request reaches the pod."
+lessons: [cka-annotations-and-rewrite-target]
+competencies:
+  - cka/servicing-networking/ingress-controllers-ingress-resources
+type: build
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+docs:
+  - title: "Kubernetes docs: Ingress"
+    url: https://kubernetes.io/docs/concepts/services-networking/ingress/
+  - title: "Kubernetes docs: Annotations"
+    url: https://kubernetes.io/docs/concepts/overview/working-with-objects/annotations/
+
+scenario: |
+  Larkspur's returns desk is a small application of its own, the Service `returns` in `shop`. Customers must
+  find it on the shop's host name under `/returns`. The application was written to live at the root of a
+  site: it has pages such as `/labels/42` and knows nothing about a `/returns` prefix. The storefront already
+  answers on the same host through the Ingress `storefront`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: echo
+    namespace: shop
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=${APP} path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            env:
+              - name: APP
+                value: storefront
+            volumeMounts:
+              - name: echo
+                mountPath: /etc/nginx/templates
+        volumes:
+          - name: echo
+            configMap:
+              name: echo
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    selector:
+      app: storefront
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: returns
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: returns
+    template:
+      metadata:
+        labels:
+          app: returns
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            env:
+              - name: APP
+                value: returns
+            volumeMounts:
+              - name: echo
+                mountPath: /etc/nginx/templates
+        volumes:
+          - name: echo
+            configMap:
+              name: echo
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: returns
+    namespace: shop
+  spec:
+    selector:
+      app: returns
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    ingressClassName: nginx
+    rules:
+      - host: shop.larkspur.example
+        http:
+          paths:
+            - path: /
+              pathType: Prefix
+              backend:
+                service:
+                  name: storefront
+                  port:
+                    number: 80
+
+setup: |
+  kubectl -n shop rollout status deployment/storefront --timeout=150s
+  kubectl -n shop rollout status deployment/returns --timeout=150s
+  timeout 90 sh -c "until curl -s -m 3 -H 'Host: shop.larkspur.example' http://k8s/ | grep -q 'app=storefront'; do sleep 1; done"
+
+tasks:
+  - id: returns
+    title: Publish the returns desk under /returns
+    weight: 100
+    goal: |
+      On `shop.larkspur.example`, requests for `/returns` and everything below it must reach the Service
+      `returns`, with the prefix removed on the way:
+
+      - `/returns/labels/42` arrives at the application as `/labels/42`
+      - `/returns` and `/returns/` arrive as `/`
+
+      Every other path of the host keeps going to the storefront, with its path unchanged. The applications
+      answer with their name and the path they received.
+
+      The cluster's ingress controller answers on the cluster's own address, so you can test from your terminal
+      without DNS: `curl -H 'Host: shop.larkspur.example' http://k8s/`.
+    hints:
+      - "First publish the path without any rewrite and look at the path the returns application reports. What has to change?"
+      - "Rewriting is switched on with annotations, and annotations apply to every path of the Ingress that carries them."
+      - "Give the returns desk an Ingress of its own, with a regular expression path that captures what follows the prefix, and a rewrite target that uses the capture."
+    checks:
+      - id: prefix-removed
+        description: /returns/labels/42 reaches the returns application as /labels/42
+        failMessage: A request for /returns/labels/42 does not arrive at the returns application as /labels/42 yet.
+        wait: 20s
+        script: |
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://k8s/returns/labels/42 | grep -qx 'app=returns path=/labels/42'
+      - id: prefix-root
+        description: /returns and /returns/ reach the returns application as /
+        failMessage: A request for /returns or /returns/ does not arrive at the returns application as / yet.
+        wait: 20s
+        script: |
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://k8s/returns | grep -qx 'app=returns path=/'
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://k8s/returns/ | grep -qx 'app=returns path=/'
+      - id: storefront-paths
+        guard: true
+        description: Other paths still reach the storefront unchanged
+        failMessage: The storefront no longer receives its own paths unchanged. Only the returns desk's paths may be rewritten.
+        wait: 10s
+        script: |
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://k8s/tents/3 | grep -qx 'app=storefront path=/tents/3'
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://k8s/ | grep -qx 'app=storefront path=/'
+
+solutions:
+  - title: An Ingress of its own with rewrite-target and a capture group
+    script: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: returns
+        namespace: shop
+        annotations:
+          nginx.ingress.kubernetes.io/use-regex: "true"
+          nginx.ingress.kubernetes.io/rewrite-target: /$2
+      spec:
+        ingressClassName: nginx
+        rules:
+          - host: shop.larkspur.example
+            http:
+              paths:
+                - path: /returns(/|$)(.*)
+                  pathType: ImplementationSpecific
+                  backend:
+                    service:
+                      name: returns
+                      port:
+                        number: 80
+      EOF
+  - title: The other controller class, with a Middleware that strips the prefix
+    script: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: traefik.io/v1alpha1
+      kind: Middleware
+      metadata:
+        name: strip-returns
+        namespace: shop
+      spec:
+        stripPrefix:
+          prefixes:
+            - /returns
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: returns
+        namespace: shop
+        annotations:
+          traefik.ingress.kubernetes.io/router.middlewares: shop-strip-returns@kubernetescrd
+      spec:
+        ingressClassName: traefik
+        rules:
+          - host: shop.larkspur.example
+            http:
+              paths:
+                - path: /returns
+                  pathType: Prefix
+                  backend:
+                    service:
+                      name: returns
+                      port:
+                        number: 80
+      EOF
+
+wrong:
+  - title: The path published without a rewrite
+    fails: prefix-removed
+    script: |
+      kubectl -n shop create ingress returns --class=nginx --rule="shop.larkspur.example/returns*=returns:80"
+  - title: The fixed rewrite target, which sends every sub-path to the root
+    fails: prefix-removed
+    script: |
+      kubectl -n shop create ingress returns --class=nginx --rule="shop.larkspur.example/returns*=returns:80" \
+        --annotation nginx.ingress.kubernetes.io/rewrite-target=/

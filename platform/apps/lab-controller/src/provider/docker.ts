@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { Duplex } from "node:stream";
 import Docker from "dockerode";
 import WebSocket from "ws";
-import { type Config, METRICS_SERVER_IMAGE } from "../config.ts";
+import { type Config, METRICS_SERVER_IMAGE, TRAEFIK_IMAGE, TRAEFIK_SUPPORT_IMAGES } from "../config.ts";
 import type { ExecOptions, ExecResult, LabProvider, ProvisionContext, Resources, TerminalConnection } from "./types.ts";
 
 /**
@@ -29,6 +29,42 @@ const TTYD_PORT = 7681;
 export const IMAGE_CACHE_VOLUME = "lfct-image-cache";
 /** k3s imports every archive in this folder into containerd when it starts (its airgap mechanism). */
 const K3S_IMAGES_DIR = "/var/lib/rancher/k3s/agent/images";
+/** k3s applies every manifest in this folder when it starts. */
+const K3S_MANIFESTS_DIR = "/var/lib/rancher/k3s/server/manifests";
+
+/**
+ * How the Traefik that k3s ships is set up for a lab that asks for it, so that the manifests of the lessons work
+ * unchanged: it also acts on Ingresses of the class `nginx` and understands the ingress-nginx annotations (such as
+ * rewrite-target), it implements Gateway API under the GatewayClass `traefik` without creating a Gateway of its
+ * own, and it listens on 80 and 443 itself, because a Gateway listener must name a port Traefik listens on.
+ */
+export const TRAEFIK_MANIFEST = `apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    providers:
+      kubernetesIngressNGINX:
+        enabled: true
+      kubernetesGateway:
+        enabled: true
+    gateway:
+      enabled: false
+    ports:
+      web:
+        port: 80
+      websecure:
+        port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: nginx
+spec:
+  controller: k8s.io/ingress-nginx
+`;
 
 export interface DockerResources extends Resources {
   provider: "local-docker";
@@ -87,7 +123,8 @@ export class DockerProvider implements LabProvider {
   async provision(ctx: ProvisionContext): Promise<DockerResources> {
     const { sessionId, lab, deleteAfter } = ctx;
     const base = this.base(sessionId);
-    const labImages = [...new Set([...this.config.preloadImages, ...lab.images])];
+    const traefik = lab.images.includes(TRAEFIK_IMAGE);
+    const labImages = [...new Set([...this.config.preloadImages, ...lab.images, ...(traefik ? TRAEFIK_SUPPORT_IMAGES : [])])];
 
     await ctx.onStep("images", "Checking the cluster, tools and task images on this machine");
     await Promise.all([this.config.k3sImage, this.config.toolsImage, ...labImages].map((image) => this.ensureImage(image)));
@@ -112,17 +149,29 @@ export class DockerProvider implements LabProvider {
 
     // Every container starts at once: the grader and the workstation wait for the kubeconfigs on their own.
     const startCluster = async (name: string): Promise<[string, string]> => {
-      const k3sArgs = ["server", `--disable=${k3sDisabledAddons(lab.images).join(",")}`, `--tls-san=${name}`, `--write-kubeconfig=/output/${name}.yaml`, "--write-kubeconfig-mode=644"];
+      const disabled = k3sDisabledAddons(lab.images);
+      const k3sArgs = ["server", ...(disabled.length > 0 ? [`--disable=${disabled.join(",")}`] : []), `--tls-san=${name}`, `--write-kubeconfig=/output/${name}.yaml`, "--write-kubeconfig-mode=644"];
       const cluster = await this.docker.createContainer({
         name: `${base}-${name}`,
         Hostname: `${name}-node`,
         Image: this.config.k3sImage,
         // With the cache, link its archives into k3s's airgap image folder first; k3s imports them as it starts.
-        ...(cache
+        // Traefik's settings are a manifest k3s must find when it starts, or it would install Traefik twice.
+        ...(cache || traefik
           ? {
-              Entrypoint: ["/bin/sh", "-c", `mkdir -p ${K3S_IMAGES_DIR} && ln -sf /image-cache/${cache}/*.tar ${K3S_IMAGES_DIR}/ && exec /bin/k3s "$@"`, "k3s"],
+              Entrypoint: [
+                "/bin/sh",
+                "-c",
+                [
+                  ...(cache ? [`mkdir -p ${K3S_IMAGES_DIR}`, `ln -sf /image-cache/${cache}/*.tar ${K3S_IMAGES_DIR}/`] : []),
+                  ...(traefik ? [`mkdir -p ${K3S_MANIFESTS_DIR}`, `printf '%s' "$LFCT_TRAEFIK_MANIFEST" > ${K3S_MANIFESTS_DIR}/lfct-traefik.yaml`] : []),
+                  'exec /bin/k3s "$@"',
+                ].join(" && "),
+                "k3s",
+              ],
             }
           : {}),
+        ...(traefik ? { Env: [`LFCT_TRAEFIK_MANIFEST=${TRAEFIK_MANIFEST}`] } : {}),
         Cmd: k3sArgs,
         Labels: this.labels(sessionId, deleteAfter, "cluster"),
         HostConfig: {
@@ -204,6 +253,22 @@ export class DockerProvider implements LabProvider {
         );
       }),
     );
+
+    if (traefik) {
+      // k3s installs Traefik with a job after the node is up; the lab starts once it serves both kinds of routes.
+      await ctx.onStep("api", "Waiting for the ingress controller");
+      await Promise.all(
+        clusterNames.map((name) =>
+          this.waitFor(
+            sessionId,
+            resources,
+            `export KUBECONFIG=$HOME/.kube/clusters/${name}.yaml; kubectl -n kube-system rollout status deployment/traefik --timeout=5s >/dev/null 2>&1 && kubectl wait --for=condition=Accepted gatewayclass/traefik --timeout=5s >/dev/null 2>&1`,
+            300_000,
+            `the ingress controller of ${name} did not start`,
+          ),
+        ),
+      );
+    }
 
     // k3s imports the cached archives before its node turns Ready; anything it did not get is streamed in now.
     await ctx.onStep("load-images", cache ? "Checking the images in each cluster" : `Loading ${labImages.length} image${labImages.length === 1 ? "" : "s"} into ${plural ? "each cluster" : "the cluster"}`);
@@ -521,9 +586,12 @@ export function openTtyd(url: string, credential: string, size: { cols: number; 
   });
 }
 
-/** The k3s add-ons a lab's clusters start without: metrics-server stays on only for a lab that lists its image. */
+/** The k3s add-ons a lab's clusters start without: Traefik and metrics-server each stay on only for a lab that lists its image. */
 export function k3sDisabledAddons(labImages: string[]): string[] {
-  return labImages.includes(METRICS_SERVER_IMAGE) ? ["traefik"] : ["traefik", "metrics-server"];
+  return [
+    ...(labImages.includes(TRAEFIK_IMAGE) ? [] : ["traefik"]),
+    ...(labImages.includes(METRICS_SERVER_IMAGE) ? [] : ["metrics-server"]),
+  ];
 }
 
 /** "nginx:1.27" -> "docker.io/library/nginx:1.27", as containerd lists it. */

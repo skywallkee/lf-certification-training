@@ -1,0 +1,244 @@
+id: cka-gateway-ten-percent-new-storefront
+title: "Ten percent for the new storefront"
+summary: "Send about one request in ten to a new version of an application by weighting the backends of an HTTPRoute."
+lessons: [cka-practical-guide-to-gateway-api]
+competencies:
+  - cka/servicing-networking/gateway-api-manage-ingress-traffic
+type: build
+level: 2
+minutes: 10
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+docs:
+  - title: "Kubernetes docs: Gateway API"
+    url: https://kubernetes.io/docs/concepts/services-networking/gateway/
+  - title: "Gateway API docs: HTTP routing"
+    url: https://gateway-api.sigs.k8s.io/guides/http-routing/
+
+scenario: |
+  The shop team at Larkspur Outfitters has rebuilt the storefront. Version 2 runs next to version 1 in `shop`,
+  each behind its own Service, and nobody wants to move every customer at once. The plan is a canary: a small
+  share of real traffic goes to version 2 while the team watches. Today all traffic goes to version 1 through
+  the HTTPRoute `storefront`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: gateways
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: echo
+    namespace: shop
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=${APP} path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront-v1
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: storefront-v1
+    template:
+      metadata:
+        labels:
+          app: storefront-v1
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            env:
+              - name: APP
+                value: storefront-v1
+            volumeMounts:
+              - name: echo
+                mountPath: /etc/nginx/templates
+        volumes:
+          - name: echo
+            configMap:
+              name: echo
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: storefront-v1
+    namespace: shop
+  spec:
+    selector:
+      app: storefront-v1
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront-v2
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: storefront-v2
+    template:
+      metadata:
+        labels:
+          app: storefront-v2
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            env:
+              - name: APP
+                value: storefront-v2
+            volumeMounts:
+              - name: echo
+                mountPath: /etc/nginx/templates
+        volumes:
+          - name: echo
+            configMap:
+              name: echo
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: storefront-v2
+    namespace: shop
+  spec:
+    selector:
+      app: storefront-v2
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: larkspur
+    namespace: gateways
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes:
+          namespaces:
+            from: All
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    parentRefs:
+      - name: larkspur
+        namespace: gateways
+    hostnames:
+      - shop.larkspur.example
+    rules:
+      - backendRefs:
+          - name: storefront-v1
+            port: 80
+
+setup: |
+  kubectl -n shop rollout status deployment/storefront-v1 --timeout=150s
+  kubectl -n shop rollout status deployment/storefront-v2 --timeout=150s
+  timeout 90 sh -c "until curl -s -m 3 -H 'Host: shop.larkspur.example' http://k8s/ | grep -q 'app=storefront-v1'; do sleep 1; done"
+
+tasks:
+  - id: canary
+    title: Give version 2 a tenth of the traffic
+    weight: 100
+    goal: |
+      Of the requests for `shop.larkspur.example`, about one in ten must be answered by the Service
+      `storefront-v2` and the rest by `storefront-v1`. No request may fail while you change this.
+
+      Each version answers with its own name. A quick way to count from your terminal:
+      `for i in $(seq 50); do curl -s -H 'Host: shop.larkspur.example' http://k8s/; done | sort | uniq -c`
+    hints:
+      - "Look at the route that carries the traffic today. Where does it name its backend?"
+      - "A rule may list several backends, and each can carry a weight. See 'Split traffic between two versions' in the lesson."
+      - "Put both Services in the same rule with weights in the ratio nine to one, then count the answers of fifty requests."
+    checks:
+      - id: one-in-ten
+        description: About one request in ten is answered by storefront-v2, the rest by storefront-v1
+        failMessage: Of 100 requests, the share answered by storefront-v2 is not about a tenth, or some requests were answered by neither version.
+        wait: 30s
+        script: |
+          out=$(for i in $(seq 100); do curl -s -m 5 -H 'Host: shop.larkspur.example' http://k8s/; done)
+          v1=$(echo "$out" | grep -cx 'app=storefront-v1 path=/' || true)
+          v2=$(echo "$out" | grep -cx 'app=storefront-v2 path=/' || true)
+          echo "storefront-v1: $v1, storefront-v2: $v2"
+          [ $((v1 + v2)) -eq 100 ] && [ "$v2" -ge 4 ] && [ "$v2" -le 20 ]
+      - id: all-answered
+        guard: true
+        description: Every request for shop.larkspur.example gets an answer from the storefront
+        failMessage: Some requests for shop.larkspur.example fail. Both backends of the route must exist and answer.
+        wait: 10s
+        script: |
+          for i in $(seq 20); do curl -s -m 5 -H 'Host: shop.larkspur.example' http://k8s/ | grep -q '^app=storefront-v[12] '; done
+
+solutions:
+  - title: Weights 90 and 10 in the existing rule
+    script: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: storefront
+        namespace: shop
+      spec:
+        parentRefs:
+          - name: larkspur
+            namespace: gateways
+        hostnames:
+          - shop.larkspur.example
+        rules:
+          - backendRefs:
+              - name: storefront-v1
+                port: 80
+                weight: 90
+              - name: storefront-v2
+                port: 80
+                weight: 10
+      EOF
+  - title: A patch that adds the second backend with weights 9 and 1
+    script: |
+      kubectl -n shop patch httproute storefront --type=json -p '[
+        {"op":"add","path":"/spec/rules/0/backendRefs/0/weight","value":9},
+        {"op":"add","path":"/spec/rules/0/backendRefs/-","value":{"name":"storefront-v2","port":80,"weight":1}}
+      ]'
+
+wrong:
+  - title: Both backends without weights, which splits evenly
+    fails: one-in-ten
+    script: |
+      kubectl -n shop patch httproute storefront --type=json -p '[{"op":"add","path":"/spec/rules/0/backendRefs/-","value":{"name":"storefront-v2","port":80}}]'
+  - title: The weights the wrong way round
+    fails: one-in-ten
+    script: |
+      kubectl -n shop patch httproute storefront --type=json -p '[
+        {"op":"add","path":"/spec/rules/0/backendRefs/0/weight","value":10},
+        {"op":"add","path":"/spec/rules/0/backendRefs/-","value":{"name":"storefront-v2","port":80,"weight":90}}
+      ]'

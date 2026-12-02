@@ -28,6 +28,14 @@ export const K3S_SYSTEM_IMAGES = [
  */
 export const METRICS_SERVER_IMAGE = "rancher/mirrored-metrics-server:v0.9.0";
 
+/**
+ * k3s ships Traefik, and labs start without it to boot faster. A lab that lists this image in `images` gets it as
+ * its ingress controller and Gateway API implementation. The tags are the ones this k3s version deploys.
+ */
+export const TRAEFIK_IMAGE = "rancher/mirrored-library-traefik:3.7.15";
+/** What k3s needs besides Traefik itself: the job that installs its chart, and the pod that opens ports 80 and 443 on the node. */
+export const TRAEFIK_SUPPORT_IMAGES = ["rancher/klipper-helm:v0.13.3-build20261021", "rancher/klipper-lb:v0.4.17"];
+
 /** "kubernetes.io=4011,helm.sh=4012" -> [["kubernetes.io", 4011], ["helm.sh", 4012]] */
 export function parseDocsPorts(raw: string | undefined): [string, number][] {
   const out: [string, number][] = [];
