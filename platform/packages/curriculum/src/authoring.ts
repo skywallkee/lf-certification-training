@@ -169,8 +169,9 @@ export function questionFromSource(source: string): unknown {
 }
 
 export function labToSource(lab: LabEdit): string {
-  const tasks = lab.tasks.map((t) => tidy({ ...t, checks: t.checks.map((c) => tidy(c)) }, ["hints"]));
-  return stringify(tidy({ ...lab, tasks }, ["docs", "images"]), yamlOptions);
+  // Defaults stay out of the file: a check is a guard only when it says so.
+  const tasks = lab.tasks.map((t) => tidy({ ...t, checks: t.checks.map(({ guard, ...c }) => tidy({ ...c, ...(guard ? { guard } : {}) })) }, ["hints"]));
+  return stringify(tidy({ ...lab, tasks }, ["docs", "images", "lessons", "wrong"]), yamlOptions);
 }
 
 export function labFromSource(source: string): unknown {

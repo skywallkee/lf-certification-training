@@ -2,6 +2,7 @@ import "server-only";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import {
   ACTIVE_STATUSES,
+  labSessionMinutes,
   minutesUsed,
   monthStart,
   nextMonthStart,
@@ -36,6 +37,15 @@ export function canOpen(lab: Pick<LabRow, "published">, user: { role: string }):
 export async function getLab(id: string): Promise<LabRow | null> {
   const [row] = await getDb().select().from(labTable).where(eq(labTable.id, id));
   return row ?? null;
+}
+
+/** Published labs that name a lesson, for the lesson page's Practise card: easiest first. */
+export async function labsForLesson(lessonId: string): Promise<Pick<LabRow, "id" | "title" | "summary" | "minutes" | "labType" | "level" | "mock">[]> {
+  const rows = await getDb()
+    .select({ id: labTable.id, title: labTable.title, summary: labTable.summary, minutes: labTable.minutes, labType: labTable.labType, level: labTable.level, mock: labTable.mock })
+    .from(labTable)
+    .where(and(eq(labTable.kind, "lab"), eq(labTable.published, true), sql`${labTable.lessons} @> array[${lessonId}]::text[]`));
+  return rows.sort((a, b) => (a.level ?? 2) - (b.level ?? 2) || a.title.localeCompare(b.title));
 }
 
 /** Labs tagged with a competency, for the competency page. */
@@ -185,7 +195,7 @@ export async function startOrQueue(userId: string, lab: Pick<LabRow, "id" | "cer
     if (slot.ok) {
       const [row] = await tx
         .insert(labSession)
-        .values({ userId, labId: lab.id, certCode: lab.certCode, provider: env.labs.provider, minutes: lab.minutes, mode })
+        .values({ userId, labId: lab.id, certCode: lab.certCode, provider: env.labs.provider, minutes: mode === "lab" ? labSessionMinutes(lab.minutes) : lab.minutes, mode })
         .returning({ id: labSession.id });
       await tx.delete(labQueue).where(eq(labQueue.userId, userId));
       return { started: row!.id };

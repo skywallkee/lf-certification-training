@@ -96,7 +96,7 @@ test("a new lab is checked against the lab rules and stays hidden from learners 
   await page.getByLabel("Competencies: add a competency").selectOption({ index: 1 });
   await page.getByRole("spinbutton", { name: "Weight %" }).fill("90");
   await page.getByLabel("Task title").fill("Run a Pod");
-  await page.getByLabel("Task text (Markdown)").fill("Create a Pod named web.");
+  await page.getByLabel("Goal (Markdown)").fill("Create a Pod named web.");
   await page.getByLabel("Passes when").fill("Pod web exists");
   await page.getByRole("button", { name: "Create draft" }).click();
   await expect(page.getByRole("alert").filter({ hasText: "Not saved" })).toContainText("task weights must add up to 100, they add up to 90");

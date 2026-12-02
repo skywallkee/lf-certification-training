@@ -33,27 +33,44 @@ export interface CheckResult {
   passed: boolean;
   message: string;
   detail?: string;
+  /** True for a guard check: it must stay true, and voids the task while it fails. */
+  guard?: boolean;
 }
 
 export interface TaskWeight {
   id: string;
   weight: number;
-  checks: { id: string }[];
+  /** A guard check earns nothing and, while it fails, voids the task. */
+  checks: { id: string; guard?: boolean | undefined }[];
 }
 
 /**
- * Score in percent: each task contributes its weight times the share of its checks that passed, so a task with
- * two checks and one passing earns half its weight (partial credit, as in the real exams' per-task scoring).
+ * The share of a task's weight that is earned, 0 to 1: the share of its scored checks that passed (partial credit, as
+ * in the real exams' per-task scoring), or 0 while any of its guard checks fails. A guard states what must stay true
+ * (no access to Secrets, the other app still runs), so it earns nothing by itself.
  */
+export function taskShare(task: TaskWeight, results: CheckResult[]): { share: number; passed: number; scored: number; guardFailed: boolean } {
+  const mine = new Map(results.filter((r) => r.taskId === task.id).map((r) => [r.checkId, r.passed]));
+  const scoredChecks = task.checks.filter((c) => !c.guard);
+  const passed = scoredChecks.filter((c) => mine.get(c.id) === true).length;
+  const guardFailed = task.checks.some((c) => c.guard && mine.get(c.id) === false);
+  const share = scoredChecks.length === 0 || guardFailed ? 0 : passed / scoredChecks.length;
+  return { share, passed, scored: scoredChecks.length, guardFailed };
+}
+
+/** Score in percent: each task contributes its weight times its earned share (see taskShare). */
 export function scoreOf(tasks: TaskWeight[], results: CheckResult[]): number {
-  const passed = new Set(results.filter((r) => r.passed).map((r) => `${r.taskId}/${r.checkId}`));
   let score = 0;
-  for (const task of tasks) {
-    if (task.checks.length === 0) continue;
-    const ok = task.checks.filter((c) => passed.has(`${task.id}/${c.id}`)).length;
-    score += (task.weight * ok) / task.checks.length;
-  }
+  for (const task of tasks) score += task.weight * taskShare(task, results).share;
   return Math.round(score);
+}
+
+/**
+ * How long a lesson lab's session runs for a target time: twice the target, 20 minutes at least. The target is a soft
+ * goal shown to the learner; the session length is what counts against the monthly allowance, by minutes used.
+ */
+export function labSessionMinutes(targetMinutes: number): number {
+  return Math.max(20, targetMinutes * 2);
 }
 
 /** Per-task summary for the task panel: passed, failed (some checks failing) or not checked yet. */

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { stringify } from "yaml";
-import { compareFileOrder, ContentError, loadContent, loadCurriculum, mockProblems, TEST_FIXTURES_DIR, type Curriculum, type LabInput } from "../src/index.ts";
+import { compareFileOrder, ContentError, labColumns, labSolutions, loadContent, loadCurriculum, mockProblems, TEST_FIXTURES_DIR, type Curriculum, type LabInput } from "../src/index.ts";
 
 describe("content in the repository", () => {
   let curriculum: Curriculum;
@@ -158,7 +158,7 @@ describe("content in the repository", () => {
     for (const lab of labs) {
       expect(lab.mock).toBe(true);
       expect(lab.tasks.reduce((n, t) => n + t.weight, 0)).toBe(100);
-      expect(lab.solution.length).toBeGreaterThan(0);
+      expect(labSolutions(lab).length).toBeGreaterThan(0);
     }
   });
 
@@ -401,6 +401,58 @@ describe("lab validation", () => {
     expect(problems).toContain("assert checks always run in the grader");
   });
 
+  it("checks the lesson lab fields: goals, solutions, wrong answers, guards and lessons", async () => {
+    await rm(path.join(dir, "labs"), { recursive: true, force: true });
+    await mkdir(path.join(dir, "labs/cka"), { recursive: true });
+    const lab = (over: { lessons?: string; solution?: string; text?: string; guard?: string; fails?: string; wait?: string }) =>
+      [
+        "id: lesson-lab",
+        "title: T",
+        "summary: S",
+        "minutes: 15",
+        "type: build",
+        "level: 2",
+        `lessons: ${over.lessons ?? "[]"}`,
+        "scenario: A short story.",
+        "seed: |",
+        "  apiVersion: v1",
+        "  kind: Namespace",
+        "  metadata: { name: shop }",
+        "competencies: [cka/cluster-architecture-installation-configuration/manage-role-based-access-control]",
+        over.solution ?? "solutions: [{ title: One, script: echo }, { title: Two, script: echo }]",
+        `wrong: [{ title: W, fails: ${over.fails ?? "x"}, script: echo }]`,
+        "tasks:",
+        "  - id: a",
+        "    title: A",
+        "    weight: 100",
+        over.text ?? "    goal: G",
+        "    checks:",
+        `      - { id: x, description: D, script: 'true'${over.guard ?? ""}${over.wait ?? ""} }`,
+        "      - { id: y, description: D, script: 'true', guard: true }",
+      ].join("\n");
+    const file = path.join(dir, "labs/cka/lesson-lab.yaml");
+    const problemsOf = async (text: string) => {
+      await writeFile(file, text);
+      const out = await loadContent(curriculum).catch((e: unknown) => e);
+      return out instanceof ContentError ? out.problems.join("\n") : "";
+    };
+
+    expect(await problemsOf(lab({}))).toBe("");
+    const loaded = (await loadContent(curriculum)).labs.find((l) => l.id === "lesson-lab")!;
+    expect(loaded.tier).toBe(1);
+    expect(labSolutions(loaded).map((s) => s.title)).toEqual(["One", "Two"]);
+    expect(labColumns(loaded)).toMatchObject({ solution: "echo", labType: "build", level: 2, scenario: "A short story." });
+    expect(labColumns(loaded).tasks[0]).toMatchObject({ body: "G", goal: "G", cluster: "k8s" });
+
+    expect(await problemsOf(lab({ lessons: "[no-such-lesson]" }))).toContain('lessons.0: unknown lesson "no-such-lesson"');
+    expect(await problemsOf(lab({ solution: "solution: echo\nsolutions: [{ title: One, script: echo }]" }))).toContain("exactly one of solution or solutions");
+    expect(await problemsOf(lab({ text: "    goal: G\n    body: B" }))).toContain("a task needs exactly one of goal or body");
+    expect(await problemsOf(lab({ fails: "nope" }))).toContain('"nope" is not a check of this lab');
+    expect(await problemsOf(lab({ guard: ", guard: true" }))).toContain("at least one check that is not a guard");
+    expect(await problemsOf(lab({ wait: ", wait: 10m" }))).toContain("must be seconds from 1s to 120s");
+    await rm(file);
+  });
+
   it("checks cluster names and that every task of a multi-cluster lab names one of them", async () => {
     await rm(path.join(dir, "labs"), { recursive: true, force: true });
     await mkdir(path.join(dir, "labs/sample"), { recursive: true });
@@ -455,6 +507,8 @@ function mockBase(): LabInput {
     docs: [],
     clusters: ["c1"],
     images: [],
+    lessons: [],
+    wrong: [],
     solution: "true",
     mock: true,
     tasks: [1, 2, 3, 4].map((n) => ({
@@ -464,7 +518,7 @@ function mockBase(): LabInput {
       body: "b",
       hints: [],
       competency: "cka/storage/implement-storage-classes-dynamic-volume",
-      checks: [{ id: `c${n}`, description: "d", runIn: "grader" as const, script: "true" }],
+      checks: [{ id: `c${n}`, description: "d", runIn: "grader" as const, guard: false, script: "true" }],
     })),
   };
 }

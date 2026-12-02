@@ -217,6 +217,11 @@ export class DockerProvider implements LabProvider {
       );
     }
 
+    if (lab.seed) {
+      await ctx.onStep("setup", "Creating the starting state");
+      const result = await this.exec(sessionId, resources, "grader", "kubectl apply -f -", { stdin: lab.seed, timeoutMs: 120_000 });
+      if (result.exitCode !== 0) throw new Error(`the seed manifests could not be applied: ${result.output.slice(-500)}`);
+    }
     if (lab.setup) {
       await ctx.onStep("setup", "Running the task setup");
       const result = await this.exec(sessionId, resources, "grader", `set -e\n${lab.setup}`, { timeoutMs: 180_000 });

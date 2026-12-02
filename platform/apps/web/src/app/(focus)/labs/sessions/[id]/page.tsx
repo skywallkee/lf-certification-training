@@ -32,7 +32,7 @@ export default async function LabSessionPage({ params }: { params: Promise<{ id:
       .sort((a, b) => a.hintIndex - b.hintIndex)
       .map((h) => t.hints[h.hintIndex] ?? ""),
     cluster: t.cluster ?? lab.clusters[0] ?? "k8s",
-    checks: t.checks.map((c) => ({ id: c.id })),
+    checks: t.checks.map((c) => ({ id: c.id, guard: c.guard })),
   }));
   // The lab's own links first, then the documentation home; each through the docs viewer when allowlisted.
   const hosts = parseDocsHosts(env.labs.docsHosts);
@@ -40,7 +40,22 @@ export default async function LabSessionPage({ params }: { params: Promise<{ id:
   const docs = docLinks
     .filter((l, i) => docLinks.findIndex((x) => x.url === l.url) === i)
     .map((l) => ({ title: l.title, url: l.url, viewerUrl: docsViewerUrl(l.url, env.labs.docsUrl, hosts) }));
-  const bodies = Object.fromEntries(lab.tasks.map((t) => [t.id, <Markdown key={t.id}>{t.body}</Markdown>]));
+  // The scenario stays in view above every goal, folded away with one click; the target time is a soft goal.
+  const brief = lab.scenario ? (
+    <details open className="mb-3 rounded-md bg-primary-soft px-3 py-2 text-sm">
+      <summary className="cursor-pointer font-medium">The situation · target {lab.minutes} min</summary>
+      <Markdown className="mt-2">{lab.scenario}</Markdown>
+    </details>
+  ) : null;
+  const bodies = Object.fromEntries(
+    lab.tasks.map((t) => [
+      t.id,
+      <div key={t.id}>
+        {brief}
+        <Markdown>{t.body}</Markdown>
+      </div>,
+    ]),
+  );
 
   return (
     <LabPlayer

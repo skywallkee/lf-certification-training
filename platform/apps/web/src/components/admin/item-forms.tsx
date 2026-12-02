@@ -289,7 +289,7 @@ export function LabForm({ value, onChange, certs, isNew, isMock }: FormProps & {
     <div className="flex flex-col gap-5">
       <div className="grid gap-5 sm:grid-cols-3">
         <IdField value={str(value.id)} onChange={(id) => set({ id })} isNew={isNew} />
-        <NumberField label="Minutes" hint={isMock ? "The exam timer; at least 30." : "The session timer."} min={5} max={240} value={num(value.minutes)} onChange={(minutes) => set({ minutes })} />
+        <NumberField label="Minutes" hint={isMock ? "The exam timer; at least 30." : "The target time. The session stays open for twice as long, 20 minutes at least."} min={5} max={240} value={num(value.minutes)} onChange={(minutes) => set({ minutes })} />
         {isMock ? (
           <NumberField label="Pass mark (%)" hint="66 for CKA and CKAD, 67 for CKS." min={1} max={100} value={num(value.passPercent)} onChange={(passPercent) => set({ passPercent })} />
         ) : (
@@ -311,7 +311,43 @@ export function LabForm({ value, onChange, certs, isNew, isMock }: FormProps & {
       <StringListField label="Container images" hint="Preloaded into every cluster before the learner starts." mono value={strs(value.images)} addLabel="Add image" onChange={(images) => set({ images })} />
       <DocLinksField label="Docs" value={docs(value.docs)} onChange={(d) => set({ docs: d })} />
       <TextAreaField label="Setup script (optional)" hint="Runs once in the grader with cluster-admin before the terminal opens. Use kubectl --context <cluster>." mono rows={5} value={str(value.setup)} onChange={(setup) => set({ setup: setup || undefined })} />
-      <TextAreaField label="Reference solution" hint="Runs in the workstation in the self-test; shown to the learner after the session." mono rows={6} value={str(value.solution)} onChange={(solution) => set({ solution })} />
+      {isMock ? null : (
+        <>
+          <div className="grid gap-5 sm:grid-cols-2">
+            <Field label="Kind of lab (optional)" hint="Build something, fix something broken in the starting state, or find facts out.">
+              {(id) => (
+                <Select id={id} value={str(value.type)} onChange={(e) => set({ type: e.target.value || undefined })}>
+                  <option value="">Not set</option>
+                  <option value="build">Build</option>
+                  <option value="fix">Fix</option>
+                  <option value="investigate">Investigate</option>
+                </Select>
+              )}
+            </Field>
+            <Field label="Level (optional)">
+              {(id) => (
+                <Select id={id} value={String(num(value.level) ?? "")} onChange={(e) => set({ level: e.target.value ? Number(e.target.value) : undefined })}>
+                  <option value="">Not set</option>
+                  <option value="1">1: warm-up</option>
+                  <option value="2">2: standard</option>
+                  <option value="3">3: challenge</option>
+                </Select>
+              )}
+            </Field>
+          </div>
+          <StringListField label="Lessons" hint="Lesson ids, such as cka-role-based-access-controls. The lab is listed at the end of these lessons." max={5} mono value={strs(value.lessons)} addLabel="Add lesson" onChange={(lessons) => set({ lessons })} />
+          <TextAreaField label="Scenario (Markdown, optional)" hint="The story the goals belong to, in two or three sentences. Shown before and during the lab." rows={4} value={str(value.scenario)} onChange={(scenario) => set({ scenario: scenario || undefined })} />
+          <TextAreaField label="Seed manifests (optional)" hint="The starting state as Kubernetes YAML, applied with cluster-admin before the setup script and before the clock starts." mono rows={6} value={str(value.seed)} onChange={(seed) => set({ seed: seed || undefined })} />
+        </>
+      )}
+      {Array.isArray(value.solutions) ? (
+        <p className="rounded-md bg-muted px-4 py-3 text-sm">
+          This lab has {value.solutions.length} named reference solution{value.solutions.length === 1 ? "" : "s"}
+          {Array.isArray(value.wrong) && value.wrong.length > 0 ? ` and ${value.wrong.length} wrong answer${value.wrong.length === 1 ? "" : "s"} for the self-test` : ""}. Edit them in the Source view.
+        </p>
+      ) : (
+        <TextAreaField label="Reference solution" hint="Runs in the workstation in the self-test; shown to the learner after the session. For several solutions, use solutions: in the Source view." mono rows={6} value={str(value.solution)} onChange={(solution) => set({ solution })} />
+      )}
 
       <section aria-labelledby="tasks-heading" className="flex flex-col gap-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -358,7 +394,11 @@ export function LabForm({ value, onChange, certs, isNew, isMock }: FormProps & {
                 )}
               </Field>
             ) : null}
-            <TextAreaField label="Task text (Markdown)" rows={5} value={str(t.body)} onChange={(body) => setTask(i, { body })} />
+            {typeof t.goal === "string" ? (
+              <TextAreaField label="Goal (Markdown)" hint="The result to reach, in the scenario's terms. Never the steps." rows={5} value={str(t.goal)} onChange={(goal) => setTask(i, { goal })} />
+            ) : (
+              <TextAreaField label="Task text (Markdown)" rows={5} value={str(t.body)} onChange={(body) => setTask(i, { body })} />
+            )}
             {isMock ? (
               <>
                 <CompetencyPicker

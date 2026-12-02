@@ -144,6 +144,7 @@ export function ExercisePanel(props: {
                 )}
                 <span>
                   <span className="sr-only">{r.passed ? "Passed: " : "Failed: "}</span>
+                  {r.guard && !r.passed ? <span className="font-medium">This voids the task: </span> : null}
                   {r.message}
                 </span>
               </li>

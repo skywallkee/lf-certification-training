@@ -30,7 +30,7 @@ so content changes ship without an app release.
 | `curriculum/schema/` | Generated JSON Schemas (`pnpm curriculum:schema`); editors use them via the `yaml-language-server` comment |
 | `lessons/` | MDX lessons with YAML front matter (each names its `section`), and `<cert>/sections.yaml` section lists |
 | `questions/` | Multiple-choice question banks in YAML |
-| `labs/` | Lab definitions with tasks, Chainsaw or shell checks, hints and reference solutions |
+| `labs/` | Lab definitions: a scenario, a seed state, goals with outcome checks, hints and reference solutions |
 | `mocks/` | Mock exams: practical ones in the lab format, multiple-choice ones with `format: multiple-choice` |
 
 ## Lessons
@@ -216,56 +216,131 @@ editor, the question form has a **Lesson quiz** field.
 
 ## Labs
 
-One YAML file per lab under `labs/`. A lab boots a fresh single-node cluster, runs `setup`, and gives the
-learner a terminal and the tasks. Checks grade the cluster when the learner asks and once more at the end.
+One YAML file per lab under `labs/<cert>/`, named after the lesson it follows (`labs/cka/81-ci-bot-rollouts.yaml`).
+Adding a lab is adding that one file. A lab boots a fresh single-node cluster, applies `seed`, runs `setup`, and
+gives the learner a terminal and the goals. Checks grade the cluster when the learner asks and once more at the end
+([ADR 0031](../docs/adr/0031-lesson-labs-goals-and-outcome-checks.md)).
+
+A lesson lab is short (10 to 20 minutes, 2 to 4 goals) and tied to its lesson. It tells a small story, states
+results instead of steps, and is graded on what the cluster does, so every valid solution passes.
+[`labs/cka/81-ci-bot-rollouts.yaml`](labs/cka/81-ci-bot-rollouts.yaml) is a good one to copy from.
 
 ```yaml
-id: storage-claim                  # unique, lowercase
-title: "Claim a volume"
-summary: "Shown in the catalogue."
-tier: 1                            # 1 = one k3s node (the only tier so far)
-minutes: 20                        # time limit; one 15-minute extension is allowed
+id: cka-rbac-ci-bot-rollouts       # unique, lowercase
+title: "Let the CI bot roll out the shop"
+summary: "Shown in the catalogue and on the lesson page."
+lessons: [cka-role-based-access-controls]   # lesson ids: the lab is listed at the end of these lessons,
+                                   # and under the first one's course section on the Labs page
+competencies: [cka/cluster-architecture-installation-configuration/manage-role-based-access-control]
+type: build                        # build | fix (repair the seed state) | investigate (find facts, write them down)
+level: 2                           # 1 warm-up, 2 standard, 3 challenge
+minutes: 15                        # target time, a soft goal; the session stays open for twice as long (20 at least)
 clusters: [c1, c2]                 # optional, 1 to 3 (default: one cluster); each is a kubectl context
-competencies: [cka/storage/implement-storage-classes-dynamic-volume]
-docs: [{ title: "Kubernetes docs: Persistent Volumes", url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/ }]
+docs: [{ title: "Kubernetes docs: Using RBAC Authorization", url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/ }]
 images: [nginx:1.29-alpine]        # loaded into the cluster before the learner starts
-setup: |                           # shell, run in the grader with cluster-admin before the terminal opens;
-                                   # use kubectl --context <cluster> to reach each cluster
-  kubectl create namespace web
-solution: |                        # shell, run as the learner on the workstation; shown after the lab ends
-  kubectl -n web apply -f - <<'YAML'
-  ...
-  YAML
+scenario: |                        # Markdown: the story, two or three sentences; shown before and during the lab
+  Larkspur's release pipeline runs as the service account `deployer` in the namespace `ci`. ...
+seed: |                            # Kubernetes manifests: the starting state, applied before the clock starts
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+setup: |                           # optional shell, run in the grader with cluster-admin after the seed: for
+                                   # what manifests cannot do (wait for a rollout, break something on purpose)
+  kubectl -n shop rollout status deployment/storefront --timeout=90s
 tasks:
-  - id: claim
-    title: Create the claim
+  - id: rollouts
+    title: Let the pipeline roll out the shop
     cluster: c1                    # required with more than one cluster; its checks run against this cluster
     weight: 100                    # task weights add up to 100
-    body: Markdown shown in the task panel.
-    hints: ["Up to three, revealed one at a time and recorded."]
+    goal: |                        # Markdown: the result to reach, never the steps
+      The service account `deployer` in `ci` must be able to read and update Deployments in `shop`. It must
+      not be able to read Secrets anywhere.
+    hints:                         # up to three, revealed one at a time and recorded
+      - "A nudge: where to look."
+      - "The concept, with a pointer to the lesson section."
+      - "The approach in words. Never the full answer."
     checks:
-      - id: pvc-bound
-        description: PVC data in web is Bound      # shown when it passes
-        failMessage: PVC data is missing or not Bound yet.   # optional, shown when it fails
-        assert:                                    # a Chainsaw assert: a partial object to match
-          apiVersion: v1
-          kind: PersistentVolumeClaim
-          metadata: { name: data, namespace: web }
-          status: { phase: Bound }
+      - id: can-roll-out
+        description: deployer can read and update Deployments in shop     # shown when it passes
+        failMessage: The pipeline cannot yet get and patch Deployments in shop.   # optional, shown when it fails
+        script: |                  # passes on exit code 0
+          [ "$(kubectl auth can-i patch deployments.apps -n shop --as=system:serviceaccount:ci:deployer)" = yes ]
+      - id: no-secrets
+        guard: true                # must stay true: earns no points, and while it fails the task scores zero
+        description: deployer cannot read Secrets
+        script: |
+          [ "$(kubectl auth can-i get secrets -n shop --as=system:serviceaccount:ci:deployer)" = no ]
+      - id: storefront-ready
+        description: Both copies of the storefront are ready
+        wait: 60s                  # how long to wait for the outcome (default 5 s, up to 120s)
+        assert:                    # a Chainsaw assert: a partial object to match
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata: { name: storefront, namespace: shop }
+          status: { readyReplicas: 2 }
       - id: answer
         description: The answer file names the class
-        runIn: workstation                         # grader (default) or workstation; asserts run in the grader
-        script: grep -qx local-path /opt/answers/class.txt   # passes on exit code 0
+        runIn: workstation         # grader (default) or workstation; asserts run in the grader
+        script: grep -qx local-path /opt/answers/class.txt
+solutions:                         # shell, run as the learner on the workstation; shown after the lab ends.
+  - title: A Role and a RoleBinding in shop          # Two or more when there are really different ways.
+    script: |
+      kubectl -n shop create role rollout --verb=get,list,watch,patch,update --resource=deployments.apps
+      kubectl -n shop create rolebinding ci-rollout --role=rollout --serviceaccount=ci:deployer
+  - title: A reusable ClusterRole, bound only in shop
+    script: |
+      ...
+wrong:                             # tempting wrong answers; each must make the named check fail. Never shown.
+  - title: Binding the built-in edit role, which can read Secrets
+    fails: no-secrets
+    script: |
+      kubectl -n shop create rolebinding ci-edit --clusterrole=edit --serviceaccount=ci:deployer
 ```
 
-With more than one cluster, the learner switches context per task (`kubectl config use-context c2`), as in
-the exams; the player shows the command above each task, and the reference solution must switch too (see
-the three-cluster CKA lab in the test fixtures, below). Setup runs on a cluster that has only just started: a new namespace has no `default` service account for a
-moment, so wait for it before creating bare pods (see the CKNE fixture lab). Each check has exactly one of
-`assert` or `script`. Asserts can use Chainsaw's JMESPath forms, such as
-`(length(spec.containers)): 1`. Before opening a pull request, prove the lab with a real cluster:
-`pnpm --filter @lfct/lab-controller selftest <lab-id>` (some checks must fail before the solution, and all
-must pass after it).
+A lab with one way to solve it can use `solution: |` in place of `solutions`. Mock exams and older labs write a
+task's text as `body` in place of `goal`.
+
+### Checks that accept every valid solution
+
+A check asks "is the goal true now?", never "did you type this?". The grader looks at the cluster, and at a file
+only when the goal asked for one.
+
+1. **Test behaviour first.** Ask the cluster the question the goal asks: can this account do that
+   (`kubectl auth can-i`), does a request from this pod reach that Service, did the pod land on that node and
+   become Ready.
+2. **Assert only what the goal named.** A Chainsaw assert lists only the fields the goal fixed; everything else is
+   the learner's choice.
+3. **Name only what the check must find.** The goal fixes the namespace and the thing acted on. Helper objects
+   (Roles, ConfigMaps, policies) may have any name: find them by their effect.
+4. **Guard against shortcuts.** For each goal, list the lazy answers (delete the pods, grant cluster-admin, allow
+   all traffic) and add a `guard` check for each. A guard must hold on the untouched lab.
+5. **Prove it.** Give every really different way as a solution, and the lazy answers as `wrong`. The self-test
+   runs each on a cluster of its own: unsolved the lab must not pass, every solution must pass every check, and
+   every wrong answer must fail the check it names.
+
+Write fail messages about the gap ("the pipeline can read Secrets"), never about the command that closes it.
+
+Things to know when writing checks:
+
+- A script runs with `set -eo pipefail`, so every line counts. A line that starts with `!` is the exception: bash
+  never stops on it. To test that something is **not** allowed, compare the output:
+  `[ "$(kubectl auth can-i get secrets ...)" = no ]`.
+- Each check has exactly one of `assert` or `script`. Asserts can use Chainsaw's JMESPath forms, such as
+  `(length(spec.containers)): 1`.
+- With more than one cluster, the learner switches context per task (`kubectl config use-context c2`), as in the
+  exams; the player shows the command above each task, and the reference solutions must switch too (see the
+  three-cluster CKA lab in the test fixtures, below).
+- The seed and setup run on a cluster that has only just started: a new namespace has no `default` service account
+  for a moment, so wait for it before creating bare pods (see the CKNE fixture lab).
+
+Before opening a pull request, prove the lab with a real cluster:
+`pnpm --filter @lfct/lab-controller selftest <lab-id>`.
+
+### The theme
+
+Lesson labs share one invented company, Larkspur Outfitters, an online shop for outdoor gear. Its teams map to
+namespaces that return across labs (`shop`, `payments`, `reports`, `ml`, and `ci` for the release pipeline), so the
+learner spends time on the problem and not on a new backstory. Each lab tells its own small incident or request.
 
 ## Mock exams
 

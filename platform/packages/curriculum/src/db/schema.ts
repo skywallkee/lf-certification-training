@@ -211,13 +211,26 @@ export interface LabCheckJson {
   namespace?: string;
   script?: string;
   runIn: "grader" | "workstation";
+  /** Must stay true; earns no points, and while it fails the task scores zero. */
+  guard?: boolean;
+  /** How long the grader waits for the outcome, such as "60s". */
+  wait?: string;
+}
+
+/** A named script: a reference solution, or (with `fails`) a wrong answer the self-test expects a check to reject. */
+export interface LabScriptJson {
+  title: string;
+  script: string;
+  fails?: string;
 }
 
 export interface LabTaskJson {
   id: string;
   title: string;
   weight: number;
+  /** The task text. Lesson labs write it as a goal; `goal` repeats it then, so the editor exports the same field. */
   body: string;
+  goal?: string;
   hints: string[];
   /** The cluster (kubectl context) the task is about. */
   cluster: string;
@@ -248,8 +261,23 @@ export const lab = pgTable(
     /** Cluster names, booted in this order; each is a kubectl context. */
     clusters: text("clusters").array().notNull().default(["k8s"]),
     images: text("images").array().notNull(),
+    /** Kubernetes manifests applied before `setup`: the lab's starting state. */
+    seed: text("seed"),
     setup: text("setup"),
+    /** The reference solution; with several, the first one (all of them are in `solutions`). */
     solution: text("solution").notNull(),
+    /** Named reference solutions, when the lab has more than one way; empty for a single `solution`. */
+    solutions: jsonb("solutions").$type<LabScriptJson[]>().notNull().default([]),
+    /** Wrong answers the self-test proves are rejected. Never sent to the browser. */
+    wrong: jsonb("wrong").$type<LabScriptJson[]>().notNull().default([]),
+    /** Lesson ids the lab is listed under. */
+    lessons: text("lessons").array().notNull().default([]),
+    /** build, fix or investigate. */
+    labType: text("lab_type").$type<"build" | "fix" | "investigate">(),
+    /** 1 warm-up, 2 standard, 3 challenge. */
+    level: integer("level"),
+    /** The story the goals belong to (Markdown). */
+    scenario: text("scenario"),
     tasks: jsonb("tasks").$type<LabTaskJson[]>().notNull(),
     competencyRefs: text("competency_refs").array().notNull(),
     /** "lab" or "mock" (a practical mock exam). */
@@ -265,7 +293,7 @@ export const lab = pgTable(
     contentHash: text("content_hash").notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index("lab_cert_idx").on(t.certCode), index("lab_refs_idx").using("gin", t.competencyRefs)],
+  (t) => [index("lab_cert_idx").on(t.certCode), index("lab_refs_idx").using("gin", t.competencyRefs), index("lab_lessons_idx").using("gin", t.lessons)],
 );
 
 /**

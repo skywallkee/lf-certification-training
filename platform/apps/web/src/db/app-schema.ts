@@ -338,6 +338,8 @@ export interface LabCheckResultJson {
   message: string;
   /** Raw grader output for admins; never shown to the learner. */
   detail?: string;
+  /** True for a guard check: it earns nothing and voids the task while it fails. */
+  guard?: boolean;
 }
 
 export interface PlayerStateJson {

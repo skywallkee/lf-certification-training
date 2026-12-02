@@ -29,7 +29,7 @@ export interface PlayerTask {
   hints: string[];
   /** The cluster (kubectl context) the exercise is about. */
   cluster: string;
-  checks: { id: string }[];
+  checks: { id: string; guard?: boolean | undefined }[];
 }
 
 export interface PlayerProps {

@@ -23,6 +23,16 @@ describe("check commands", () => {
     expect(cmd.script.split("\n")[0]).toBe('export KUBECONFIG="$HOME/.kube/clusters/c2.yaml"');
   });
 
+  it("waits for an outcome when the check says so", () => {
+    const assert = checkCommand({ id: "c", description: "d", runIn: "grader", assert: { kind: "Pod" }, wait: "60s" });
+    expect(assert.script).toContain("--timeout 60s");
+    const script = checkCommand({ id: "c", description: "d", runIn: "grader", script: "kubectl get pod web", wait: "30s" });
+    expect(script.script).toContain("set -eo pipefail\nkubectl get pod web\nLFCT_CHECK");
+    expect(script.script).toContain("+ 30 ))");
+    // The self-test skips the wait where it expects a failure.
+    expect(checkCommand({ id: "c", description: "d", runIn: "grader", script: "true", wait: "30s" }, undefined, { noWait: true }).script).toBe("set -eo pipefail\ntrue");
+  });
+
   it("runs scripts with errexit and pipefail so every line counts", () => {
     expect(checkCommand({ id: "c", description: "d", runIn: "grader", script: "a\nb" }).script).toBe("set -eo pipefail\na\nb");
   });
@@ -85,7 +95,7 @@ describe.skipIf(!base)("session lifecycle with the fake provider", () => {
     expect(first.results[0]!.message).toMatch(/missing|Not yet/);
 
     const found = await sessions.get(s.id);
-    await runSolution(provider, s.id, found!.session.resources as never, found!.lab);
+    await runSolution(provider, s.id, found!.session.resources as never, found!.lab.solution);
     const second = await sessions.check(s.id);
     expect(second.score).toBe(100);
 

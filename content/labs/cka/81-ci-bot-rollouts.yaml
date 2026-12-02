@@ -1,0 +1,149 @@
+id: cka-rbac-ci-bot-rollouts
+title: "Let the CI bot roll out the shop"
+summary: "Give a service account just enough access to roll out Deployments in one namespace, and nothing more."
+lessons: [cka-role-based-access-controls]
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+type: build
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Using RBAC Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+
+scenario: |
+  Larkspur's release pipeline runs as the service account `deployer` in the namespace `ci`. Today a person
+  still has to roll out every new version of the shop by hand. The shop team wants the pipeline to do it.
+  Security agreed on one condition: the pipeline must never be able to read a Secret.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: ci
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: deployer
+    namespace: ci
+  ---
+  apiVersion: v1
+  kind: Secret
+  metadata:
+    name: storefront-db
+    namespace: shop
+  stringData:
+    password: not-for-the-pipeline
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: ledger
+    template:
+      metadata:
+        labels:
+          app: ledger
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+
+# The built-in roles (view, edit, admin) are filled in by a controller a few seconds after a cluster starts.
+# Wait for that, so that binding one of them behaves here as it does on a long-running cluster.
+setup: |
+  timeout 90 sh -c "until kubectl get clusterrole edit -o jsonpath='{.rules[*].resources}' | grep -qw secrets; do sleep 1; done"
+
+tasks:
+  - id: rollouts
+    title: Let the pipeline roll out the shop
+    weight: 100
+    goal: |
+      The service account `deployer` in `ci` must be able to read and update Deployments in `shop`, so that it
+      can roll out new versions there. It must not gain access to Deployments in any other namespace, and it
+      must not be able to read Secrets anywhere.
+
+      You can test what the account may do with `kubectl auth can-i ... --as=system:serviceaccount:ci:deployer`.
+    hints:
+      - "Access is granted inside a namespace by a binding. In which namespace does this binding have to live?"
+      - "A binding can point at an account from another namespace. See 'Subjects' in the lesson."
+      - "Write a role with only the verbs a rollout needs on deployments, and bind it to the account in shop."
+    checks:
+      - id: can-roll-out
+        description: deployer can read and update Deployments in shop
+        failMessage: The pipeline cannot yet get and patch Deployments in shop.
+        script: |
+          [ "$(kubectl auth can-i get deployments.apps -n shop --as=system:serviceaccount:ci:deployer)" = yes ]
+          [ "$(kubectl auth can-i patch deployments.apps -n shop --as=system:serviceaccount:ci:deployer)" = yes ]
+      - id: no-secrets
+        guard: true
+        description: deployer cannot read Secrets
+        failMessage: The pipeline can read Secrets. Narrow what you granted.
+        script: |
+          [ "$(kubectl auth can-i get secrets -n shop --as=system:serviceaccount:ci:deployer)" = no ]
+          [ "$(kubectl auth can-i get secrets -n ci --as=system:serviceaccount:ci:deployer)" = no ]
+          [ "$(kubectl auth can-i list secrets --all-namespaces --as=system:serviceaccount:ci:deployer)" = no ]
+      - id: only-shop
+        guard: true
+        description: deployer has no access to Deployments outside shop
+        failMessage: The pipeline can also change Deployments outside shop. Grant the access in shop only.
+        script: |
+          [ "$(kubectl auth can-i patch deployments.apps -n payments --as=system:serviceaccount:ci:deployer)" = no ]
+          [ "$(kubectl auth can-i get deployments.apps -n payments --as=system:serviceaccount:ci:deployer)" = no ]
+
+solutions:
+  - title: A Role and a RoleBinding in shop
+    script: |
+      kubectl -n shop create role rollout --verb=get,list,watch,patch,update --resource=deployments.apps
+      kubectl -n shop create rolebinding ci-rollout --role=rollout --serviceaccount=ci:deployer
+  - title: A reusable ClusterRole, bound only in shop
+    script: |
+      kubectl create clusterrole rollout --verb=get,list,watch,patch,update --resource=deployments.apps
+      kubectl -n shop create rolebinding ci-rollout --clusterrole=rollout --serviceaccount=ci:deployer
+
+wrong:
+  - title: Binding the built-in edit role, which can read Secrets
+    fails: no-secrets
+    script: |
+      kubectl -n shop create rolebinding ci-edit --clusterrole=edit --serviceaccount=ci:deployer
+  - title: A cluster-wide binding
+    fails: only-shop
+    script: |
+      kubectl create clusterrole rollout --verb=get,list,watch,patch,update --resource=deployments.apps
+      kubectl create clusterrolebinding ci-rollout --clusterrole=rollout --serviceaccount=ci:deployer

@@ -33,3 +33,4 @@ in the code. To change a decision, add a new record that supersedes the old one.
 | [0028](0028-lessons-name-their-own-section.md) | Lessons name their own course section in front matter; sections.yaml lists sections only | Accepted |
 | [0029](0029-study-calendar.md) | Day-by-day study calendar from the content left, study time per day, and how achievable an exam date is | Accepted |
 | [0030](0030-lesson-notes-panel-and-clearer-progress.md) | Lesson notes pinned to the text or the video, Save on the floating bar, a clearer Progress page | Accepted |
+| [0031](0031-lesson-labs-goals-and-outcome-checks.md) | Lesson labs: one file per lab linked to lessons, a scenario and goals, outcome checks with guards, several proven solutions | Accepted |

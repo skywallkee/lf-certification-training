@@ -15,7 +15,7 @@ export class FakeProvider implements LabProvider {
   async provision(ctx: ProvisionContext): Promise<Resources> {
     this.live.set(ctx.sessionId, { solved: false, deleteAfter: ctx.deleteAfter });
     for (const step of BOOT_STEPS) {
-      if (step.key === "setup" && !ctx.lab.setup) continue;
+      if (step.key === "setup" && !ctx.lab.setup && !ctx.lab.seed) continue;
       await ctx.onStep(step.key, `${step.label} (fake)`);
       await new Promise((r) => setTimeout(r, this.stepMs));
     }

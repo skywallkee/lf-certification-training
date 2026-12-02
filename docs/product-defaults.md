@@ -32,6 +32,7 @@ named next to it.
 |---|---------|-------|
 | C1 | 600 lab minutes per learner per month, 1 active lab per learner, 3 per machine (self-hosted: also 6 clusters in all); when full, a first-come, first-served waiting line | `LAB_MONTHLY_MINUTES`, `LAB_MAX_ACTIVE_SESSIONS`, `LAB_MAX_CLUSTERS` |
 | C2 | One 15-minute extension, up to 3 hints, 10-minute boot timeout | `LAB_BOOT_TIMEOUT_SECONDS`, lab player |
+| C3 | Lesson labs (confirmed 2026-12-02, ADR 0031): the lab's minutes are a soft target and the session stays open for twice as long (20 minutes at least); hints are free and recorded; reference solutions are shown after the lab ends; one theme, Larkspur Outfitters; a capstone lab per course section | `labSessionMinutes` in `@lfct/labs`, `content/README.md` |
 
 ## D. Readiness (ADR 0016)
 

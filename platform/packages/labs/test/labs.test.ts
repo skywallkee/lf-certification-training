@@ -5,7 +5,9 @@ import {
   monthStart,
   nextMonthStart,
   parseClientMessage,
+  labSessionMinutes,
   scoreOf,
+  taskScores,
   signTerminalToken,
   startBlock,
   taskStates,
@@ -36,6 +38,22 @@ describe("scoring", () => {
         { taskId: "b", checkId: "b1", passed: false, message: "" },
       ]),
     ).toBe(0);
+  });
+
+  it("scores guards as conditions: they earn nothing, and a failing one voids the task", () => {
+    const guarded = [{ id: "a", weight: 100, checks: [{ id: "works" }, { id: "safe", guard: true }] }];
+    const r = (checkId: string, passed: boolean) => ({ taskId: "a", checkId, passed, message: "" });
+    // Untouched lab: the guard holds, nothing is earned.
+    expect(scoreOf(guarded, [r("works", false), r("safe", true)])).toBe(0);
+    expect(scoreOf(guarded, [r("works", true), r("safe", true)])).toBe(100);
+    // The goal reached by a shortcut the guard forbids.
+    expect(scoreOf(guarded, [r("works", true), r("safe", false)])).toBe(0);
+    expect(taskScores(guarded, [r("works", true), r("safe", true)])).toEqual([{ taskId: "a", weight: 100, earned: 100, passedChecks: 1, totalChecks: 1 }]);
+  });
+
+  it("keeps a lesson lab open for twice its target time, 20 minutes at least", () => {
+    expect(labSessionMinutes(15)).toBe(30);
+    expect(labSessionMinutes(5)).toBe(20);
   });
 
   it("summarises task states", () => {

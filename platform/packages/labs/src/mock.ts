@@ -6,7 +6,7 @@
  */
 import { nextMonthStart } from "./quota.ts";
 import type { SlotDecision } from "./capacity.ts";
-import type { CheckResult, TaskWeight } from "./status.ts";
+import { taskShare, type CheckResult, type TaskWeight } from "./status.ts";
 
 export const MOCK_MODES = ["exam", "practice"] as const;
 export type MockMode = (typeof MOCK_MODES)[number];
@@ -61,13 +61,11 @@ export interface TaskScore {
   totalChecks: number;
 }
 
-/** Score per task: weight times the share of its checks that passed. */
+/** Score per task: weight times the share of its scored checks that passed, zero while a guard check fails. */
 export function taskScores(tasks: TaskWeight[], results: CheckResult[]): TaskScore[] {
-  const passed = new Set(results.filter((r) => r.passed).map((r) => `${r.taskId}/${r.checkId}`));
   return tasks.map((t) => {
-    const ok = t.checks.filter((c) => passed.has(`${t.id}/${c.id}`)).length;
-    const earned = t.checks.length === 0 ? 0 : Math.round(((t.weight * ok) / t.checks.length) * 10) / 10;
-    return { taskId: t.id, weight: t.weight, earned, passedChecks: ok, totalChecks: t.checks.length };
+    const { share, passed, scored } = taskShare(t, results);
+    return { taskId: t.id, weight: t.weight, earned: Math.round(t.weight * share * 10) / 10, passedChecks: passed, totalChecks: scored };
   });
 }
 
