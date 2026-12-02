@@ -1,0 +1,610 @@
+---
+id: cka-network-namespaces
+section: networking
+title: "Network namespaces: how a container gets its own network"
+summary: "The Linux feature under every Pod's network: what a network namespace isolates, how to create one, connect two with a veth pair, join many with a bridge, and reach the outside with routing and NAT. These are the same steps a CNI plugin runs for each Pod."
+minutes: 16
+competencies:
+  - cka/servicing-networking/connectivity-between-pods
+  - cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+  - cka/troubleshooting/troubleshoot-services-networking
+docs:
+  - title: "Kubernetes docs: Cluster Networking"
+    url: https://kubernetes.io/docs/concepts/cluster-administration/networking/
+  - title: "Kubernetes docs: Network Plugins"
+    url: https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/
+  - title: "Kubernetes docs: Pods (Pod networking)"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/#pod-networking
+  - title: "Linux manual: ip-netns(8)"
+    url: https://man7.org/linux/man-pages/man8/ip-netns.8.html
+  - title: "Linux manual: veth(4)"
+    url: https://man7.org/linux/man-pages/man4/veth.4.html
+  - title: "Linux manual: network_namespaces(7)"
+    url: https://man7.org/linux/man-pages/man7/network_namespaces.7.html
+mock: false
+diagrams:
+  isolation:
+    title: "A network namespace is a private copy of the network stack"
+    caption: "The host keeps its interfaces, routes and firewall rules. Each new namespace starts with only a loopback interface, switched off, and sees nothing of the host or of the other namespaces."
+    nodes:
+      - { id: host, label: "Host namespace", sub: "eth0, routes, rules", icon: node, col: 0, row: 0, tone: primary }
+      - { id: red, label: "Namespace red", sub: "lo only", icon: container, col: 1, row: 0 }
+      - { id: blue, label: "Namespace blue", sub: "lo only", icon: container, col: 2, row: 0 }
+      - { id: lan, label: "LAN", sub: "192.168.1.0/24", icon: internet, col: 0, row: 1 }
+    edges:
+      - { from: host, to: lan, label: "eth0" }
+      - { from: host, to: red, label: "isolated", dashed: true }
+      - { from: red, to: blue, label: "isolated", dashed: true }
+    groups:
+      - { id: machine, label: "One Linux host", nodes: [host, red, blue] }
+  veth-pair:
+    title: "A veth pair is a virtual cable"
+    caption: "A veth pair has two ends. Whatever goes in at one end comes out at the other. Put one end in each namespace, give both an address in the same network, and they can talk."
+    nodes:
+      - { id: red, label: "Namespace red", sub: "192.168.15.1/24", icon: container, col: 0, row: 0, tone: primary }
+      - { id: cable, label: "veth pair", sub: "veth-red, veth-blue", icon: generic, col: 1, row: 0, tone: warning }
+      - { id: blue, label: "Namespace blue", sub: "192.168.15.2/24", icon: container, col: 2, row: 0, tone: primary }
+    edges:
+      - { from: red, to: cable, label: "end", both: true }
+      - { from: cable, to: blue, label: "end", both: true }
+  bridge:
+    title: "A bridge joins many namespaces, the host routes them out"
+    caption: "Each namespace has a veth pair to a bridge on the host. The bridge has an address of its own, which makes the host the gateway of the namespaces. Forwarding and NAT on the host take traffic to the outside."
+    nodes:
+      - { id: red, label: "Namespace red", sub: "192.168.15.1", icon: container, col: 0, row: 0 }
+      - { id: blue, label: "Namespace blue", sub: "192.168.15.2", icon: container, col: 2, row: 0 }
+      - { id: br, label: "Bridge v-net-0", sub: "192.168.15.5/24", icon: generic, col: 1, row: 1, tone: primary }
+      - { id: eth, label: "Host eth0", sub: "192.168.1.2", icon: node, col: 1, row: 2 }
+      - { id: lan, label: "LAN, internet", sub: "192.168.1.0/24", icon: internet, col: 1, row: 3 }
+      - { id: nat, label: "ip_forward + NAT", sub: "MASQUERADE", icon: config, col: 0, row: 2, tone: warning }
+    edges:
+      - { from: red, to: br, label: "veth pair", both: true }
+      - { from: blue, to: br, label: "veth pair", both: true }
+      - { from: br, to: eth, label: "host routes" }
+      - { from: eth, to: lan, label: "out" }
+      - { from: nat, to: eth, label: "needed", dashed: true }
+    groups:
+      - { id: machine, label: "One Linux host", nodes: [red, blue, br, eth, nat] }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Network namespaces"
+      narration: >-
+        Every Pod has its own IP address, its own interfaces and its own routing table. That is not magic. It is a
+        Linux feature called a network namespace. This lesson builds a small container network by hand, with the
+        same steps a network plugin runs for every Pod.
+      visual:
+        kind: title
+        heading: "Network namespaces"
+        subheading: "How a container gets its own network"
+    - id: isolation
+      title: "A private network stack"
+      narration: >-
+        A host has its interfaces, its routes and its firewall rules. A network namespace is a second, empty copy
+        of all that. A process inside it sees only a loopback interface. It cannot see the host's interfaces, and
+        it cannot see other namespaces. A container is a process that was started inside such a namespace.
+      visual:
+        kind: diagram
+        diagram: isolation
+        steps:
+          - [host, lan, host-lan]
+          - [red, blue]
+          - [red]
+          - [host-red, red-blue]
+          - [red, blue]
+    - id: create
+      title: "Create and look inside"
+      narration: >-
+        Create two namespaces, red and blue. List them. Now run a command inside red. It shows a single loopback
+        interface, and the host's interfaces are gone.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "ip netns add red && ip netns add blue"
+            out: ""
+          - cmd: "ip netns"
+            out: "blue\nred"
+          - cmd: "ip netns exec red ip link"
+            out: "1: lo: <LOOPBACK> mtu 65536 qdisc noop state DOWN mode DEFAULT group default qlen 1000\n    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00"
+    - id: veth
+      title: "A virtual cable"
+      narration: >-
+        To connect two namespaces you need a cable. Linux has a virtual one, called a veth pair. It has two ends,
+        and what enters one end leaves the other. Put one end in red and the other in blue. Give each end an
+        address in the same network and switch it on. Now red can reach blue.
+      visual:
+        kind: diagram
+        diagram: veth-pair
+        steps:
+          - [red, blue]
+          - [cable]
+          - [cable]
+          - [red-cable, cable-blue]
+          - [red, blue]
+          - [red, cable, blue, red-cable, cable-blue]
+    - id: bridge
+      title: "A bridge for many"
+      narration: >-
+        A cable for every pair of namespaces does not scale. So the host gets a virtual switch, which Linux calls a
+        bridge. Each namespace now has one cable to the bridge. Give the bridge an address too, and the host
+        itself joins that network. The host becomes the gateway of the namespaces. With forwarding and one NAT
+        rule, traffic from a namespace reaches the outside world.
+      visual:
+        kind: diagram
+        diagram: bridge
+        steps:
+          - [red, blue]
+          - [br]
+          - [red-br, blue-br]
+          - [br]
+          - [eth, br-eth]
+          - [nat, nat-eth, lan, eth-lan]
+    - id: steps
+      title: "The steps a plugin runs"
+      narration: >-
+        Put the steps in a list. Create the namespace. Create a veth pair. Move one end into the namespace and
+        attach the other to the bridge. Assign an address. Switch the interfaces on and add a default route. A
+        CNI plugin runs exactly these steps each time a Pod is created.
+      visual:
+        kind: points
+        heading: "From nothing to a connected container"
+        items:
+          - "Six steps, the same every time"
+          - "1. Create the network namespace"
+          - "2. Create a veth pair"
+          - "3. One end in the namespace, one on the bridge"
+          - "4. Assign an IP address"
+          - "5. Interfaces up, default route via the bridge"
+          - "A CNI plugin automates this for every Pod"
+    - id: node
+      title: "See it on a node"
+      narration: >-
+        You can see all of this on a cluster node. The list of namespaces shows one entry per Pod. The interface
+        list of the node shows the host end of each cable. And inside a Pod, the other end appears as its only
+        real interface.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "ip netns"
+            out: "cni-4f2a9c1e-77b0-41a2-9d53-0c1be6a7d2f1 (id: 1)\ncni-b81d3e52-1c9a-4f6e-8a40-52e7f3c9a016 (id: 0)"
+          - cmd: "ip -br link | grep veth"
+            out: "veth1a2b3c4d@if2  UP  5e:7c:11:a4:02:9b <BROADCAST,MULTICAST,UP,LOWER_UP>\nveth9f8e7d6c@if2  UP  d2:03:5b:e1:77:40 <BROADCAST,MULTICAST,UP,LOWER_UP>"
+          - cmd: "kubectl exec web -- ip -br addr"
+            out: "lo           UNKNOWN  127.0.0.1/8\neth0@if7     UP       10.244.1.7/24"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Use the short form with dash n to run an ip command in a namespace. Always switch interfaces on, because
+        new ones start down. Always write the network size after an address. And when a Pod has no network tools,
+        enter its network namespace from the node instead.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "ip -n red link = ip netns exec red ip link"
+          - "New interfaces are DOWN: ip link set ... up"
+          - "Address with prefix: 192.168.15.1/24"
+          - "nsenter -t <pid> -n: a Pod's network, the node's tools"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A network namespace gives a process its own interfaces, routes and rules. A veth pair is the cable that
+        connects it to something. A bridge is the switch that joins many of them on one host. The host routes and
+        translates their traffic to the outside. A Pod is this construction, built for you by a CNI plugin. Now try
+        the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Namespace: private interfaces, routes, rules"
+          - "veth pair: a virtual cable with two ends"
+          - "Bridge: a virtual switch on the host"
+          - "ip_forward and NAT: the way out"
+          - "One namespace per Pod, shared by its containers"
+---
+
+## Why containers need this
+
+A container is a process on a Linux host. Without any isolation, it would see the host's network interfaces, could
+listen on the host's ports, and would share the host's IP address. Two web servers that both want port 80 could
+never run on the same machine.
+
+Linux solves this with **namespaces**: each kind hides one part of the system from a process. The process ID
+namespace hides other processes. The mount namespace hides the host's file systems. And the **network namespace**
+hides the host's network and gives the process a fresh, empty one.
+
+This lesson is about that last kind. You will build, by hand and with nothing but the `ip` command, the same
+network that a container runtime and a CNI plugin build for every Pod. Nothing in it is specific to Kubernetes,
+and that is exactly why it is useful. When you later see a `veth` interface or a bridge named `cni0` on a node, you
+will know what it is, who made it and how to inspect it.
+
+<KeyIdea>
+A **network namespace** is a private copy of the network stack: its own interfaces, IP addresses, routing table and
+firewall rules. It starts empty. A **veth pair** is a virtual cable that connects it to another namespace or to a
+**bridge** on the host. Every Pod is one network namespace, wired up this way by a CNI plugin.
+</KeyIdea>
+
+## What a network namespace isolates
+
+<Diagram id="isolation" />
+
+| Each namespace has its own | Seen with |
+|----------------------------|-----------|
+| Network interfaces | `ip link` |
+| IP addresses | `ip addr` |
+| Routing table | `ip route` |
+| Neighbour (ARP) table | `ip neigh` |
+| Firewall and NAT rules | `iptables -L`, `nft list ruleset` |
+| Port numbers (who listens on port 80) | `ss -tlnp` |
+
+The host itself lives in a namespace too, the one the system booted with. It is called the **host**, **root** or
+**default** network namespace.
+
+A new namespace contains exactly one interface, the loopback `lo`, and it is switched off. There is no route, no
+address, and no connection to anything.
+
+## Creating and entering namespaces
+
+```bash
+ip netns add red
+ip netns add blue
+ip netns
+```
+
+```text
+blue
+red
+```
+
+To run a command **inside** a namespace, prefix it with `ip netns exec <name>`:
+
+```bash
+ip netns exec red ip link
+```
+
+```text
+1: lo: <LOOPBACK> mtu 65536 qdisc noop state DOWN mode DEFAULT group default qlen 1000
+    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00
+```
+
+The host's `eth0` is not in the list. The same is true for routes and ARP entries: `ip netns exec red ip route`
+prints nothing.
+
+For `ip` commands there is a shorter form, the `-n` option:
+
+```bash
+ip -n red link          # the same as: ip netns exec red ip link
+```
+
+`ip netns exec` works with any program, for example `ip netns exec red ping ...` or `ip netns exec red bash` for a
+shell that lives in the namespace.
+
+## Connecting two namespaces: a veth pair
+
+<Diagram id="veth-pair" />
+
+Two machines are connected with a cable. Two namespaces are connected with a **veth pair** (virtual Ethernet): two
+virtual interfaces that are joined back to back. A packet sent into one comes out of the other.
+
+```bash
+# 1. Create the pair: two interfaces, veth-red and veth-blue
+ip link add veth-red type veth peer name veth-blue
+
+# 2. Move each end into its namespace
+ip link set veth-red netns red
+ip link set veth-blue netns blue
+
+# 3. Give each end an address in the same network
+ip -n red addr add 192.168.15.1/24 dev veth-red
+ip -n blue addr add 192.168.15.2/24 dev veth-blue
+
+# 4. Switch both ends on
+ip -n red link set veth-red up
+ip -n blue link set veth-blue up
+```
+
+```bash
+ip netns exec red ping -c 1 192.168.15.2
+```
+
+```text
+64 bytes from 192.168.15.2: icmp_seq=1 ttl=64 time=0.045 ms
+```
+
+This is the lesson Switching, Routing and Gateways again, in miniature: two interfaces in the same network, joined
+by a cable. The host knows nothing about `192.168.15.0/24`. Its own `ip neigh` and `ip route` do not show these
+addresses, because the two ends now live in other namespaces.
+
+## Connecting many: a bridge
+
+With three namespaces you would need three cables, with ten you would need forty-five. Real networks solve this
+with a switch, and Linux has a virtual one built in: the **bridge**.
+
+<Diagram id="bridge" />
+
+A bridge is created in the host namespace. To the host it looks like one more interface. To the namespaces it
+behaves like a switch they are all plugged into.
+
+```bash
+# Remove the direct cable from the last step (deleting one end removes both)
+ip -n red link del veth-red
+
+# The switch
+ip link add v-net-0 type bridge
+ip link set dev v-net-0 up
+
+# One cable per namespace: one end inside, the other end on the bridge
+ip link add veth-red type veth peer name veth-red-br
+ip link set veth-red netns red
+ip link set veth-red-br master v-net-0
+
+ip link add veth-blue type veth peer name veth-blue-br
+ip link set veth-blue netns blue
+ip link set veth-blue-br master v-net-0
+
+# Addresses and state
+ip -n red addr add 192.168.15.1/24 dev veth-red
+ip -n blue addr add 192.168.15.2/24 dev veth-blue
+ip -n red link set veth-red up
+ip -n blue link set veth-blue up
+ip link set veth-red-br up
+ip link set veth-blue-br up
+```
+
+`master v-net-0` is the step that plugs the host end of a cable into the bridge. Every namespace attached this way
+can reach every other one.
+
+### Letting the host in
+
+The host still cannot ping `192.168.15.1`. It owns the bridge, and yet it has no address in that network. Give the
+bridge interface one:
+
+```bash
+ip addr add 192.168.15.5/24 dev v-net-0
+ping -c 1 192.168.15.1
+```
+
+The host is now a member of the namespace network, on `192.168.15.5`. That address will be the **gateway** of the
+namespaces.
+
+## Reaching the outside world
+
+The host has a real interface `eth0` with `192.168.1.2` on the LAN. A namespace knows only `192.168.15.0/24`:
+
+```bash
+ip netns exec blue ping 192.168.1.3
+```
+
+```text
+ping: connect: Network is unreachable
+```
+
+Three things are missing, and each one is from the last two lessons.
+
+**1. A route.** The namespace needs a gateway. The host, on the bridge address, is the only machine with a foot in
+both networks:
+
+```bash
+ip -n blue route add default via 192.168.15.5
+```
+
+**2. Forwarding.** The host must be willing to pass packets from the bridge to `eth0`:
+
+```bash
+sysctl -w net.ipv4.ip_forward=1
+```
+
+**3. NAT.** The packet now leaves with the source address `192.168.15.2`. The machines on the LAN have never heard
+of that network and cannot send a reply. The host must replace the source address with its own on the way out:
+
+```bash
+iptables -t nat -A POSTROUTING -s 192.168.15.0/24 -j MASQUERADE
+```
+
+Now a namespace reaches the LAN and, through the host's own default gateway, the internet.
+
+### Letting the outside in
+
+Traffic in the other direction has the mirror problem: nobody outside can address `192.168.15.2`. The usual answer
+is **port forwarding**: a rule on the host that sends one of its own ports to a namespace.
+
+```bash
+iptables -t nat -A PREROUTING -p tcp --dport 8080 -j DNAT --to-destination 192.168.15.2:80
+```
+
+A request to `192.168.1.2:8080` now arrives at port 80 in the blue namespace. This is what `docker run -p 8080:80`
+does, and a NodePort Service is the same idea applied to a whole cluster.
+
+<DeepDive title="Why NAT here, when Kubernetes says 'no NAT'?">
+The network model says that Pods reach each other **without** NAT. That rule is about traffic inside the cluster,
+between Pod addresses. A network plugin makes Pod addresses routable between nodes, with real routes or with
+tunnels, so that no translation is needed there.
+
+Traffic that **leaves** the cluster is a different case. The outside world has no route to `10.244.x.x`, exactly as
+the LAN above had none to `192.168.15.x`. So nodes masquerade outgoing Pod traffic behind the node's address,
+with the same `MASQUERADE` rule you just wrote. The model is not broken: it never promised that Pod addresses are
+visible outside the cluster.
+</DeepDive>
+
+## The whole recipe
+
+| Step | Command |
+|------|---------|
+| Create a namespace | `ip netns add red` |
+| Create a bridge and switch it on | `ip link add v-net-0 type bridge` then `ip link set v-net-0 up` |
+| Create a veth pair | `ip link add veth-red type veth peer name veth-red-br` |
+| Put one end in the namespace | `ip link set veth-red netns red` |
+| Plug the other end into the bridge | `ip link set veth-red-br master v-net-0` |
+| Assign an address | `ip -n red addr add 192.168.15.1/24 dev veth-red` |
+| Switch both ends on | `ip -n red link set veth-red up` and `ip link set veth-red-br up` |
+| Give the bridge an address | `ip addr add 192.168.15.5/24 dev v-net-0` |
+| Default route in the namespace | `ip -n red route add default via 192.168.15.5` |
+| Forwarding and NAT on the host | `sysctl -w net.ipv4.ip_forward=1` and the `MASQUERADE` rule |
+
+Read the list once more and replace three words: "namespace" with **Pod**, "v-net-0" with **cni0**, and "you" with
+**the CNI plugin**. That is Pod networking on a single node.
+
+## Where this meets Kubernetes
+
+| What you built by hand | In a cluster |
+|------------------------|--------------|
+| A network namespace | One per Pod. The container runtime creates it together with the Pod's sandbox (the `pause` container), and all containers of the Pod join it. That is why they share one IP address and talk over `localhost` |
+| A veth pair | One per Pod: `eth0` inside the Pod, a `veth…` or `cali…` interface on the node |
+| The bridge `v-net-0` | `cni0` with bridge-based plugins such as Flannel. Routed plugins such as Calico use no bridge, only routes |
+| The address `192.168.15.x` | A Pod IP from the node's slice of the Pod range, handed out by the plugin's IPAM |
+| The gateway `192.168.15.5` | The bridge address on the node, for example `10.244.1.1` |
+| You, typing commands | The CNI plugin, called by the container runtime each time a Pod is created or deleted |
+
+Containers started with `hostNetwork: true` skip all of this. They run in the host namespace, see the node's
+interfaces and use the node's IP address. The control plane's static Pods and most network plugins themselves run
+that way.
+
+## Using it
+
+<Example title="Find the namespace and interfaces of a Pod, from the node">
+On a node that uses containerd, the Pods' namespaces are visible to `ip netns`:
+
+```bash
+ip netns
+```
+
+```text
+cni-4f2a9c1e-77b0-41a2-9d53-0c1be6a7d2f1 (id: 1)
+cni-b81d3e52-1c9a-4f6e-8a40-52e7f3c9a016 (id: 0)
+```
+
+Look inside one, with the node's own tools:
+
+```bash
+ip -n cni-4f2a9c1e-77b0-41a2-9d53-0c1be6a7d2f1 -br addr
+ip -n cni-4f2a9c1e-77b0-41a2-9d53-0c1be6a7d2f1 route
+```
+
+```text
+lo               UNKNOWN        127.0.0.1/8 ::1/128
+eth0@if7         UP             10.244.1.7/24
+
+default via 10.244.1.1 dev eth0
+10.244.0.0/16 via 10.244.1.1 dev eth0
+10.244.1.0/24 dev eth0 proto kernel scope link src 10.244.1.7
+```
+
+A Pod address, an `eth0` that is one end of a veth pair, and a default route to the bridge. It is the hand-built
+setup with other numbers.
+</Example>
+
+<Example title="Match a Pod's eth0 to its interface on the node">
+The name `eth0@if7` holds a clue: `@if7` means "my other end is interface number 7 in another namespace". Look
+for number 7 on the node:
+
+```bash
+ip link | grep '^7:'
+```
+
+```text
+7: veth1a2b3c4d@if2: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1450 qdisc noqueue master cni0 state UP mode DEFAULT
+```
+
+`veth1a2b3c4d` is the node end of that Pod's cable, and `master cni0` shows that it is plugged into the bridge.
+`bridge link` or `ip link show master cni0` lists every interface attached to the bridge: one per Pod on this node.
+</Example>
+
+<Example title="Debug a Pod's network when its image has no tools">
+Many images contain no `ip`, `ping` or `ss`. You do not need them inside the image. A network namespace is separate
+from the file system, so you can enter **only** the Pod's network namespace and keep using the node's programs.
+
+Find the process ID of one of the Pod's containers, then use `nsenter`:
+
+```bash
+crictl ps --name web -q
+crictl inspect --output go-template --template '{{.info.pid}}' 3f9d2c81a7b4
+```
+
+```text
+3f9d2c81a7b4e0c6...
+24817
+```
+
+```bash
+nsenter -t 24817 -n ip -br addr
+nsenter -t 24817 -n ss -tlnp
+```
+
+```text
+lo               UNKNOWN        127.0.0.1/8 ::1/128
+eth0@if7         UP             10.244.1.7/24
+
+State   Recv-Q  Send-Q   Local Address:Port   Peer Address:Port  Process
+LISTEN  0       511            0.0.0.0:8080        0.0.0.0:*      users:(("nginx",pid=24817,fd=6))
+```
+
+`-t` names the process whose namespace to enter and `-n` says "its network namespace only". The second command
+answers a very common question: on which port does the application in this Pod really listen?
+</Example>
+
+<Example title="Clean up after an experiment">
+```bash
+ip netns del red
+ip netns del blue
+ip link del v-net-0
+iptables -t nat -D POSTROUTING -s 192.168.15.0/24 -j MASQUERADE
+```
+
+Deleting a namespace removes the interfaces inside it, and deleting one end of a veth pair removes the other end
+as well. Only the bridge and the firewall rule on the host need their own commands.
+</Example>
+
+## Tricks
+
+<Trick title="Use ip -n instead of ip netns exec">
+`ip -n red addr` is the short form of `ip netns exec red ip addr`. It only works for `ip` itself. For any other
+program (`ping`, `ss`, `curl`, `bash`) you still need `ip netns exec red <command>`.
+</Trick>
+
+<Trick title="If a ping fails, check UP first">
+New interfaces start in state `DOWN`: both ends of a veth pair, the bridge, and `lo` in a new namespace. An address
+on a `DOWN` interface is useless. `ip -br link` shows the state of everything in one glance, and it is the first
+thing to look at when a freshly built connection is silent.
+</Trick>
+
+<Trick title="Read the number after @if">
+`eth0@if7` inside a Pod and `7: veth...@if2` on the node point at each other by interface index. That is the
+quickest way to answer "which veth on the node belongs to this Pod", without any plugin-specific command.
+</Trick>
+
+<Trick title="Count namespaces to see what the runtime did">
+`lsns -t net` lists every network namespace on a node with the process that owns it, even those that `ip netns`
+does not show. The owner of a Pod's namespace is its `pause` process. A Pod whose namespace is missing from the
+list never got a sandbox, and `crictl pods` and the kubelet log are the next places to look.
+</Trick>
+
+## Common mistakes
+
+- **Forgetting to switch interfaces on.** Both ends of every veth pair, and the bridge, must be `UP`.
+- **Adding an address without a prefix.** `ip addr add 192.168.15.1 dev veth-red` creates a `/32`, a network of
+  one, and the namespace cannot reach its neighbours.
+- **Attaching only one side.** One end of the pair goes into the namespace, the other must be given `master` on
+  the bridge. An end left alone in the host namespace connects to nothing.
+- **Expecting the host to reach the namespaces without an address on the bridge.** The bridge switches traffic
+  between namespaces, but the host joins that network only when the bridge interface has an IP address.
+- **Forgetting forwarding or NAT.** With a default route and no `ip_forward`, packets stop at the host. With
+  forwarding and no `MASQUERADE`, they leave and the replies never return.
+- **Looking for Docker's namespaces with `ip netns`.** That command lists only namespaces linked under
+  `/var/run/netns`. Docker does not link its namespaces there, so the list is empty. `lsns -t net` shows them all.
+- **Expecting two containers of one Pod to use the same port.** They share one network namespace, so port 80 can be
+  taken only once per Pod.
+
+## Recap
+
+- A **network namespace** is a private network stack: interfaces, addresses, routes, firewall rules and ports. A
+  new one holds only a `lo` that is down.
+- `ip netns add`, `ip netns exec <name> <command>` and `ip -n <name> ...` create and inspect namespaces.
+- A **veth pair** is a virtual cable. One end goes into the namespace, the other into a second namespace or onto a
+  **bridge**, the host's virtual switch.
+- An address on the bridge makes the host the **gateway**. `ip_forward` and a `MASQUERADE` rule take traffic out,
+  and a `DNAT` rule lets it in.
+- A **Pod is one network namespace**, shared by its containers. The CNI plugin runs these same steps for each Pod.
+- On a node, `ip netns`, `ip -n <namespace> ...`, the `@if` index and `nsenter -t <pid> -n` let you inspect any
+  Pod's network with the node's tools.
