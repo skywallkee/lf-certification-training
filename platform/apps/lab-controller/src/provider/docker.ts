@@ -1,16 +1,21 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Duplex } from "node:stream";
+import { clusterNodeNames, type ClusterSpec } from "@lfct/curriculum";
 import Docker from "dockerode";
 import WebSocket from "ws";
 import { type Config, METRICS_SERVER_IMAGE, TRAEFIK_IMAGE, TRAEFIK_SUPPORT_IMAGES } from "../config.ts";
+import { AUTHORIZE_KEY_SCRIPT, importCacheScript, initScript, JOIN_COMMAND_SCRIPT, joinScript, kubeadmConfig, NODE_IMAGE_CACHE_DIR, NODE_OUTPUT_DIR, nodeContainerOptions } from "./kubeadm.ts";
 import type { ExecOptions, ExecResult, LabProvider, ProvisionContext, Resources, TerminalConnection } from "./types.ts";
 
 /**
  * Local Docker provider: the laptop stand-in for the plan's Tier 1 lab node. Each session gets
  *
  * - a bridge network and a volume, both named after the session;
- * - one k3s container per cluster of the lab (privileged, the same technique as k3d), each named after the
- *   cluster on the session network and writing its admin kubeconfig to the volume;
+ * - the lab's clusters, one container per node (privileged, the same technique as k3d and kind). A k3s cluster
+ *   is a k3s server plus one k3s agent per worker. A kubeadm cluster is built with `kubeadm init` and
+ *   `kubeadm join` on containers that run systemd (see kubeadm.ts). The first node of a cluster answers to the
+ *   cluster's name on the session network and writes the admin kubeconfig to the volume; every node answers to
+ *   its node name, and kubeadm nodes take ssh from the grader and the workstation with a key made per session;
  * - `grader`: the lab tools image, idle, with cluster-admin rights; checks and the task setup run here, out of
  *   the learner's reach;
  * - `workstation`: the lab tools image serving tmux through ttyd as the unprivileged "candidate" user, with a
@@ -70,7 +75,8 @@ export interface DockerResources extends Resources {
   provider: "local-docker";
   network: string;
   volume: string;
-  containers: { clusters: Record<string, string>; grader: string; workstation: string };
+  /** `clusters`: the first node's container of each cluster. `nodes`: every node's container, first node first. */
+  containers: { clusters: Record<string, string>; nodes?: Record<string, string[]>; grader: string; workstation: string };
   terminal: { host: string; port: number; credential: string };
 }
 
@@ -124,17 +130,29 @@ export class DockerProvider implements LabProvider {
     const { sessionId, lab, deleteAfter } = ctx;
     const base = this.base(sessionId);
     const traefik = lab.images.includes(TRAEFIK_IMAGE);
-    const labImages = [...new Set([...this.config.preloadImages, ...lab.images, ...(traefik ? TRAEFIK_SUPPORT_IMAGES : [])])];
+    const clusterNames = lab.clusters.length > 0 ? lab.clusters : ["k8s"];
+    const plans = clusterNames.map((name) => {
+      const spec: ClusterSpec = lab.clusterSpecs?.[name] ?? { type: "k3s", workers: 0 };
+      return { name, spec, nodeNames: clusterNodeNames(name, spec, clusterNames.length) };
+    });
+    const k3s = plans.some((p) => p.spec.type === "k3s");
+    const kubeadm = plans.some((p) => p.spec.type === "kubeadm");
+    // What each type of cluster needs in its nodes: k3s its own system images, a kubeadm node only the lab's (its
+    // image carries the rest).
+    const k3sImages = k3s ? [...new Set([...this.config.preloadImages, ...lab.images, ...(traefik ? TRAEFIK_SUPPORT_IMAGES : [])])] : [];
+    const kubeadmImages = kubeadm ? [...new Set(lab.images)] : [];
+    const imagesFor = (type: ClusterSpec["type"]) => (type === "kubeadm" ? kubeadmImages : k3sImages);
 
     await ctx.onStep("images", "Checking the cluster, tools and task images on this machine");
-    await Promise.all([this.config.k3sImage, this.config.toolsImage, ...labImages].map((image) => this.ensureImage(image)));
-    // Saved once per set of images and imported by k3s while it boots, instead of streamed into every cluster
+    if (kubeadm) await this.requireKubeadmImage();
+    await Promise.all([...(k3s ? [this.config.k3sImage] : []), this.config.toolsImage, ...new Set([...k3sImages, ...kubeadmImages])].map((image) => this.ensureImage(image)));
+    // Saved once per set of images and imported by each node while it boots, instead of streamed into every node
     // after its API is up. Null when the cache is off or could not be built: the images are streamed in later.
-    const cache = await this.imageCache(labImages);
+    const [k3sCache, kubeadmCache] = await Promise.all([this.imageCache(k3sImages), this.imageCache(kubeadmImages)]);
+    const cache = k3sCache;
 
-    const clusterNames = lab.clusters.length > 0 ? lab.clusters : ["k8s"];
-    const plural = clusterNames.length > 1;
-    await ctx.onStep("cluster", plural ? `Creating the network and starting ${clusterNames.length} k3s clusters` : "Creating the network and starting k3s");
+    const nodeCount = plans.reduce((sum, p) => sum + p.nodeNames.length, 0);
+    await ctx.onStep("cluster", `Creating the network and starting ${describeClusters(plans.map((p) => p.spec))}${nodeCount > plans.length ? ` (${nodeCount} nodes)` : ""}`);
     const network = `${base}-net`;
     const volume = `${base}-kube`;
     await Promise.all([
@@ -148,44 +166,97 @@ export class DockerProvider implements LabProvider {
     const workstationName = `${base}-workstation`;
 
     // Every container starts at once: the grader and the workstation wait for the kubeconfigs on their own.
-    const startCluster = async (name: string): Promise<[string, string]> => {
+    type Plan = (typeof plans)[number];
+    const startK3s = async ({ name, spec, nodeNames }: Plan): Promise<[string, string[]]> => {
       const disabled = k3sDisabledAddons(lab.images);
-      const k3sArgs = ["server", ...(disabled.length > 0 ? [`--disable=${disabled.join(",")}`] : []), `--tls-san=${name}`, `--write-kubeconfig=/output/${name}.yaml`, "--write-kubeconfig-mode=644"];
-      const cluster = await this.docker.createContainer({
-        name: `${base}-${name}`,
-        Hostname: `${name}-node`,
-        Image: this.config.k3sImage,
-        // With the cache, link its archives into k3s's airgap image folder first; k3s imports them as it starts.
-        // Traefik's settings are a manifest k3s must find when it starts, or it would install Traefik twice.
-        ...(cache || traefik
-          ? {
-              Entrypoint: [
-                "/bin/sh",
-                "-c",
-                [
-                  ...(cache ? [`mkdir -p ${K3S_IMAGES_DIR}`, `ln -sf /image-cache/${cache}/*.tar ${K3S_IMAGES_DIR}/`] : []),
-                  ...(traefik ? [`mkdir -p ${K3S_MANIFESTS_DIR}`, `printf '%s' "$LFCT_TRAEFIK_MANIFEST" > ${K3S_MANIFESTS_DIR}/lfct-traefik.yaml`] : []),
-                  'exec /bin/k3s "$@"',
-                ].join(" && "),
-                "k3s",
-              ],
-            }
-          : {}),
-        ...(traefik ? { Env: [`LFCT_TRAEFIK_MANIFEST=${TRAEFIK_MANIFEST}`] } : {}),
-        Cmd: k3sArgs,
-        Labels: this.labels(sessionId, deleteAfter, "cluster"),
-        HostConfig: {
-          Privileged: true,
-          Tmpfs: { "/run": "", "/var/run": "" },
-          Binds: [`${volume}:/output`, ...(cache ? [`${IMAGE_CACHE_VOLUME}:/image-cache:ro`] : [])],
-          NetworkMode: network,
-          ...(this.config.clusterMemoryMb > 0 ? { Memory: this.config.clusterMemoryMb * 1024 * 1024 } : {}),
-        },
-        NetworkingConfig: { EndpointsConfig: { [network]: { Aliases: [name] } } },
-      });
-      await cluster.start();
-      return [name, cluster.id];
+      // Workers join the server with a token made for this cluster; a cluster without workers starts as it always did.
+      const token = spec.workers > 0 ? randomBytes(24).toString("hex") : undefined;
+      const serverArgs = [
+        "server",
+        ...(disabled.length > 0 ? [`--disable=${disabled.join(",")}`] : []),
+        `--tls-san=${name}`,
+        `--write-kubeconfig=/output/${name}.yaml`,
+        "--write-kubeconfig-mode=644",
+        ...(token ? [`--token=${token}`] : []),
+      ];
+      const startNode = async (index: number): Promise<string> => {
+        const server = index === 0;
+        const nodeName = nodeNames[index]!;
+        const manifest = server && traefik;
+        const node = await this.docker.createContainer({
+          name: server ? `${base}-${name}` : `${base}-${name}-${index}`,
+          Hostname: nodeName,
+          Image: this.config.k3sImage,
+          // With the cache, link its archives into k3s's airgap image folder first; k3s imports them as it starts.
+          // Traefik's settings are a manifest k3s must find when it starts, or it would install Traefik twice.
+          ...(cache || manifest
+            ? {
+                Entrypoint: [
+                  "/bin/sh",
+                  "-c",
+                  [
+                    ...(cache ? [`mkdir -p ${K3S_IMAGES_DIR}`, `ln -sf /image-cache/${cache}/*.tar ${K3S_IMAGES_DIR}/`] : []),
+                    ...(manifest ? [`mkdir -p ${K3S_MANIFESTS_DIR}`, `printf '%s' "$LFCT_TRAEFIK_MANIFEST" > ${K3S_MANIFESTS_DIR}/lfct-traefik.yaml`] : []),
+                    'exec /bin/k3s "$@"',
+                  ].join(" && "),
+                  "k3s",
+                ],
+              }
+            : {}),
+          ...(manifest ? { Env: [`LFCT_TRAEFIK_MANIFEST=${TRAEFIK_MANIFEST}`] } : {}),
+          Cmd: server ? serverArgs : ["agent", `--server=https://${name}:6443`, `--token=${token}`],
+          Labels: this.labels(sessionId, deleteAfter, server ? "cluster" : "node"),
+          HostConfig: {
+            Privileged: true,
+            Tmpfs: { "/run": "", "/var/run": "" },
+            Binds: [...(server ? [`${volume}:/output`] : []), ...(cache ? [`${IMAGE_CACHE_VOLUME}:/image-cache:ro`] : [])],
+            NetworkMode: network,
+            ...(server && this.config.clusterMemoryMb > 0 ? { Memory: this.config.clusterMemoryMb * 1024 * 1024 } : {}),
+          },
+          NetworkingConfig: { EndpointsConfig: { [network]: { Aliases: server ? [name, nodeName] : [nodeName] } } },
+        });
+        await node.start();
+        return node.id;
+      };
+      return [name, await Promise.all(nodeNames.map((_, i) => startNode(i)))];
     };
+    const startKubeadm = async ({ name, spec, nodeNames }: Plan): Promise<[string, string[]]> => {
+      const ids = await Promise.all(
+        nodeNames.map(async (nodeName, index) => {
+          const first = index === 0;
+          const node = await this.docker.createContainer(
+            nodeContainerOptions({
+              containerName: `${base}-${name}-${index}`,
+              hostname: nodeName,
+              image: this.config.kubeadmImage,
+              network,
+              aliases: first ? [name, nodeName] : [nodeName],
+              labels: this.labels(sessionId, deleteAfter, first ? "cluster" : "node"),
+              binds: [...(first ? [`${volume}:${NODE_OUTPUT_DIR}`] : []), ...(kubeadmCache ? [`${IMAGE_CACHE_VOLUME}:${NODE_IMAGE_CACHE_DIR}:ro`] : [])],
+            }),
+          );
+          await node.start();
+          return node.id;
+        }),
+      );
+      const run = async (id: string, script: string, what: string, stdin?: string) => {
+        const out = await this.execRaw(id, ["bash", "-c", script], { timeoutMs: 300_000, ...(stdin !== undefined ? { stdin } : {}) });
+        if (out.exitCode !== 0) throw new Error(`${what} failed on cluster ${name}: ${out.output.trim().slice(-800)}`);
+        return out.output;
+      };
+      // systemd starts containerd; nothing works on a node before that.
+      await Promise.all(ids.map((id) => this.waitForContainer(id, "systemctl is-active containerd >/dev/null 2>&1 && ctr version >/dev/null 2>&1", 120_000, `a node of ${name} did not start`)));
+      // The lab's images go into every node while kubeadm works; the image step later fills in what is missing.
+      const imported = kubeadmCache ? Promise.all(ids.map((id) => this.execRaw(id, ["bash", "-c", importCacheScript(kubeadmCache)], { timeoutMs: 600_000 }))) : Promise.resolve([]);
+      await run(ids[0]!, initScript({ cluster: name, nodeName: nodeNames[0]!, workers: spec.workers }), "kubeadm init", kubeadmConfig({ cluster: name, version: "__VERSION__", nodeName: nodeNames[0]! }));
+      if (ids.length > 1) {
+        const join = await run(ids[0]!, JOIN_COMMAND_SCRIPT, "creating the join token");
+        await Promise.all(ids.slice(1).map((id, i) => run(id, joinScript(join, nodeNames[i + 1]!), "kubeadm join")));
+      }
+      await imported;
+      return [name, ids];
+    };
+    const startCluster = (plan: Plan) => (plan.spec.type === "kubeadm" ? startKubeadm(plan) : startK3s(plan));
     const startGrader = async () => {
       const grader = await this.docker.createContainer({
         name: `${base}-grader`,
@@ -222,14 +293,15 @@ export class DockerProvider implements LabProvider {
       await workstation.start();
       return workstation;
     };
-    const [clusterEntries, grader, workstation] = await Promise.all([Promise.all(clusterNames.map(startCluster)), startGrader(), startWorkstation()]);
-    const clusters: Record<string, string> = Object.fromEntries(clusterEntries);
+    const [nodeEntries, grader, workstation] = await Promise.all([Promise.all(plans.map(startCluster)), startGrader(), startWorkstation()]);
+    const nodes: Record<string, string[]> = Object.fromEntries(nodeEntries);
+    const clusters: Record<string, string> = Object.fromEntries(nodeEntries.map(([name, ids]) => [name, ids[0]!]));
 
     const resources: DockerResources = {
       provider: "local-docker",
       network,
       volume,
-      containers: { clusters, grader: grader.id, workstation: workstation.id },
+      containers: { clusters, nodes, grader: grader.id, workstation: workstation.id },
       terminal: { host: workstationName, port: TTYD_PORT, credential },
     };
     if (this.config.reach === "host") {
@@ -239,26 +311,40 @@ export class DockerProvider implements LabProvider {
       resources.terminal = { host: "127.0.0.1", port: Number(binding.HostPort), credential };
     }
 
-    await ctx.onStep("api", plural ? "Waiting for every cluster's API and node" : "Waiting for the Kubernetes API and the node");
+    await ctx.onStep("api", nodeCount > 1 ? "Waiting for the Kubernetes API and every node" : "Waiting for the Kubernetes API and the node");
     await Promise.all(
-      clusterNames.map(async (name) => {
+      plans.map(async ({ name, spec, nodeNames }) => {
         const kc = `KUBECONFIG=$HOME/.kube/clusters/${name}.yaml`;
         await this.waitFor(sessionId, resources, `${kc} kubectl get --raw /readyz >/dev/null 2>&1`, 240_000, `the Kubernetes API of ${name} did not become ready`);
         await this.waitFor(
           sessionId,
           resources,
-          `${kc} kubectl get nodes -o name 2>/dev/null | grep -q . && ${kc} kubectl wait --for=condition=Ready nodes --all --timeout=5s >/dev/null 2>&1`,
+          `[ "$(${kc} kubectl get nodes -o name 2>/dev/null | wc -l)" -ge ${nodeNames.length} ] && ${kc} kubectl wait --for=condition=Ready nodes --all --timeout=5s >/dev/null 2>&1`,
           180_000,
-          `the node of ${name} did not become Ready`,
+          nodeNames.length > 1 ? `the nodes of ${name} did not all become Ready` : `the node of ${name} did not become Ready`,
         );
+        if (spec.type === "kubeadm") {
+          // The cluster's DNS and the default service account, which a lab's first pods need.
+          await this.waitFor(
+            sessionId,
+            resources,
+            `${kc} kubectl -n kube-system rollout status deployment/coredns --timeout=5s >/dev/null 2>&1 && ${kc} kubectl -n default get serviceaccount default >/dev/null 2>&1`,
+            180_000,
+            `the DNS of ${name} did not start`,
+          );
+        }
       }),
     );
+    if (kubeadm) {
+      await this.shareNodeKey(sessionId, resources, plans.filter((p) => p.spec.type === "kubeadm").flatMap((p) => nodes[p.name]!));
+    }
 
-    if (traefik) {
+    const k3sNames = plans.filter((p) => p.spec.type === "k3s").map((p) => p.name);
+    if (traefik && k3sNames.length > 0) {
       // k3s installs Traefik with a job after the node is up; the lab starts once it serves both kinds of routes.
       await ctx.onStep("api", "Waiting for the ingress controller");
       await Promise.all(
-        clusterNames.map((name) =>
+        k3sNames.map((name) =>
           this.waitFor(
             sessionId,
             resources,
@@ -270,17 +356,23 @@ export class DockerProvider implements LabProvider {
       );
     }
 
-    // k3s imports the cached archives before its node turns Ready; anything it did not get is streamed in now.
-    await ctx.onStep("load-images", cache ? "Checking the images in each cluster" : `Loading ${labImages.length} image${labImages.length === 1 ? "" : "s"} into ${plural ? "each cluster" : "the cluster"}`);
-    if (labImages.length > 0) {
-      await Promise.all(
-        Object.values(clusters).map(async (id) => {
-          const missing = cache ? await this.missingImages(id, labImages) : labImages;
-          if (cache && missing.length > 0) console.warn(`[labs] ${missing.length} cached image(s) were not imported at boot; streaming them in: ${missing.join(", ")}`);
-          if (missing.length > 0) await this.importImages(id, missing);
-        }),
-      );
-    }
+    // A node imports the cached archives while it boots; anything it did not get is streamed in now.
+    const loadCount = new Set([...k3sImages, ...kubeadmImages]).size;
+    const cached = plans.every((p) => (p.spec.type === "kubeadm" ? kubeadmCache !== null || kubeadmImages.length === 0 : k3sCache !== null));
+    await ctx.onStep("load-images", cached ? `Checking the images in ${nodeCount > 1 ? "each node" : "the cluster"}` : `Loading ${loadCount} image${loadCount === 1 ? "" : "s"} into ${nodeCount > 1 ? "each node" : "the cluster"}`);
+    await Promise.all(
+      plans.flatMap(({ name, spec }) => {
+        const images = imagesFor(spec.type);
+        const fromCache = (spec.type === "kubeadm" ? kubeadmCache : k3sCache) !== null;
+        return images.length === 0
+          ? []
+          : nodes[name]!.map(async (id) => {
+              const missing = fromCache ? await this.missingImages(id, images) : images;
+              if (fromCache && missing.length > 0) console.warn(`[labs] ${missing.length} cached image(s) were not imported at boot; streaming them in: ${missing.join(", ")}`);
+              if (missing.length > 0) await this.importImages(id, missing);
+            });
+      }),
+    );
 
     if (lab.seed) {
       await ctx.onStep("setup", "Creating the starting state");
@@ -303,6 +395,60 @@ export class DockerProvider implements LabProvider {
       "workstation",
     );
     return resources;
+  }
+
+  /** The kubeadm node image is built on this machine (docker compose build kubeadm-node); it cannot be pulled. */
+  private async requireKubeadmImage(): Promise<void> {
+    try {
+      await this.docker.getImage(this.config.kubeadmImage).inspect();
+    } catch {
+      throw new Error(`this lab needs the kubeadm node image ${this.config.kubeadmImage}, which is not on this machine. Build it with: docker compose build kubeadm-node`);
+    }
+  }
+
+  /**
+   * Makes an ssh key for the session in the grader and lets it into every kubeadm node: the grader reaches a
+   * node as root (task setup and checks: `ssh controlplane systemctl stop kubelet`), the learner as "candidate"
+   * from the workstation (`ssh node01`, then `sudo -i`). The key never leaves the session's containers.
+   */
+  private async shareNodeKey(sessionId: string, resources: DockerResources, nodeIds: string[]): Promise<void> {
+    const fail = (what: string, out: ExecResult) => new Error(`${what}: ${out.output.trim().slice(-300) || `exit ${out.exitCode}`}. If the lab tools image is old, rebuild it: docker compose build lab-tools`);
+    const made = await this.exec(sessionId, resources, "grader", "set -e; install -d -m 0700 /root/.ssh; rm -f /root/.ssh/id_ed25519 /root/.ssh/id_ed25519.pub; ssh-keygen -q -t ed25519 -N '' -C lab -f /root/.ssh/id_ed25519");
+    if (made.exitCode !== 0) throw fail("the session's ssh key could not be made", made);
+    const [priv, pub] = await Promise.all([
+      this.exec(sessionId, resources, "grader", "cat /root/.ssh/id_ed25519"),
+      this.exec(sessionId, resources, "grader", "cat /root/.ssh/id_ed25519.pub"),
+    ]);
+    if (priv.exitCode !== 0 || pub.exitCode !== 0) throw fail("the session's ssh key could not be read", priv.exitCode !== 0 ? priv : pub);
+    const install = [
+      "set -e",
+      "key=$(cat)",
+      "for home in /root /home/candidate; do",
+      '  install -d -m 0700 "$home/.ssh"',
+      '  printf "%s\n" "$key" > "$home/.ssh/id_ed25519"',
+      '  chmod 600 "$home/.ssh/id_ed25519"',
+      "done",
+      "chown -R candidate:candidate /home/candidate/.ssh",
+    ].join("\n");
+    const given = await this.exec(sessionId, resources, "workstation", install, { stdin: priv.output });
+    if (given.exitCode !== 0) throw fail("the ssh key could not be installed in the workstation", given);
+    await Promise.all(
+      nodeIds.map(async (id) => {
+        const out = await this.execRaw(id, ["bash", "-c", AUTHORIZE_KEY_SCRIPT], { stdin: pub.output, timeoutMs: 30_000 });
+        if (out.exitCode !== 0) throw new Error(`the ssh key could not be installed on a node: ${out.output.trim().slice(-300)}`);
+      }),
+    );
+  }
+
+  /** Runs a script in one container until it succeeds. */
+  private async waitForContainer(containerId: string, script: string, timeoutMs: number, message: string): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const result = await this.execRaw(containerId, ["sh", "-c", script], { timeoutMs: 15_000 }).catch(() => ({ exitCode: 1, output: "" }));
+      if (result.exitCode === 0) return;
+      await sleep(500);
+    }
+    throw new Error(message);
   }
 
   /**
@@ -584,6 +730,17 @@ export function openTtyd(url: string, credential: string, size: { cols: number; 
     });
     ws.on("close", () => fireClose("terminal closed"));
   });
+}
+
+/** "k3s", "a kubeadm cluster", "2 k3s clusters and a kubeadm cluster": what the boot screen says is starting. */
+export function describeClusters(specs: Pick<ClusterSpec, "type">[]): string {
+  const count = (type: ClusterSpec["type"]) => specs.filter((s) => s.type === type).length;
+  const [k3s, kubeadm] = [count("k3s"), count("kubeadm")];
+  const parts = [
+    ...(k3s > 0 ? [specs.length === 1 ? "k3s" : k3s === 1 ? "a k3s cluster" : `${k3s} k3s clusters`] : []),
+    ...(kubeadm > 0 ? [kubeadm === 1 ? "a kubeadm cluster" : `${kubeadm} kubeadm clusters`] : []),
+  ];
+  return parts.join(" and ");
 }
 
 /** The k3s add-ons a lab's clusters start without: Traefik and metrics-server each stay on only for a lab that lists its image. */

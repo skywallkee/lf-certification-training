@@ -217,7 +217,8 @@ editor, the question form has a **Lesson quiz** field.
 ## Labs
 
 One YAML file per lab under `labs/<cert>/`, named after the lesson it follows (`labs/cka/81-ci-bot-rollouts.yaml`).
-Adding a lab is adding that one file. A lab boots a fresh single-node cluster, applies `seed`, runs `setup`, and
+Adding a lab is adding that one file. A lab boots a fresh cluster (one k3s node unless it asks for more, see
+[Clusters and nodes](#clusters-and-nodes)), applies `seed`, runs `setup`, and
 gives the learner a terminal and the goals. Checks grade the cluster when the learner asks and once more at the end
 ([ADR 0031](../docs/adr/0031-lesson-labs-goals-and-outcome-checks.md)).
 
@@ -241,7 +242,8 @@ competencies: [cka/cluster-architecture-installation-configuration/manage-role-b
 type: build                        # build | fix (repair the seed state) | investigate (find facts, write them down)
 level: 2                           # 1 warm-up, 2 standard, 3 challenge
 minutes: 15                        # target time, a soft goal; the session stays open for twice as long (20 at least)
-clusters: [c1, c2]                 # optional, 1 to 3 (default: one cluster); each is a kubectl context
+clusters: [c1, c2]                 # optional, 1 to 3 (default: one cluster); each is a kubectl context.
+                                   # An entry can also be { name: k8s, type: kubeadm, workers: 2 }, see below
 docs: [{ title: "Kubernetes docs: Using RBAC Authorization", url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/ }]
 images: [nginx:1.29-alpine]        # loaded into the cluster before the learner starts
 scenario: |                        # Markdown: the story, two or three sentences; shown before and during the lab
@@ -354,6 +356,54 @@ Before opening a pull request, prove the lab with a real cluster:
 `pnpm --filter @lfct/lab-controller selftest <lab-id>`. On a pull request, CI runs the self-test only for the lab
 files the pull request changed (the "Labs" workflow). Every lab is tested each night and whenever the lab engine
 changes.
+
+### Clusters and nodes
+
+A lab runs on one k3s node unless its `clusters` say otherwise. An entry of `clusters` is a name, or an object:
+
+```yaml
+clusters:
+  - name: k8s
+    type: kubeadm      # k3s (default) or kubeadm
+    workers: 2         # 0 to 2 worker nodes
+```
+
+| | `k3s` | `kubeadm` |
+|---|---|---|
+| Use it for | Everything that needs only `kubectl` | Static pods, etcd, certificates, kubelet, node maintenance, upgrades, a root shell |
+| Control plane | One k3s process: no control plane pods, no etcd to reach | Static pods in `/etc/kubernetes/manifests`, etcd with its certificates in `/etc/kubernetes/pki` |
+| Nodes | `controlplane`, `node01`, `node02` (a cluster without workers keeps the older node name `<cluster>-node`) | `controlplane`, `node01`, `node02` |
+| Control plane taint | None: pods also land on `controlplane` | Tainted when the cluster has workers, as on a real cluster |
+| Node shell | None | `ssh node01` from the workstation as `candidate`, then `sudo -i` |
+| Kubernetes | v1.34 | v1.36, and everything for an upgrade to v1.37 is on the nodes |
+| Boots in | About 15 seconds | About 40 seconds |
+| Capacity | 1, plus 1 for one or two workers | 2, plus 1 for one or two workers |
+
+In a lab with several clusters, every node name starts with its cluster's name (`blue-controlplane`, `blue-node01`).
+Use a kubeadm cluster only where the lab needs it: it takes two to three times the memory of a k3s cluster.
+
+On a kubeadm cluster:
+
+- **`setup` and script checks reach a node as root with `ssh`**, from the grader: `ssh node01 'systemctl stop kubelet'`
+  breaks something before the learner starts, and `ssh controlplane 'etcdutl snapshot status /opt/backup.db'` checks a
+  file on a node. Solutions and wrong answers run on the workstation as the learner, so they use `sudo`:
+  `ssh node01 sudo systemctl start kubelet`.
+- **Every node has** `kubeadm`, `kubelet`, `kubectl`, `crictl`, `etcdctl`, `etcdutl`, `systemctl`, `journalctl` and
+  `vim`. On `controlplane`, root's `kubectl` uses `/etc/kubernetes/admin.conf`.
+- **Upgrades work offline.** The packages are in a local apt repository, one folder per minor version, and
+  `/etc/apt/sources.list.d/kubernetes.list` points at the running version's folder
+  (`file:/opt/pkgs.k8s.io/core/stable/v1.36/deb/`). The learner changes `v1.36` to `v1.37` in that line, as they
+  would change the `pkgs.k8s.io` URL on a real server, and the usual steps follow: `apt-get update`,
+  `apt-mark unhold kubeadm`, `apt-get install -y kubeadm=1.37.0-1.1`, `kubeadm upgrade plan`,
+  `kubeadm upgrade apply v1.37.0`, drain, the same for `kubelet` and `kubectl`, restart the kubelet, uncordon.
+  `apt-cache madison kubeadm` lists the version to install.
+- **The lab's `images` are loaded into every node**, as on k3s. A node has no other registry access to count on.
+- **Storage and network**: a default StorageClass (`standard`, local path) and the kindnet CNI, which enforces
+  NetworkPolicies. There is no ingress controller and no metrics-server.
+
+Two fixture labs show both types end to end:
+[`two-workers.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cka/two-workers.yaml) and
+[`kubeadm-nodes.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cka/kubeadm-nodes.yaml).
 
 ### The theme
 

@@ -83,6 +83,8 @@ export function loadConfig() {
     docker: {
       k3sImage: process.env.LAB_K3S_IMAGE ?? "rancher/k3s:v1.34.13-k3s1",
       toolsImage: process.env.LAB_TOOLS_IMAGE ?? "lfct-lab-tools:local",
+      /** The node image of kubeadm clusters, built from platform/kubeadm-node (docker compose build kubeadm-node). */
+      kubeadmImage: process.env.LAB_KUBEADM_IMAGE ?? "lfct-kubeadm-node:local",
       /**
        * How the controller reaches a lab's terminal. "network": the controller runs in Docker on LAB_NETWORK and
        * dials the workstation by name (docker compose). "host": the controller runs on the host and dials a port

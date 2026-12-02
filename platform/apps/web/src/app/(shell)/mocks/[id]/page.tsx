@@ -1,3 +1,4 @@
+import { clustersNote } from "@/lib/lab-facts";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -106,7 +107,7 @@ export default async function MockPage({
           <Card aria-labelledby="start">
             <CardTitle id="start">Take it</CardTitle>
             <p className="mb-3 mt-1 text-sm text-muted-foreground">
-              You get {mock.clusters.length} fresh single-node clusters, one kubectl context each, a terminal, the official docs, and {mock.minutes} minutes.{" "}
+              You get {clustersNote(mock)}, a terminal, the official docs, and {mock.minutes} minutes.{" "}
               {bootEstimate(mock.tier, bootTimes.get(mock.id))}; the clock starts only when you press Start.
             </p>
             <StartMock mockId={mock.id} modes={modes} initialMode={initialMode} queued={queueEntryFor(user.id, capacity)} />

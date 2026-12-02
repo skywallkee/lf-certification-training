@@ -3,7 +3,7 @@
 import { ChevronDown, ChevronUp, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { FieldHint, Select } from "@/components/ui/field";
+import { FieldHint, Input, Select } from "@/components/ui/field";
 import {
   CheckboxField,
   CompetencyPicker,
@@ -271,10 +271,61 @@ function JsonField({ label, hint, value, onChange }: { label: string; hint?: str
   );
 }
 
+interface ClusterEntry {
+  name: string;
+  type: "k3s" | "kubeadm";
+  workers: number;
+}
+
+function clusterEntry(raw: unknown): ClusterEntry {
+  if (typeof raw === "string") return { name: raw, type: "k3s", workers: 0 };
+  const o = (raw ?? {}) as Obj;
+  return { name: str(o.name), type: o.type === "kubeadm" ? "kubeadm" : "k3s", workers: Math.min(2, Math.max(0, num(o.workers) ?? 0)) };
+}
+
+/** One row per cluster: its name (the kubectl context), how it is built, and its worker nodes. */
+function ClustersField({ value, onChange }: { value: ClusterEntry[]; onChange: (v: ClusterEntry[]) => void }) {
+  const patch = (i: number, p: Partial<ClusterEntry>) => onChange(value.map((c, j) => (j === i ? { ...c, ...p } : c)));
+  return (
+    <fieldset className="flex flex-col gap-2">
+      <legend className="mb-1.5 text-sm font-medium">Clusters</legend>
+      {value.map((c, i) => (
+        <div key={i} className="flex flex-wrap items-center gap-2">
+          <Input aria-label={`Cluster ${i + 1} name`} className="min-w-40 flex-1 font-mono text-sm" value={c.name} onChange={(e) => patch(i, { name: e.target.value })} />
+          <Select aria-label={`Cluster ${i + 1} type`} className="w-auto" value={c.type} onChange={(e) => patch(i, { type: e.target.value === "kubeadm" ? "kubeadm" : "k3s" })}>
+            <option value="k3s">k3s</option>
+            <option value="kubeadm">kubeadm</option>
+          </Select>
+          <Select aria-label={`Cluster ${i + 1} workers`} className="w-auto" value={String(c.workers)} onChange={(e) => patch(i, { workers: Number(e.target.value) })}>
+            <option value="0">No workers</option>
+            <option value="1">1 worker</option>
+            <option value="2">2 workers</option>
+          </Select>
+          <Button type="button" variant="ghost" size="icon" aria-label={`Remove cluster ${i + 1}`} disabled={value.length === 1} onClick={() => onChange(value.filter((_, j) => j !== i))}>
+            <Trash2 />
+          </Button>
+        </div>
+      ))}
+      {value.length >= 3 ? null : (
+        <Button type="button" variant="outline" size="sm" className="self-start" onClick={() => onChange([...value, { name: "", type: "k3s", workers: 0 }])}>
+          <Plus /> Add cluster
+        </Button>
+      )}
+      <FieldHint>
+        1 to 3 short names. Each is a kubectl context; with more than one, every task names its cluster. k3s boots fast. kubeadm has static pods, etcd and ssh to its nodes
+        (controlplane, node01, node02), and counts double against the machine&apos;s capacity.
+      </FieldHint>
+    </fieldset>
+  );
+}
+
 export function LabForm({ value, onChange, certs, isNew, isMock }: FormProps & { isMock: boolean }) {
   const set = (patch: Obj) => onChange({ ...value, ...patch });
   const tasks = objs(value.tasks);
-  const clusters = strs(value.clusters).length ? strs(value.clusters) : ["k8s"];
+  // A cluster is a name (one k3s node) or { name, type, workers }; the form edits every one in the long form.
+  const clusterEntries: ClusterEntry[] = Array.isArray(value.clusters) && value.clusters.length > 0 ? value.clusters.map(clusterEntry) : [{ name: "k8s", type: "k3s", workers: 0 }];
+  const clusters = clusterEntries.map((c) => c.name);
+  const setClusters = (next: ClusterEntry[]) => set({ clusters: next.map((c) => (c.type === "k3s" && c.workers === 0 ? c.name : c)) });
   const totalWeight = tasks.reduce((n, t) => n + (num(t.weight) ?? 0), 0);
   const setTask = (i: number, patch: Obj) => set({ tasks: tasks.map((t, j) => (j === i ? { ...t, ...patch } : t)) });
   const move = (i: number, by: number) => {
@@ -307,7 +358,7 @@ export function LabForm({ value, onChange, certs, isNew, isMock }: FormProps & {
       <TextField label="Title" maxLength={120} value={str(value.title)} onChange={(title) => set({ title })} />
       <TextAreaField label="Summary" rows={2} value={str(value.summary)} onChange={(summary) => set({ summary })} />
       <CompetencyPicker label="Competencies" hint={isMock ? "The first one decides the cert; every task must test a competency of that cert." : "The first one decides the cert."} certs={certs} value={strs(value.competencies)} onChange={(competencies) => set({ competencies })} />
-      <StringListField label="Clusters" hint="1 to 3 short names. Each is a kubectl context; with more than one, every task names its cluster." max={3} mono value={clusters} addLabel="Add cluster" onChange={(c) => set({ clusters: c })} />
+      <ClustersField value={clusterEntries} onChange={setClusters} />
       <StringListField label="Container images" hint="Preloaded into every cluster before the learner starts." mono value={strs(value.images)} addLabel="Add image" onChange={(images) => set({ images })} />
       <DocLinksField label="Docs" value={docs(value.docs)} onChange={(d) => set({ docs: d })} />
       <TextAreaField label="Setup script (optional)" hint="Runs once in the grader with cluster-admin before the terminal opens. Use kubectl --context <cluster>." mono rows={5} value={str(value.setup)} onChange={(setup) => set({ setup: setup || undefined })} />

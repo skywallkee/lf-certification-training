@@ -7,7 +7,7 @@ import { StartLab, blockMessage } from "@/components/labs/start-lab";
 import { Markdown } from "@/components/markdown";
 import { DraftBadge, SampleBadge } from "@/components/status-chip";
 import { Card, CardTitle } from "@/components/ui/card";
-import { labFacts, LAB_TYPE_HINT, timeNote } from "@/lib/lab-facts";
+import { labFacts, LAB_TYPE_HINT, timeNote, clustersNote } from "@/lib/lab-facts";
 import { competencyPath, getCatalog, lessonPath, lessonPlace, numberedTitle } from "@/server/catalog";
 import { blockFor, canOpen, getBootTimes, getCapacity, getLab, getUsage, queueEntryFor } from "@/server/labs";
 import { requireUser } from "@/server/session";
@@ -83,7 +83,7 @@ export default async function LabPage({ params, searchParams }: { params: Promis
           <Card aria-labelledby="start">
             <CardTitle id="start">Run it</CardTitle>
             <p className="mb-3 mt-1 text-sm text-muted-foreground">
-              You get {lab.clusters.length > 1 ? `${lab.clusters.length} fresh single-node clusters (${lab.clusters.join(", ")}), one kubectl context each,` : "a fresh single-node cluster,"}{" "}
+              You get {clustersNote(lab)},{" "}
               a terminal with kubectl and the official docs. {timeNote(lab.minutes)} Check your work as often as you like.
             </p>
             <StartLab lab={lab} usage={usage} block={block} bootSeconds={bootSeconds} queued={queueEntryFor(user.id, capacity)} />

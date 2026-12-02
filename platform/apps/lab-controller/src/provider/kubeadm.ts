@@ -1,0 +1,144 @@
+import type Docker from "dockerode";
+
+/**
+ * The kubeadm cluster type: every node is a container of the kubeadm node image (platform/kubeadm-node), which
+ * runs systemd, containerd and the kubelet. The controller runs `kubeadm init` on the first node and
+ * `kubeadm join` on the others, so the cluster is what the exam shows: static pod control plane, etcd, kubelet
+ * as a service, kube-proxy and CoreDNS as workloads. The pieces here are pure, so they can be tested without
+ * Docker; DockerProvider puts them together.
+ */
+
+/** Pod and Service networks of every kubeadm lab cluster. Each cluster has a Docker network of its own session. */
+export const POD_SUBNET = "10.244.0.0/16";
+export const SERVICE_SUBNET = "10.96.0.0/16";
+/** Where the control plane node finds the session volume, to hand the admin kubeconfig to the grader and the workstation. */
+export const NODE_OUTPUT_DIR = "/lfct/output";
+/** Where a node finds the image cache volume. */
+export const NODE_IMAGE_CACHE_DIR = "/lfct/image-cache";
+
+/**
+ * The file `kubeadm init --config` reads. The kubelet settings are the ones a node in a container needs (the
+ * kind project's): its own cgroup root, no swap check, no eviction for disk pressure on a shared disk, and no
+ * refusal to start on a host that still runs cgroup v1.
+ */
+export function kubeadmConfig(opts: { cluster: string; version: string; nodeName: string }): string {
+  return `apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+kubernetesVersion: ${opts.version}
+controlPlaneEndpoint: "${opts.cluster}:6443"
+apiServer:
+  certSANs: ["${opts.cluster}", "${opts.nodeName}", "localhost", "127.0.0.1"]
+networking:
+  podSubnet: ${POD_SUBNET}
+  serviceSubnet: ${SERVICE_SUBNET}
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+nodeRegistration:
+  name: ${opts.nodeName}
+  criSocket: unix:///run/containerd/containerd.sock
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+cgroupDriver: systemd
+cgroupRoot: /kubelet
+failSwapOn: false
+failCgroupV1: false
+imageGCHighThresholdPercent: 100
+evictionHard:
+  nodefs.available: "0%"
+  nodefs.inodesFree: "0%"
+  imagefs.available: "0%"
+---
+apiVersion: kubeproxy.config.k8s.io/v1alpha1
+kind: KubeProxyConfiguration
+mode: iptables
+conntrack:
+  maxPerCore: 0
+`;
+}
+
+/**
+ * Shell for the control plane node, run once systemd is up: `kubeadm init` with the config on stdin, the pod
+ * network and the default StorageClass that ship in the node image, and the admin kubeconfig written to the
+ * session volume under the names the tools image expects (k3s writes "default" for cluster, user and context).
+ * A cluster without workers lets ordinary pods onto its only node.
+ */
+export function initScript(opts: { cluster: string; nodeName: string; workers: number }): string {
+  const kubectl = "kubectl --kubeconfig /etc/kubernetes/admin.conf";
+  return [
+    "set -e",
+    "version=$(kubeadm version -o short)",
+    'sed "s/__VERSION__/$version/" > /kind/kubeadm.conf',
+    "kubeadm init --skip-phases=preflight --config /kind/kubeadm.conf --skip-token-print >/tmp/kubeadm-init.log 2>&1 || { tail -n 40 /tmp/kubeadm-init.log; exit 1; }",
+    `sed 's#{{ .PodSubnet }}#${POD_SUBNET}#' /kind/manifests/default-cni.yaml | ${kubectl} apply -f - >/dev/null`,
+    `${kubectl} apply -f /kind/manifests/default-storage.yaml >/dev/null`,
+    ...(opts.workers === 0 ? [`${kubectl} taint nodes ${opts.nodeName} node-role.kubernetes.io/control-plane:NoSchedule- >/dev/null`] : []),
+    `sed -e 's/kubernetes-admin@kubernetes/default/' -e 's/: kubernetes-admin$/: default/' -e 's/: kubernetes$/: default/' /etc/kubernetes/admin.conf > ${NODE_OUTPUT_DIR}/.${opts.cluster}.yaml`,
+    `chmod 644 ${NODE_OUTPUT_DIR}/.${opts.cluster}.yaml && mv ${NODE_OUTPUT_DIR}/.${opts.cluster}.yaml ${NODE_OUTPUT_DIR}/${opts.cluster}.yaml`,
+  ].join("\n");
+}
+
+/** Shell that prints the `kubeadm join` command for this cluster's workers. */
+export const JOIN_COMMAND_SCRIPT = "kubeadm token create --print-join-command 2>/dev/null";
+
+/** Shell for a worker node: the join command the control plane printed, without the checks a container cannot pass. */
+export function joinScript(joinCommand: string, nodeName: string): string {
+  return `${joinCommand.trim()} --node-name ${nodeName} --skip-phases=preflight >/tmp/kubeadm-join.log 2>&1 || { tail -n 40 /tmp/kubeadm-join.log; exit 1; }`;
+}
+
+/** Shell that imports every archive of an image cache folder into the node's containerd. */
+export function importCacheScript(cacheKey: string): string {
+  return `for f in ${NODE_IMAGE_CACHE_DIR}/${cacheKey}/*.tar; do [ -e "$f" ] || continue; ctr -n k8s.io images import "$f" >/dev/null 2>&1 || echo "could not import $f"; done`;
+}
+
+/**
+ * Shell that lets the session's key in: for root (the grader's setup and checks) and for "candidate" (the
+ * learner, who becomes root with sudo). The public key arrives on stdin.
+ */
+export const AUTHORIZE_KEY_SCRIPT = [
+  "set -e",
+  "key=$(cat)",
+  "install -d -m 0700 /root/.ssh",
+  "install -d -m 0700 -o candidate -g candidate /home/candidate/.ssh",
+  'printf "%s\\n" "$key" >> /root/.ssh/authorized_keys',
+  'printf "%s\\n" "$key" >> /home/candidate/.ssh/authorized_keys',
+  "chown candidate:candidate /home/candidate/.ssh/authorized_keys",
+  "chmod 600 /root/.ssh/authorized_keys /home/candidate/.ssh/authorized_keys",
+].join("\n");
+
+/**
+ * How a node container is created: the settings the kind project runs its node image with. Privileged, because
+ * the node runs containers itself; its own cgroup namespace and tmpfs on /run and /tmp, which systemd needs; an
+ * anonymous volume on /var, so that containerd's overlay does not sit on Docker's overlay; a terminal, so that
+ * systemd's console output lands in `docker logs`.
+ */
+export function nodeContainerOptions(opts: {
+  containerName: string;
+  hostname: string;
+  image: string;
+  network: string;
+  aliases: string[];
+  labels: Record<string, string>;
+  binds: string[];
+}): Docker.ContainerCreateOptions {
+  return {
+    name: opts.containerName,
+    Hostname: opts.hostname,
+    Image: opts.image,
+    Tty: true,
+    Env: ["container=docker"],
+    Labels: opts.labels,
+    Volumes: { "/var": {} },
+    HostConfig: {
+      Privileged: true,
+      SecurityOpt: ["seccomp=unconfined", "apparmor=unconfined"],
+      Tmpfs: { "/tmp": "", "/run": "" },
+      Binds: ["/lib/modules:/lib/modules:ro", ...opts.binds],
+      NetworkMode: opts.network,
+      // Not in dockerode's types yet: the node gets a cgroup namespace of its own, as `docker run --cgroupns=private`.
+      ...({ CgroupnsMode: "private" } as object),
+    },
+    NetworkingConfig: { EndpointsConfig: { [opts.network]: { Aliases: opts.aliases } } },
+  };
+}

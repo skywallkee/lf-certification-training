@@ -85,7 +85,11 @@ export function labEditOf(row: LabRow): LabEdit {
     minutes: row.minutes,
     competencies: row.competencyRefs,
     docs: row.docs,
-    clusters: row.clusters,
+    // A cluster that is one k3s node reads as its name, as it was written.
+    clusters: row.clusters.map((name) => {
+      const spec = row.clusterSpecs[name];
+      return spec && (spec.type !== "k3s" || spec.workers > 0) ? { name, type: spec.type, workers: spec.workers } : name;
+    }),
     images: row.images,
     lessons: row.lessons,
     ...(row.labType ? { type: row.labType } : {}),

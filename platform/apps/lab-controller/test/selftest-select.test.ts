@@ -15,7 +15,9 @@ describe("parseSelftestArgs", () => {
       shard: { index: 2, total: 4 },
       filesFrom: "changed.txt",
       list: true,
+      clusterTypes: false,
     });
+    expect(parseSelftestArgs(["--cluster-types"])).toMatchObject({ list: false, clusterTypes: true });
   });
 
   it("rejects a bad shard and unknown options", () => {

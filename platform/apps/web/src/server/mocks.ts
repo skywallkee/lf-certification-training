@@ -49,7 +49,7 @@ export function usedFor(used: MockAttemptsUsed, cert: string, mode: MockMode): n
 
 /** Why this learner cannot start this mock in this mode now, or null. */
 export function mockBlockFor(
-  mock: Pick<LabRow, "certCode" | "clusters">,
+  mock: Pick<LabRow, "certCode" | "capacityUnits">,
   mode: MockMode,
   used: MockAttemptsUsed,
   usage: LabUsage,

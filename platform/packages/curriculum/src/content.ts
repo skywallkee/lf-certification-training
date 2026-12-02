@@ -187,6 +187,70 @@ export const ClusterNameSchema = z
   .regex(/^[a-z][a-z0-9-]{0,15}$/, "must be a short lowercase name (letters, digits, hyphens)")
   .refine((n) => !["grader", "workstation", "localhost"].includes(n), "is reserved");
 
+export const CLUSTER_TYPES = ["k3s", "kubeadm"] as const;
+export type ClusterType = (typeof CLUSTER_TYPES)[number];
+
+/** How one cluster of a lab is built: its type and its worker nodes. */
+export interface ClusterSpec {
+  type: ClusterType;
+  workers: number;
+}
+
+/**
+ * One cluster of a lab, written out: `{ name: k8s, type: kubeadm, workers: 2 }`. A plain name means one k3s node.
+ *
+ * - `k3s`: light and quick to boot; the control plane is one process, so there are no static pods, no etcd to back
+ *   up and no shell on the nodes.
+ * - `kubeadm`: built with kubeadm on nodes that run systemd, as in the exam: static pod control plane, etcd,
+ *   kubelet as a service, and `ssh <node>` from the workstation (then `sudo -i`).
+ *
+ * The first node is `controlplane` (on a k3s cluster without workers it keeps its older name, `<cluster>-node`);
+ * workers are `node01` and `node02`. In a lab with several clusters every node name starts with the cluster's
+ * name (`blue-controlplane`, `blue-node01`).
+ */
+export const ClusterSpecSchema = z.strictObject({
+  name: ClusterNameSchema,
+  type: z.enum(CLUSTER_TYPES).default("k3s"),
+  workers: z.int().min(0).max(2).default(0),
+});
+
+type ClusterEntry = string | z.infer<typeof ClusterSpecSchema>;
+
+/** A cluster's name, however the lab wrote it. */
+export function clusterName(entry: ClusterEntry): string {
+  return typeof entry === "string" ? entry : entry.name;
+}
+
+/** The lab's cluster names, in boot order: the kubectl contexts. */
+export function clusterNames(lab: { clusters: readonly ClusterEntry[] }): string[] {
+  return lab.clusters.map(clusterName);
+}
+
+/** Type and workers of every cluster of the lab, by name. */
+export function clusterSpecs(lab: { clusters: readonly ClusterEntry[] }): Record<string, ClusterSpec> {
+  return Object.fromEntries(lab.clusters.map((c) => [clusterName(c), typeof c === "string" ? { type: "k3s" as const, workers: 0 } : { type: c.type, workers: c.workers }]));
+}
+
+/**
+ * Room a cluster takes on the machine, in the units LAB_MAX_CLUSTERS counts: a k3s node is 1 (about 600 MB), a
+ * kubeadm control plane 2, each worker half a unit, rounded up per cluster.
+ */
+export function clusterUnits(spec: ClusterSpec): number {
+  return Math.ceil((spec.type === "kubeadm" ? 2 : 1) + spec.workers / 2);
+}
+
+/** The units of all of a lab's clusters together. */
+export function capacityUnits(specs: Record<string, ClusterSpec>): number {
+  return Math.max(1, Object.values(specs).reduce((sum, s) => sum + clusterUnits(s), 0));
+}
+
+/** The node names of one cluster, control plane first. See ClusterSpecSchema for the naming. */
+export function clusterNodeNames(name: string, spec: ClusterSpec, clusterCount: number): string[] {
+  const prefix = clusterCount > 1 ? `${name}-` : "";
+  const first = spec.type === "k3s" && spec.workers === 0 ? `${name}-node` : `${prefix}controlplane`;
+  return [first, ...Array.from({ length: spec.workers }, (_, i) => `${prefix}node${String(i + 1).padStart(2, "0")}`)];
+}
+
 /** A named shell script run in the workstation as the learner: a reference solution, or a tempting wrong answer. */
 const LabScriptSchema = z.string().trim().min(1);
 
@@ -217,9 +281,10 @@ export const LabSchema = z
     docs: z.array(DocLinkSchema).default([]),
     /**
      * Clusters to boot, 1 to 3. Each is a kubectl context on the workstation; with more than one, every task
-     * names its cluster and the learner switches context per task, as in the exams.
+     * names its cluster and the learner switches context per task, as in the exams. An entry is a name (one k3s
+     * node) or `{ name, type, workers }` for a kubeadm cluster or worker nodes.
      */
-    clusters: z.array(ClusterNameSchema).min(1).max(3).default(["k8s"]),
+    clusters: z.array(z.union([ClusterNameSchema, ClusterSpecSchema])).min(1).max(3).default(["k8s"]),
     /** Container images the tasks need, loaded into every cluster before the learner starts. */
     images: z.array(z.string().regex(/^[a-z0-9./_:-]+$/, "must be an image reference")).default([]),
     /**
@@ -257,7 +322,8 @@ export const LabSchema = z
     if (new Set(taskIds).size !== taskIds.length) ctx.addIssue({ code: "custom", path: ["tasks"], message: "duplicate task id" });
     const checkIds = lab.tasks.flatMap((t) => t.checks.map((c) => c.id));
     if (new Set(checkIds).size !== checkIds.length) ctx.addIssue({ code: "custom", path: ["tasks"], message: "duplicate check id" });
-    if (new Set(lab.clusters).size !== lab.clusters.length) ctx.addIssue({ code: "custom", path: ["clusters"], message: "duplicate cluster name" });
+    const names = clusterNames(lab);
+    if (new Set(names).size !== names.length) ctx.addIssue({ code: "custom", path: ["clusters"], message: "duplicate cluster name" });
     if (Boolean(lab.solution) === Boolean(lab.solutions)) {
       ctx.addIssue({ code: "custom", path: ["solutions"], message: "a lab needs exactly one of solution or solutions" });
     }
@@ -272,10 +338,10 @@ export const LabSchema = z
       if (t.checks.every((c) => c.guard)) {
         ctx.addIssue({ code: "custom", path: ["tasks", i, "checks"], message: "a task needs at least one check that is not a guard" });
       }
-      if (t.cluster !== undefined && !lab.clusters.includes(t.cluster)) {
-        ctx.addIssue({ code: "custom", path: ["tasks", i, "cluster"], message: `"${t.cluster}" is not one of the lab's clusters (${lab.clusters.join(", ")})` });
+      if (t.cluster !== undefined && !names.includes(t.cluster)) {
+        ctx.addIssue({ code: "custom", path: ["tasks", i, "cluster"], message: `"${t.cluster}" is not one of the lab's clusters (${names.join(", ")})` });
       }
-      if (t.cluster === undefined && lab.clusters.length > 1) {
+      if (t.cluster === undefined && names.length > 1) {
         ctx.addIssue({ code: "custom", path: ["tasks", i, "cluster"], message: "required when the lab has more than one cluster" });
       }
     });
@@ -327,13 +393,17 @@ export function taskText(task: { goal?: string | undefined; body?: string | unde
  */
 export function labColumns(l: LabInput) {
   const solutions = labSolutions(l);
+  const names = clusterNames(l);
+  const specs = clusterSpecs(l);
   return {
     title: l.title,
     summary: l.summary,
     tier: l.tier,
     minutes: l.minutes,
     docs: l.docs,
-    clusters: l.clusters,
+    clusters: names,
+    clusterSpecs: specs,
+    capacityUnits: capacityUnits(specs),
     images: l.images,
     seed: l.seed ?? null,
     setup: l.setup ?? null,
@@ -344,7 +414,7 @@ export function labColumns(l: LabInput) {
     labType: l.type ?? null,
     level: l.level ?? null,
     scenario: l.scenario ?? null,
-    tasks: l.tasks.map((t) => ({ ...t, body: taskText(t), cluster: t.cluster ?? l.clusters[0]! })),
+    tasks: l.tasks.map((t) => ({ ...t, body: taskText(t), cluster: t.cluster ?? names[0]! })),
     competencyRefs: l.competencies,
     passPercent: l.passPercent ?? null,
     mock: l.mock,

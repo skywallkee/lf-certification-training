@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { stringify } from "yaml";
-import { compareFileOrder, ContentError, labColumns, labSolutions, loadContent, loadCurriculum, mockProblems, TEST_FIXTURES_DIR, type Curriculum, type LabInput } from "../src/index.ts";
+import { clusterNodeNames, clusterUnits, compareFileOrder, ContentError, labColumns, labSolutions, loadContent, loadCurriculum, mockProblems, TEST_FIXTURES_DIR, type Curriculum, type LabInput } from "../src/index.ts";
 
 describe("content in the repository", () => {
   let curriculum: Curriculum;
@@ -148,9 +148,9 @@ describe("content in the repository", () => {
     ]);
   });
 
-  it("loads the four fixture labs, one of them with three clusters, with weights adding up to 100 and a reference solution", async () => {
+  it("loads the six fixture labs, one of them with three clusters, with weights adding up to 100 and a reference solution", async () => {
     const labs = (await loadContent(curriculum, { testFixtures: true })).labs.filter((l) => l.kind === "lab" && l.mock);
-    expect(labs.map((l) => l.cert).sort()).toEqual(["CKA", "CKA", "CKAD", "CKNE"]);
+    expect(labs.map((l) => l.cert).sort()).toEqual(["CKA", "CKA", "CKA", "CKA", "CKAD", "CKNE"]);
     const multi = labs.find((l) => l.id === "sample-cka-three-clusters")!;
     expect(multi.clusters).toEqual(["c1", "c2", "c3"]);
     expect(multi.tasks.map((t) => t.cluster)).toEqual(["c1", "c2", "c3"]);
@@ -160,6 +160,29 @@ describe("content in the repository", () => {
       expect(lab.tasks.reduce((n, t) => n + t.weight, 0)).toBe(100);
       expect(labSolutions(lab).length).toBeGreaterThan(0);
     }
+  });
+
+  it("reads a cluster as a name or as its type and workers, and names its nodes", async () => {
+    const labs = (await loadContent(curriculum, { testFixtures: true })).labs;
+    const k3s = labs.find((l) => l.id === "sample-cka-two-workers")!;
+    expect(k3s.clusters).toEqual([{ name: "k8s", type: "k3s", workers: 2 }]);
+    expect(labColumns(k3s)).toMatchObject({ clusters: ["k8s"], clusterSpecs: { k8s: { type: "k3s", workers: 2 } }, capacityUnits: 2 });
+    const kubeadm = labs.find((l) => l.id === "sample-cka-kubeadm-nodes")!;
+    expect(labColumns(kubeadm)).toMatchObject({ clusters: ["k8s"], clusterSpecs: { k8s: { type: "kubeadm", workers: 1 } }, capacityUnits: 3 });
+    expect(labColumns(kubeadm).tasks.every((t) => t.cluster === "k8s")).toBe(true);
+    // Plain names stay one k3s node each, one unit each.
+    expect(labColumns(labs.find((l) => l.id === "sample-cka-three-clusters")!)).toMatchObject({ clusters: ["c1", "c2", "c3"], capacityUnits: 3 });
+
+    expect(clusterUnits({ type: "k3s", workers: 0 })).toBe(1);
+    expect(clusterUnits({ type: "k3s", workers: 1 })).toBe(2);
+    expect(clusterUnits({ type: "kubeadm", workers: 0 })).toBe(2);
+    expect(clusterUnits({ type: "kubeadm", workers: 2 })).toBe(3);
+
+    expect(clusterNodeNames("k8s", { type: "k3s", workers: 0 }, 1)).toEqual(["k8s-node"]);
+    expect(clusterNodeNames("k8s", { type: "k3s", workers: 2 }, 1)).toEqual(["controlplane", "node01", "node02"]);
+    expect(clusterNodeNames("k8s", { type: "kubeadm", workers: 0 }, 1)).toEqual(["controlplane"]);
+    expect(clusterNodeNames("blue", { type: "kubeadm", workers: 1 }, 2)).toEqual(["blue-controlplane", "blue-node01"]);
+    expect(clusterNodeNames("green", { type: "k3s", workers: 0 }, 2)).toEqual(["green-node"]);
   });
 
   it("keeps exactly one deliberately broken question, with a known issue and no correct option", async () => {

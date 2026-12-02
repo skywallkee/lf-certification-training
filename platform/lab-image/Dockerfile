@@ -72,7 +72,7 @@ printf '%s\n' 'path-exclude=/usr/share/doc/*' 'path-include=/usr/share/doc/*/cop
   'path-exclude=/usr/share/info/*' 'path-exclude=/usr/share/locale/*' 'path-include=/usr/share/locale/locale.alias' \
   > /etc/dpkg/dpkg.cfg.d/01-slim
 sh /tmp/apt-install.sh \
-  bash-completion ca-certificates curl dnsutils iproute2 iputils-ping jq less nano netcat-openbsd tmux vim
+  bash-completion ca-certificates curl dnsutils iproute2 iputils-ping jq less nano netcat-openbsd openssh-client tmux vim
 apt-get clean
 rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/log/apt/* /var/log/dpkg.log
 SH
@@ -82,6 +82,9 @@ RUN useradd --create-home --shell /bin/bash candidate \
  && if command -v helm >/dev/null; then helm completion bash > /etc/bash_completion.d/helm; fi \
  && printf '%s\n' 'source /etc/bash_completion' 'alias k=kubectl' 'complete -o default -F __start_kubectl k' \
       'export KUBECONFIG=$HOME/.kube/config' 'export EDITOR=vim' >> /home/candidate/.bashrc
+# ssh to the nodes of a kubeadm lab cluster (`ssh node01`), with the key the controller installs per session. The
+# nodes are new containers every time, so their host keys are not remembered or asked about.
+RUN printf '%s\n' 'Host *' '  StrictHostKeyChecking no' '  UserKnownHostsFile /dev/null' '  LogLevel ERROR' > /etc/ssh/ssh_config.d/lfct.conf
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/lab-entrypoint
 COPY --chmod=0644 tmux.conf /etc/tmux.conf
 # Starts as root: the entrypoint installs the kubeconfigs for both users, then ttyd runs the learner's shell as
