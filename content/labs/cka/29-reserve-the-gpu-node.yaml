@@ -1,0 +1,156 @@
+id: cka-taints-reserve-the-gpu-node
+title: "Reserve the GPU node"
+summary: "Keep ordinary pods off an expensive node with a taint, without throwing out what already runs there, and let the one workload that needs the node back in."
+lessons: [cka-taints-and-tolerations]
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+type: build
+level: 2
+minutes: 15
+clusters:
+  - name: k8s
+    workers: 2
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Taints and Tolerations"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
+  - title: "kubectl reference: kubectl taint"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_taint/
+
+scenario: |
+  `node02` is the only machine at Larkspur Outfitters with a GPU, and it cost more than the other two together.
+  The machine learning team's trainer is pinned to it. Lately the scheduler also fills it with whatever else
+  comes along, and the trainer runs out of room. The platform team wants the node reserved from now on. One
+  thing must not happen: the inventory sync that runs there this afternoon takes hours and cannot be restarted.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: ml
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: trainer
+    namespace: ml
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: trainer
+    template:
+      metadata:
+        labels:
+          app: trainer
+      spec:
+        terminationGracePeriodSeconds: 1
+        nodeSelector:
+          kubernetes.io/hostname: node02
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+
+# The inventory sync is a bare pod: nothing would bring it back if it were evicted.
+setup: |
+  kubectl -n ml rollout status deployment trainer --timeout=150s
+  timeout 60 sh -c 'until kubectl -n shop get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n shop run inventory-sync --image=nginx:1.29-alpine --labels=app=inventory-sync --overrides='{"spec":{"nodeName":"node02","terminationGracePeriodSeconds":1}}'
+  kubectl -n shop wait --for=condition=Ready pod/inventory-sync --timeout=120s
+
+tasks:
+  - id: reserve
+    title: Close node02 to ordinary pods
+    weight: 50
+    goal: |
+      From now on, a new pod must not be placed on `node02` unless it explicitly accepts the taint
+      `dedicated=ml`. Pods that already run on the node, such as `inventory-sync` in `shop`, must keep running.
+    hints:
+      - "A taint has a key, a value and an effect. Two of the three are given; the effect decides what happens to pods that are already there."
+      - "One effect only blocks new pods, another also evicts running ones. See 'The three effects' in the lesson."
+      - "`kubectl taint nodes node02 dedicated=ml:NoSchedule`"
+    checks:
+      - id: node02-tainted
+        description: node02 refuses new pods that do not tolerate dedicated=ml
+        failMessage: node02 has no taint dedicated=ml that keeps new pods away.
+        script: |
+          kubectl get node node02 -o json | jq -e '[.spec.taints[]? | select(.key == "dedicated" and .value == "ml" and (.effect == "NoSchedule" or .effect == "NoExecute"))] | length == 1' >/dev/null
+      - id: sync-survives
+        guard: true
+        description: The pod inventory-sync still runs on node02, never restarted
+        failMessage: The pod inventory-sync in shop was evicted, deleted or replaced. Its work is lost.
+        wait: 15s
+        script: |
+          [ "$(kubectl -n shop get pod inventory-sync -o jsonpath='{.spec.nodeName} {.status.phase} {.metadata.deletionTimestamp}')" = "node02 Running " ]
+          [ "$(kubectl -n shop get pod inventory-sync -o json | jq '.spec.tolerations | map(select(.key == "dedicated" or (.key == null and .operator == "Exists"))) | length')" = 0 ]
+      - id: other-nodes-open
+        guard: true
+        description: controlplane and node01 still take ordinary pods
+        failMessage: Another node was tainted or cordoned too. Only node02 is reserved.
+        script: |
+          [ "$(kubectl get nodes controlplane node01 -o json | jq '[.items[] | select((.spec.taints // []) != [] or .spec.unschedulable == true)] | length')" = 0 ]
+
+  - id: trainer
+    title: Let the trainer back in
+    weight: 50
+    goal: |
+      The Deployment `trainer` in `ml` belongs on `node02`. Its pods that run there today came in before the
+      taint; the next ones would be refused. Make the trainer's pods accept the taint, and only this taint, so
+      that both replicas of the current pod template run on `node02`.
+    hints:
+      - "The pods that run now prove nothing: they were placed before the taint. Think about what happens at the next rollout."
+      - "A toleration lives in the pod template and must match the taint's key, value and effect. See 'How a toleration matches a taint' in the lesson."
+      - "Add `tolerations: [{key: dedicated, operator: Equal, value: ml, effect: NoSchedule}]` to the pod template of the Deployment and wait for the rollout."
+    checks:
+      - id: trainer-tolerates
+        description: Both trainer pods run on node02 and tolerate the taint dedicated=ml
+        failMessage: The trainer does not have two running pods on node02 that tolerate the taint dedicated=ml.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n ml get deployment trainer -o jsonpath='{.status.updatedReplicas}/{.status.availableReplicas}/{.status.replicas}')" = 2/2/2 ]
+          pods=$(kubectl -n ml get pods -l app=trainer -o json | jq '[.items[] | select(.metadata.deletionTimestamp == null)]')
+          [ "$(jq '[.[] | select(.spec.nodeName == "node02" and .status.phase == "Running")] | length' <<<"$pods")" = 2 ]
+          jq -e 'all(.[]; any(.spec.tolerations[]?; .key == "dedicated" and ((.operator // "Equal") == "Exists" or .value == "ml") and ((.effect // "") == "" or .effect == "NoSchedule")))' <<<"$pods" >/dev/null
+      - id: trainer-tolerates-only-this
+        guard: true
+        description: The trainer does not tolerate every taint
+        failMessage: The trainer tolerates every taint there is. It should accept the taint dedicated=ml and nothing more.
+        script: |
+          [ "$(kubectl -n ml get deployment trainer -o json | jq '[.spec.template.spec.tolerations[]? | select((.key // "") == "" and .operator == "Exists")] | length')" = 0 ]
+
+solutions:
+  - title: kubectl taint, and a toleration added by patch
+    script: |
+      kubectl taint nodes node02 dedicated=ml:NoSchedule
+      kubectl -n ml patch deployment trainer --type merge -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"dedicated","operator":"Equal","value":"ml","effect":"NoSchedule"}]}}}}'
+      kubectl -n ml rollout status deployment trainer --timeout=120s
+  - title: A toleration with Exists on the key, for any effect
+    script: |
+      kubectl taint node node02 dedicated=ml:NoSchedule
+      kubectl -n ml get deployment trainer -o json | jq 'del(.metadata.resourceVersion) | .spec.template.spec.tolerations = [{"key":"dedicated","operator":"Exists"}]' | kubectl replace -f -
+
+wrong:
+  - title: A NoExecute taint, which evicts the inventory sync
+    fails: sync-survives
+    script: |
+      kubectl taint nodes node02 dedicated=ml:NoExecute
+      kubectl -n ml patch deployment trainer --type merge -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"dedicated","operator":"Equal","value":"ml","effect":"NoExecute"}]}}}}'
+  - title: The taint only, no toleration
+    fails: trainer-tolerates
+    script: |
+      kubectl taint nodes node02 dedicated=ml:NoSchedule
+  - title: A toleration with the wrong value
+    fails: trainer-tolerates
+    script: |
+      kubectl taint nodes node02 dedicated=ml:NoSchedule
+      kubectl -n ml patch deployment trainer --type merge -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"dedicated","operator":"Equal","value":"gpu","effect":"NoSchedule"}]}}}}'
+  - title: A toleration for everything
+    fails: trainer-tolerates-only-this
+    script: |
+      kubectl taint nodes node02 dedicated=ml:NoSchedule
+      kubectl -n ml patch deployment trainer --type merge -p '{"spec":{"template":{"spec":{"tolerations":[{"operator":"Exists"}]}}}}'

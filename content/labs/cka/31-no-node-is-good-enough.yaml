@@ -1,0 +1,233 @@
+id: cka-node-affinity-no-node-is-good-enough
+title: "No node is good enough"
+summary: "Two workloads wait because their node affinity rules match no node. Read the rules the way the scheduler does and repair them without touching the nodes."
+lessons: [cka-node-affinity]
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+type: fix
+level: 3
+minutes: 18
+clusters:
+  - name: k8s
+    workers: 2
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Assigning Pods to Nodes"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/
+  - title: "Kubernetes docs: Assign Pods to Nodes using Node Affinity"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/assign-pods-nodes-using-node-affinity/
+
+scenario: |
+  Two teams at Larkspur Outfitters wrote node affinity rules on Friday and went home. On Monday neither
+  workload has a single pod. The nodes are fine and labelled correctly: `controlplane` in the cellar with 4
+  cores, `node01` in the north hall with 8, `node02` in the south hall with 16. Each team left a note saying
+  what its rule was meant to do.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 1
+        affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: zone
+                      operator: In
+                      values: [north]
+                    - key: zone
+                      operator: In
+                      values: [south]
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: month-end
+    namespace: reports
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: month-end
+    template:
+      metadata:
+        labels:
+          app: month-end
+      spec:
+        terminationGracePeriodSeconds: 1
+        affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: cores
+                      operator: Gt
+                      values: ["8"]
+                    - key: zone
+                      operator: NotIn
+                      values: [south]
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl label node controlplane zone=cellar cores=4
+  kubectl label node node01 zone=north cores=8
+  kubectl label node node02 zone=south cores=16 gpu=true
+  timeout 90 sh -c "until [ \"\$(kubectl get pods -A -o json | jq '[.items[] | select(.metadata.labels.app == \"storefront\" or .metadata.labels.app == \"month-end\") | select(any(.status.conditions[]?; .type == \"PodScheduled\" and .reason == \"Unschedulable\"))] | length')\" = 3 ]; do sleep 1; done"
+
+tasks:
+  - id: storefront
+    title: Repair the storefront's rule
+    weight: 50
+    goal: |
+      The note of the shop team: "The storefront may run in the north hall or in the south hall, never in the
+      cellar." Repair the node affinity of the Deployment `storefront` in `shop` so that it says this, and both
+      replicas run. The labels of the nodes are right and must not be changed.
+    hints:
+      - "`kubectl describe pod` shows why the scheduler refused each node. Compare the rule with `kubectl get nodes -L zone,cores`."
+      - "Expressions inside one term must all be true for the same node. Can one node be in two zones? See 'How terms and expressions combine' in the lesson."
+      - "Use one expression with `values: [north, south]`, or two separate terms. Terms are alternatives; expressions in a term are conditions that all apply."
+    checks:
+      - id: storefront-zones
+        description: The storefront is allowed on node01 and node02 only, and both pods run
+        failMessage: The storefront's pod template does not allow exactly the nodes in the zones north and south, or not both pods run.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.updatedReplicas}/{.status.availableReplicas}/{.status.replicas}')" = 2/2/2 ]
+          spec=$(kubectl -n shop get deployment storefront -o json | jq '.spec.template.spec')
+          [ "$(jq -r '.nodeName // ""' <<<"$spec")" = "" ]
+          # Works out which nodes the pod template allows: its nodeSelector and its required node affinity, read the way the scheduler reads them.
+          fits='def ok($l): . as $e | $l[$e.key] as $v | ($e.values // []) as $vals |
+              if $e.operator == "In" then $v != null and ($vals | index($v)) != null
+              elif $e.operator == "NotIn" then $v == null or ($vals | index($v)) == null
+              elif $e.operator == "Exists" then $v != null
+              elif $e.operator == "DoesNotExist" then $v == null
+              elif $e.operator == "Gt" then $v != null and (try (($v | tonumber) > ($vals[0] | tonumber)) catch false)
+              elif $e.operator == "Lt" then $v != null and (try (($v | tonumber) < ($vals[0] | tonumber)) catch false)
+              else false end;
+            def fits($spec): (.metadata.labels + {"metadata.name": .metadata.name}) as $l |
+              (($spec.nodeSelector // {}) | to_entries | all($l[.key] == .value)) and
+              ($spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms as $t |
+               $t == null or any($t[]; ((.matchExpressions // []) + (.matchFields // [])) | all(ok($l))));'
+          kubectl get nodes -o json | jq -e --argjson spec "$spec" "$fits"' [.items[] | select(fits($spec)) | .metadata.name] | sort == ["node01","node02"]' >/dev/null
+      - id: nodes-unchanged
+        guard: true
+        description: The nodes keep their labels and stay open
+        failMessage: A node's zone or cores label was changed, or a node was tainted or cordoned. The nodes are described correctly; the workloads are not.
+        script: |
+          [ "$(kubectl get nodes -o json | jq -c '[.items[] | [.metadata.name, .metadata.labels.zone, .metadata.labels.cores, (.spec.taints // [] | length), (.spec.unschedulable // false)]] | sort')" = '[["controlplane","cellar","4",0,false],["node01","north","8",0,false],["node02","south","16",0,false]]' ]
+
+  - id: month-end
+    title: Repair the month-end report's rule
+    weight: 50
+    goal: |
+      The note of the reports team: "The month-end report needs a node with at least 8 cores. It must stay out
+      of the south hall, where the trainer needs every core." Repair the node affinity of the Deployment
+      `month-end` in `reports` so that it says this, and its pod runs. The rule must stay a rule about the
+      labels `cores` and `zone`.
+    hints:
+      - "Work out by hand which nodes pass each expression of the rule. One of the two expressions is right."
+      - "`Gt` means greater than, not greater than or equal. See 'Operators' in the lesson."
+      - "Change the value of the `Gt` expression from `\"8\"` to `\"7\"`. The value stays a string in the manifest."
+    checks:
+      - id: month-end-node
+        description: The month-end report is allowed on node01 only, and its pod runs
+        failMessage: The month-end report's pod template does not allow exactly the nodes with at least 8 cores outside the south hall, or its pod does not run.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n reports get deployment month-end -o jsonpath='{.status.updatedReplicas}/{.status.availableReplicas}/{.status.replicas}')" = 1/1/1 ]
+          spec=$(kubectl -n reports get deployment month-end -o json | jq '.spec.template.spec')
+          [ "$(jq -r '.nodeName // ""' <<<"$spec")" = "" ]
+          # Works out which nodes the pod template allows: its nodeSelector and its required node affinity, read the way the scheduler reads them.
+          fits='def ok($l): . as $e | $l[$e.key] as $v | ($e.values // []) as $vals |
+              if $e.operator == "In" then $v != null and ($vals | index($v)) != null
+              elif $e.operator == "NotIn" then $v == null or ($vals | index($v)) == null
+              elif $e.operator == "Exists" then $v != null
+              elif $e.operator == "DoesNotExist" then $v == null
+              elif $e.operator == "Gt" then $v != null and (try (($v | tonumber) > ($vals[0] | tonumber)) catch false)
+              elif $e.operator == "Lt" then $v != null and (try (($v | tonumber) < ($vals[0] | tonumber)) catch false)
+              else false end;
+            def fits($spec): (.metadata.labels + {"metadata.name": .metadata.name}) as $l |
+              (($spec.nodeSelector // {}) | to_entries | all($l[.key] == .value)) and
+              ($spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms as $t |
+               $t == null or any($t[]; ((.matchExpressions // []) + (.matchFields // [])) | all(ok($l))));'
+          kubectl get nodes -o json | jq -e --argjson spec "$spec" "$fits"' [.items[] | select(fits($spec)) | .metadata.name] == ["node01"]' >/dev/null
+      - id: month-end-rule-on-labels
+        description: The rule is still about cores and zone
+        failMessage: The month-end report is tied to a node name or to other labels. Its rule would be wrong for the next node the company buys.
+        script: |
+          spec=$(kubectl -n reports get deployment month-end -o json | jq '.spec.template.spec')
+          # Works out which nodes the pod template allows: its nodeSelector and its required node affinity, read the way the scheduler reads them.
+          fits='def ok($l): . as $e | $l[$e.key] as $v | ($e.values // []) as $vals |
+              if $e.operator == "In" then $v != null and ($vals | index($v)) != null
+              elif $e.operator == "NotIn" then $v == null or ($vals | index($v)) == null
+              elif $e.operator == "Exists" then $v != null
+              elif $e.operator == "DoesNotExist" then $v == null
+              elif $e.operator == "Gt" then $v != null and (try (($v | tonumber) > ($vals[0] | tonumber)) catch false)
+              elif $e.operator == "Lt" then $v != null and (try (($v | tonumber) < ($vals[0] | tonumber)) catch false)
+              else false end;
+            def fits($spec): (.metadata.labels + {"metadata.name": .metadata.name}) as $l |
+              (($spec.nodeSelector // {}) | to_entries | all($l[.key] == .value)) and
+              ($spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms as $t |
+               $t == null or any($t[]; ((.matchExpressions // []) + (.matchFields // [])) | all(ok($l))));'
+          # Four nodes that do not exist yet. Only the first has at least 8 cores and stands outside the south hall.
+          jq -n -e --argjson spec "$spec" "$fits"' [["a","north","12"],["b","north","6"],["c","south","12"],["d","cellar","8"]] | map({"metadata":{"name":.[0],"labels":{"kubernetes.io/hostname":.[0],"zone":.[1],"cores":.[2]}}}) | map(select(fits($spec)) | .metadata.name) == ["a","d"]' >/dev/null
+
+solutions:
+  - title: One expression with both zones, Gt 7
+    script: |
+      kubectl -n shop patch deployment storefront --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"zone","operator":"In","values":["north","south"]}]}]}}}}}}}'
+      kubectl -n reports patch deployment month-end --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"cores","operator":"Gt","values":["7"]},{"key":"zone","operator":"NotIn","values":["south"]}]}]}}}}}}}'
+  - title: Two terms for the zones, the allowed zones named with In
+    script: |
+      kubectl -n shop patch deployment storefront --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"zone","operator":"In","values":["north"]}]},{"matchExpressions":[{"key":"zone","operator":"In","values":["south"]}]}]}}}}}}}'
+      kubectl -n reports patch deployment month-end --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"cores","operator":"Gt","values":["7"]},{"key":"zone","operator":"In","values":["north","cellar"]}]}]}}}}}}}'
+
+wrong:
+  - title: Dropping one of the two zones
+    fails: storefront-zones
+    script: |
+      kubectl -n shop patch deployment storefront --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"zone","operator":"In","values":["north"]}]}]}}}}}}}'
+      kubectl -n reports patch deployment month-end --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"cores","operator":"Gt","values":["7"]},{"key":"zone","operator":"NotIn","values":["south"]}]}]}}}}}}}'
+  - title: Relabelling a node until the rule matches
+    fails: nodes-unchanged
+    script: |
+      kubectl label node node01 cores=12 --overwrite
+      kubectl -n shop patch deployment storefront --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"zone","operator":"In","values":["north","south"]}]}]}}}}}}}'
+  - title: Removing the zone expression instead of fixing Gt
+    fails: month-end-node
+    script: |
+      kubectl -n shop patch deployment storefront --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"zone","operator":"In","values":["north","south"]}]}]}}}}}}}'
+      kubectl -n reports patch deployment month-end --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"cores","operator":"Gt","values":["8"]}]}]}}}}}}}'
+  - title: Pinning the report to node01 by name
+    fails: month-end-rule-on-labels
+    script: |
+      kubectl -n shop patch deployment storefront --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"zone","operator":"In","values":["north","south"]}]}]}}}}}}}'
+      kubectl -n reports patch deployment month-end --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":["node01"]}]}]}}}}}}}'

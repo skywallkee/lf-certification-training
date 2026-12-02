@@ -1,0 +1,269 @@
+id: cka-daemonsets-one-on-every-node
+title: "One on every node"
+summary: "Run an agent on every node of the cluster, the tainted control plane included, and cut another DaemonSet back to the nodes that carry one label."
+lessons: [cka-daemonsets]
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+type: build
+level: 2
+minutes: 15
+clusters:
+  - name: k8s
+    workers: 2
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: DaemonSet"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/
+  - title: "Kubernetes docs: Taints and Tolerations"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
+
+scenario: |
+  Larkspur Outfitters wants to see every machine of its cluster on the monitoring wall, the control plane node
+  too, which is closed to ordinary pods by a taint. And the edge cache, a DaemonSet somebody rolled out
+  everywhere, eats memory on nodes that never see a customer: it belongs only on nodes labelled `role=edge`.
+  Today that is `node01`; more edge nodes are on order.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: monitoring
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: DaemonSet
+  metadata:
+    name: edge-cache
+    namespace: shop
+  spec:
+    selector:
+      matchLabels:
+        app: edge-cache
+    template:
+      metadata:
+        labels:
+          app: edge-cache
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl -n shop rollout status daemonset edge-cache --timeout=150s
+  kubectl taint nodes controlplane node-role.kubernetes.io/control-plane:NoSchedule
+  kubectl label node node01 role=edge
+
+tasks:
+  - id: agent
+    title: An agent on every node
+    weight: 50
+    goal: |
+      Create a DaemonSet named `node-agent` in `monitoring` with the image `nginx:1.29-alpine`. One of its pods
+      must run on each of the three nodes, `controlplane` included. The taint of `controlplane` must stay.
+    hints:
+      - "There is no `kubectl create daemonset`. A Deployment manifest is a good start: see 'Tricks' in the lesson."
+      - "After you create it, compare DESIRED in `kubectl get daemonset` with the number of nodes. A DaemonSet's pods obey taints like any other pod. See 'Which nodes get a Pod' in the lesson."
+      - "`kubectl create deployment node-agent --image=nginx:1.29-alpine --dry-run=client -o yaml`, change the kind to DaemonSet, remove `replicas` and `strategy`, and add a toleration for the key `node-role.kubernetes.io/control-plane` with the effect `NoSchedule`."
+    checks:
+      - id: agent-everywhere
+        description: The DaemonSet node-agent has a ready pod on all three nodes
+        failMessage: There is no DaemonSet node-agent in monitoring with a ready pod on each of the three nodes.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n monitoring get daemonset node-agent -o jsonpath='{.status.desiredNumberScheduled}/{.status.numberReady}/{.status.updatedNumberScheduled} {.spec.template.spec.containers[0].image}')" = "3/3/3 nginx:1.29-alpine" ]
+      - id: taint-stays
+        guard: true
+        description: The control plane node still has its taint
+        failMessage: The taint of the node controlplane is gone. It has to stay.
+        script: |
+          kubectl get node controlplane -o json | jq -e 'any(.spec.taints[]?; .key == "node-role.kubernetes.io/control-plane" and .effect == "NoSchedule")' >/dev/null
+
+  - id: edge
+    title: The edge cache on edge nodes only
+    weight: 50
+    goal: |
+      Change the DaemonSet `edge-cache` in `shop` so that it runs a pod on every node labelled `role=edge` and
+      on no other node. A node that gets the label later must get a pod without anyone touching the DaemonSet
+      again.
+    hints:
+      - "A DaemonSet's pod template takes the same fields as any pod to choose nodes."
+      - "The controller creates a pod only for nodes that the template's node selector or node affinity allows. See 'Which nodes get a Pod' in the lesson."
+      - "`kubectl -n shop patch daemonset edge-cache --type merge -p '{\"spec\":{\"template\":{\"spec\":{\"nodeSelector\":{\"role\":\"edge\"}}}}}'`"
+    checks:
+      - id: edge-on-node01
+        description: The edge cache runs one ready pod, on node01
+        failMessage: The DaemonSet edge-cache does not run exactly one ready pod, on node01.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n shop get daemonset edge-cache -o jsonpath='{.status.desiredNumberScheduled}/{.status.numberReady}/{.status.updatedNumberScheduled}')" = 1/1/1 ]
+          [ "$(kubectl -n shop get pods -l app=edge-cache -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp == null) | .spec.nodeName] | join(",")')" = node01 ]
+      - id: edge-follows-label
+        description: A node that gets the label role=edge would get a pod too
+        failMessage: The edge cache is tied to node01 itself, not to the label role=edge. The next edge node would get no pod.
+        script: |
+          spec=$(kubectl -n shop get daemonset edge-cache -o json | jq '.spec.template.spec')
+          # Works out which nodes the pod template allows: its nodeSelector and its required node affinity, read the way the scheduler reads them.
+          fits='def ok($l): . as $e | $l[$e.key] as $v | ($e.values // []) as $vals |
+              if $e.operator == "In" then $v != null and ($vals | index($v)) != null
+              elif $e.operator == "NotIn" then $v == null or ($vals | index($v)) == null
+              elif $e.operator == "Exists" then $v != null
+              elif $e.operator == "DoesNotExist" then $v == null
+              elif $e.operator == "Gt" then $v != null and (try (($v | tonumber) > ($vals[0] | tonumber)) catch false)
+              elif $e.operator == "Lt" then $v != null and (try (($v | tonumber) < ($vals[0] | tonumber)) catch false)
+              else false end;
+            def fits($spec): (.metadata.labels + {"metadata.name": .metadata.name}) as $l |
+              (($spec.nodeSelector // {}) | to_entries | all($l[.key] == .value)) and
+              ($spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms as $t |
+               $t == null or any($t[]; ((.matchExpressions // []) + (.matchFields // [])) | all(ok($l))));'
+          # node02 as it is, and node02 as it would be with the label.
+          kubectl get node node02 -o json | jq -e --argjson spec "$spec" "$fits"' [., (.metadata.labels.role = "edge")] | map(fits($spec)) == [false, true]' >/dev/null
+      - id: label-stays
+        guard: true
+        description: node01 is the only node labelled role=edge
+        failMessage: The label role=edge was moved or removed. node01 is the one edge node today.
+        script: |
+          [ "$(kubectl get nodes -l role=edge -o jsonpath='{.items[*].metadata.name}')" = node01 ]
+
+solutions:
+  - title: A manifest with a toleration for the control plane taint, node selector
+    script: |
+      kubectl apply -f - <<MANIFEST
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: node-agent
+        namespace: monitoring
+      spec:
+        selector:
+          matchLabels:
+            app: node-agent
+        template:
+          metadata:
+            labels:
+              app: node-agent
+          spec:
+            terminationGracePeriodSeconds: 1
+            tolerations:
+              - key: node-role.kubernetes.io/control-plane
+                operator: Exists
+                effect: NoSchedule
+            containers:
+              - name: agent
+                image: nginx:1.29-alpine
+      MANIFEST
+      kubectl -n shop patch daemonset edge-cache --type merge -p '{"spec":{"template":{"spec":{"nodeSelector":{"role":"edge"}}}}}'
+  - title: A toleration for every taint, required node affinity
+    script: |
+      kubectl apply -f - <<MANIFEST
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: node-agent
+        namespace: monitoring
+      spec:
+        selector:
+          matchLabels:
+            app: node-agent
+        template:
+          metadata:
+            labels:
+              app: node-agent
+          spec:
+            terminationGracePeriodSeconds: 1
+            tolerations:
+              - operator: Exists
+            containers:
+              - name: agent
+                image: nginx:1.29-alpine
+      MANIFEST
+      kubectl -n shop patch daemonset edge-cache --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"role","operator":"In","values":["edge"]}]}]}}}}}}}'
+
+wrong:
+  - title: A DaemonSet without a toleration
+    fails: agent-everywhere
+    script: |
+      kubectl apply -f - <<MANIFEST
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: node-agent
+        namespace: monitoring
+      spec:
+        selector:
+          matchLabels:
+            app: node-agent
+        template:
+          metadata:
+            labels:
+              app: node-agent
+          spec:
+            terminationGracePeriodSeconds: 1
+            containers:
+              - name: agent
+                image: nginx:1.29-alpine
+      MANIFEST
+      kubectl -n shop patch daemonset edge-cache --type merge -p '{"spec":{"template":{"spec":{"nodeSelector":{"role":"edge"}}}}}'
+  - title: A Deployment with three replicas
+    fails: agent-everywhere
+    script: |
+      kubectl -n monitoring create deployment node-agent --image=nginx:1.29-alpine --replicas=3
+      kubectl -n shop patch daemonset edge-cache --type merge -p '{"spec":{"template":{"spec":{"nodeSelector":{"role":"edge"}}}}}'
+  - title: Removing the taint
+    fails: taint-stays
+    script: |
+      kubectl taint nodes controlplane node-role.kubernetes.io/control-plane:NoSchedule-
+      kubectl apply -f - <<MANIFEST
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: node-agent
+        namespace: monitoring
+      spec:
+        selector:
+          matchLabels:
+            app: node-agent
+        template:
+          metadata:
+            labels:
+              app: node-agent
+          spec:
+            terminationGracePeriodSeconds: 1
+            containers:
+              - name: agent
+                image: nginx:1.29-alpine
+      MANIFEST
+      kubectl -n shop patch daemonset edge-cache --type merge -p '{"spec":{"template":{"spec":{"nodeSelector":{"role":"edge"}}}}}'
+  - title: Pinning the edge cache to node01 by name
+    fails: edge-follows-label
+    script: |
+      kubectl apply -f - <<MANIFEST
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: node-agent
+        namespace: monitoring
+      spec:
+        selector:
+          matchLabels:
+            app: node-agent
+        template:
+          metadata:
+            labels:
+              app: node-agent
+          spec:
+            terminationGracePeriodSeconds: 1
+            tolerations:
+              - key: node-role.kubernetes.io/control-plane
+                operator: Exists
+                effect: NoSchedule
+            containers:
+              - name: agent
+                image: nginx:1.29-alpine
+      MANIFEST
+      kubectl -n shop patch daemonset edge-cache --type merge -p '{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"node01"}}}}}'

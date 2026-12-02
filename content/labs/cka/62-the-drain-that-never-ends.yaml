@@ -1,0 +1,160 @@
+id: cka-os-upgrades-the-drain-that-never-ends
+title: "The drain that never ends"
+summary: "A drain hangs on a PodDisruptionBudget that allows no disruption at all. Get the node empty without dropping the protection and without the service going down."
+lessons: [cka-os-upgrades]
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: fix
+level: 3
+minutes: 18
+clusters:
+  - name: k8s
+    workers: 2
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Safely Drain a Node"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/safely-drain-node/
+  - title: "Kubernetes docs: Disruptions"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/disruptions/
+  - title: "kubectl reference: kubectl drain"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_drain/
+
+scenario: |
+  A colleague at Larkspur Outfitters started to drain `node01` before lunch, for a kernel update. The command
+  printed the same line every five seconds until she gave up and pressed Ctrl-C. The node is closed, but the
+  payments ledger still sits on it. The payments team protects the ledger with a PodDisruptionBudget and
+  insists on keeping one: the ledger must never be without a running pod.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    replicas: 0
+    selector:
+      matchLabels:
+        app: ledger
+    template:
+      metadata:
+        labels:
+          app: ledger
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: policy/v1
+  kind: PodDisruptionBudget
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    minAvailable: 2
+    selector:
+      matchLabels:
+        app: ledger
+
+# Both ledger pods start while node01 is the only open node. Then node01 is closed, as the interrupted drain left it.
+setup: |
+  kubectl cordon controlplane node02
+  kubectl -n payments scale deployment ledger --replicas=2
+  kubectl -n payments rollout status deployment ledger --timeout=150s
+  kubectl uncordon controlplane node02
+  kubectl cordon node01
+  timeout 60 sh -c 'until [ "$(kubectl -n payments get poddisruptionbudget ledger -o jsonpath={.status.currentHealthy})" = 2 ]; do sleep 1; done'
+
+tasks:
+  - id: drain
+    title: Get node01 empty
+    weight: 60
+    goal: |
+      Find out why the drain of `node01` cannot finish, remove the obstacle, and drain the node: afterwards no
+      pod may run on `node01` apart from DaemonSet pods, and the node stays closed. Use evictions, as
+      `kubectl drain` does; do not delete the ledger's pods yourself.
+    hints:
+      - "Run the drain again with `--timeout=20s` and read the error. It names the object that says no."
+      - "`kubectl -n payments get pdb` shows ALLOWED DISRUPTIONS. Work out why it is 0: how many pods are there, and how many must stay? See 'PodDisruptionBudgets: when a drain has to wait' in the lesson."
+      - "Either give the budget room (`minAvailable: 1`) or give the ledger a third replica and wait until it is ready. Then run `kubectl drain node01 --ignore-daemonsets --delete-emptydir-data`."
+    checks:
+      - id: node01-empty
+        description: node01 is closed and only DaemonSet pods are left on it
+        failMessage: node01 still takes new pods, or pods that do not belong to a DaemonSet still run on it.
+        wait: 60s
+        script: |
+          [ "$(kubectl get node node01 -o jsonpath='{.spec.unschedulable}')" = true ]
+          [ "$(kubectl get pods -A --field-selector spec.nodeName=node01 -o json | jq '[.items[] | select(.status.phase == "Running" or .status.phase == "Pending") | select(any(.metadata.ownerReferences[]?; .kind == "DaemonSet") | not)] | length')" = 0 ]
+      - id: node01-stays
+        guard: true
+        description: node01 is still part of the cluster
+        failMessage: node01 was deleted from the cluster. It only needs to be empty.
+        script: |
+          kubectl get node node01 >/dev/null
+
+  - id: ledger
+    title: Keep the ledger protected
+    weight: 40
+    goal: |
+      When you are done, the Deployment `ledger` in `payments` must have at least two available pods, none of
+      them on `node01`. A PodDisruptionBudget must still cover the ledger's pods and keep at least one of them
+      safe from evictions at any time.
+    hints:
+      - "A budget that is deleted protects nothing, and neither does one that allows every pod to go."
+      - "`minAvailable` and `maxUnavailable` are two ways to write the same promise. See 'PodDisruptionBudgets: when a drain has to wait' in the lesson."
+      - "`kubectl -n payments patch pdb ledger --type merge -p '{\"spec\":{\"minAvailable\":1}}'` keeps one pod safe and lets the drain take the pods one at a time."
+    checks:
+      - id: ledger-runs
+        description: The ledger has at least two available pods, none on node01
+        failMessage: The ledger has fewer than two available pods, or one of them is on node01.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n payments get deployment ledger -o jsonpath='{.status.availableReplicas}')" -ge 2 ]
+          [ "$(kubectl -n payments get pods -l app=ledger --field-selector spec.nodeName=node01 -o json | jq '[.items[] | select(.metadata.deletionTimestamp == null)] | length')" = 0 ]
+      - id: budget-stays
+        guard: true
+        description: A PodDisruptionBudget still keeps at least one ledger pod safe
+        failMessage: No PodDisruptionBudget covers the ledger's pods any more, or the one that does allows all of them to be evicted at once.
+        wait: 30s
+        script: |
+          [ "$(kubectl -n payments get poddisruptionbudget -o json | jq '[.items[] | select(.spec.selector.matchLabels.app == "ledger" and .status.expectedPods >= 2 and .status.desiredHealthy >= 1)] | length')" = 1 ]
+
+solutions:
+  - title: Lower the budget to one pod, then drain
+    script: |
+      kubectl -n payments patch poddisruptionbudget ledger --type merge -p '{"spec":{"minAvailable":1}}'
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --timeout=150s
+  - title: A third replica gives the budget room, then drain
+    script: |
+      kubectl -n payments scale deployment ledger --replicas=3
+      kubectl -n payments rollout status deployment ledger --timeout=120s
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --timeout=150s
+  - title: Replace the budget with maxUnavailable
+    script: |
+      kubectl -n payments delete poddisruptionbudget ledger
+      kubectl -n payments create poddisruptionbudget ledger --selector=app=ledger --max-unavailable=1
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --timeout=150s
+
+wrong:
+  - title: Deleting the budget
+    fails: budget-stays
+    script: |
+      kubectl -n payments delete poddisruptionbudget ledger
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --timeout=150s
+  - title: A budget that protects nothing
+    fails: budget-stays
+    script: |
+      kubectl -n payments patch poddisruptionbudget ledger --type merge -p '{"spec":{"minAvailable":0}}'
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --timeout=150s
+  - title: Giving up and opening the node again
+    fails: node01-empty
+    script: |
+      kubectl uncordon node01

@@ -1,0 +1,234 @@
+id: cka-node-affinity-out-of-the-cellar
+title: "Out of the cellar"
+summary: "Keep a workload out of one zone with a required node affinity rule, and steer another towards the GPU node with a preference that never leaves it waiting."
+lessons: [cka-node-affinity]
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+type: build
+level: 2
+minutes: 15
+clusters:
+  - name: k8s
+    workers: 2
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Assigning Pods to Nodes"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/
+  - title: "Kubernetes docs: Assign Pods to Nodes using Node Affinity"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/assign-pods-nodes-using-node-affinity/
+
+scenario: |
+  Larkspur Outfitters runs three nodes in three places. `controlplane` stands in the cellar, where the power
+  went out twice this year; `node01` is in the north hall and `node02`, the only one with a GPU, in the south
+  hall. The nodes carry labels that say so: `zone`, `cores` and, on one of them, `gpu`. The checkout must never
+  run in the cellar again, and the demand forecast would like the GPU but must not wait for it.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: ml
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: checkout
+    namespace: shop
+  spec:
+    replicas: 3
+    selector:
+      matchLabels:
+        app: checkout
+    template:
+      metadata:
+        labels:
+          app: checkout
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: forecast
+    namespace: ml
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: forecast
+    template:
+      metadata:
+        labels:
+          app: forecast
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl label node controlplane zone=cellar cores=4
+  kubectl label node node01 zone=north cores=8
+  kubectl label node node02 zone=south cores=16 gpu=true
+  kubectl -n shop rollout status deployment checkout --timeout=150s
+  kubectl -n ml rollout status deployment forecast --timeout=150s
+
+tasks:
+  - id: checkout
+    title: Keep the checkout out of the cellar
+    weight: 50
+    goal: |
+      The pods of the Deployment `checkout` in `shop` may run on any node whose label `zone` is `north` or
+      `south`, and on no other node. Express this as a rule about the label `zone`, so that it also holds for
+      nodes that are added later. All three replicas must run.
+    hints:
+      - "Look at the labels first: `kubectl get nodes -L zone,cores,gpu`."
+      - "A node selector can only ask for one value per label. Node affinity has operators that take a list. See 'Operators' in the lesson."
+      - "Under `affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms`, one term with the expression `key: zone, operator: In, values: [north, south]`."
+    checks:
+      - id: checkout-zones
+        description: The checkout is allowed on node01 and node02 only, and all three pods run
+        failMessage: The checkout's pod template does not allow exactly the nodes in the zones north and south, or not all three pods run.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deployment checkout -o jsonpath='{.status.updatedReplicas}/{.status.availableReplicas}/{.status.replicas}')" = 3/3/3 ]
+          spec=$(kubectl -n shop get deployment checkout -o json | jq '.spec.template.spec')
+          [ "$(jq -r '.nodeName // ""' <<<"$spec")" = "" ]
+          # Works out which nodes the pod template allows: its nodeSelector and its required node affinity, read the way the scheduler reads them.
+          fits='def ok($l): . as $e | $l[$e.key] as $v | ($e.values // []) as $vals |
+              if $e.operator == "In" then $v != null and ($vals | index($v)) != null
+              elif $e.operator == "NotIn" then $v == null or ($vals | index($v)) == null
+              elif $e.operator == "Exists" then $v != null
+              elif $e.operator == "DoesNotExist" then $v == null
+              elif $e.operator == "Gt" then $v != null and (try (($v | tonumber) > ($vals[0] | tonumber)) catch false)
+              elif $e.operator == "Lt" then $v != null and (try (($v | tonumber) < ($vals[0] | tonumber)) catch false)
+              else false end;
+            def fits($spec): (.metadata.labels + {"metadata.name": .metadata.name}) as $l |
+              (($spec.nodeSelector // {}) | to_entries | all($l[.key] == .value)) and
+              ($spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms as $t |
+               $t == null or any($t[]; ((.matchExpressions // []) + (.matchFields // [])) | all(ok($l))));'
+          kubectl get nodes -o json | jq -e --argjson spec "$spec" "$fits"' [.items[] | select(fits($spec)) | .metadata.name] | sort == ["node01","node02"]' >/dev/null
+      - id: checkout-rule-on-zone
+        description: The rule is about the label zone
+        failMessage: The checkout is tied to node names or to another label. A new node in the north hall would not be used, or a new node in the cellar would be.
+        script: |
+          spec=$(kubectl -n shop get deployment checkout -o json | jq '.spec.template.spec')
+          # Works out which nodes the pod template allows: its nodeSelector and its required node affinity, read the way the scheduler reads them.
+          fits='def ok($l): . as $e | $l[$e.key] as $v | ($e.values // []) as $vals |
+              if $e.operator == "In" then $v != null and ($vals | index($v)) != null
+              elif $e.operator == "NotIn" then $v == null or ($vals | index($v)) == null
+              elif $e.operator == "Exists" then $v != null
+              elif $e.operator == "DoesNotExist" then $v == null
+              elif $e.operator == "Gt" then $v != null and (try (($v | tonumber) > ($vals[0] | tonumber)) catch false)
+              elif $e.operator == "Lt" then $v != null and (try (($v | tonumber) < ($vals[0] | tonumber)) catch false)
+              else false end;
+            def fits($spec): (.metadata.labels + {"metadata.name": .metadata.name}) as $l |
+              (($spec.nodeSelector // {}) | to_entries | all($l[.key] == .value)) and
+              ($spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms as $t |
+               $t == null or any($t[]; ((.matchExpressions // []) + (.matchFields // [])) | all(ok($l))));'
+          # Two nodes that do not exist yet: one more in the north hall, one more in the cellar.
+          jq -n -e --argjson spec "$spec" "$fits"' [{"metadata":{"name":"node03","labels":{"kubernetes.io/hostname":"node03","zone":"north","cores":"8"}}}, {"metadata":{"name":"node04","labels":{"kubernetes.io/hostname":"node04","zone":"cellar","cores":"8"}}}] | map(select(fits($spec)) | .metadata.name) == ["node03"]' >/dev/null
+      - id: nodes-unchanged
+        guard: true
+        description: The nodes keep their labels and stay open
+        failMessage: A node's zone, cores or gpu label was changed, or a node was tainted or cordoned. The nodes are described correctly; the workloads are not.
+        script: |
+          [ "$(kubectl get nodes -o json | jq -c '[.items[] | [.metadata.name, .metadata.labels.zone, .metadata.labels.cores, .metadata.labels.gpu, (.spec.taints // [] | length), (.spec.unschedulable // false)]] | sort')" = '[["controlplane","cellar","4",null,0,false],["node01","north","8",null,0,false],["node02","south","16","true",0,false]]' ]
+
+  - id: forecast
+    title: Steer the forecast towards the GPU
+    weight: 50
+    goal: |
+      The pods of the Deployment `forecast` in `ml` should be placed on a node labelled `gpu=true` whenever
+      the scheduler has the choice. When no such node has room, they must still start on another node. Both
+      replicas must run.
+    hints:
+      - "There are two types of node affinity. One is a condition, the other is a wish."
+      - "A wish has a weight and a preference. See 'The two types' in the lesson."
+      - "Under `affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution`, one entry with `weight: 50` and the preference `key: gpu, operator: In, values: ['true']`."
+    checks:
+      - id: forecast-prefers-gpu
+        description: The forecast prefers the node with the GPU
+        failMessage: The forecast's pod template has no node affinity preference that picks out the nodes labelled gpu=true.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n ml get deployment forecast -o jsonpath='{.status.updatedReplicas}/{.status.availableReplicas}/{.status.replicas}')" = 2/2/2 ]
+          spec=$(kubectl -n ml get deployment forecast -o json | jq '.spec.template.spec')
+          # Works out which nodes the pod template allows: its nodeSelector and its required node affinity, read the way the scheduler reads them.
+          fits='def ok($l): . as $e | $l[$e.key] as $v | ($e.values // []) as $vals |
+              if $e.operator == "In" then $v != null and ($vals | index($v)) != null
+              elif $e.operator == "NotIn" then $v == null or ($vals | index($v)) == null
+              elif $e.operator == "Exists" then $v != null
+              elif $e.operator == "DoesNotExist" then $v == null
+              elif $e.operator == "Gt" then $v != null and (try (($v | tonumber) > ($vals[0] | tonumber)) catch false)
+              elif $e.operator == "Lt" then $v != null and (try (($v | tonumber) < ($vals[0] | tonumber)) catch false)
+              else false end;
+            def fits($spec): (.metadata.labels + {"metadata.name": .metadata.name}) as $l |
+              (($spec.nodeSelector // {}) | to_entries | all($l[.key] == .value)) and
+              ($spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms as $t |
+               $t == null or any($t[]; ((.matchExpressions // []) + (.matchFields // [])) | all(ok($l))));'
+          kubectl get nodes -o json | jq -e --argjson spec "$spec" "$fits"' [.items[] | (.metadata.labels) as $l | select(any($spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[]?; .weight > 0 and ((.preference.matchExpressions // []) | length > 0 and all(ok($l))))) | .metadata.name] == ["node02"]' >/dev/null
+      - id: forecast-runs-anywhere
+        description: The forecast can still start on every node
+        failMessage: The forecast's pods are not allowed on every node. Without the GPU node they would wait instead of starting elsewhere.
+        script: |
+          spec=$(kubectl -n ml get deployment forecast -o json | jq '.spec.template.spec')
+          [ "$(jq -r '.nodeName // ""' <<<"$spec")" = "" ]
+          # Works out which nodes the pod template allows: its nodeSelector and its required node affinity, read the way the scheduler reads them.
+          fits='def ok($l): . as $e | $l[$e.key] as $v | ($e.values // []) as $vals |
+              if $e.operator == "In" then $v != null and ($vals | index($v)) != null
+              elif $e.operator == "NotIn" then $v == null or ($vals | index($v)) == null
+              elif $e.operator == "Exists" then $v != null
+              elif $e.operator == "DoesNotExist" then $v == null
+              elif $e.operator == "Gt" then $v != null and (try (($v | tonumber) > ($vals[0] | tonumber)) catch false)
+              elif $e.operator == "Lt" then $v != null and (try (($v | tonumber) < ($vals[0] | tonumber)) catch false)
+              else false end;
+            def fits($spec): (.metadata.labels + {"metadata.name": .metadata.name}) as $l |
+              (($spec.nodeSelector // {}) | to_entries | all($l[.key] == .value)) and
+              ($spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms as $t |
+               $t == null or any($t[]; ((.matchExpressions // []) + (.matchFields // [])) | all(ok($l))));'
+          kubectl get nodes -o json | jq -e --argjson spec "$spec" "$fits"' [.items[] | select(fits($spec))] | length == 3' >/dev/null
+
+solutions:
+  - title: In with two values, and a preference
+    script: |
+      kubectl -n shop patch deployment checkout --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"zone","operator":"In","values":["north","south"]}]}]}}}}}}}'
+      kubectl -n ml patch deployment forecast --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":50,"preference":{"matchExpressions":[{"key":"gpu","operator":"In","values":["true"]}]}}]}}}}}}'
+  - title: NotIn for the cellar, Exists for the GPU
+    script: |
+      kubectl -n shop patch deployment checkout --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"zone","operator":"NotIn","values":["cellar"]},{"key":"zone","operator":"Exists"}]}]}}}}}}}'
+      kubectl -n ml patch deployment forecast --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":50,"preference":{"matchExpressions":[{"key":"gpu","operator":"Exists"}]}}]}}}}}}'
+  - title: Two terms, one per zone
+    script: |
+      kubectl -n shop patch deployment checkout --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"zone","operator":"In","values":["north"]}]},{"matchExpressions":[{"key":"zone","operator":"In","values":["south"]}]}]}}}}}}}'
+      kubectl -n ml patch deployment forecast --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":50,"preference":{"matchExpressions":[{"key":"gpu","operator":"In","values":["true"]}]}}]}}}}}}'
+
+wrong:
+  - title: Only one of the two zones
+    fails: checkout-zones
+    script: |
+      kubectl -n shop patch deployment checkout --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"zone","operator":"In","values":["north"]}]}]}}}}}}}'
+      kubectl -n ml patch deployment forecast --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":50,"preference":{"matchExpressions":[{"key":"gpu","operator":"In","values":["true"]}]}}]}}}}}}'
+  - title: Node names instead of the zone label
+    fails: checkout-rule-on-zone
+    script: |
+      kubectl -n shop patch deployment checkout --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":["node01","node02"]}]}]}}}}}}}'
+      kubectl -n ml patch deployment forecast --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":50,"preference":{"matchExpressions":[{"key":"gpu","operator":"In","values":["true"]}]}}]}}}}}}'
+  - title: The GPU as a condition instead of a wish
+    fails: forecast-prefers-gpu
+    script: |
+      kubectl -n shop patch deployment checkout --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"zone","operator":"In","values":["north","south"]}]}]}}}}}}}'
+      kubectl -n ml patch deployment forecast --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"gpu","operator":"In","values":["true"]}]}]}}}}}}}'
+  - title: A preference and a condition together
+    fails: forecast-runs-anywhere
+    script: |
+      kubectl -n shop patch deployment checkout --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"zone","operator":"In","values":["north","south"]}]}]}}}}}}}'
+      kubectl -n ml patch deployment forecast --type merge -p '{"spec":{"template":{"spec":{"nodeSelector":{"gpu":"true"},"affinity":{"nodeAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":50,"preference":{"matchExpressions":[{"key":"gpu","operator":"In","values":["true"]}]}}]}}}}}}'

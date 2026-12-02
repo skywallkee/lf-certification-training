@@ -1,0 +1,197 @@
+id: cka-taints-vs-node-affinity-a-node-for-payments-alone
+title: "A node for payments alone"
+summary: "Dedicate a node to one team: a taint keeps everyone else off it, and a second mechanism keeps the team's own pods from wandering to the shared nodes."
+lessons: [cka-taints-and-tolerations-vs-node-affinity]
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+type: build
+level: 3
+minutes: 18
+clusters:
+  - name: k8s
+    workers: 2
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Taints and Tolerations"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
+  - title: "Kubernetes docs: Assigning Pods to Nodes"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/
+
+scenario: |
+  The auditors of Larkspur Outfitters want the card vault on a machine of its own: nothing but the vault on
+  `node02`, and the vault nowhere but on `node02`. Today it is the other way round. The catalog runs on
+  `node02`, and the vault's pods sit wherever the scheduler happened to put them.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    replicas: 0
+    selector:
+      matchLabels:
+        app: catalog
+    template:
+      metadata:
+        labels:
+          app: catalog
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: vault
+    namespace: payments
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: vault
+    template:
+      metadata:
+        labels:
+          app: vault
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+
+# The catalog is started while node02 is the only open node, so both of its pods land there.
+setup: |
+  kubectl cordon controlplane node01
+  kubectl -n shop scale deployment catalog --replicas=2
+  kubectl -n shop rollout status deployment catalog --timeout=150s
+  kubectl uncordon controlplane node01
+  kubectl -n payments rollout status deployment vault --timeout=150s
+
+tasks:
+  - id: reserve
+    title: Nothing but the vault on node02
+    weight: 50
+    goal: |
+      Give `node02` the taint `team=payments` with an effect that keeps new pods away and also removes the
+      pods that run there now. The catalog in `shop` must move to the other nodes and keep both replicas
+      running. Do not change the catalog, and leave the other two nodes open.
+    hints:
+      - "Only one of the three taint effects acts on pods that are already running."
+      - "A Deployment replaces evicted pods by itself, and the scheduler then avoids the tainted node. See 'The same goal, three attempts' in the lesson."
+      - "`kubectl taint nodes node02 team=payments:NoExecute`"
+    checks:
+      - id: node02-tainted
+        description: node02 has the taint team=payments with the effect NoExecute
+        failMessage: node02 has no taint team=payments that also removes running pods.
+        script: |
+          kubectl get node node02 -o json | jq -e 'any(.spec.taints[]?; .key == "team" and .value == "payments" and .effect == "NoExecute")' >/dev/null
+      - id: node02-cleared
+        description: Only the vault runs on node02, and the catalog runs elsewhere
+        failMessage: Pods other than the vault's still run on node02, or the catalog does not have two running pods on the other nodes.
+        wait: 75s
+        script: |
+          [ "$(kubectl get pods -A --field-selector spec.nodeName=node02 -o json | jq '[.items[] | select(.status.phase == "Running" or .status.phase == "Pending") | select((.metadata.namespace == "payments" and .metadata.labels.app == "vault") | not)] | length')" = 0 ]
+          [ "$(kubectl -n shop get deployment catalog -o jsonpath='{.status.availableReplicas}')" = 2 ]
+      - id: others-open
+        guard: true
+        description: controlplane and node01 are open, and the catalog is unchanged
+        failMessage: Another node was tainted or cordoned, or the catalog was given tolerations or a node rule. Only node02 changes.
+        script: |
+          [ "$(kubectl get nodes controlplane node01 -o json | jq '[.items[] | select((.spec.taints // []) != [] or .spec.unschedulable == true)] | length')" = 0 ]
+          [ "$(kubectl -n shop get deployment catalog -o json | jq -c '.spec.template.spec | [.tolerations // [], .nodeSelector // {}, .affinity // {}, .nodeName // ""]')" = '[[],{},{},""]' ]
+
+  - id: vault
+    title: The vault nowhere but on node02
+    weight: 50
+    goal: |
+      Both pods of the Deployment `vault` in `payments` must run on `node02`, and the scheduler must not be
+      able to place a vault pod on any other node, also not when `node02` is full or away. The vault must
+      accept the taint of the first task and no other taint.
+    hints:
+      - "A toleration lets a pod onto the tainted node. Does it stop the pod from going anywhere else?"
+      - "You need both tools: one that repels others from the node, one that attracts the vault to it. See 'Side by side' in the lesson."
+      - "Add the toleration for `team=payments:NoExecute` and a `nodeSelector` (or required node affinity) on a label that only `node02` has, for example one you put there with `kubectl label node node02 team=payments`."
+    checks:
+      - id: vault-on-node02
+        description: Both vault pods run on node02 and tolerate its taint
+        failMessage: The vault does not have two running pods on node02.
+        wait: 75s
+        script: |
+          [ "$(kubectl -n payments get deployment vault -o jsonpath='{.status.updatedReplicas}/{.status.availableReplicas}/{.status.replicas}')" = 2/2/2 ]
+          [ "$(kubectl -n payments get pods -l app=vault -o json | jq '[.items[] | select(.metadata.deletionTimestamp == null and .spec.nodeName == "node02" and .status.phase == "Running")] | length')" = 2 ]
+      - id: vault-only-node02
+        description: The vault's pod template allows no node but node02
+        failMessage: The scheduler may still place a vault pod on another node. A toleration lets the vault in; it does not keep it there.
+        script: |
+          spec=$(kubectl -n payments get deployment vault -o json | jq '.spec.template.spec')
+          [ "$(jq -r '.nodeName // ""' <<<"$spec")" = "" ]
+          # Works out which nodes the pod template allows: its nodeSelector and its required node affinity, read the way the scheduler reads them.
+          fits='def ok($l): . as $e | $l[$e.key] as $v | ($e.values // []) as $vals |
+              if $e.operator == "In" then $v != null and ($vals | index($v)) != null
+              elif $e.operator == "NotIn" then $v == null or ($vals | index($v)) == null
+              elif $e.operator == "Exists" then $v != null
+              elif $e.operator == "DoesNotExist" then $v == null
+              elif $e.operator == "Gt" then $v != null and (try (($v | tonumber) > ($vals[0] | tonumber)) catch false)
+              elif $e.operator == "Lt" then $v != null and (try (($v | tonumber) < ($vals[0] | tonumber)) catch false)
+              else false end;
+            def fits($spec): (.metadata.labels + {"metadata.name": .metadata.name}) as $l |
+              (($spec.nodeSelector // {}) | to_entries | all($l[.key] == .value)) and
+              ($spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms as $t |
+               $t == null or any($t[]; ((.matchExpressions // []) + (.matchFields // [])) | all(ok($l))));'
+          kubectl get nodes -o json | jq -e --argjson spec "$spec" "$fits"' [.items[] | select(fits($spec)) | .metadata.name] == ["node02"]' >/dev/null
+      - id: vault-tolerates-only-this
+        guard: true
+        description: The vault does not tolerate every taint
+        failMessage: The vault tolerates every taint there is. It should accept the taint team=payments and nothing more.
+        script: |
+          [ "$(kubectl -n payments get deployment vault -o json | jq '[.spec.template.spec.tolerations[]? | select((.key // "") == "" and .operator == "Exists")] | length')" = 0 ]
+
+solutions:
+  - title: Taint, a label of its own, toleration and node selector
+    script: |
+      kubectl label node node02 team=payments
+      kubectl -n payments patch deployment vault --type merge -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"team","operator":"Equal","value":"payments","effect":"NoExecute"}],"nodeSelector":{"team":"payments"}}}}}'
+      kubectl -n payments rollout status deployment vault --timeout=120s
+      kubectl taint nodes node02 team=payments:NoExecute
+  - title: Taint first, toleration and required node affinity on the hostname
+    script: |
+      kubectl taint nodes node02 team=payments:NoExecute
+      kubectl -n payments patch deployment vault --type merge -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"team","operator":"Exists"}],"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":["node02"]}]}]}}}}}}}'
+
+wrong:
+  - title: Taint and toleration only
+    fails: vault-only-node02
+    script: |
+      kubectl taint nodes node02 team=payments:NoExecute
+      kubectl -n payments patch deployment vault --type merge -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"team","operator":"Equal","value":"payments","effect":"NoExecute"}]}}}}'
+  - title: Node selector only, no taint
+    fails: node02-tainted
+    script: |
+      kubectl label node node02 team=payments
+      kubectl -n payments patch deployment vault --type merge -p '{"spec":{"template":{"spec":{"nodeSelector":{"team":"payments"}}}}}'
+  - title: A NoSchedule taint, which leaves the catalog where it is
+    fails: node02-tainted
+    script: |
+      kubectl label node node02 team=payments
+      kubectl taint nodes node02 team=payments:NoSchedule
+      kubectl -n payments patch deployment vault --type merge -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"team","operator":"Exists"}],"nodeSelector":{"team":"payments"}}}}}'
+  - title: Tainting the other nodes instead of attracting the vault
+    fails: others-open
+    script: |
+      kubectl taint nodes node02 team=payments:NoExecute
+      kubectl -n payments patch deployment vault --type merge -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"team","operator":"Equal","value":"payments","effect":"NoExecute"}]}}}}'
+      kubectl taint nodes controlplane node01 team=shared:NoSchedule
