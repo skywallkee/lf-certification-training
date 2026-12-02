@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { parseAllDocuments } from "yaml";
 import { METRICS_SERVER_IMAGE, TRAEFIK_IMAGE } from "../src/config.ts";
-import { k3sDisabledAddons, qualifiedImage } from "../src/provider/docker.ts";
+import { describeClusters, k3sDisabledAddons, qualifiedImage } from "../src/provider/docker.ts";
+import { initScript, joinScript, kubeadmConfig, nodeContainerOptions, POD_SUBNET } from "../src/provider/kubeadm.ts";
 
 describe("qualifiedImage", () => {
   it("names images the way containerd lists them", () => {
@@ -21,5 +23,48 @@ describe("k3sDisabledAddons", () => {
   it("starts clusters without Traefik unless the lab lists its image", () => {
     expect(k3sDisabledAddons(["nginx:1.29-alpine", TRAEFIK_IMAGE])).toEqual(["metrics-server"]);
     expect(k3sDisabledAddons([TRAEFIK_IMAGE, METRICS_SERVER_IMAGE])).toEqual([]);
+  });
+});
+
+describe("describeClusters", () => {
+  it("names what the boot screen says is starting", () => {
+    expect(describeClusters([{ type: "k3s" }])).toBe("k3s");
+    expect(describeClusters([{ type: "kubeadm" }])).toBe("a kubeadm cluster");
+    expect(describeClusters([{ type: "k3s" }, { type: "k3s" }, { type: "kubeadm" }])).toBe("2 k3s clusters and a kubeadm cluster");
+    expect(describeClusters([{ type: "k3s" }, { type: "kubeadm" }, { type: "kubeadm" }])).toBe("a k3s cluster and 2 kubeadm clusters");
+  });
+});
+
+describe("kubeadm clusters", () => {
+  it("writes a kubeadm config that answers on the cluster's name and suits a node in a container", () => {
+    const config = parseAllDocuments(kubeadmConfig({ cluster: "blue", version: "v1.36.4", nodeName: "blue-controlplane" })).map((d) => d.toJS());
+    expect(config.map((d) => d.kind)).toEqual(["ClusterConfiguration", "InitConfiguration", "KubeletConfiguration", "KubeProxyConfiguration"]);
+    expect(config[0]).toMatchObject({ kubernetesVersion: "v1.36.4", controlPlaneEndpoint: "blue:6443", networking: { podSubnet: POD_SUBNET } });
+    expect(config[0].apiServer.certSANs).toEqual(["blue", "blue-controlplane", "localhost", "127.0.0.1"]);
+    expect(config[1].nodeRegistration.name).toBe("blue-controlplane");
+    expect(config[2]).toMatchObject({ cgroupRoot: "/kubelet", failSwapOn: false, failCgroupV1: false });
+  });
+
+  it("lets pods onto the control plane node only when the cluster has no workers", () => {
+    expect(initScript({ cluster: "k8s", nodeName: "controlplane", workers: 0 })).toContain("taint nodes controlplane node-role.kubernetes.io/control-plane:NoSchedule-");
+    expect(initScript({ cluster: "k8s", nodeName: "controlplane", workers: 2 })).not.toContain("taint nodes");
+  });
+
+  it("hands the admin kubeconfig over under the names the tools image expects, in one move", () => {
+    const script = initScript({ cluster: "k8s", nodeName: "controlplane", workers: 1 });
+    expect(script).toContain("s/kubernetes-admin@kubernetes/default/");
+    expect(script).toContain("mv /lfct/output/.k8s.yaml /lfct/output/k8s.yaml");
+  });
+
+  it("joins a worker under its node name without the checks a container cannot pass", () => {
+    expect(joinScript("kubeadm join k8s:6443 --token abc.def --discovery-token-ca-cert-hash sha256:00\n", "node01")).toMatch(
+      /^kubeadm join k8s:6443 --token abc\.def --discovery-token-ca-cert-hash sha256:00 --node-name node01 --skip-phases=preflight /,
+    );
+  });
+
+  it("creates a node the way the kind project runs its node image", () => {
+    const options = nodeContainerOptions({ containerName: "c", hostname: "node01", image: "node:local", network: "net", aliases: ["node01"], labels: {}, binds: ["vol:/lfct/output"] });
+    expect(options.HostConfig).toMatchObject({ Privileged: true, CgroupnsMode: "private", Tmpfs: { "/tmp": "", "/run": "" }, Binds: ["/lib/modules:/lib/modules:ro", "vol:/lfct/output"] });
+    expect(options).toMatchObject({ Hostname: "node01", Tty: true, Volumes: { "/var": {} } });
   });
 });

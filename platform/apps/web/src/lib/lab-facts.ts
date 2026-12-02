@@ -29,3 +29,26 @@ export function labFacts(lab: LabFacts): string[] {
 export function timeNote(targetMinutes: number): string {
   return `${targetMinutes} minutes is the target. The lab stays open for ${labSessionMinutes(targetMinutes)}, so you can finish at your own pace.`;
 }
+
+interface ClusterFacts {
+  clusters: string[];
+  clusterSpecs: Record<string, { type: "k3s" | "kubeadm"; workers: number }>;
+}
+
+/** "a fresh three-node kubeadm cluster with ssh to its nodes" or "2 fresh clusters (blue, green), one kubectl context each": what the lab boots. */
+export function clustersNote(lab: ClusterFacts): string {
+  const count = ["", "single-node", "two-node", "three-node"];
+  const one = (name: string) => {
+    const spec = lab.clusterSpecs[name] ?? { type: "k3s" as const, workers: 0 };
+    return { nodes: count[1 + spec.workers] ?? `${1 + spec.workers}-node`, kubeadm: spec.type === "kubeadm" };
+  };
+  if (lab.clusters.length <= 1) {
+    const c = one(lab.clusters[0] ?? "k8s");
+    return `a fresh ${c.nodes} ${c.kubeadm ? "kubeadm cluster with ssh to its nodes" : "cluster"}`;
+  }
+  const parts = lab.clusters.map((name) => {
+    const c = one(name);
+    return `${name}: ${c.nodes}${c.kubeadm ? " kubeadm" : ""}`;
+  });
+  return `${lab.clusters.length} fresh clusters (${parts.join(", ")}), one kubectl context each`;
+}

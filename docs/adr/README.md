@@ -35,3 +35,4 @@ in the code. To change a decision, add a new record that supersedes the old one.
 | [0030](0030-lesson-notes-panel-and-clearer-progress.md) | Lesson notes pinned to the text or the video, Save on the floating bar, a clearer Progress page | Accepted |
 | [0031](0031-lesson-labs-goals-and-outcome-checks.md) | Lesson labs: one file per lab linked to lessons, a scenario and goals, outcome checks with guards, several proven solutions | Accepted |
 | [0032](0032-traefik-for-ingress-and-gateway-labs.md) | Ingress and Gateway API labs run on the Traefik that k3s ships, switched on per lab and set up for the lessons' manifests | Accepted |
+| [0033](0033-multi-node-and-kubeadm-lab-clusters.md) | Lab clusters with worker nodes, and a kubeadm cluster type on kind's node image: static pods, etcd, ssh to nodes, offline upgrade | Accepted |

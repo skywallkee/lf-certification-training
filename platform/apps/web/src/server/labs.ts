@@ -120,12 +120,16 @@ export interface Capacity extends Running, CapacityLimits {
 
 type DbOrTx = Pick<ReturnType<typeof getDb>, "select" | "delete">;
 
-/** Sessions and clusters running now: each active session counts its lab's clusters (a mock may boot three). */
+/**
+ * Sessions and clusters running now. "Clusters" are capacity units: a one-node k3s cluster is 1, a kubeadm
+ * control plane 2 and every two workers one more, so a three-cluster mock counts 3 and so does one kubeadm cluster
+ * with two workers.
+ */
 export async function getRunning(db: DbOrTx = getDb()): Promise<Running> {
   const [row] = await db
     .select({
       sessions: sql<number>`count(*)::int`,
-      clusters: sql<number>`coalesce(sum(greatest(coalesce(cardinality(${labTable.clusters}), 1), 1)), 0)::int`,
+      clusters: sql<number>`coalesce(sum(greatest(coalesce(${labTable.capacityUnits}, 1), 1)), 0)::int`,
     })
     .from(labSession)
     .leftJoin(labTable, eq(labTable.id, labSession.labId))
@@ -151,13 +155,13 @@ export async function getCapacity(): Promise<Capacity> {
   return { provider: env.labs.provider, ...running, ...capacityLimits(), queue, controllerUp };
 }
 
-/** Clusters a lab or mock boots (one per kubectl context). */
-export function clustersOf(lab: Pick<LabRow, "clusters">): number {
-  return Math.max(1, lab.clusters.length);
+/** Room a lab or mock takes on the machine, in the units LAB_MAX_CLUSTERS counts (a one-node k3s cluster is 1). */
+export function clustersOf(lab: Pick<LabRow, "capacityUnits">): number {
+  return Math.max(1, lab.capacityUnits);
 }
 
 /** Room for this learner to start this lab now, given the line. */
-export function slotForLab(userId: string, lab: Pick<LabRow, "clusters">, capacity: Capacity): SlotDecision {
+export function slotForLab(userId: string, lab: Pick<LabRow, "capacityUnits">, capacity: Capacity): SlotDecision {
   return slotFor(userId, clustersOf(lab), capacity.queue, capacity, capacity);
 }
 
@@ -168,7 +172,7 @@ export function queueEntryFor(userId: string, capacity: Capacity): { labId: stri
 }
 
 /** Why this learner cannot start this lab now, or null. */
-export function blockFor(lab: Pick<LabRow, "minutes" | "clusters">, usage: LabUsage, capacity: Capacity, now = new Date()): StartBlock | null {
+export function blockFor(lab: Pick<LabRow, "minutes" | "capacityUnits">, usage: LabUsage, capacity: Capacity, now = new Date()): StartBlock | null {
   if (!capacity.controllerUp) return { reason: "controller-down" };
   return startBlock({
     labMinutes: lab.minutes,
@@ -187,7 +191,7 @@ export type StartOrQueue = { started: string } | { queued: { position: number; w
  * under one advisory lock, so two learners pressing Start at the same moment can never overfill the machine.
  * Throws when the one-active-session index refuses the insert (another tab started a lab a moment ago).
  */
-export async function startOrQueue(userId: string, lab: Pick<LabRow, "id" | "certCode" | "minutes" | "clusters">, mode: "lab" | "exam" | "practice"): Promise<StartOrQueue> {
+export async function startOrQueue(userId: string, lab: Pick<LabRow, "id" | "certCode" | "minutes" | "capacityUnits">, mode: "lab" | "exam" | "practice"): Promise<StartOrQueue> {
   return getDb().transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext('lfct:lab-capacity'))`);
     const [running, queue] = await Promise.all([getRunning(tx), getQueue(tx)]);

@@ -217,6 +217,11 @@ export interface LabCheckJson {
   wait?: string;
 }
 
+export interface ClusterSpecJson {
+  type: "k3s" | "kubeadm";
+  workers: number;
+}
+
 /** A named script: a reference solution, or (with `fails`) a wrong answer the self-test expects a check to reject. */
 export interface LabScriptJson {
   title: string;
@@ -260,6 +265,10 @@ export const lab = pgTable(
     docs: jsonb("docs").$type<DocLinkJson[]>().notNull(),
     /** Cluster names, booted in this order; each is a kubectl context. */
     clusters: text("clusters").array().notNull().default(["k8s"]),
+    /** Type (k3s or kubeadm) and worker nodes of each cluster, by name. A cluster not listed is one k3s node. */
+    clusterSpecs: jsonb("cluster_specs").$type<Record<string, ClusterSpecJson>>().notNull().default({}),
+    /** Room the lab's clusters take on the machine, in the units LAB_MAX_CLUSTERS counts (a k3s node is 1). */
+    capacityUnits: integer("capacity_units").notNull().default(1),
     images: text("images").array().notNull(),
     /** Kubernetes manifests applied before `setup`: the lab's starting state. */
     seed: text("seed"),

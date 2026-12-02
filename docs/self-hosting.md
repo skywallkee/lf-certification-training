@@ -152,6 +152,12 @@ Change it in `.env` and run `docker compose up -d`:
 | 16 GB | 3 | 6 |
 | 32 GB | 6 | 14 |
 
+`LAB_MAX_CLUSTERS` counts in units of one k3s node (about 600 MB). Most labs are one such node. Some labs run on
+several nodes or on a kubeadm cluster, which has a real control plane, etcd and ssh to its nodes: a kubeadm control
+plane counts 2 and every two worker nodes count 1, so the largest lab cluster (kubeadm with two workers, about
+2 GB under load) counts 3. With the defaults, two of those run side by side. The kubeadm node image is built with
+the rest by `docker compose up --build`; the first build downloads about 2.5 GB.
+
 `LAB_MONTHLY_MINUTES` (600) is each learner's monthly lab time; `MOCK_EXAMS_PER_MONTH` and
 `MOCK_PRACTICE_PER_MONTH` limit mock attempts.
 

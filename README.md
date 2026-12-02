@@ -54,7 +54,7 @@ at http://localhost:4025. Study reminders are off until a learner turns them on 
 reminders every 10 minutes (`REMINDERS_INTERVAL_MINUTES`), and "Email me this week's plan" on the Plan page sends one at once. Discussion emails (new posts in discussions a learner follows, accepted answers) are on by default and can be turned off under Account or from the link in each email. Nothing reaches real addresses unless you set `SMTP_URL` in `.env` to a real provider.
 
 Three labs or mock attempts run at once by default (`LAB_MAX_ACTIVE_SESSIONS`; `LAB_MAX_CLUSTERS` also caps
-clusters in all). When the machine is full, learners join a waiting line and their lab starts by itself on their
+clusters in all, where a kubeadm cluster with two workers counts as three). When the machine is full, learners join a waiting line and their lab starts by itself on their
 turn, as long as they keep the page open.
 
 Lab containers run privileged (k3s needs it), are labelled `lfct.managed=true`, and are deleted when the
@@ -134,8 +134,9 @@ export LAB_CONTROLLER_SECRET=dev-controller-secret LAB_TOKEN_SECRET=dev-token-se
 LAB_PROVIDER=fake pnpm --filter @lfct/lab-controller dev    # :4001, uses DATABASE_URL
 ```
 
-With `LAB_PROVIDER=docker` (the default) the controller starts real k3s clusters on your Docker and needs
-the tools image first: `docker compose build lab-tools`. Check that every lab boots, fails before it is
+With `LAB_PROVIDER=docker` (the default) the controller starts real clusters on your Docker and needs
+the tools image first: `docker compose build lab-tools`. Labs on a kubeadm cluster also need the node image:
+`docker compose build kubeadm-node` (it downloads about 2.5 GB the first time). Check that every lab boots, fails before it is
 solved and passes with its reference solution:
 
 ```sh

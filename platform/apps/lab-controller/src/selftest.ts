@@ -3,18 +3,20 @@
  * local Docker provider, grade it before anything is done (some checks must fail, so they are not vacuous),
  * apply the reference solution as the learner, grade again (every check must pass), and delete the session.
  *
- *   pnpm --filter @lfct/lab-controller selftest [lab-id ...] [--files-from <list>] [--shard <i>/<n>] [--list]
+ *   pnpm --filter @lfct/lab-controller selftest [lab-id ...] [--files-from <list>] [--shard <i>/<n>] [--list | --cluster-types]
  *
  * `--files-from` keeps only the labs whose file is named in a list of repository paths, one per line (CI passes
  * the files a pull request changed). `--shard 2/4` keeps every fourth lab, starting at the second, so that a full
- * run can be split over parallel jobs. `--list` prints the chosen lab ids and stops. With either filter, choosing
+ * run can be split over parallel jobs. `--list` prints the chosen lab ids and stops; `--cluster-types` prints the kinds of
+ * cluster they boot (k3s, kubeadm) and stops. With either filter, choosing
  * no lab is not an error.
  *
- * Needs Docker and the lab tools image (docker compose build lab-tools). No database.
+ * Needs Docker and the lab tools image (docker compose build lab-tools), plus the kubeadm node image for labs on
+ * a kubeadm cluster (docker compose build kubeadm-node). No database.
  */
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { labColumns, labSolutions, loadContent, loadCurriculum } from "@lfct/curriculum";
+import { clusterSpecs, labColumns, labSolutions, loadContent, loadCurriculum } from "@lfct/curriculum";
 import { loadConfig } from "./config.ts";
 import { parseSelftestArgs, selectLabs } from "./selftest-select.ts";
 import type { LabRow } from "./db.ts";
@@ -36,6 +38,10 @@ const changed = args.filesFrom === undefined ? undefined : (await readFile(args.
 const labs = selectLabs(content.labs, { ...args, ...(changed ? { files: changed } : {}) });
 if (args.list) {
   for (const l of labs) console.log(l.id);
+  process.exit(0);
+}
+if (args.clusterTypes) {
+  for (const type of new Set(labs.flatMap((l) => Object.values(clusterSpecs(l)).map((s) => s.type)))) console.log(type);
   process.exit(0);
 }
 if (labs.length === 0) {

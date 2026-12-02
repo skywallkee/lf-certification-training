@@ -7,13 +7,16 @@ export interface SelftestArgs {
   /** This run's share of the labs: shard `index` (from 1) of `total`. */
   shard?: { index: number; total: number };
   list: boolean;
+  /** Print the cluster types the chosen labs boot (k3s, kubeadm), one per line, and stop: CI builds the kubeadm node image only when asked for. */
+  clusterTypes: boolean;
 }
 
 export function parseSelftestArgs(argv: string[]): SelftestArgs {
-  const args: SelftestArgs = { ids: [], list: false };
+  const args: SelftestArgs = { ids: [], list: false, clusterTypes: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--list") args.list = true;
+    else if (a === "--cluster-types") args.clusterTypes = true;
     else if (a === "--files-from") {
       const file = argv[++i];
       if (!file) throw new Error("--files-from needs a file");
