@@ -1,0 +1,638 @@
+---
+id: cka-storage-class
+section: storage
+title: "Storage Class: volumes created on demand"
+summary: "How a StorageClass and its provisioner create a PersistentVolume for each claim, what every field of a StorageClass controls, how the default class and the empty class name behave, and why a claim with WaitForFirstConsumer stays Pending until a Pod uses it."
+minutes: 19
+competencies:
+  - cka/storage/implement-storage-classes-dynamic-volume
+  - cka/storage/configure-volume-types-access-modes
+docs:
+  - title: "Kubernetes docs: Storage Classes"
+    url: https://kubernetes.io/docs/concepts/storage/storage-classes/
+  - title: "Kubernetes docs: Dynamic Volume Provisioning"
+    url: https://kubernetes.io/docs/concepts/storage/dynamic-provisioning/
+  - title: "Kubernetes docs: Change the default StorageClass"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/change-default-storage-class/
+  - title: "Kubernetes docs: Change the reclaim policy of a PersistentVolume"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/change-pv-reclaim-policy/
+  - title: "Kubernetes docs: Expanding Persistent Volumes Claims"
+    url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#expanding-persistent-volumes-claims
+  - title: "Kubernetes docs: Local volumes"
+    url: https://kubernetes.io/docs/concepts/storage/volumes/#local
+mock: false
+diagrams:
+  dynamic:
+    title: "Dynamic provisioning: the claim comes first"
+    caption: "The claim names a StorageClass. The class names a provisioner. The provisioner creates a real disk of the requested size and a PersistentVolume that is already bound to the claim."
+    nodes:
+      - { id: claim, label: "PVC db-claim", sub: "class: fast, 10Gi", icon: file, col: 0, row: 0, tone: warning }
+      - { id: sc, label: "StorageClass fast", sub: "provisioner, parameters", icon: config, col: 1, row: 0, tone: primary }
+      - { id: prov, label: "Provisioner", sub: "a CSI driver", icon: process, col: 2, row: 0, tone: primary }
+      - { id: pv, label: "PV pvc-7c1e...", sub: "made for this claim", icon: volume, col: 1, row: 1, tone: success }
+      - { id: disk, label: "New disk", sub: "10Gi SSD", icon: database, col: 2, row: 1 }
+    edges:
+      - { from: claim, to: sc, label: "names" }
+      - { from: sc, to: prov, label: "names" }
+      - { from: prov, to: disk, label: "creates" }
+      - { from: prov, to: pv, label: "creates" }
+      - { from: pv, to: claim, label: "bound" }
+  which-class:
+    title: "Which class a claim gets"
+    caption: "A claim that names a class gets that class. A claim with no storageClassName gets the default class, if the cluster has one. A claim with an empty string asks for no class at all and binds only to a hand-made volume."
+    nodes:
+      - { id: named, label: "PVC", sub: "storageClassName: fast", icon: file, col: 0, row: 0 }
+      - { id: unset, label: "PVC", sub: "no storageClassName", icon: file, col: 0, row: 1 }
+      - { id: empty, label: "PVC", sub: 'storageClassName: ""', icon: file, col: 0, row: 2 }
+      - { id: fast, label: "fast", sub: "new volume", icon: config, col: 2, row: 0, tone: primary }
+      - { id: std, label: "standard (default)", sub: "new volume", icon: config, col: 2, row: 1, tone: success }
+      - { id: static, label: "Hand-made PV", sub: "no class", icon: volume, col: 2, row: 2, tone: muted }
+    edges:
+      - { from: named, to: fast, label: "the class it names" }
+      - { from: unset, to: std, label: "the default is filled in" }
+      - { from: empty, to: static, label: "no provisioning" }
+  binding-mode:
+    title: "Immediate or WaitForFirstConsumer"
+    caption: "With Immediate the volume is created as soon as the claim exists, before anyone knows where the Pod will run. With WaitForFirstConsumer the claim waits for a Pod, the scheduler picks a node, and the volume is created where that node can reach it."
+    nodes:
+      - { id: c1, label: "PVC", sub: "Immediate", icon: file, col: 0, row: 0 }
+      - { id: v1, label: "Volume in zone a", sub: "created at once", icon: volume, col: 1, row: 0 }
+      - { id: p1, label: "Pod", sub: "only fits zone b", icon: pod, col: 2, row: 0, tone: warning }
+      - { id: c2, label: "PVC", sub: "WaitForFirstConsumer", icon: file, col: 0, row: 1 }
+      - { id: p2, label: "Pod", sub: "scheduled to zone b", icon: pod, col: 1, row: 1, tone: primary }
+      - { id: v2, label: "Volume in zone b", sub: "created after", icon: volume, col: 2, row: 1, tone: success }
+    edges:
+      - { from: c1, to: v1, label: "at once" }
+      - { from: v1, to: p1, label: "stuck", dashed: true }
+      - { from: c2, to: p2, label: "waits" }
+      - { from: p2, to: v2, label: "then" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Storage Class"
+      narration: >-
+        Until now, an administrator had to create every persistent volume by hand before anyone could claim it. On a
+        busy cluster that does not scale. A storage class turns it around. The claim comes first, and the volume is
+        created for it automatically.
+      visual:
+        kind: title
+        heading: "Storage Class"
+        subheading: "Volumes created on demand"
+    - id: static-pain
+      title: "The problem with volumes made by hand"
+      narration: >-
+        Think about what static provisioning asks of you. For each claim, someone creates a disk at the storage
+        provider. Then they write a volume manifest with that disk's details. Guess the sizes wrong, and claims
+        either wait or waste space. And when the claim is gone, someone has to clean up.
+      visual:
+        kind: points
+        heading: "Static provisioning"
+        items:
+          - "Create a disk at the storage provider, by hand"
+          - "Write a PersistentVolume for exactly that disk"
+          - "Wrong sizes: claims wait, or waste space"
+          - "Clean up by hand afterwards"
+    - id: dynamic
+      title: "Dynamic provisioning"
+      narration: >-
+        With dynamic provisioning, a user creates a claim that names a storage class. The class names a provisioner,
+        which is usually a CSI driver. The provisioner creates a real disk of exactly the size requested. It also
+        creates the persistent volume object for it. That volume is bound to the claim straight away.
+      visual:
+        kind: diagram
+        diagram: dynamic
+        steps:
+          - [claim, sc, claim-sc]
+          - [prov, sc-prov]
+          - [disk, prov-disk]
+          - [pv, prov-pv]
+          - [pv-claim, claim, pv]
+    - id: manifest
+      title: "A StorageClass"
+      narration: >-
+        A storage class is a small object with no spec section. The provisioner says who creates the volumes. The
+        parameters are passed to that provisioner, and each one has its own. The reclaim policy is copied to every
+        volume the class creates. The binding mode says when to create the volume. And the last field allows claims
+        to grow later.
+      visual:
+        kind: code
+        heading: "storageclass.yaml"
+        lang: yaml
+        code: |
+          apiVersion: storage.k8s.io/v1
+          kind: StorageClass
+          metadata:
+            name: fast
+          provisioner: ebs.csi.aws.com
+          parameters:
+            type: gp3
+          reclaimPolicy: Delete
+          volumeBindingMode: WaitForFirstConsumer
+          allowVolumeExpansion: true
+        steps: ["1-10", "5", "6-7", "8", "9", "10"]
+    - id: which-class
+      title: "Which class a claim gets"
+      narration: >-
+        A claim that names a class gets that class. A claim with no class name gets the default class, when the
+        cluster has one. A claim with an empty string as the class name asks for no class at all. It is never
+        provisioned, and it binds only to a volume made by hand.
+      visual:
+        kind: diagram
+        diagram: which-class
+        steps:
+          - [named, fast, named-fast]
+          - [unset, std, unset-std]
+          - [empty]
+          - [static, empty-static]
+    - id: binding-mode
+      title: "When the volume is created"
+      narration: >-
+        The binding mode decides when the volume is created. With immediate, it is created as soon as the claim
+        exists. But a disk lives in one zone, and the Pod may only fit on a node in another zone, so it is stuck.
+        With wait for first consumer, the claim waits. The scheduler places the Pod first. Then the volume is created
+        where that node can reach it.
+      visual:
+        kind: diagram
+        diagram: binding-mode
+        steps:
+          - [c1]
+          - [v1, c1-v1]
+          - [p1, v1-p1]
+          - [c2]
+          - [p2, c2-p2]
+          - [v2, p2-v2]
+    - id: terminal
+      title: "Watching it happen"
+      narration: >-
+        List the classes, and note which one is the default. Create a claim and look at it. It is Pending, and that
+        is correct for a class that waits. Now create a Pod that uses the claim. The claim becomes Bound, and a
+        volume with a generated name has appeared.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get sc"
+            out: "NAME                   PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE\nlocal-path (default)   rancher.io/local-path   Delete          WaitForFirstConsumer"
+          - cmd: "kubectl apply -f claim.yaml && kubectl get pvc db-claim"
+            out: "NAME       STATUS    VOLUME   CAPACITY   STORAGECLASS\ndb-claim   Pending                       local-path"
+          - cmd: "kubectl apply -f pod.yaml"
+            out: "pod/db created"
+          - cmd: "kubectl get pvc db-claim"
+            out: "NAME       STATUS   VOLUME         CAPACITY   STORAGECLASS\ndb-claim   Bound    pvc-7c1e52b4   2Gi        local-path"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        First, run kubectl get S C before any storage task, to see the classes and the default. Second, a storage
+        class cannot be changed after creation, so delete it and create it again. Third, the default class is set
+        with an annotation, and kubectl patch is the quick way. And last, dynamic volumes are deleted with their
+        claim unless the reclaim policy says Retain.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "kubectl get sc first: classes and the default"
+          - "A class is immutable: delete and recreate"
+          - "Default class: an annotation, set with kubectl patch"
+          - "Delete is the default reclaim policy"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A storage class names a provisioner and its settings. A claim that names the class gets a new volume of
+        exactly the right size. With no class name the claim gets the default class, and with an empty string it
+        gets none. Wait for first consumer delays the volume until a Pod is scheduled. And the reclaim policy of a
+        class is Delete unless you say otherwise. Now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "StorageClass = provisioner + parameters + policies"
+          - "The claim comes first, the volume is made for it"
+          - "No class name: the default. Empty string: none"
+          - "WaitForFirstConsumer: Pending until a Pod uses it"
+          - "reclaimPolicy defaults to Delete"
+---
+
+## Why storage classes exist
+
+In the last three lessons every PersistentVolume was made by hand. That is **static provisioning**, and it has a
+cost that grows with the cluster:
+
+- Before a user can claim storage, an administrator must create a disk at the storage provider and then write a PV
+  that describes exactly that disk.
+- The administrator has to guess sizes in advance. A claim for 6Gi either waits because only 5Gi volumes exist, or
+  it takes a 100Gi volume and wastes most of it.
+- When a claim is deleted, someone cleans up the released volume and the disk.
+
+A **StorageClass** removes the administrator from the loop. It describes a *kind* of storage and names a program,
+the **provisioner**, that can create volumes of that kind. From then on a user's claim is all it takes: the
+provisioner creates a disk of exactly the requested size, creates the PV for it, and the claim is bound. This is
+**dynamic provisioning**.
+
+<KeyIdea>
+A StorageClass is a template for volumes: a provisioner plus the settings to give it. A claim that names the class
+gets a new PersistentVolume made to measure. Nobody creates PVs by hand.
+</KeyIdea>
+
+<Diagram id="dynamic" />
+
+The word "class" is meant literally. An administrator can offer several, for example `standard` on cheap disks,
+`fast` on SSDs and `replicated` on storage that is copied across zones. Users choose by name and never see the
+details. The names mean nothing to Kubernetes; they are whatever the administrator picked.
+
+## What a StorageClass looks like
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: fast
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+```
+
+Notice what is missing: there is no `spec`. The fields sit at the top level. A StorageClass is **cluster-scoped**
+(no namespace), its short name is `sc`, and its API group is `storage.k8s.io`.
+
+| Field | Meaning | Default |
+|-------|---------|---------|
+| `provisioner` | Who creates the volumes: the name of a CSI driver, or `kubernetes.io/no-provisioner` for none | Required |
+| `parameters` | Settings passed to the provisioner as they are: disk type, file system, replication. Each provisioner defines its own keys | None |
+| `reclaimPolicy` | Copied to every PV the class creates: `Delete` or `Retain` | `Delete` |
+| `volumeBindingMode` | When to provision and bind: `Immediate` or `WaitForFirstConsumer` | `Immediate` |
+| `allowVolumeExpansion` | Whether claims of this class may be enlarged later | `false` |
+| `mountOptions` | Mount options put on every PV of the class, for example `noatime` | None |
+| `allowedTopologies` | Limits provisioning to certain zones or nodes | Anywhere |
+
+Only `provisioner` is required. A StorageClass cannot be edited once it exists, apart from its labels and
+annotations and `allowVolumeExpansion`. To change the provisioner, the parameters, the reclaim policy or the binding
+mode, delete the class and create it again. Existing volumes are not affected, because they were stamped with the
+settings when they were created.
+
+### The provisioner
+
+The provisioner is a controller that watches for claims of its classes. In today's clusters it is part of a **CSI
+driver**, which you met in the Container Storage Interface lesson. The driver's controller Pod runs a helper
+container called `external-provisioner`. It sees the new claim, asks the driver to create a volume, and writes the
+PV object.
+
+| Where | Typical provisioner | Notes |
+|-------|---------------------|-------|
+| AWS | `ebs.csi.aws.com` | Parameters such as `type: gp3` |
+| Google Cloud | `pd.csi.storage.gke.io` | `type: pd-balanced`, `pd-ssd` |
+| Azure | `disk.csi.azure.com` | `skuName: StandardSSD_LRS` |
+| kind, k3s, many practice clusters | `rancher.io/local-path` | A directory on the node per claim |
+| NFS | `nfs.csi.k8s.io` | One subdirectory of an export per claim |
+| Any | `kubernetes.io/no-provisioner` | No dynamic provisioning: the class only groups hand-made volumes |
+
+A cluster built with **kubeadm has no StorageClass and no provisioner** until someone installs one. On such a
+cluster `kubectl get sc` prints `No resources found`, and a claim that expects dynamic provisioning waits forever.
+Older manifests name in-tree provisioners such as `kubernetes.io/aws-ebs` or `kubernetes.io/gce-pd`. That code has
+been removed from Kubernetes in favour of the CSI drivers above.
+
+### How a claim becomes a volume
+
+1. A user creates a claim with `storageClassName: fast` and a request for 10Gi.
+2. The PV controller sees that the claim names a class and leaves it for that class's provisioner (after checking
+   that no existing PV of the class already fits).
+3. The provisioner reads the class's `parameters` and creates a 10Gi disk at the storage back end.
+4. It creates a PV named `pvc-` followed by the claim's UID, with the class name, the class's reclaim policy, and a
+   `claimRef` that points at the claim.
+5. The PV controller binds the two. The claim is `Bound`, and its capacity is exactly what was asked for.
+
+Deleting the claim runs this in reverse: with the default policy `Delete`, the provisioner removes the disk and the
+PV.
+
+## The default class and the empty string
+
+One class can be marked as the cluster's **default** with an annotation:
+
+```yaml
+metadata:
+  name: standard
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+```
+
+`kubectl get sc` shows it as `standard (default)`. The default matters for claims that do not mention a class. An
+admission controller in the API server, `DefaultStorageClass`, fills the default class's name into such a claim when
+it is created.
+
+<Diagram id="which-class" />
+
+| The claim has | With a default class | Without a default class |
+|---------------|----------------------|-------------------------|
+| `storageClassName: fast` | Class `fast` | Class `fast` |
+| No `storageClassName` | The default class is filled in; a volume is provisioned | Binds only to a hand-made PV with no class |
+| `storageClassName: ""` | No class. Binds only to a hand-made PV with no class | The same |
+
+The empty string is the way to say "I want static provisioning, do not create anything for me". You used it in the
+Persistent Volume Claims lesson for exactly that reason.
+
+<Callout kind="warning" title="Keep exactly one default class">
+Nothing stops you from annotating two classes as default. Kubernetes then uses the one created most recently for
+claims without a class, which is rarely what anyone intended. When a task says "make `fast` the default class",
+it means two steps: set the annotation to `"true"` on `fast`, and to `"false"` on the old default.
+</Callout>
+
+<DeepDive title="Claims created before the default class existed">
+A claim with no `storageClassName` created on a cluster with no default class used to stay classless for ever. In
+current Kubernetes the PV controller assigns the default class to such claims retroactively: as soon as a default
+class appears, every pending claim whose `storageClassName` is unset gets it and is provisioned. Claims that say
+`storageClassName: ""` are left alone, which is one more reason to write the empty string when you mean it.
+</DeepDive>
+
+## Binding mode: when the volume is created
+
+`volumeBindingMode` answers a question that static provisioning never had to ask: *where* should the new volume be
+created?
+
+<Diagram id="binding-mode" />
+
+- **`Immediate`** (the default). The volume is provisioned and bound as soon as the claim is created. The provisioner
+  knows nothing about the Pod that will use it. A cloud disk exists in one zone, and a local volume on one node. If
+  the Pod can only run elsewhere, because of a node selector, taints or a lack of free CPU, it can never be
+  scheduled next to its volume.
+- **`WaitForFirstConsumer`**. Nothing happens until a Pod that uses the claim is created. The scheduler chooses a
+  node taking all of the Pod's constraints into account, and only then is the volume provisioned, in a place that
+  node can reach. For hand-made volumes the same mode delays *binding*, so the claim is matched with a PV that suits
+  the Pod's node.
+
+The visible effect is a claim that stays `Pending` with this event:
+
+```text
+Normal  WaitForFirstConsumer  persistentvolume-controller  waiting for first consumer to be created before binding
+```
+
+That is not an error and there is nothing to fix. Create the Pod.
+
+<DeepDive title="A class with no provisioner: local volumes">
+A `local` PersistentVolume is a disk or directory on one particular node, with a node affinity that says which one.
+There is no dynamic provisioner for it in Kubernetes itself, but it still needs `WaitForFirstConsumer`, so that the
+scheduler can choose between the local volumes on different nodes. The class exists only to carry that setting:
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-storage
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+```
+
+An administrator still creates each PV by hand, with `storageClassName: local-storage`. A claim that names the class
+stays `Pending` until a Pod uses it, then binds to one of those PVs. If no PV of the class exists, the claim and the
+Pod both wait, and no provisioner will come to help.
+</DeepDive>
+
+<DeepDive title="Changing a volume's performance later: VolumeAttributesClass">
+A StorageClass's parameters are fixed at the moment a volume is created. Recent Kubernetes versions add a second,
+similar object, the **VolumeAttributesClass**, for settings that a driver can change on a live volume, such as
+provisioned IOPS and throughput. A claim names one in `spec.volumeAttributesClassName`, and changing that field asks
+the CSI driver to modify the existing disk. This is why `kubectl get pvc` and `kubectl get pv` have a
+`VOLUMEATTRIBUTESCLASS` column, which shows `<unset>` on most clusters.
+</DeepDive>
+
+## Using it
+
+<Example title="Look at the classes, then get a volume from one">
+```bash
+kubectl get sc
+```
+
+```text
+NAME                   PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+local-path (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  12d
+```
+
+One class, marked default, which waits for a consumer. Create a claim that names it and a Pod that uses the claim:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: db-claim
+spec:
+  storageClassName: local-path
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: db
+spec:
+  containers:
+    - name: redis
+      image: redis:7
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: db-claim
+```
+
+```bash
+kubectl apply -f db.yaml
+kubectl get pvc,pv
+```
+
+```text
+NAME                             STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+persistentvolumeclaim/db-claim   Bound    pvc-7c1e52b4-0d3a-4f6e-9a57-2b1c8e4d90aa   2Gi        RWO            local-path     <unset>                 15s
+
+NAME                                                        CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS   CLAIM              STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+persistentvolume/pvc-7c1e52b4-0d3a-4f6e-9a57-2b1c8e4d90aa   2Gi        RWO            Delete           Bound    default/db-claim   local-path     <unset>                          11s
+```
+
+Nobody wrote that PV. Its name is `pvc-` plus the claim's UID, its capacity is exactly the 2Gi requested, and its
+reclaim policy is the class's `Delete`.
+</Example>
+
+<Example title="Create a StorageClass and make it the default">
+The task: "Create a StorageClass `fast` with the provisioner `rancher.io/local-path`, the reclaim policy `Retain`
+and binding that waits for a Pod. Make it the default class."
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: fast
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: rancher.io/local-path
+reclaimPolicy: Retain
+volumeBindingMode: WaitForFirstConsumer
+```
+
+```bash
+kubectl apply -f fast.yaml
+kubectl get sc
+```
+
+```text
+NAME                   PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+fast (default)         rancher.io/local-path   Retain          WaitForFirstConsumer   false                  4s
+local-path (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  12d
+```
+
+Two defaults. Take the mark off the old one:
+
+```bash
+kubectl patch sc local-path -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"false"}}}'
+kubectl get sc
+```
+
+```text
+NAME             PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+fast (default)   rancher.io/local-path   Retain          WaitForFirstConsumer   false                  40s
+local-path       rancher.io/local-path   Delete          WaitForFirstConsumer   false                  12d
+```
+
+The same patch with `"true"` marks an existing class as default, so you never need to recreate a class for this.
+</Example>
+
+<Example title="A claim that is Pending, and should be">
+```bash
+kubectl get pvc cache-claim
+kubectl describe pvc cache-claim | tail -n 2
+```
+
+```text
+NAME          STATUS    VOLUME   CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+cache-claim   Pending                                      fast           <unset>                 2m
+
+  Normal  WaitForFirstConsumer  8s (x9 over 2m)  persistentvolume-controller  waiting for first consumer to be created before binding
+```
+
+Confirm the class's mode, and compare with the two events that do mean trouble:
+
+```bash
+kubectl get sc fast -o jsonpath='{.volumeBindingMode}{"\n"}'
+```
+
+| Event on the claim | Meaning | What to do |
+|--------------------|---------|------------|
+| `waiting for first consumer to be created before binding` | Healthy. The class waits for a Pod | Create the Pod |
+| `storageclass.storage.k8s.io "fsat" not found` | The claim names a class that does not exist | Recreate the claim with the right name, or create the class |
+| `Waiting for a volume to be created either by the external provisioner ...` that never ends | The provisioner is not running or cannot create the volume | Check the driver's Pods and their logs, usually in `kube-system` |
+| `no persistent volumes available for this claim and no storage class is set` | No class and no fitting hand-made PV | Name a class, or create a PV |
+</Example>
+
+<Example title="Keep the data of a dynamically provisioned volume">
+A volume from a class with `reclaimPolicy: Delete` disappears with its claim. To protect an existing volume, change
+the policy on the **PV**; the class cannot be edited and would only affect new volumes anyway.
+
+```bash
+PV=$(kubectl get pvc db-claim -o jsonpath='{.spec.volumeName}')
+kubectl patch pv $PV -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+kubectl get pv $PV -o custom-columns=NAME:.metadata.name,POLICY:.spec.persistentVolumeReclaimPolicy,STATUS:.status.phase
+```
+
+```text
+NAME                                       POLICY   STATUS
+pvc-7c1e52b4-0d3a-4f6e-9a57-2b1c8e4d90aa   Retain   Bound
+```
+
+Now deleting `db-claim` leaves the PV as `Released` with the data intact, exactly like a hand-made volume.
+</Example>
+
+<Example title="Grow a claim">
+The claim is full and its class allows expansion:
+
+```bash
+kubectl get sc fast -o jsonpath='{.allowVolumeExpansion}{"\n"}'     # true
+kubectl patch pvc db-claim -p '{"spec":{"resources":{"requests":{"storage":"5Gi"}}}}'
+kubectl get pvc db-claim -o jsonpath='{.status.capacity.storage}{"\n"}'
+```
+
+```text
+5Gi
+```
+
+The driver enlarges the disk, then the file system, usually while the Pod keeps running. `status.capacity` changes
+when both are done; until then `kubectl describe pvc` shows the progress in its conditions and events. If the class
+does not allow it, the patch is refused:
+
+```text
+persistentvolumeclaims "db-claim" is forbidden: only dynamically provisioned pvc can be resized and the storageclass that provisions the pvc must support resize
+```
+
+`allowVolumeExpansion` is the one setting you may change on an existing class:
+`kubectl patch sc fast -p '{"allowVolumeExpansion":true}'`. The driver must support resizing too. Claims can grow,
+never shrink.
+</Example>
+
+## Tricks
+
+<Trick title="Start every storage task with kubectl get sc">
+One command tells you whether the cluster provisions dynamically, which class is the default, whether claims will
+wait for a Pod, and whether volumes are deleted with their claims. It decides how you write the claim: name a
+class, leave the field out, or set it to `""`.
+</Trick>
+
+<Trick title="No imperative command, but a short manifest">
+There is no `kubectl create storageclass`. The minimum is five lines: `apiVersion: storage.k8s.io/v1`,
+`kind: StorageClass`, `metadata` with a `name`, and `provisioner`. Copy the example from the "Storage Classes"
+documentation page, or dump an existing class with `kubectl get sc` and `-o yaml` and edit the copy. Remember that
+the fields are not under `spec`.
+</Trick>
+
+<Trick title="Delete and recreate instead of edit">
+`kubectl edit sc` rejects changes to the provisioner, parameters, reclaim policy and binding mode with
+`updates to ... are forbidden`. Save the YAML, change it, and run `kubectl replace --force -f` on the file. Existing
+claims and volumes of that class keep working, because they only store the class's name.
+</Trick>
+
+<Trick title="Read a class's settings without YAML">
+`kubectl describe sc fast` prints the provisioner, parameters, `IsDefaultClass`, the reclaim policy, the binding
+mode and whether expansion is allowed, on one screen.
+</Trick>
+
+<Trick title="Find the provisioner when volumes are not created">
+The `PROVISIONER` column of `kubectl get sc` is the name of a CSI driver. `kubectl get csidrivers` lists the drivers
+installed, and `kubectl get pods -A | grep -i -e csi -e provisioner` finds the Pods that should be doing the work.
+A class whose provisioner is not installed accepts claims and never serves them.
+</Trick>
+
+## Common mistakes
+
+- **Writing a `spec` in a StorageClass.** `provisioner`, `parameters`, `reclaimPolicy` and `volumeBindingMode` are
+  top-level fields. kubectl reports `unknown field "spec"`.
+- **Treating a `Pending` claim as broken when the class uses `WaitForFirstConsumer`.** Read the event. If it says
+  "waiting for first consumer", create the Pod.
+- **Expecting dynamic provisioning on a kubeadm cluster.** There is no class and no provisioner until one is
+  installed. Use hand-made PVs, or a class with `kubernetes.io/no-provisioner` when the task asks for one.
+- **Forgetting that `Delete` is the default reclaim policy.** Deleting a claim of such a class destroys the data.
+  Set `reclaimPolicy: Retain` in the class, or patch the PV.
+- **Leaving two default classes.** Claims without a class go to the newest one. Set the annotation to `"false"` on
+  the old default.
+- **Writing the default annotation as a boolean.** Annotation values are strings: `"true"` with quotes. Without them
+  the API server rejects the object.
+- **Misspelling the class name in a claim.** The claim is accepted and stays `Pending` with `not found`. A claim's
+  class cannot be edited; delete and recreate it.
+- **Trying to shrink a claim, or to grow one whose class has `allowVolumeExpansion: false`.** Both are refused.
+
+## Recap
+
+- A **StorageClass** names a provisioner and the parameters to give it. A claim that names the class gets a new
+  volume of exactly the requested size: **dynamic provisioning**.
+- The fields are top-level: `provisioner` (required), `parameters`, `reclaimPolicy` (default `Delete`),
+  `volumeBindingMode` (default `Immediate`), `allowVolumeExpansion` (default `false`).
+- A class is cluster-scoped and immutable except for `allowVolumeExpansion` and its metadata. To change it, delete
+  and recreate it.
+- The annotation `storageclass.kubernetes.io/is-default-class: "true"` marks the default class. Claims without a
+  `storageClassName` get it; claims with `""` get no class.
+- `WaitForFirstConsumer` delays provisioning or binding until a Pod is scheduled, so the claim is `Pending` until
+  then.
+- `kubernetes.io/no-provisioner` makes a class for hand-made volumes, used with `local` volumes.
+- To keep the data of a dynamic volume, set `Retain` in the class before creating claims, or patch the PV.
