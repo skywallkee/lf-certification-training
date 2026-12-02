@@ -39,6 +39,12 @@ export function createServer(deps: {
       if (site) return await deps.docs!.handle(req, res, site);
       const url = new URL(req.url ?? "/", "http://localhost");
       if (req.method === "GET" && url.pathname === "/health") return send(200, { ok: true, provider: deps.providerName });
+      if (req.method === "GET" && url.pathname.startsWith("/terminal/")) {
+        // A terminal connection is a WebSocket upgrade and never gets here. This request lost its upgrade headers
+        // on the way: a proxy, a security tool or a browser extension between the browser and this port.
+        console.warn(`[relay] a terminal request arrived as plain HTTP, without "Upgrade: websocket" (connection: ${req.headers.connection ?? "none"}, upgrade: ${req.headers.upgrade ?? "none"}, via: ${req.headers.via ?? "none"})`);
+        return send(426, { error: "the terminal needs a WebSocket connection" });
+      }
       const match = /^\/sessions\/([0-9a-f-]{36})\/(provision|check|finish|kill)$/.exec(url.pathname);
       const progress = match && req.method === "GET" && match[2] === "check";
       if (!match || (req.method !== "POST" && !progress)) return send(404, { error: "not found" });
@@ -62,5 +68,10 @@ export function createServer(deps: {
     }
   });
   server.on("upgrade", (req, socket, head) => deps.relay.handleUpgrade(req, socket, head));
+  // A request Node could not parse (oversized headers, for one) is answered and logged, not dropped silently.
+  server.on("clientError", (err: NodeJS.ErrnoException, socket) => {
+    console.warn(`[api] bad request: ${err.code ?? err.message}`);
+    if (socket.writable) socket.end(`HTTP/1.1 ${err.code === "HPE_HEADER_OVERFLOW" ? "431 Request Header Fields Too Large" : "400 Bad Request"}\r\nConnection: close\r\n\r\n`);
+  });
   return server;
 }

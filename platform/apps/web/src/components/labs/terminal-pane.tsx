@@ -16,6 +16,16 @@ const LABEL: Record<State, string> = {
   ended: "Ended",
 };
 
+/** Failed attempts in a row before the pane says what is wrong instead of only "Reconnecting". */
+const TROUBLE_AFTER = 3;
+
+/** What to tell the learner. `code` is the relay's close code, or null when the connection never opened. */
+function troubleText(code: number | null, host: string): string {
+  if (code === CLOSE_CODES.unauthorized) return "The terminal did not accept this page's sign-in. Reload the page; if it stays, the web app and the lab controller do not share the same LAB_TOKEN_SECRET.";
+  if (code === CLOSE_CODES.unreachable) return "The lab controller cannot reach this lab's terminal. Finish the lab and start it again; the lab controller's log says why.";
+  return `This browser cannot open the terminal connection to ${host}. Something between the browser and that address refuses it: a browser extension, a proxy or security tool, or an app address that the lab controller does not allow. The lab controller's log names the reason when the connection reaches it.`;
+}
+
 /**
  * xterm.js terminal through the lab controller's relay. Asks the web app for a two-minute token on every
  * (re)connect, reconnects with backoff, never traps focus (F6 leaves the terminal), and keeps screen-reader
@@ -28,12 +38,16 @@ export function TerminalPane({ sessionId, onEnded }: { sessionId: string; onEnde
   const wsRef = useRef<WebSocket | null>(null);
   const [state, setState] = useState<State>("connecting");
   const [fontSize, setFontSize] = useState(15);
+  /** Set once the terminal has failed to connect several times in a row: what to tell the learner. */
+  const [trouble, setTrouble] = useState<string | null>(null);
   const onEndedRef = useRef(onEnded);
   onEndedRef.current = onEnded;
 
   useEffect(() => {
     let disposed = false;
     let retry = 0;
+    /** Attempts in a row that ended without the connection ever opening. */
+    let failures = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let observer: ResizeObserver | undefined;
 
@@ -90,11 +104,22 @@ export function TerminalPane({ sessionId, onEnded }: { sessionId: string; onEnde
         const ws = new WebSocket(`${url}&cols=${term.cols}&rows=${term.rows}`);
         ws.binaryType = "arraybuffer";
         wsRef.current = ws;
+        let opened = false;
         ws.onopen = () => {
+          opened = true;
           retry = 0;
           setState("connected");
         };
-        ws.onmessage = (e) => term.write(new Uint8Array(e.data as ArrayBuffer));
+        // The relay accepts a connection and then closes it when it cannot serve it, so "opened" is not enough:
+        // the first terminal output is what shows that the terminal works.
+        const settled = () => {
+          failures = 0;
+          setTrouble(null);
+        };
+        ws.onmessage = (e) => {
+          settled();
+          term.write(new Uint8Array(e.data as ArrayBuffer));
+        };
         ws.onclose = (e) => {
           if (disposed || wsRef.current !== ws) return;
           if (e.code === CLOSE_CODES.ended || e.code === CLOSE_CODES.notReady) {
@@ -102,6 +127,7 @@ export function TerminalPane({ sessionId, onEnded }: { sessionId: string; onEnde
             onEndedRef.current?.();
             return;
           }
+          if (++failures >= TROUBLE_AFTER) setTrouble(troubleText(opened ? e.code : null, new URL(url).host));
           schedule();
         };
       };
@@ -182,6 +208,11 @@ export function TerminalPane({ sessionId, onEnded }: { sessionId: string; onEnde
           </Button>
         </span>
       </div>
+      {trouble && state !== "connected" && state !== "ended" ? (
+        <p role="alert" data-testid="terminal-trouble" className="border-b border-white/10 bg-amber-950/60 px-3 py-2 text-[13px] text-amber-100">
+          {trouble} Your lab is still running, and this page keeps trying.
+        </p>
+      ) : null}
       <div ref={host} data-testid="terminal" className="min-h-[360px] flex-1 overflow-hidden p-2" />
     </section>
   );

@@ -9,6 +9,9 @@ import type { Sessions } from "./sessions.ts";
  * Browser terminal relay: `GET /terminal/<sessionId>?token=...&cols=..&rows=..` upgrades to a WebSocket. The
  * token is signed by the web app for the session's owner and lives two minutes; the relay checks it, checks
  * that the session is running, and pipes bytes between the browser and the lab's ttyd.
+ *
+ * Every connection that is turned away is logged with its reason: the browser only ever shows "connection failed",
+ * so this log is where a terminal that will not connect is explained.
  */
 export class TerminalRelay {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
@@ -31,10 +34,16 @@ export class TerminalRelay {
     const match = /^\/terminal\/([0-9a-f-]{36})$/.exec(url.pathname);
     const origin = req.headers.origin;
     if (!match || (origin && !this.opts.allowedOrigins.includes(origin))) {
-      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
-      socket.destroy();
+      const reason = match
+        ? `the page's origin ${origin} is not allowed (LAB_ALLOWED_ORIGINS is ${this.opts.allowedOrigins.join(", ") || "empty"}): open the app at that address, or set APP_URL to the address you use`
+        : `${url.pathname} is not a terminal address`;
+      console.warn(`[relay] refused a terminal connection: ${reason}`);
+      // end(), not destroy(): the answer must reach the browser before the socket closes.
+      socket.end(`HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(reason)}\r\n\r\n${reason}`);
       return;
     }
+    // Without this a socket error during the handshake would be an unhandled 'error' event.
+    socket.on("error", (err) => console.warn(`[relay ${match[1]}] socket error: ${err.message}`));
     this.wss.handleUpgrade(req, socket, head, (ws) => {
       void this.attach(ws, match[1]!, url).catch((err) => {
         console.error("[relay] attach failed", err);
@@ -45,22 +54,26 @@ export class TerminalRelay {
 
   private async attach(ws: WebSocket, sessionId: string, url: URL): Promise<void> {
     const claims = verifyTerminalToken(url.searchParams.get("token") ?? "", this.opts.tokenSecret);
+    const refuse = (code: number, reason: string, why: string) => {
+      console.warn(`[relay ${sessionId}] closed a terminal connection: ${why}`);
+      ws.close(code, reason);
+    };
     if (!claims || claims.sid !== sessionId) {
-      ws.close(CLOSE_CODES.unauthorized, "invalid token");
+      refuse(CLOSE_CODES.unauthorized, "invalid token", "its token is missing, expired or signed with another LAB_TOKEN_SECRET than the controller's");
       return;
     }
     const found = await this.sessions.get(sessionId);
     if (!found || found.session.userId !== claims.uid) {
-      ws.close(CLOSE_CODES.unauthorized, "not your session");
+      refuse(CLOSE_CODES.unauthorized, "not your session", found ? "the session belongs to another learner" : "no such session");
       return;
     }
     if (found.session.status !== "ready" || !found.session.resources || found.session.endingAt) {
-      ws.close(CLOSE_CODES.notReady, "lab not running");
+      refuse(CLOSE_CODES.notReady, "lab not running", `the lab is not running (${found.session.endingAt ? "ending" : found.session.status})`);
       return;
     }
     // A mock exam's terminal opens only once the learner has pressed Start.
     if (found.session.mode !== "lab" && !found.session.startedAt) {
-      ws.close(CLOSE_CODES.notReady, "exam not started");
+      refuse(CLOSE_CODES.notReady, "exam not started", "the mock exam has not started");
       return;
     }
     const cols = clamp(Number(url.searchParams.get("cols") ?? 100), 20, 500);
@@ -73,6 +86,7 @@ export class TerminalRelay {
       ws.close(CLOSE_CODES.unreachable, "terminal unreachable");
       return;
     }
+    console.log(`[relay ${sessionId}] terminal connected`);
     const set = this.open.get(sessionId) ?? new Set();
     set.add(ws);
     this.open.set(sessionId, set);
