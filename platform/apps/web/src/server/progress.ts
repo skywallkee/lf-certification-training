@@ -2,7 +2,7 @@ import "server-only";
 import { and, count, desc, eq, gte, lte, sql } from "drizzle-orm";
 import { cache } from "react";
 import { getDb } from "@/db";
-import { answer, certStatus, labCheckRun, labSession, lessonProgress, quiz, reviewItem } from "@/db/schema";
+import { answer, certStatus, labCheckRun, labSession, lessonProgress, reviewItem } from "@/db/schema";
 import { lab, question } from "@lfct/curriculum/db";
 import { certStatusView, isHeld, type CertStatusView, type ReportedStatus } from "@/lib/cert-status";
 import { addDays, dateIn, type IsoDate } from "@/lib/dates";
@@ -134,13 +134,24 @@ export async function getReviewQueue(userId: string): Promise<ReviewQueueRow[]> 
   return rows;
 }
 
-/** Questions due today or earlier, optionally for one cert, in session order (see pickSession). */
-export async function getReviewDue(userId: string, today: IsoDate, certCode?: string): Promise<{ count: number; ids: string[] }> {
-  const rows = await getDb()
-    .select({ questionId: reviewItem.questionId, box: reviewItem.box, dueOn: reviewItem.dueOn, lapses: reviewItem.lapses, certCode: question.certCode })
+/**
+ * Questions due today or earlier in session order (see pickSession), optionally for one cert, and within it for one
+ * exam domain (the domain of the question's first competency in that cert).
+ */
+export async function getReviewDue(userId: string, today: IsoDate, certCode?: string, domainKey?: string): Promise<{ count: number; ids: string[] }> {
+  const all = await getDb()
+    .select({
+      questionId: reviewItem.questionId,
+      box: reviewItem.box,
+      dueOn: reviewItem.dueOn,
+      lapses: reviewItem.lapses,
+      certCode: question.certCode,
+      refs: question.competencyRefs,
+    })
     .from(reviewItem)
     .innerJoin(question, eq(question.id, reviewItem.questionId))
     .where(and(eq(reviewItem.userId, userId), lte(reviewItem.dueOn, today), certCode ? eq(question.certCode, certCode) : undefined));
+  const rows = certCode && domainKey ? all.filter((r) => domainOf(r.refs, certCode) === domainKey) : all;
   return { count: rows.length, ids: pickSession(rows, rows.length).map((r) => r.questionId) };
 }
 
@@ -180,69 +191,6 @@ export async function getStreak(userId: string, timeZone: string, today: IsoDate
     db.select({ at: lessonProgress.completedAt }).from(lessonProgress).where(and(eq(lessonProgress.userId, userId), gte(lessonProgress.completedAt, since))),
   ]);
   return currentStreak([...a, ...l].map((r) => dateIn(timeZone, r.at)), today);
-}
-
-export interface ActivityItem {
-  kind: "quiz" | "lesson";
-  at: Date;
-  label: string;
-  href: string;
-  detail: string;
-}
-
-export async function getRecentActivity(userId: string, catalog: Catalog, limit = 5): Promise<ActivityItem[]> {
-  const db = getDb();
-  const [quizzes, lessons] = await Promise.all([
-    db
-      .select({
-        id: quiz.id,
-        kind: quiz.kind,
-        cert: quiz.certCode,
-        lessonId: quiz.lessonId,
-        finishedAt: quiz.finishedAt,
-        createdAt: quiz.createdAt,
-        total: sql<number>`(select count(*)::int from answer a where a.quiz_id = "quiz"."id")`,
-        right: sql<number>`(select count(*)::int from answer a where a.quiz_id = "quiz"."id" and a.correct)`,
-      })
-      .from(quiz)
-      .where(eq(quiz.userId, userId))
-      .orderBy(desc(quiz.createdAt))
-      .limit(limit),
-    db
-      .select()
-      .from(lessonProgress)
-      .where(eq(lessonProgress.userId, userId))
-      .orderBy(desc(lessonProgress.completedAt))
-      .limit(limit),
-  ]);
-  const items: ActivityItem[] = [
-    ...quizzes
-      .filter((q) => q.total > 0)
-      .map((q) => ({
-        kind: "quiz" as const,
-        at: q.finishedAt ?? q.createdAt,
-        label:
-          q.kind === "review"
-            ? q.cert
-              ? `${q.cert} review session`
-              : "Review session"
-            : q.kind === "mock"
-              ? `${q.cert ?? ""} mock exam`.trim()
-              : q.kind === "lesson"
-                ? `Lesson quiz: ${catalog.lessonsById.get(q.lessonId ?? "")?.title ?? "a lesson"}`
-                : `${q.cert ?? ""} practice quiz`.trim(),
-        href: q.kind === "mock" ? `/mocks/quiz-results/${q.id}` : `/quiz/${q.id}`,
-        detail: `${q.right} of ${q.total} right`,
-      })),
-    ...lessons.flatMap((l) => {
-      const lesson = catalog.lessonsById.get(l.lessonId);
-      if (!lesson) return [];
-      const first = lesson.competencyRefs[0]!;
-      const [c, d, k] = first.split("/");
-      return [{ kind: "lesson" as const, at: l.completedAt, label: lesson.title, href: `/certs/${c}/domains/${d}/competencies/${k}`, detail: "Lesson done" }];
-    }),
-  ];
-  return items.sort((a, b) => b.at.getTime() - a.at.getTime()).slice(0, limit);
 }
 
 /** Readiness at the end of each of the last `weeks` weeks, from the evidence up to then. */
