@@ -1,0 +1,201 @@
+id: cka-configmap-deliver-a-config-file
+title: "Deliver a config file, and make a change arrive"
+summary: "Mount a ConfigMap as a file an app reads, then find out why another app never saw a ConfigMap change."
+lessons: [cka-configuring-configmaps-in-applications]
+competencies:
+  - cka/workloads-scheduling/configmaps-secrets-configure-applications
+type: build
+level: 2
+minutes: 15
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: ConfigMaps"
+    url: https://kubernetes.io/docs/concepts/configuration/configmap/
+  - title: "Kubernetes docs: Configure a Pod to Use a ConfigMap"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-pod-configmap/
+
+scenario: |
+  Marketing at Larkspur wants a banner on the shop this week, and wants to reword it without waiting for a
+  release. The app `banner` is ready and only misses its message file. Meanwhile the pricing team is puzzled:
+  it lowered the price of a tent in its ConfigMap an hour ago, and the app `prices` still shows the old one.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: banner
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: banner
+    template:
+      metadata:
+        labels:
+          app: banner
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: banner
+            image: busybox:1.37
+            command:
+              - sh
+              - -c
+              - |
+                while true; do
+                  cat /etc/banner/message.txt 2>/dev/null || echo "no banner: /etc/banner/message.txt is missing"
+                  sleep 5
+                done
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: price-list
+    namespace: shop
+  data:
+    prices.txt: |
+      tent-ridgeline-2p=249
+      stove-ember=59
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: prices
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: prices
+    template:
+      metadata:
+        labels:
+          app: prices
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: prices
+            image: busybox:1.37
+            command: ["sh", "-c", "while true; do cat /etc/prices/prices.txt; sleep 5; done"]
+            volumeMounts:
+              - name: price-list
+                mountPath: /etc/prices/prices.txt
+                subPath: prices.txt
+        volumes:
+          - name: price-list
+            configMap:
+              name: price-list
+
+# The pricing team's change, made after the pods started.
+setup: |
+  kubectl -n shop rollout status deployment/prices --timeout=150s
+  kubectl -n shop rollout status deployment/banner --timeout=150s
+  kubectl -n shop create configmap price-list --dry-run=client -o yaml \
+    --from-literal=prices.txt="$(printf 'tent-ridgeline-2p=199\nstove-ember=59\n')" | kubectl apply -f -
+
+tasks:
+  - id: banner
+    title: Give banner its message
+    weight: 55
+    goal: |
+      The Deployment `banner` in `shop` reads its message from the file `/etc/banner/message.txt`, which does
+      not exist. Deliver that file with the content `Free shipping until Sunday`. The text must live in a
+      ConfigMap in `shop`, so that marketing can change it later.
+    hints:
+      - "Two objects are involved: one that holds the text, and the pod template that has to show it as a file."
+      - "A ConfigMap mounted as a volume shows each key as a file named after the key. See the lesson's three ways to use a ConfigMap."
+      - "Create a ConfigMap whose key is the file name, add it to the pod template as a volume, and mount it at the directory."
+    checks:
+      - id: banner-file
+        description: banner reads "Free shipping until Sunday" from /etc/banner/message.txt
+        failMessage: The pod of banner does not find the right text in /etc/banner/message.txt yet.
+        wait: 60s
+        script: |
+          d=$(kubectl -n shop get deployment banner -o json)
+          [ "$(jq -r '.status.observedGeneration' <<<"$d")" = "$(jq -r '.metadata.generation' <<<"$d")" ]
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = 1 ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" = 1 ]
+          [ "$(jq -r '.status.replicas' <<<"$d")" = 1 ]
+          [ "$(kubectl -n shop exec deployment/banner -- cat /etc/banner/message.txt)" = "Free shipping until Sunday" ]
+      - id: banner-from-configmap
+        description: The text comes from a ConfigMap in shop that banner mounts
+        failMessage: The file is not served from a ConfigMap that holds the text. A file written into the container is lost on the next restart.
+        script: |
+          for cm in $(kubectl -n shop get deployment banner -o json | jq -r '.spec.template.spec.volumes[]?.configMap.name // empty'); do
+            if kubectl -n shop get configmap "$cm" -o json | jq -e '[.data[]? | select(test("Free shipping until Sunday"))] | length > 0' >/dev/null; then exit 0; fi
+          done
+          exit 1
+
+  - id: prices
+    title: Make the price change arrive
+    weight: 45
+    goal: |
+      The ConfigMap `price-list` in `shop` already holds the new price, `tent-ridgeline-2p=199`. The pods of the
+      Deployment `prices` still read the old one from `/etc/prices/prices.txt`, and waiting does not help. Make
+      both pods read the current content of the ConfigMap.
+    hints:
+      - "Compare what the ConfigMap holds with what a pod reads. Then look at how the file is mounted."
+      - "A ConfigMap volume is refreshed by the kubelet, with one exception. See the table on updates in the lesson."
+      - "Pods that mount with `subPath` keep the file they started with. They need new pods, or a mount without subPath."
+    checks:
+      - id: prices-current
+        description: Both pods of prices read the new price
+        failMessage: A pod of prices still reads the old price.
+        wait: 90s
+        script: |
+          d=$(kubectl -n shop get deployment prices -o json)
+          [ "$(jq -r '.status.observedGeneration' <<<"$d")" = "$(jq -r '.metadata.generation' <<<"$d")" ]
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = 2 ]
+          [ "$(jq -r '.status.readyReplicas' <<<"$d")" = 2 ]
+          [ "$(jq -r '.status.replicas' <<<"$d")" = 2 ]
+          pods=$(kubectl -n shop get pods -l app=prices -o name)
+          [ "$(wc -w <<<"$pods")" = 2 ]
+          for pod in $pods; do
+            kubectl -n shop exec "$pod" -- cat /etc/prices/prices.txt | grep -qx 'tent-ridgeline-2p=199'
+          done
+      - id: price-list-kept
+        guard: true
+        description: The ConfigMap price-list still holds the new price
+        failMessage: The ConfigMap price-list no longer holds the pricing team's new price.
+        script: |
+          kubectl -n shop get configmap price-list -o jsonpath='{.data.prices\.txt}' | grep -qx 'tent-ridgeline-2p=199'
+
+solutions:
+  - title: A ConfigMap volume for banner, a restart for prices
+    script: |
+      kubectl -n shop create configmap banner-message --from-literal=message.txt="Free shipping until Sunday"
+      kubectl -n shop patch deployment banner --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/volumes","value":[{"name":"message","configMap":{"name":"banner-message"}}]},
+        {"op":"add","path":"/spec/template/spec/containers/0/volumeMounts","value":[{"name":"message","mountPath":"/etc/banner"}]}]'
+      kubectl -n shop rollout restart deployment/prices
+      kubectl -n shop rollout status deployment/prices --timeout=120s
+  - title: One file with subPath for banner, a whole directory for prices
+    script: |
+      echo "Free shipping until Sunday" > banner.txt
+      kubectl -n shop create configmap marketing --from-file=text=banner.txt
+      kubectl -n shop patch deployment banner --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/volumes","value":[{"name":"marketing","configMap":{"name":"marketing","items":[{"key":"text","path":"message.txt"}]}}]},
+        {"op":"add","path":"/spec/template/spec/containers/0/volumeMounts","value":[{"name":"marketing","mountPath":"/etc/banner/message.txt","subPath":"message.txt"}]}]'
+      kubectl -n shop patch deployment prices --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/containers/0/volumeMounts/0","value":{"name":"price-list","mountPath":"/etc/prices"}}]'
+      kubectl -n shop rollout status deployment/prices --timeout=120s
+
+wrong:
+  - title: The file written into the running container
+    fails: banner-from-configmap
+    script: |
+      kubectl -n shop exec deployment/banner -- sh -c 'mkdir -p /etc/banner && echo "Free shipping until Sunday" > /etc/banner/message.txt'
+  - title: The ConfigMap created but never mounted
+    fails: banner-file
+    script: |
+      kubectl -n shop create configmap banner-message --from-literal=message.txt="Free shipping until Sunday"
+  - title: Waiting for the kubelet to refresh a subPath mount
+    fails: prices-current
+    script: |
+      sleep 75

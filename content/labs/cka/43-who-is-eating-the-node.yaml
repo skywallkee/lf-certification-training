@@ -1,0 +1,252 @@
+id: cka-top-who-is-eating-the-node
+title: "Who is eating the node?"
+summary: "Read live CPU and memory numbers with kubectl top to find the hungriest pod and the busiest container."
+lessons: [cka-monitor-cluster-components]
+competencies:
+  - cka/troubleshooting/monitor-cluster-application-resource-usage
+type: investigate
+level: 1
+minutes: 10
+# The metrics-server image switches metrics-server on for this lab's cluster.
+images: [nginx:1.29-alpine, busybox:1.37, rancher/mirrored-metrics-server:v0.9.0]
+docs:
+  - title: "kubectl reference: kubectl top"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_top/
+  - title: "Kubernetes docs: Resource metrics pipeline"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/resource-metrics-pipeline/
+
+scenario: |
+  The node behind Larkspur's cluster has been running hot since this morning's releases, and the on-call
+  engineer wants names before anything is scaled or restarted. Metrics Server is installed. Find out who uses
+  what, and write the answers down for the incident channel.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: search
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: search
+    template:
+      metadata:
+        labels:
+          app: search
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: indexer
+            image: busybox:1.37
+            command: ["sh", "-c", "while true; do :; done"]
+            resources:
+              limits:
+                cpu: 250m
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: gateway
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: gateway
+    template:
+      metadata:
+        labels:
+          app: gateway
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: ledger
+    template:
+      metadata:
+        labels:
+          app: ledger
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: ledger
+            image: busybox:1.37
+            command: ["sh", "-c", "dd if=/dev/zero of=/cache/entries bs=1M count=150 2>/dev/null; sleep infinity"]
+            volumeMounts:
+              - name: cache
+                mountPath: /cache
+        volumes:
+          - name: cache
+            emptyDir:
+              medium: Memory
+  ---
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata:
+    name: nightly
+    namespace: reports
+  spec:
+    serviceName: nightly
+    replicas: 1
+    selector:
+      matchLabels:
+        app: nightly
+    template:
+      metadata:
+        labels:
+          app: nightly
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: fetch
+            image: busybox:1.37
+            command: ["sleep", "infinity"]
+          - name: render
+            image: busybox:1.37
+            command: ["sh", "-c", "while true; do :; done"]
+            resources:
+              limits:
+                cpu: 100m
+          - name: upload
+            image: busybox:1.37
+            command: ["sleep", "infinity"]
+
+# Metrics appear about a minute after the pods start. The clock starts only when kubectl top tells the story.
+setup: |
+  kubectl -n shop rollout status deployment/search --timeout=120s
+  kubectl -n payments rollout status deployment/ledger --timeout=120s
+  kubectl -n reports rollout status statefulset/nightly --timeout=120s
+  timeout 170 sh -c '
+    until kubectl top pod -A --no-headers --sort-by=cpu 2>/dev/null | head -1 | grep -q " search-" \
+      && kubectl -n payments top pod --no-headers --sort-by=memory 2>/dev/null | head -1 | grep -q "^ledger-" \
+      && kubectl -n reports top pod nightly-0 --containers --no-headers 2>/dev/null | grep -q render \
+      && kubectl -n shop top pod --no-headers 2>/dev/null | grep -q "^storefront-"; do sleep 3; done'
+
+tasks:
+  - id: cpu
+    title: The pod that burns the most CPU
+    weight: 35
+    goal: |
+      Across all namespaces, one pod uses more CPU than any other. Save its name, just the pod name, to
+      `/opt/answers/cpu-pod.txt`.
+    hints:
+      - "The lesson's command for live usage has a flag for every namespace and one for sorting."
+      - "`kubectl top pod` reads from Metrics Server. See 'Using kubectl top' in the lesson."
+      - "List pods in all namespaces sorted by CPU, take the first row, and write the name column to the file."
+    checks:
+      - id: cpu-pod
+        description: /opt/answers/cpu-pod.txt names the pod that uses the most CPU
+        failMessage: The file is missing, or it does not hold the name of the pod with the highest CPU usage.
+        runIn: workstation
+        script: |
+          want=$(kubectl -n shop get pod -l app=search -o jsonpath='{.items[0].metadata.name}')
+          [ -n "$want" ]
+          [ "$(tr -d '[:space:]' < /opt/answers/cpu-pod.txt)" = "$want" ]
+
+  - id: memory
+    title: The pod that holds the most memory in payments
+    weight: 35
+    goal: |
+      The payments team suspects one of its own pods. In the namespace `payments`, find the pod that uses the
+      most memory and save its name to `/opt/answers/memory-pod.txt`.
+    hints:
+      - "The same command can sort by another column."
+      - "Memory is shown in Mi: the working set of each pod, as the kubelet measured it."
+      - "Sort the pods of payments by memory and write the first name to the file."
+    checks:
+      - id: memory-pod
+        description: /opt/answers/memory-pod.txt names the pod in payments that uses the most memory
+        failMessage: The file is missing, or it does not hold the name of the pod in payments with the highest memory usage.
+        runIn: workstation
+        script: |
+          want=$(kubectl -n payments get pod -l app=ledger -o jsonpath='{.items[0].metadata.name}')
+          [ -n "$want" ]
+          [ "$(tr -d '[:space:]' < /opt/answers/memory-pod.txt)" = "$want" ]
+
+  - id: container
+    title: The busy container inside nightly-0
+    weight: 30
+    goal: |
+      The pod `nightly-0` in `reports` runs three containers, and only one of them does real work. Save the name
+      of the container that uses the most CPU to `/opt/answers/busy-container.txt`.
+    hints:
+      - "By default the numbers are summed per pod. One flag splits them up."
+      - "`kubectl top pod` can show one row per container. See 'Using kubectl top' in the lesson."
+      - "Show the containers of nightly-0 with their usage and write the name of the one with the highest CPU to the file."
+    checks:
+      - id: busy-container
+        description: /opt/answers/busy-container.txt names the container of nightly-0 that uses the most CPU
+        failMessage: The file is missing, or it does not hold the name of the busiest container of nightly-0.
+        runIn: workstation
+        script: |
+          [ "$(tr -d '[:space:]' < /opt/answers/busy-container.txt)" = render ]
+
+solutions:
+  - title: Sorted by kubectl
+    script: |
+      kubectl top pod -A --sort-by=cpu --no-headers | head -1 | awk '{ print $2 }' > /opt/answers/cpu-pod.txt
+      kubectl -n payments top pod --sort-by=memory --no-headers | head -1 | awk '{ print $1 }' > /opt/answers/memory-pod.txt
+      kubectl -n reports top pod nightly-0 --containers --sort-by=cpu --no-headers | head -1 | awk '{ print $2 }' > /opt/answers/busy-container.txt
+  - title: Straight from the metrics API
+    script: |
+      kubectl get --raw /apis/metrics.k8s.io/v1beta1/pods \
+        | jq -r '[.items[] | { name: .metadata.name, cpu: ([.containers[].usage.cpu | rtrimstr("n") | tonumber] | add) }] | max_by(.cpu) | .name' > /opt/answers/cpu-pod.txt
+      kubectl -n payments top pod --no-headers | sort -k3 -n -r | head -1 | awk '{ print $1 }' > /opt/answers/memory-pod.txt
+      kubectl get --raw /apis/metrics.k8s.io/v1beta1/namespaces/reports/pods/nightly-0 \
+        | jq -r '.containers | max_by(.usage.cpu | rtrimstr("n") | tonumber) | .name' > /opt/answers/busy-container.txt
+
+wrong:
+  - title: The Deployment's name instead of the pod's
+    fails: cpu-pod
+    script: |
+      echo search > /opt/answers/cpu-pod.txt
+  - title: The first container of nightly-0, which is idle
+    fails: busy-container
+    script: |
+      kubectl -n reports get pod nightly-0 -o jsonpath='{.spec.containers[0].name}' > /opt/answers/busy-container.txt

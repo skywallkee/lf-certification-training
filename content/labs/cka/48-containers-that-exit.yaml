@@ -1,0 +1,234 @@
+id: cka-command-args-containers-that-exit
+title: "Three containers that will not stay up"
+summary: "Repair three Deployments whose containers fail because command and args were written the wrong way."
+lessons: [cka-commands-and-arguments-in-kubernetes]
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: fix
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Define a Command and Arguments for a Container"
+    url: https://kubernetes.io/docs/tasks/inject-data-application/define-command-argument-container/
+  - title: "Kubernetes API reference: Container (command, args)"
+    url: https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#Container
+
+scenario: |
+  A colleague on the reports team moved three small tools from Docker Compose to Kubernetes on a Friday
+  afternoon. None of them stays up. The images are fine, they ran for years. What changed is how each
+  container is told what to run. The team wants all three running by Monday, with the same images.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ticker
+    namespace: reports
+  spec:
+    replicas: 1
+    minReadySeconds: 8
+    selector:
+      matchLabels:
+        app: ticker
+    template:
+      metadata:
+        labels:
+          app: ticker
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: ticker
+            image: busybox:1.37
+            command: ["while true; do date; sleep 5; done"]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: mailer
+    namespace: reports
+  spec:
+    replicas: 1
+    minReadySeconds: 8
+    selector:
+      matchLabels:
+        app: mailer
+    template:
+      metadata:
+        labels:
+          app: mailer
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: mailer
+            image: busybox:1.37
+            command: ["echo", "mailer ready", "&&", "sleep", "3600"]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: docs
+    namespace: reports
+  spec:
+    replicas: 1
+    minReadySeconds: 8
+    selector:
+      matchLabels:
+        app: docs
+    template:
+      metadata:
+        labels:
+          app: docs
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            args: ["-g", "daemon off;"]
+
+tasks:
+  - id: ticker
+    title: Get ticker ticking
+    weight: 35
+    goal: |
+      The Deployment `ticker` in `reports` should print the time every five seconds, forever. Its container
+      never starts. Make it run as intended, on the same image.
+    hints:
+      - "The pod's events say what the runtime tried to start, word for word."
+      - "Each item of `command` is one argument, and no shell reads the line. See 'There is no shell'."
+      - "A loop is shell syntax: start a shell as the command and hand it the whole loop as one argument."
+    checks:
+      - id: ticker-runs
+        description: ticker stays up and prints the time
+        failMessage: ticker is not staying up, or its log shows no time yet.
+        wait: 60s
+        script: |
+          d=$(kubectl -n reports get deployment ticker -o json)
+          [ "$(jq -r '.status.observedGeneration' <<<"$d")" = "$(jq -r '.metadata.generation' <<<"$d")" ]
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = 1 ]
+          [ "$(jq -r '.status.availableReplicas' <<<"$d")" = 1 ]
+          kubectl -n reports logs deployment/ticker --tail=3 | grep -Eq '[0-9]{2}:[0-9]{2}:[0-9]{2}'
+      - id: ticker-keeps-ticking
+        description: ticker prints the time again and again
+        failMessage: ticker printed the time, but it does not keep printing it.
+        wait: 30s
+        script: |
+          [ "$(kubectl -n reports logs deployment/ticker --tail=50 | grep -Ec '[0-9]{2}:[0-9]{2}:[0-9]{2}')" -ge 2 ]
+      - id: ticker-image
+        guard: true
+        description: ticker still runs busybox:1.37
+        failMessage: ticker runs another image now. The image was fine.
+        script: |
+          [ "$(kubectl -n reports get deployment ticker -o jsonpath='{.spec.template.spec.containers[*].image}')" = busybox:1.37 ]
+
+  - id: mailer
+    title: Keep mailer alive
+    weight: 35
+    goal: |
+      The Deployment `mailer` in `reports` should print the line `mailer ready` once and then stay up for an
+      hour. Today it prints something else, exits at once and is restarted over and over. Make it do what was
+      meant, on the same image.
+    hints:
+      - "Read what the container prints. It is not quite the line that was meant."
+      - "`&&` means something to a shell only. Without one it is just another argument. See 'There is no shell'."
+      - "Run a shell as the command and give it both steps as one argument."
+    checks:
+      - id: mailer-runs
+        description: mailer stays up
+        failMessage: mailer still exits right after it starts.
+        wait: 60s
+        script: |
+          d=$(kubectl -n reports get deployment mailer -o json)
+          [ "$(jq -r '.status.observedGeneration' <<<"$d")" = "$(jq -r '.metadata.generation' <<<"$d")" ]
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = 1 ]
+          [ "$(jq -r '.status.availableReplicas' <<<"$d")" = 1 ]
+      - id: mailer-line
+        description: mailer printed the line "mailer ready"
+        failMessage: The log of mailer does not hold the line "mailer ready" on its own.
+        wait: 30s
+        script: |
+          [ "$(kubectl -n reports get deployment mailer -o jsonpath='{.status.updatedReplicas}')" = 1 ]
+          kubectl -n reports logs deployment/mailer --tail=20 | grep -qx 'mailer ready'
+      - id: mailer-image
+        guard: true
+        description: mailer still runs busybox:1.37
+        failMessage: mailer runs another image now. The image was fine.
+        script: |
+          [ "$(kubectl -n reports get deployment mailer -o jsonpath='{.spec.template.spec.containers[*].image}')" = busybox:1.37 ]
+
+  - id: docs
+    title: Bring the docs site back
+    weight: 30
+    goal: |
+      The Deployment `docs` in `reports` runs nginx and should answer on port 80. Your colleague wanted nginx
+      to stay in the foreground and added the two flags for that. Since then the container exits as soon as
+      it starts. Make the site answer, on the same image.
+    hints:
+      - "The container's log names what it tried to run. Is that a program?"
+      - "`args` replaces the image's whole CMD, not a part of it. See 'How the two fields combine with the image'."
+      - "The image's own CMD starts with the program's name. Write the full list, or leave the field out and let the image decide."
+    checks:
+      - id: docs-answers
+        description: docs answers on port 80
+        failMessage: Nothing answers on port 80 in the pod of docs yet.
+        wait: 60s
+        script: |
+          d=$(kubectl -n reports get deployment docs -o json)
+          [ "$(jq -r '.status.observedGeneration' <<<"$d")" = "$(jq -r '.metadata.generation' <<<"$d")" ]
+          [ "$(jq -r '.status.updatedReplicas' <<<"$d")" = 1 ]
+          [ "$(jq -r '.status.availableReplicas' <<<"$d")" = 1 ]
+          kubectl -n reports exec deployment/docs -- wget -q -T 3 -O /dev/null http://127.0.0.1:80/
+      - id: docs-image
+        guard: true
+        description: docs still runs nginx:1.29-alpine
+        failMessage: docs runs another image now. The image was fine.
+        script: |
+          [ "$(kubectl -n reports get deployment docs -o jsonpath='{.spec.template.spec.containers[*].image}')" = nginx:1.29-alpine ]
+
+solutions:
+  - title: A shell where shell syntax is used, and the full argument list for nginx
+    script: |
+      kubectl -n reports patch deployment ticker --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/containers/0/command","value":["sh","-c","while true; do date; sleep 5; done"]}]'
+      kubectl -n reports patch deployment mailer --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/containers/0/command","value":["sh","-c","echo mailer ready && sleep 3600"]}]'
+      kubectl -n reports patch deployment docs --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/containers/0/args","value":["nginx","-g","daemon off;"]}]'
+  - title: command for the program, args for the rest, and the image defaults for nginx
+    script: |
+      kubectl -n reports patch deployment ticker --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/containers/0/command","value":["/bin/sh"]},
+        {"op":"add","path":"/spec/template/spec/containers/0/args","value":["-c","while true; do date; sleep 5; done"]}]'
+      kubectl -n reports patch deployment mailer --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/containers/0/command","value":["/bin/sh","-c"]},
+        {"op":"add","path":"/spec/template/spec/containers/0/args","value":["echo \"mailer ready\"; exec sleep 3600"]}]'
+      kubectl -n reports patch deployment docs --type=json -p '[
+        {"op":"remove","path":"/spec/template/spec/containers/0/args"}]'
+
+wrong:
+  - title: ticker prints the time once and exits
+    fails: ticker-runs
+    script: |
+      kubectl -n reports patch deployment ticker --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/containers/0/command","value":["date"]}]'
+  - title: mailer only sleeps and never prints its line
+    fails: mailer-line
+    script: |
+      kubectl -n reports patch deployment mailer --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/containers/0/command","value":["sleep","3600"]}]'
+  - title: docs kept alive with sleep instead of nginx
+    fails: docs-answers
+    script: |
+      kubectl -n reports patch deployment docs --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/containers/0/args","value":["sleep","3600"]}]'
+  - title: ticker swapped to an image that happens to stay up
+    fails: ticker-image
+    script: |
+      kubectl -n reports patch deployment ticker --type=json -p '[
+        {"op":"remove","path":"/spec/template/spec/containers/0/command"},
+        {"op":"replace","path":"/spec/template/spec/containers/0/image","value":"nginx:1.29-alpine"}]'
