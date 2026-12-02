@@ -58,8 +58,11 @@ export async function cachedNarration(hash: string): Promise<Buffer | null> {
 
 const inFlight = new Map<string, Promise<Buffer>>();
 
-/** The MP3 for one sentence: from the cache, or synthesised by the narrator (one request per sentence at a time). */
-export async function narrate(s: NarratedSentence): Promise<Buffer> {
+/**
+ * The MP3 for one sentence: from the cache, or synthesised by the narrator (one request per sentence at a time).
+ * `lessonId` only names the lesson in the narrator's log.
+ */
+export async function narrate(s: NarratedSentence, lessonId?: string): Promise<Buffer> {
   const cached = await cachedNarration(s.hash);
   if (cached) return cached;
   const url = env.narration.narratorUrl;
@@ -69,7 +72,7 @@ export async function narrate(s: NarratedSentence): Promise<Buffer> {
     job = (async () => {
       const res = await fetch(`${url.replace(/\/$/, "")}/speak`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...(lessonId ? { "x-lesson": lessonId } : {}) },
         // The narrator gets the spoken form ("et-see-dee"); captions keep the written word (pronunciation.ts).
         body: JSON.stringify({ text: spokenText(s.text), voice: s.voice, speed: s.speed }),
         signal: AbortSignal.timeout(120_000),
@@ -100,29 +103,49 @@ export async function lessonSentence(lessonId: string, hash: string, admin: bool
 
 /**
  * Synthesises every missing sentence of the published lesson videos, one at a time, so learners rarely wait for
- * the narrator. Run at start-up and after a lesson is saved. Returns how many files it made.
+ * the narrator. Run at start-up and after a lesson is saved. Returns how many files it made. Logs one line per
+ * lesson that needed work (the narrator logs its own start and summary lines); cached lessons only count in the
+ * totals.
  */
-export async function prewarmNarration(onlyLesson?: string): Promise<{ made: number; cached: number; failed: number }> {
-  if (!env.narration.narratorUrl) return { made: 0, cached: 0, failed: 0 };
+export async function prewarmNarration(onlyLesson?: string): Promise<{ lessons: number; made: number; cached: number; failed: number; stopped: boolean }> {
+  const total = { lessons: 0, made: 0, cached: 0, failed: 0, stopped: false };
+  if (!env.narration.narratorUrl) return total;
   const rows = await getDb().select({ id: lessonTable.id, video: lessonTable.video, published: lessonTable.published }).from(lessonTable);
-  let made = 0;
-  let cached = 0;
-  let failed = 0;
   for (const row of rows) {
     if (!row.video || (onlyLesson ? row.id !== onlyLesson : !row.published)) continue;
+    total.lessons++;
+    const started = Date.now();
+    let made = 0;
+    let cached = 0;
+    let failed = 0;
+    let firstError = "";
     for (const s of narratedSentences(row.video)) {
       if (await cachedNarration(s.hash)) {
         cached++;
         continue;
       }
       try {
-        await narrate(s);
+        await narrate(s, row.id);
         made++;
-      } catch {
+      } catch (err) {
         failed++;
-        if (failed >= 3 && made === 0) return { made, cached, failed };
+        firstError ||= err instanceof Error ? err.message : String(err);
+        // The narrator is down or broken: stop instead of failing every sentence of every lesson.
+        if (total.failed + failed >= 3 && total.made + made === 0) {
+          total.stopped = true;
+          break;
+        }
       }
     }
+    total.made += made;
+    total.cached += cached;
+    total.failed += failed;
+    if (failed > 0) console.error(`[narration] ${row.id}: ${failed} sentence(s) could not be narrated (${firstError}); ${made} narrated, ${cached} already cached`);
+    else if (made > 0) console.info(`[narration] ${row.id}: narrated ${made} new sentence(s) in ${Math.round((Date.now() - started) / 1000)}s, ${cached} already cached`);
+    if (total.stopped) {
+      console.error("[narration] the narrator is not answering, so narration stopped; videos use the browser's voice until it is back");
+      break;
+    }
   }
-  return { made, cached, failed };
+  return total;
 }
