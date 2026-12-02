@@ -13,7 +13,8 @@ function para(scope: Page | Locator, text: string) {
 
 /** The lesson's own discussion. */
 function discussion(page: Page) {
-  return page.locator('section[aria-labelledby="lesson-cka-course-introduction"]').getByRole("region", { name: /^Discussion/ });
+  // By its anchor: the discussion sits below the lesson and its notes panel, not inside the lesson's own section.
+  return page.locator("#discussion-lesson-cka-course-introduction");
 }
 
 test("a learner reads a lesson discussion, opens a spoiler, posts a thread, and gets a reply by email", async ({ page }) => {
