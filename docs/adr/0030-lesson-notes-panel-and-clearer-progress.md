@@ -1,4 +1,4 @@
-# 0029. Lesson notes pinned to the text or the video, Save on the floating bar, a clearer Progress page
+# 0030. Lesson notes pinned to the text or the video, Save on the floating bar, a clearer Progress page
 
 Date: 2026-12-02
 Status: Accepted

@@ -43,7 +43,7 @@ import { lessonVideoBus } from "@/lib/lesson-video-bus";
 import { cn } from "@/lib/utils";
 
 /**
- * Notes on the lesson page (ADR 0029). The panel sits in the space to the right of the lesson on wide screens and
+ * Notes on the lesson page (ADR 0030). The panel sits in the space to the right of the lesson on wide screens and
  * under the lesson on narrow ones. A note is pinned to a spot in the text (select words and choose "Add note", or
  * take the spot being read), to the moment the video is at, or to the whole lesson. Three views: every note
  * together, the text notes beside the paragraphs they belong to, and the video notes in playing order. Each note

@@ -11,7 +11,7 @@ import { newNoteId, toNoteView } from "@/server/lesson-notes";
 import { getUser } from "@/server/session";
 
 /**
- * Lesson notes and the Save toggle on the lesson page (ADR 0029). Called from the notes panel and the floating bar,
+ * Lesson notes and the Save toggle on the lesson page (ADR 0030). Called from the notes panel and the floating bar,
  * which keep their own state, so these answer with the saved row instead of re-rendering the page.
  */
 

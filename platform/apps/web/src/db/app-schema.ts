@@ -244,7 +244,7 @@ export const note = pgTable(
 export const lessonNoteKind = pgEnum("lesson_note_kind", ["lesson", "text", "video"]);
 
 /**
- * Notes a learner takes on a lesson (ADR 0029): as many as they like, each with a short stable id that the lesson
+ * Notes a learner takes on a lesson (ADR 0030): as many as they like, each with a short stable id that the lesson
  * page uses as the element id "note-<id>", so `<lesson path>#note-<id>` opens the note (lib/lesson-notes.ts).
  * A text note keeps the block it sits on (its index in the lesson body), the heading above it and, when the learner
  * selected text, the quote. A video note keeps the narrated sentence and its time. `lessonId` is a content id

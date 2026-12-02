@@ -1,5 +1,5 @@
 /**
- * A small bridge between the lesson video and the notes panel (ADR 0029), so a note can be pinned to the moment
+ * A small bridge between the lesson video and the notes panel (ADR 0030), so a note can be pinned to the moment
  * the video is at and a video note can jump the video back there. The player publishes where it is and registers
  * how to seek; the panel reads and asks. One lesson video per page.
  */

@@ -1,5 +1,5 @@
 /**
- * Lesson notes (ADR 0029): the shapes shared by the lesson page, the notes actions and the Saved page.
+ * Lesson notes (ADR 0030): the shapes shared by the lesson page, the notes actions and the Saved page.
  * A note is pinned to the whole lesson, to a spot in the written lesson, or to a moment of the lesson video.
  */
 

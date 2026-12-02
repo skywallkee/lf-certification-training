@@ -79,7 +79,7 @@ Chosen when the floating lesson progress bar was added on 2026-11-30 and not yet
 | G2 | Unfinished lessons reopen at the saved reading position; finished ones open at the top | `LessonProgressProvider` |
 | G3 | Mark as not done resets the reading and video percentages | `resetLessonProgress` |
 
-## H. Lesson notes (ADR 0029)
+## H. Lesson notes (ADR 0030)
 
 Chosen when the notes panel was added on 2026-12-02 and not yet reviewed.
 
