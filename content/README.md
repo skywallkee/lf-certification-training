@@ -336,6 +336,13 @@ Things to know when writing checks:
 - Clusters start without metrics-server, to boot faster. A lab that needs `kubectl top` or autoscaling on CPU lists
   `rancher/mirrored-metrics-server:v0.9.0` in `images`: its cluster then runs the metrics-server that k3s ships.
   Metrics take about a minute to appear, so wait for them in `setup` (`until kubectl top pod ...; do sleep 2; done`).
+- Clusters start without an ingress controller too. A lab about Ingress or Gateway API lists
+  `rancher/mirrored-library-traefik:3.7.15` in `images`: its cluster then runs the Traefik that k3s ships, set up so
+  that the lessons' manifests work as written ([ADR 0032](../docs/adr/0032-traefik-for-ingress-and-gateway-labs.md)).
+  It offers the IngressClasses `nginx` (understands the `nginx.ingress.kubernetes.io/` annotations such as
+  `rewrite-target`) and `traefik`, and the GatewayClass `traefik` with no Gateway created. The node answers on ports
+  80 and 443, so checks and learners reach it with `curl -H 'Host: shop.larkspur.example' http://k8s/`. The lab
+  starts once the controller is ready; such a cluster takes about half a minute longer to boot.
 
 Before opening a pull request, prove the lab with a real cluster:
 `pnpm --filter @lfct/lab-controller selftest <lab-id>`. On a pull request, CI runs the self-test only for the lab

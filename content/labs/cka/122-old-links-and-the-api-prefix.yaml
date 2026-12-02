@@ -1,0 +1,409 @@
+id: cka-gateway-old-links-and-api-prefix
+title: "Old links and the API prefix"
+summary: "Use HTTPRoute filters to redirect a retired path to its new home, and to remove a prefix before requests reach a backend."
+lessons: [cka-practical-guide-to-gateway-api]
+competencies:
+  - cka/servicing-networking/gateway-api-manage-ingress-traffic
+type: build
+level: 3
+minutes: 20
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+docs:
+  - title: "Kubernetes docs: Gateway API"
+    url: https://kubernetes.io/docs/concepts/services-networking/gateway/
+  - title: "Gateway API docs: HTTP routing"
+    url: https://gateway-api.sigs.k8s.io/guides/http-routing/
+
+scenario: |
+  Two requests reached the platform desk at Larkspur Outfitters. Marketing renamed the sale pages to
+  "outlet", and thousands of old links still point at `/sale`. The mobile app calls the catalog under `/api`,
+  but the catalog was written to be called without that prefix. Both are jobs for the HTTPRoute `storefront`
+  on the Gateway `larkspur`, or for routes next to it.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: gateways
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: echo
+    namespace: shop
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=${APP} path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            env:
+              - name: APP
+                value: storefront
+            volumeMounts:
+              - name: echo
+                mountPath: /etc/nginx/templates
+        volumes:
+          - name: echo
+            configMap:
+              name: echo
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    selector:
+      app: storefront
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: catalog
+    template:
+      metadata:
+        labels:
+          app: catalog
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            env:
+              - name: APP
+                value: catalog
+            volumeMounts:
+              - name: echo
+                mountPath: /etc/nginx/templates
+        volumes:
+          - name: echo
+            configMap:
+              name: echo
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    selector:
+      app: catalog
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: larkspur
+    namespace: gateways
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes:
+          namespaces:
+            from: All
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    parentRefs:
+      - name: larkspur
+        namespace: gateways
+    hostnames:
+      - shop.larkspur.example
+    rules:
+      - backendRefs:
+          - name: storefront
+            port: 80
+
+setup: |
+  kubectl -n shop rollout status deployment/storefront --timeout=150s
+  kubectl -n shop rollout status deployment/catalog --timeout=150s
+  timeout 90 sh -c "until curl -s -m 3 -H 'Host: shop.larkspur.example' http://k8s/ | grep -q 'app=storefront'; do sleep 1; done"
+
+tasks:
+  - id: redirect
+    title: Send old sale links to the outlet
+    weight: 50
+    goal: |
+      On `shop.larkspur.example`, a request for `/sale` or anything below it must be answered with a
+      permanent redirect, status 301, to the same path under `/outlet` on the same host:
+      `/sale/boots` leads to `http://shop.larkspur.example/outlet/boots`.
+
+      Test with `curl -i -H 'Host: shop.larkspur.example' http://k8s/sale/boots` and read the `Location` header.
+    hints:
+      - "A redirect is an answer from the Gateway itself. Does a rule that redirects need a backend?"
+      - "Filters change what a rule does. One of them answers with a redirect, and it can replace just the matched prefix of the path."
+      - "Add a rule that matches the path prefix /sale, with a RequestRedirect filter that replaces the prefix match with /outlet and sets the status code."
+    checks:
+      - id: sale-redirects
+        description: /sale/boots answers 301 with the location /outlet/boots on the same host
+        failMessage: A request for /sale/boots is not answered with a 301 redirect to http://shop.larkspur.example/outlet/boots.
+        wait: 20s
+        script: |
+          got=$(curl -s -m 5 -o /dev/null -w '%{http_code} %{redirect_url}' -H 'Host: shop.larkspur.example' http://k8s/sale/boots)
+          echo "$got"
+          [ "$got" = '301 http://shop.larkspur.example/outlet/boots' ]
+
+  - id: rewrite
+    title: Remove the API prefix for the catalog
+    weight: 50
+    goal: |
+      On `shop.larkspur.example`, requests for paths under `/api` must reach the Service `catalog` with the
+      prefix removed: `/api/items/7` arrives at the catalog as `/items/7`. The client is not redirected.
+
+      Every other path keeps going to the storefront with its path unchanged.
+    hints:
+      - "Route /api to the catalog first, without changing the path, and look at the path the catalog reports."
+      - "A rewrite changes the request on its way to the backend, and the client never sees it. It is a filter too."
+      - "Add a rule for the path prefix /api with a URLRewrite filter that replaces the prefix match with /, and the catalog as its backend."
+    checks:
+      - id: api-rewritten
+        description: /api/items/7 reaches the catalog as /items/7
+        failMessage: A request for /api/items/7 does not arrive at the catalog as /items/7 yet.
+        wait: 20s
+        script: |
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://k8s/api/items/7 | grep -qx 'app=catalog path=/items/7'
+      - id: storefront-paths
+        guard: true
+        description: Other paths still reach the storefront unchanged
+        failMessage: The storefront no longer receives its other paths unchanged.
+        wait: 10s
+        script: |
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://k8s/tents/3 | grep -qx 'app=storefront path=/tents/3'
+
+solutions:
+  - title: Two more rules in the existing route
+    script: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: storefront
+        namespace: shop
+      spec:
+        parentRefs:
+          - name: larkspur
+            namespace: gateways
+        hostnames:
+          - shop.larkspur.example
+        rules:
+          - matches:
+              - path:
+                  type: PathPrefix
+                  value: /sale
+            filters:
+              - type: RequestRedirect
+                requestRedirect:
+                  path:
+                    type: ReplacePrefixMatch
+                    replacePrefixMatch: /outlet
+                  statusCode: 301
+          - matches:
+              - path:
+                  type: PathPrefix
+                  value: /api
+            filters:
+              - type: URLRewrite
+                urlRewrite:
+                  path:
+                    type: ReplacePrefixMatch
+                    replacePrefixMatch: /
+            backendRefs:
+              - name: catalog
+                port: 80
+          - backendRefs:
+              - name: storefront
+                port: 80
+      EOF
+  - title: A route of its own for each job
+    script: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: sale-redirect
+        namespace: shop
+      spec:
+        parentRefs:
+          - name: larkspur
+            namespace: gateways
+        hostnames:
+          - shop.larkspur.example
+        rules:
+          - matches:
+              - path:
+                  type: PathPrefix
+                  value: /sale
+            filters:
+              - type: RequestRedirect
+                requestRedirect:
+                  scheme: http
+                  path:
+                    type: ReplacePrefixMatch
+                    replacePrefixMatch: /outlet
+                  statusCode: 301
+      ---
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: catalog-api
+        namespace: shop
+      spec:
+        parentRefs:
+          - name: larkspur
+            namespace: gateways
+        hostnames:
+          - shop.larkspur.example
+        rules:
+          - matches:
+              - path:
+                  type: PathPrefix
+                  value: /api
+            filters:
+              - type: URLRewrite
+                urlRewrite:
+                  path:
+                    type: ReplacePrefixMatch
+                    replacePrefixMatch: /
+            backendRefs:
+              - name: catalog
+                port: 80
+      EOF
+
+wrong:
+  - title: A redirect without a status code, which is temporary
+    fails: sale-redirects
+    script: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: storefront
+        namespace: shop
+      spec:
+        parentRefs:
+          - name: larkspur
+            namespace: gateways
+        hostnames:
+          - shop.larkspur.example
+        rules:
+          - matches:
+              - path:
+                  type: PathPrefix
+                  value: /sale
+            filters:
+              - type: RequestRedirect
+                requestRedirect:
+                  path:
+                    type: ReplacePrefixMatch
+                    replacePrefixMatch: /outlet
+          - backendRefs:
+              - name: storefront
+                port: 80
+      EOF
+  - title: The whole path replaced instead of the prefix
+    fails: api-rewritten
+    script: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: storefront
+        namespace: shop
+      spec:
+        parentRefs:
+          - name: larkspur
+            namespace: gateways
+        hostnames:
+          - shop.larkspur.example
+        rules:
+          - matches:
+              - path:
+                  type: PathPrefix
+                  value: /api
+            filters:
+              - type: URLRewrite
+                urlRewrite:
+                  path:
+                    type: ReplaceFullPath
+                    replaceFullPath: /
+            backendRefs:
+              - name: catalog
+                port: 80
+          - backendRefs:
+              - name: storefront
+                port: 80
+      EOF
+  - title: The API routed to the catalog without a rewrite
+    fails: api-rewritten
+    script: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: storefront
+        namespace: shop
+      spec:
+        parentRefs:
+          - name: larkspur
+            namespace: gateways
+        hostnames:
+          - shop.larkspur.example
+        rules:
+          - matches:
+              - path:
+                  type: PathPrefix
+                  value: /api
+            backendRefs:
+              - name: catalog
+                port: 80
+          - backendRefs:
+              - name: storefront
+                port: 80
+      EOF

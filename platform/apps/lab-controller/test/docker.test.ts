@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { METRICS_SERVER_IMAGE } from "../src/config.ts";
+import { METRICS_SERVER_IMAGE, TRAEFIK_IMAGE } from "../src/config.ts";
 import { k3sDisabledAddons, qualifiedImage } from "../src/provider/docker.ts";
 
 describe("qualifiedImage", () => {
@@ -16,5 +16,10 @@ describe("k3sDisabledAddons", () => {
   it("starts clusters without metrics-server unless the lab lists its image", () => {
     expect(k3sDisabledAddons(["nginx:1.29-alpine"])).toEqual(["traefik", "metrics-server"]);
     expect(k3sDisabledAddons(["nginx:1.29-alpine", METRICS_SERVER_IMAGE])).toEqual(["traefik"]);
+  });
+
+  it("starts clusters without Traefik unless the lab lists its image", () => {
+    expect(k3sDisabledAddons(["nginx:1.29-alpine", TRAEFIK_IMAGE])).toEqual(["metrics-server"]);
+    expect(k3sDisabledAddons([TRAEFIK_IMAGE, METRICS_SERVER_IMAGE])).toEqual([]);
   });
 });

@@ -1,0 +1,289 @@
+id: cka-dns-names-across-namespaces
+title: "Names that cross namespaces"
+summary: "Work out the DNS names of a Service, a StatefulSet pod and a plain pod, and repair a job that looks for a Service in the wrong namespace."
+lessons: [cka-dns-in-kubernetes]
+competencies:
+  - cka/servicing-networking/coredns
+  - cka/servicing-networking/connectivity-between-pods
+type: investigate
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: DNS for Services and Pods"
+    url: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/
+
+scenario: |
+  The reports team at Larkspur Outfitters runs a nightly job that reads the day's balance from the payments
+  team's `ledger` Service. Since the job moved into its own namespace, `reports`, it finds nothing. While you
+  are at it, the payments team asks for a few names they keep getting wrong in their runbook.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: ledger-page
+    namespace: payments
+  data:
+    index.html: "Larkspur ledger: balance of the day\n"
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: ledger
+    template:
+      metadata:
+        labels:
+          app: ledger
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - name: page
+                mountPath: /usr/share/nginx/html
+        volumes:
+          - name: page
+            configMap:
+              name: ledger-page
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    selector:
+      app: ledger
+    ports:
+      - port: 80
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: ledger-db
+    namespace: payments
+  spec:
+    clusterIP: None
+    selector:
+      app: ledger-db
+    ports:
+      - port: 80
+  ---
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata:
+    name: ledger-db
+    namespace: payments
+  spec:
+    serviceName: ledger-db
+    replicas: 2
+    selector:
+      matchLabels:
+        app: ledger-db
+    template:
+      metadata:
+        labels:
+          app: ledger-db
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: db
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: nightly
+    namespace: reports
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: nightly
+    template:
+      metadata:
+        labels:
+          app: nightly
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: job
+            image: nginx:1.29-alpine
+            env:
+              - name: LEDGER_URL
+                value: http://ledger
+            command:
+              - sh
+              - -c
+              - |
+                while true; do
+                  if wget -q -T 3 -O /tmp/balance "$LEDGER_URL"; then echo "read the balance from $LEDGER_URL"; else echo "cannot read $LEDGER_URL"; fi
+                  sleep 10
+                done
+
+# The pod cache is created here and not in the seed: a bare pod is refused until its new namespace has its default
+# service account, which takes a moment. Everything runs before the clock starts, so every name exists from the start.
+setup: |
+  timeout 60 sh -c 'until kubectl -n shop get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n shop run cache --image=nginx:1.29-alpine
+  kubectl -n payments rollout status deployment/ledger --timeout=150s
+  kubectl -n payments rollout status statefulset/ledger-db --timeout=150s
+  kubectl -n reports rollout status deployment/nightly --timeout=150s
+  kubectl -n shop wait --for=condition=Ready pod/cache --timeout=150s
+
+tasks:
+  - id: nightly
+    title: Let the nightly job find the ledger
+    weight: 40
+    goal: |
+      The Deployment `nightly` in `reports` reads the address of the ledger from its environment variable
+      `LEDGER_URL`, and its log says it cannot read it. Make the job read the balance from the Service
+      `ledger` of the `payments` namespace.
+
+      The job must find the Service by a DNS name, because the Service's address can change. The ledger
+      itself stays where it is, in `payments`.
+    hints:
+      - "Look at the job's log, then try the same name from inside its pod. From which namespace does a short name work?"
+      - "A Service's name grows by its namespace when you call it from elsewhere. See 'Short names and namespaces' in the lesson."
+      - "Either give the job a name that includes the namespace, or make the short name mean something inside reports."
+    checks:
+      - id: reads-balance
+        description: The nightly job reads the balance from its LEDGER_URL
+        failMessage: A request from the nightly pod to its LEDGER_URL does not return the ledger's balance yet.
+        wait: 60s
+        script: |
+          kubectl -n reports exec deployment/nightly -- sh -c 'wget -q -T 3 -O- "$LEDGER_URL"' | grep -q 'Larkspur ledger'
+      - id: payments-ledger
+        description: The name the job uses leads to the Service ledger in payments
+        failMessage: The name in LEDGER_URL does not lead to the Service ledger of the payments namespace.
+        wait: 30s
+        script: |
+          want=$(kubectl -n payments get service ledger -o jsonpath='{.spec.clusterIP}')
+          got=$(kubectl -n reports exec deployment/nightly -- sh -c 'h=${LEDGER_URL#*://}; getent hosts "${h%%[:/]*}"' | awk 'NR == 1 { print $1 }')
+          [ -n "$want" ] && [ "$got" = "$want" ]
+      - id: by-name
+        guard: true
+        description: The job finds the ledger by a name, not by an IP address
+        failMessage: LEDGER_URL holds an IP address. The Service's address can change, so use a DNS name.
+        wait: 30s
+        script: |
+          host=$(kubectl -n reports exec deployment/nightly -- sh -c 'h=${LEDGER_URL#*://}; echo "${h%%[:/]*}"')
+          [ -n "$host" ]
+          if echo "$host" | grep -Eq '^[0-9.]+$'; then exit 1; fi
+
+  - id: service-name
+    title: Write down the ledger's full name
+    weight: 20
+    goal: |
+      For the runbook: save the fully qualified domain name of the Service `ledger` in `payments`, the one
+      that means the same thing from every namespace, to `/opt/answers/ledger-fqdn.txt`.
+    hints:
+      - "A fully qualified name ends with the cluster's domain. Where can a pod read that domain?"
+      - "The parts are the Service, its namespace, the word that marks Services, and the cluster domain."
+      - "Read the search list in a pod's /etc/resolv.conf: its first entry shows everything after the Service name."
+    checks:
+      - id: ledger-fqdn
+        description: /opt/answers/ledger-fqdn.txt holds the fully qualified name of the Service
+        failMessage: The file is missing, or it does not hold the full name with namespace, type and cluster domain.
+        runIn: workstation
+        script: |
+          tr -d '[:space:]' < /opt/answers/ledger-fqdn.txt | grep -Eqx 'ledger\.payments\.svc\.cluster\.local\.?'
+
+  - id: pod-names
+    title: Names for single pods
+    weight: 40
+    goal: |
+      Two more names for the runbook, each saved as one line:
+
+      - `/opt/answers/db-1.txt`: a name that always leads to the second replica of the StatefulSet
+        `ledger-db` in `payments`, the pod `ledger-db-1`, and to no other pod. It must work from every
+        namespace and still be right after the pod is replaced.
+      - `/opt/answers/cache-pod.txt`: the DNS record of the pod `cache` in `shop` as it is right now, the
+        fully qualified kind of name that every pod gets from its IP address.
+    hints:
+      - "The StatefulSet has a Service without a cluster IP. What does DNS return for it, and for each pod behind it?"
+      - "A StatefulSet pod gets its own name in front of its headless Service's name. A plain pod's record is made from its IP."
+      - "Test both from a pod in another namespace with nslookup or getent before you write them down. The pod record uses dashes instead of dots in the address."
+    checks:
+      - id: db-1-name
+        description: The name in /opt/answers/db-1.txt resolves to ledger-db-1 from another namespace
+        failMessage: The name in the file is not a stable name of ledger-db-1, or it does not resolve to that pod from another namespace.
+        runIn: workstation
+        wait: 20s
+        script: |
+          name=$(tr -d '[:space:]' < /opt/answers/db-1.txt)
+          case "$name" in ledger-db-1.*) ;; *) echo "not a name of the pod ledger-db-1"; exit 1 ;; esac
+          want=$(kubectl -n payments get pod ledger-db-1 -o jsonpath='{.status.podIP}')
+          got=$(kubectl -n default run "probe-$RANDOM" --rm -i --quiet --restart=Never --image=nginx:1.29-alpine --command -- getent hosts "$name" | awk 'NR == 1 { print $1 }')
+          [ -n "$want" ] && [ "$got" = "$want" ]
+      - id: cache-pod-record
+        description: /opt/answers/cache-pod.txt holds the pod record of cache
+        failMessage: The file is missing, or it does not hold the fully qualified record made from the pod's current IP address.
+        runIn: workstation
+        script: |
+          ip=$(kubectl -n shop get pod cache -o jsonpath='{.status.podIP}')
+          [ -n "$ip" ]
+          want="$(echo "$ip" | tr . -).shop.pod.cluster.local"
+          got=$(tr -d '[:space:]' < /opt/answers/cache-pod.txt)
+          [ "${got%.}" = "$want" ]
+
+solutions:
+  - title: Give the job a name with the namespace in it
+    script: |
+      kubectl -n reports set env deployment/nightly LEDGER_URL=http://ledger.payments
+      kubectl -n reports rollout status deployment/nightly --timeout=120s
+      echo ledger.payments.svc.cluster.local > /opt/answers/ledger-fqdn.txt
+      echo ledger-db-1.ledger-db.payments.svc.cluster.local > /opt/answers/db-1.txt
+      ip=$(kubectl -n shop get pod cache -o jsonpath='{.status.podIP}')
+      echo "$(echo "$ip" | tr . -).shop.pod.cluster.local" > /opt/answers/cache-pod.txt
+  - title: Leave the job alone and give reports an alias for the Service
+    script: |
+      kubectl -n reports create service externalname ledger --external-name ledger.payments.svc.cluster.local
+      echo ledger.payments.svc.cluster.local. > /opt/answers/ledger-fqdn.txt
+      echo ledger-db-1.ledger-db.payments > /opt/answers/db-1.txt
+      kubectl -n shop get pod cache -o jsonpath='{.status.podIP}' | tr . - | sed 's/$/.shop.pod.cluster.local/' > /opt/answers/cache-pod.txt
+
+wrong:
+  - title: The Service's IP address in the variable
+    fails: by-name
+    script: |
+      ip=$(kubectl -n payments get service ledger -o jsonpath='{.spec.clusterIP}')
+      kubectl -n reports set env deployment/nightly LEDGER_URL=http://$ip
+      kubectl -n reports rollout status deployment/nightly --timeout=120s
+  - title: A second ledger copied into reports
+    fails: payments-ledger
+    script: |
+      kubectl -n reports create configmap ledger-page --from-literal=index.html='Larkspur ledger: balance of the day'
+      kubectl -n reports create deployment ledger --image=nginx:1.29-alpine
+      kubectl -n reports expose deployment ledger --port=80
+      kubectl -n reports rollout status deployment/ledger --timeout=120s
+  - title: A name that only works inside payments
+    fails: ledger-fqdn
+    script: |
+      echo ledger.payments > /opt/answers/ledger-fqdn.txt
+  - title: The headless Service's name, which leads to both replicas
+    fails: db-1-name
+    script: |
+      echo ledger-db.payments.svc.cluster.local > /opt/answers/db-1.txt

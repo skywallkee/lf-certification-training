@@ -1,0 +1,247 @@
+id: cka-ingress-outlet-returns-404
+title: "The outlet returns 404"
+summary: "An Ingress exists, yet its host answers 404. Follow a request from the controller to the pods and repair every broken link."
+lessons: [cka-ingress]
+competencies:
+  - cka/servicing-networking/ingress-controllers-ingress-resources
+  - cka/troubleshooting/troubleshoot-services-networking
+type: fix
+level: 3
+minutes: 15
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+docs:
+  - title: "Kubernetes docs: Ingress"
+    url: https://kubernetes.io/docs/concepts/services-networking/ingress/
+  - title: "Kubernetes docs: Ingress Controllers"
+    url: https://kubernetes.io/docs/concepts/services-networking/ingress-controllers/
+
+scenario: |
+  The outlet launch at Larkspur Outfitters is an hour away. The storefront answers on
+  `shop.larkspur.example`, but `outlet.larkspur.example` returns "404 page not found". A colleague wrote the
+  outlet's Ingress and its Service late last night, from memory, and has gone home.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: echo
+    namespace: shop
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=${APP} path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            env:
+              - name: APP
+                value: storefront
+            volumeMounts:
+              - name: echo
+                mountPath: /etc/nginx/templates
+        volumes:
+          - name: echo
+            configMap:
+              name: echo
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    selector:
+      app: storefront
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: outlet
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: outlet
+    template:
+      metadata:
+        labels:
+          app: outlet
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            env:
+              - name: APP
+                value: outlet
+            volumeMounts:
+              - name: echo
+                mountPath: /etc/nginx/templates
+        volumes:
+          - name: echo
+            configMap:
+              name: echo
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: outlet
+    namespace: shop
+  spec:
+    selector:
+      app: outlet-shop
+    ports:
+      - port: 8080
+        targetPort: 80
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    ingressClassName: nginx
+    rules:
+      - host: shop.larkspur.example
+        http:
+          paths:
+            - path: /
+              pathType: Prefix
+              backend:
+                service:
+                  name: storefront
+                  port:
+                    number: 80
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata:
+    name: outlet
+    namespace: shop
+  spec:
+    ingressClassName: nginx-public
+    rules:
+      - host: outlet.larkspur.example
+        http:
+          paths:
+            - path: /
+              pathType: Prefix
+              backend:
+                service:
+                  name: outlet-web
+                  port:
+                    number: 80
+
+setup: |
+  kubectl -n shop rollout status deployment/storefront --timeout=150s
+  kubectl -n shop rollout status deployment/outlet --timeout=150s
+  timeout 90 sh -c "until curl -s -m 3 -H 'Host: shop.larkspur.example' http://k8s/ | grep -q 'app=storefront'; do sleep 1; done"
+
+tasks:
+  - id: outlet
+    title: Put the outlet online
+    weight: 100
+    goal: |
+      A request for `http://outlet.larkspur.example/` must be answered by the pods of the Deployment `outlet`
+      in `shop`. The storefront on `shop.larkspur.example` must keep working, and the outlet's pods are fine:
+      leave the two Deployments as they are. More than one thing is wrong on the way to the outlet.
+
+      The cluster's ingress controller answers on the cluster's own address, so you can test from your terminal
+      without DNS: `curl -H 'Host: outlet.larkspur.example' http://k8s/`.
+    hints:
+      - "Compare the outlet's Ingress with the storefront's, which works. Then follow the outlet's Ingress to its backend."
+      - "A request passes four stations: the controller that owns the Ingress, the rule, the Service it names, and the pods behind that Service."
+      - "Check the class against `kubectl get ingressclass`, the backend against `kubectl -n shop get service`, and the Service against its endpoints."
+    checks:
+      - id: outlet-answers
+        description: outlet.larkspur.example is answered by the outlet pods
+        failMessage: A request for outlet.larkspur.example is not answered by the outlet yet.
+        wait: 30s
+        script: |
+          curl -s -m 5 -H 'Host: outlet.larkspur.example' http://k8s/ | grep -qx 'app=outlet path=/'
+          curl -s -m 5 -H 'Host: outlet.larkspur.example' http://k8s/deals/7 | grep -qx 'app=outlet path=/deals/7'
+      - id: storefront-answers
+        guard: true
+        description: shop.larkspur.example is still answered by the storefront
+        failMessage: The storefront on shop.larkspur.example no longer answers. Repair the outlet without touching the storefront.
+        wait: 10s
+        script: |
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://k8s/ | grep -qx 'app=storefront path=/'
+      - id: deployments-untouched
+        guard: true
+        description: The Deployments storefront and outlet are as they were
+        failMessage: A Deployment in shop was changed. The pods are fine; the fault is between the controller and the pods.
+        script: |
+          [ "$(kubectl -n shop get deployment outlet -o jsonpath='{.metadata.generation}')" = 1 ]
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.metadata.generation}')" = 1 ]
+
+solutions:
+  - title: Repair the three links in place
+    script: |
+      kubectl -n shop patch ingress outlet --type=json -p '[
+        {"op":"replace","path":"/spec/ingressClassName","value":"nginx"},
+        {"op":"replace","path":"/spec/rules/0/http/paths/0/backend/service/name","value":"outlet"},
+        {"op":"replace","path":"/spec/rules/0/http/paths/0/backend/service/port/number","value":8080}
+      ]'
+      kubectl -n shop set selector service outlet app=outlet
+  - title: Write the Ingress and the Service again
+    script: |
+      kubectl -n shop delete ingress outlet
+      kubectl -n shop delete service outlet
+      kubectl -n shop expose deployment outlet --port=80
+      kubectl -n shop create ingress outlet --class=traefik --rule="outlet.larkspur.example/*=outlet:80"
+
+wrong:
+  - title: Only the ingress class repaired
+    fails: outlet-answers
+    script: |
+      kubectl -n shop patch ingress outlet --type=merge -p '{"spec":{"ingressClassName":"nginx"}}'
+  - title: Class and backend repaired, but the Service still selects no pod
+    fails: outlet-answers
+    script: |
+      kubectl -n shop patch ingress outlet --type=json -p '[
+        {"op":"replace","path":"/spec/ingressClassName","value":"nginx"},
+        {"op":"replace","path":"/spec/rules/0/http/paths/0/backend/service/name","value":"outlet"},
+        {"op":"replace","path":"/spec/rules/0/http/paths/0/backend/service/port/number","value":8080}
+      ]'
+  - title: The outlet replaced by a new Deployment that fits the Service's selector
+    fails: deployments-untouched
+    script: |
+      kubectl -n shop patch ingress outlet --type=json -p '[
+        {"op":"replace","path":"/spec/ingressClassName","value":"nginx"},
+        {"op":"replace","path":"/spec/rules/0/http/paths/0/backend/service/name","value":"outlet"},
+        {"op":"replace","path":"/spec/rules/0/http/paths/0/backend/service/port/number","value":8080}
+      ]'
+      kubectl -n shop delete deployment outlet
+      kubectl -n shop create deployment outlet-shop --image=nginx:1.29-alpine

@@ -1,0 +1,295 @@
+id: cka-ingress-two-shops-one-address
+title: "Two shops behind one address"
+summary: "Publish three Services through the cluster's ingress controller: two host names, and one path that goes to its own backend."
+lessons: [cka-ingress]
+competencies:
+  - cka/servicing-networking/ingress-controllers-ingress-resources
+type: build
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+docs:
+  - title: "Kubernetes docs: Ingress"
+    url: https://kubernetes.io/docs/concepts/services-networking/ingress/
+  - title: "Kubernetes docs: Ingress Controllers"
+    url: https://kubernetes.io/docs/concepts/services-networking/ingress-controllers/
+
+scenario: |
+  Larkspur Outfitters is about to open its shop to customers. Three applications run in the namespace `shop`,
+  each behind a Service, and none of them can be reached from outside the cluster yet. The cluster has one
+  entrance, its ingress controller, and marketing has already printed two host names on the flyers.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: echo
+    namespace: shop
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=${APP} path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            env:
+              - name: APP
+                value: storefront
+            volumeMounts:
+              - name: echo
+                mountPath: /etc/nginx/templates
+        volumes:
+          - name: echo
+            configMap:
+              name: echo
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    selector:
+      app: storefront
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: catalog
+    template:
+      metadata:
+        labels:
+          app: catalog
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            env:
+              - name: APP
+                value: catalog
+            volumeMounts:
+              - name: echo
+                mountPath: /etc/nginx/templates
+        volumes:
+          - name: echo
+            configMap:
+              name: echo
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    selector:
+      app: catalog
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: outlet
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: outlet
+    template:
+      metadata:
+        labels:
+          app: outlet
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            env:
+              - name: APP
+                value: outlet
+            volumeMounts:
+              - name: echo
+                mountPath: /etc/nginx/templates
+        volumes:
+          - name: echo
+            configMap:
+              name: echo
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: outlet
+    namespace: shop
+  spec:
+    selector:
+      app: outlet
+    ports:
+      - port: 8080
+        targetPort: 80
+
+setup: |
+  kubectl -n shop rollout status deployment/storefront --timeout=150s
+  kubectl -n shop rollout status deployment/catalog --timeout=150s
+  kubectl -n shop rollout status deployment/outlet --timeout=150s
+
+tasks:
+  - id: routing
+    title: Route the two host names
+    weight: 100
+    goal: |
+      Requests that arrive at the ingress controller must be routed like this:
+
+      - `shop.larkspur.example`: everything goes to the Service `storefront`, except paths that start with
+        `/api`, which go to the Service `catalog`.
+      - `outlet.larkspur.example`: everything goes to the Service `outlet`.
+
+      A request for any other host name must not reach one of the shop's applications. Every application
+      answers with its own name and the path it received, so you can see where a request ended up.
+
+      The cluster's ingress controller answers on the cluster's own address, so you can test from your terminal
+      without DNS: `curl -H 'Host: shop.larkspur.example' http://k8s/`.
+    hints:
+      - "Look at what the cluster offers first: which ingress classes exist, and on which port does each Service listen?"
+      - "An Ingress rule matches the host first, then the longest matching path. See 'Matching: host first, then path' in the lesson."
+      - "One Ingress with two host rules, the first with two paths, is enough. `kubectl create ingress` takes one --rule per host and path."
+    checks:
+      - id: storefront-host
+        description: shop.larkspur.example reaches the storefront
+        failMessage: A request for shop.larkspur.example does not reach the storefront yet.
+        wait: 20s
+        script: |
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://k8s/ | grep -qx 'app=storefront path=/'
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://k8s/tents/3 | grep -qx 'app=storefront path=/tents/3'
+      - id: api-path
+        description: Paths under /api on shop.larkspur.example reach the catalog
+        failMessage: A request for shop.larkspur.example/api/items does not reach the catalog yet.
+        wait: 20s
+        script: |
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://k8s/api/items | grep -qx 'app=catalog path=/api/items'
+      - id: outlet-host
+        description: outlet.larkspur.example reaches the outlet
+        failMessage: A request for outlet.larkspur.example does not reach the outlet yet. Check the port its Service listens on.
+        wait: 20s
+        script: |
+          curl -s -m 5 -H 'Host: outlet.larkspur.example' http://k8s/deals | grep -qx 'app=outlet path=/deals'
+      - id: other-hosts
+        guard: true
+        description: Other host names do not reach the shop
+        failMessage: A request for a host name that is not on the list reaches one of the shop's applications. Name the hosts in your rules.
+        script: |
+          if curl -s -m 5 -H 'Host: blog.larkspur.example' http://k8s/ | grep -q 'app='; then exit 1; fi
+
+solutions:
+  - title: One Ingress, written by kubectl
+    script: |
+      kubectl -n shop create ingress shop --class=nginx \
+        --rule="shop.larkspur.example/*=storefront:80" \
+        --rule="shop.larkspur.example/api*=catalog:80" \
+        --rule="outlet.larkspur.example/*=outlet:8080"
+  - title: One Ingress per host, as manifests, with the other ingress class
+    script: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: shop
+        namespace: shop
+      spec:
+        ingressClassName: traefik
+        rules:
+          - host: shop.larkspur.example
+            http:
+              paths:
+                - path: /
+                  pathType: Prefix
+                  backend:
+                    service:
+                      name: storefront
+                      port:
+                        number: 80
+                - path: /api
+                  pathType: Prefix
+                  backend:
+                    service:
+                      name: catalog
+                      port:
+                        number: 80
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: outlet
+        namespace: shop
+      spec:
+        ingressClassName: traefik
+        rules:
+          - host: outlet.larkspur.example
+            http:
+              paths:
+                - path: /
+                  pathType: Prefix
+                  backend:
+                    service:
+                      name: outlet
+                      port:
+                        number: 8080
+      EOF
+
+wrong:
+  - title: Rules without host names, which catch every host
+    fails: other-hosts
+    script: |
+      kubectl -n shop create ingress shop --class=nginx --rule="/*=storefront:80" --rule="/api*=catalog:80"
+  - title: The outlet's container port instead of its Service port
+    fails: outlet-host
+    script: |
+      kubectl -n shop create ingress shop --class=nginx \
+        --rule="shop.larkspur.example/*=storefront:80" \
+        --rule="shop.larkspur.example/api*=catalog:80" \
+        --rule="outlet.larkspur.example/*=outlet:80"
+  - title: An exact path, which matches /api and nothing below it
+    fails: api-path
+    script: |
+      kubectl -n shop create ingress shop --class=nginx \
+        --rule="shop.larkspur.example/*=storefront:80" \
+        --rule="shop.larkspur.example/api=catalog:80" \
+        --rule="outlet.larkspur.example/*=outlet:8080"
