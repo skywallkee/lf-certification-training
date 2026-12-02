@@ -316,10 +316,13 @@ export class DockerProvider implements LabProvider {
       plans.map(async ({ name, spec, nodeNames }) => {
         const kc = `KUBECONFIG=$HOME/.kube/clusters/${name}.yaml`;
         await this.waitFor(sessionId, resources, `${kc} kubectl get --raw /readyz >/dev/null 2>&1`, 240_000, `the Kubernetes API of ${name} did not become ready`);
+        // Ready, and without the taints a node carries while it starts (not-ready, unreachable, network-unavailable):
+        // the node lifecycle controller removes those a moment after the node turns Ready, and a lab's first pods
+        // and its checks of the nodes' taints must not see them.
         await this.waitFor(
           sessionId,
           resources,
-          `[ "$(${kc} kubectl get nodes -o name 2>/dev/null | wc -l)" -ge ${nodeNames.length} ] && ${kc} kubectl wait --for=condition=Ready nodes --all --timeout=5s >/dev/null 2>&1`,
+          `[ "$(${kc} kubectl get nodes -o name 2>/dev/null | wc -l)" -ge ${nodeNames.length} ] && ${kc} kubectl wait --for=condition=Ready nodes --all --timeout=5s >/dev/null 2>&1 && [ -z "$(${kc} kubectl get nodes -o jsonpath='{.items[*].spec.taints[*].key}' 2>/dev/null | tr ' ' '\\n' | grep '^node\\.kubernetes\\.io/')" ]`,
           180_000,
           nodeNames.length > 1 ? `the nodes of ${name} did not all become Ready` : `the node of ${name} did not become Ready`,
         );
