@@ -394,7 +394,8 @@ On a kubeadm cluster:
   file on a node. Solutions and wrong answers run on the workstation as the learner, so they use `sudo`:
   `ssh node01 sudo systemctl start kubelet`.
 - **Every node has** `kubeadm`, `kubelet`, `kubectl`, `crictl`, `etcdctl`, `etcdutl`, `systemctl`, `journalctl` and
-  `vim`. On `controlplane`, root's `kubectl` uses `/etc/kubernetes/admin.conf`.
+  `vim`, and for network labs `ip`, `bridge`, `ss`, `iptables`, `ping`, `nc`, `curl` and `openssl`. There is no
+  `dig` or `tcpdump`. On `controlplane`, root's `kubectl` uses `/etc/kubernetes/admin.conf`.
 - **Upgrades work offline.** The packages are in a local apt repository, one folder per minor version, and
   `/etc/apt/sources.list.d/kubernetes.list` points at the running version's folder
   (`file:/opt/pkgs.k8s.io/core/stable/v1.36/deb/`). The learner changes `v1.36` to `v1.37` in that line, as they

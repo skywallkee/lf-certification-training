@@ -7,6 +7,7 @@
 #   - an ssh server and a "candidate" user with sudo, so that the learner reaches a node as in the exam
 #     (`ssh node01`, then `sudo -i`);
 #   - etcdctl and etcdutl on every node, for the backup and restore labs;
+#   - ping and nc, for the labs on Linux networking (routes, network namespaces, bridges);
 #   - a local apt repository with kubeadm, kubelet and kubectl packages of this version and of the next minor
 #     version, plus the next version's control plane images in containerd, so that a cluster upgrade
 #     (apt-get install kubeadm=..., kubeadm upgrade apply, kubelet) works with no internet.
@@ -45,7 +46,7 @@ set -eu
 printf '%s\n' 'Acquire::Retries "5";' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' > /etc/apt/apt.conf.d/80-retries
 attempts=5 n=1 delay=10
 until apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    bash-completion ca-certificates less openssh-server sudo vim; do
+    bash-completion ca-certificates iputils-ping less netcat-openbsd openssh-server sudo vim; do
   [ "$n" -lt "$attempts" ] || { echo "apt: still failing after $attempts attempts" >&2; exit 1; }
   echo "apt: attempt $n/$attempts failed, retrying in ${delay}s" >&2
   rm -rf /var/lib/apt/lists/*; sleep "$delay"; n=$((n + 1)) delay=$((delay * 2))
