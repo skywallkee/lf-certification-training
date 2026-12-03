@@ -410,6 +410,7 @@ Migrations and content load run automatically in the `setup` step. Running labs 
 
 | Symptom | Check |
 |---------|-------|
+| Windows: `compose file "compose.yaml:compose.selfhost.yaml" ... is invalid` | add `COMPOSE_PATH_SEPARATOR=:` to `.env` (newer `selfhost-init.sh` writes it) |
 | A required variable is missing | `docker compose config` names it; run `scripts/selfhost-init.sh` or set it in `.env` |
 | The page does not load | `tailscale serve status`; `docker compose ps`; is MagicDNS on, and is the device in the tailnet? |
 | Something does not work and you do not know what | `scripts/smoke.sh` on the server, and Admin > System health in the browser that has the problem |
