@@ -28,6 +28,15 @@ function originOf(url: string | undefined): string | null {
 }
 
 
+/**
+ * Strict-Transport-Security for an app served over HTTPS (a public Tailscale Funnel address, say): browsers then
+ * refuse plain HTTP to this host for a year. Null for an http:// base URL such as localhost, where it would do harm.
+ * No includeSubDomains: the app owns one host name, not its parent.
+ */
+export function hstsHeader(baseUrl: string | undefined): string | null {
+  return baseUrl?.startsWith("https://") ? "max-age=31536000" : null;
+}
+
 export function buildCsp(o: CspOptions): string {
   const terminal = originOf(o.terminalUrl);
   const docs = docsSources(o.docsUrl, o.docsHosts ?? DEFAULT_DOCS_HOSTS);

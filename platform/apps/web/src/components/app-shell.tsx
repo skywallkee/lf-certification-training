@@ -3,6 +3,7 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 import { signOutAction } from "@/app/actions/auth";
 import { todayIn } from "@/lib/dates";
+import { env } from "@/env";
 import { en } from "@/messages/en";
 import { getActiveSession } from "@/server/labs";
 import { getReviewDue } from "@/server/progress";
@@ -66,7 +67,7 @@ export async function AppShell({ children }: { children: ReactNode }) {
         { key: "home", href: "/", label: en.nav.home },
         { key: "certs", href: "/certs", label: en.nav.certs, short: en.nav.certsShort },
         { key: "signIn", href: "/sign-in", label: en.nav.signIn },
-        { key: "signUp", href: "/sign-up", label: en.nav.signUp },
+        ...(env.signupMode === "open" ? [{ key: "signUp" as const, href: "/sign-up", label: en.nav.signUp }] : []),
       ];
   const more: NavGroup[] = user
     ? [

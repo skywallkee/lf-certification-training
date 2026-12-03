@@ -5,6 +5,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import * as z from "zod";
 import { getAuth } from "@/lib/auth";
+import { INVITE_ONLY_MESSAGE } from "@/lib/signup";
 import { clear, clientIp, EMAIL_SENDS, EMAIL_SENDS_PER_IP, hit, isBlocked, PASSWORD_ATTEMPTS, PASSWORD_ATTEMPTS_PER_IP } from "@/server/rate-limit";
 
 const TOO_MANY = "Too many attempts. Wait 15 minutes and try again, or reset your password.";
@@ -74,6 +75,7 @@ export async function signUpAction(_prev: FormState, form: FormData): Promise<Fo
   } catch (err) {
     if (err instanceof APIError) {
       if (/exist/i.test(err.message)) return { error: "An account with this email already exists. Sign in instead.", fields };
+      if (err.message === INVITE_ONLY_MESSAGE) return { error: INVITE_ONLY_MESSAGE, fields };
       return { error: err.message || "Could not create the account.", fields };
     }
     throw err;

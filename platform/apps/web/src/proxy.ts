@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { parseDocsHosts } from "@lfct/labs/docs";
-import { buildCsp } from "@/lib/csp";
+import { buildCsp, hstsHeader } from "@/lib/csp";
 
 /**
  * Adds a per-request Content-Security-Policy with a fresh script nonce. Next.js reads the nonce from the request's
@@ -21,6 +21,8 @@ export function proxy(request: NextRequest) {
   requestHeaders.set("content-security-policy", csp);
   const response = NextResponse.next({ request: { headers: requestHeaders } });
   response.headers.set("content-security-policy", csp);
+  const hsts = hstsHeader(process.env.BETTER_AUTH_URL);
+  if (hsts) response.headers.set("strict-transport-security", hsts);
   return response;
 }
 

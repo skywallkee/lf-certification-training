@@ -4,6 +4,9 @@ This guide runs the whole platform on one Linux server at home, for you and a fe
 over [Tailscale](https://tailscale.com). Nothing is opened on your router and no domain is needed: the app lives at
 `https://<server>.<your-tailnet>.ts.net`, with a real HTTPS certificate, for devices in your tailnet only.
 
+Want people to use it **without installing Tailscale**? Set it up as below first, then follow
+[Open it to the internet with Tailscale Funnel](#open-it-to-the-internet-with-tailscale-funnel).
+
 It is written for **CentOS Stream 9** (Rocky Linux and AlmaLinux 9 work the same way) on a machine with about
 **8 cores and 16 GB of RAM**, which runs three labs at once. To run it on a **Windows PC** as well, see
 [Run it on a Windows PC](#run-it-on-a-windows-pc) at the end. Why it is built this way: [ADR 0024](adr/0024-self-hosting-over-tailscale.md).
@@ -138,6 +141,141 @@ That rule leaves out 8446, so the status page stays yours (add a rule for yourse
 
 They then sign up in the app like anyone else.
 
+## Open it to the internet with Tailscale Funnel
+
+[Tailscale Funnel](https://tailscale.com/kb/1223/funnel) publishes the app on the same
+`https://<server>.<your-tailnet>.ts.net` address, but to the whole internet: anyone with the link opens it in a
+normal browser, with no Tailscale app and no account in your tailnet. Still no router ports and no domain to buy;
+the traffic comes in through Tailscale's relays. Why it is built this way: [ADR 0035](adr/0035-public-access-with-tailscale-funnel.md).
+
+Funnel offers only three ports (443, 8443 and 10000), so the layout changes from the tailnet-only one:
+
+| What | Address | Who can reach it |
+|------|---------|------------------|
+| The app | `https://<server>.ts.net` | everyone |
+| Lab terminal (WebSocket) | `https://<server>.ts.net/terminal/...` (same port as the app) | everyone, with a valid lab token |
+| Docs pane: kubernetes.io, helm.sh | `https://<server>.ts.net:8443`, `:10000` | everyone (a read-only copy of those two sites) |
+| Status page (monitoring) | `https://<server>.ts.net:8446` | your tailnet only |
+| Mailpit, Postgres, narrator | `127.0.0.1` on the server | the server only |
+
+What changes in the app when it is public:
+
+- **Sign-ups become invite-only** (`SIGNUP_MODE=invite`). Strangers who find the address can read the lessons,
+  like before, but cannot make an account: the sign-up page says sign-ups are by invitation, GitHub sign-in no
+  longer creates accounts, and the sign-up API refuses them too. You add people in **Admin > Users**. The emails in
+  `ADMIN_EMAILS` can still sign up themselves, so a new server can get its first admin.
+- **Sign-in and email forms are rate limited per visitor.** Tailscale passes each visitor's real address to the
+  app, so the limits apply per person, not to everyone at once: 10 wrong passwords per account (30 per address)
+  lock sign-in for 15 minutes, and sign-up, verification and reset emails are capped per address and per inbox.
+  Better Auth's own API under `/api/auth` has its limits as well.
+- **Browsers are told to use HTTPS only** for the address (HSTS), on top of the existing security headers
+  (Content-Security-Policy with per-request nonces, no framing, nosniff, a strict referrer policy).
+- **Labs work as before.** The same limits as on the tailnet (`LAB_MAX_ACTIVE_SESSIONS`, `LAB_MAX_CLUSTERS`, the
+  waiting line and the monthly minutes) apply; Funnel adds no new ones.
+
+> **Invite only people you trust with the server.** Lab clusters are privileged containers (see the note at the
+> top), and that does not change with Funnel. Invite-only sign-ups are what keeps strangers out of the labs.
+
+### 1. Allow Funnel in your tailnet (admin console, once)
+
+1. Open the [Tailscale admin console](https://login.tailscale.com/admin/dns) > **DNS**: **MagicDNS** and **HTTPS
+   Certificates** must be on (they are, if the tailnet setup above works).
+2. Open **Access controls** (https://login.tailscale.com/admin/acls/file). The policy file needs a `nodeAttrs`
+   entry that gives the `funnel` attribute to the server. New tailnets have this already; look for `"funnel"`. If it
+   is missing, add it next to the other top-level sections and press **Save**:
+
+   ```json
+   "nodeAttrs": [
+     { "target": ["autogroup:member"], "attr": ["funnel"] }
+   ],
+   ```
+
+   `autogroup:member` lets every machine of your tailnet's members use Funnel. To allow only this server, tag it
+   (Machines > the server > ... > Edit ACL tags, for example `tag:lfct`, which needs a `"tagOwners": {"tag:lfct":
+   ["autogroup:admin"]}` entry) and use `"target": ["tag:lfct"]` instead. If a `nodeAttrs` section exists already,
+   add the `{ ... }` line inside it rather than a second section.
+
+If you skip this, the `tailscale funnel` command below prints a link to a page that turns Funnel on for you;
+open it, approve, and run the script again.
+
+### 2. Before you open it
+
+- **Have your admin account.** Sign up with the `ADMIN_EMAILS` address over the tailnet first (or later; that
+  email keeps working in invite mode).
+- **Set up real email** ([Email](#email)): invitations and password resets go by email, and people outside your
+  tailnet cannot see the server's Mailpit inbox.
+- **Update the app** to a version with this section: `git pull && docker compose up -d --build`.
+
+### 3. Turn it on (CentOS)
+
+On the server, in the repository folder:
+
+```sh
+cd ~/lf-certification-training     # wherever you cloned it
+scripts/tailscale-funnel.sh        # Funnel on, and .env updated to match (asks for your sudo password)
+docker compose up -d               # restarts web and lab-controller with the new .env
+scripts/smoke.sh                   # every required check should say ok, including "sign-ups are invite-only"
+```
+
+`tailscale-funnel.sh` replaces the tailnet-only `tailscale serve` layout with the one in the table above, and sets
+three lines in `.env` (it keeps the old file as `.env.before-funnel`):
+
+```sh
+LAB_TERMINAL_URL=wss://<server>.ts.net
+LAB_DOCS_URL=kubernetes.io=https://<server>.ts.net:8443,helm.sh=https://<server>.ts.net:10000
+SIGNUP_MODE=invite
+```
+
+`sudo tailscale funnel status` shows what is public. The settings survive reboots. The first time, the address can
+take a few minutes to resolve on the public internet.
+
+**Check it from outside:** on your phone with Wi-Fi off (so it is not in your tailnet; also turn off the Tailscale
+app if it has it), open `https://<server>.ts.net`. The home page loads, the sign-up page says sign-ups are by
+invitation, and once you have an account, a lab's terminal and Documentation tab work. In a signed-in admin
+browser, Admin > System health checks the terminal connection from that browser.
+
+### 3b. Turn it on (Windows PC)
+
+The same, in **Git Bash opened with "Run as administrator"**, in the repository folder:
+
+```sh
+scripts/tailscale-funnel.sh
+docker compose up -d
+scripts/smoke.sh
+```
+
+Or by hand in **PowerShell opened as administrator**: first set the three `.env` lines shown above (with your PC's
+name, for example in Notepad: `notepad .env`), then:
+
+```powershell
+tailscale serve reset
+tailscale funnel --bg --https=443 http://127.0.0.1:4000
+tailscale funnel --bg --https=443 --set-path=/terminal http://127.0.0.1:4001/terminal
+tailscale funnel --bg --https=8443 http://127.0.0.1:4011
+tailscale funnel --bg --https=10000 http://127.0.0.1:4012
+tailscale serve --bg --https=8446 http://127.0.0.1:4090
+tailscale funnel status
+docker compose up -d
+```
+
+The PC serves the app only while it is on, signed in and running Docker Desktop and Tailscale.
+
+### Invite people
+
+Admin > Users: add a person with their email; they get an email to set their password, then sign in at
+`https://<server>.ts.net`. Nothing to install on their side.
+
+### Turn it off
+
+```sh
+scripts/tailscale-funnel.sh off    # back to tailnet-only (the layout of scripts/tailscale-serve.sh), .env updated
+docker compose up -d
+```
+
+`SIGNUP_MODE` stays `invite`; set it to `open` in `.env` if you want tailnet users to sign up themselves again.
+In a hurry, `sudo tailscale serve reset` (Windows: `tailscale serve reset` as administrator) takes everything
+offline at once, tailnet included; run `scripts/tailscale-serve.sh` to bring the tailnet back.
+
 ## Labs at once, and the waiting line
 
 The defaults suit 16 GB: **3 labs or mock attempts at once, 6 clusters in all** (a three-cluster mock counts 3),
@@ -271,6 +409,10 @@ Migrations and content load run automatically in the `setup` step. Running labs 
 | Labs never start | `docker compose logs lab-controller`; free memory with `free -h` |
 | No emails arrive | `docker compose logs web` shows SMTP errors; check `SMTP_URL`, and the Mailpit inbox |
 | No alerts arrive | `docker compose logs monitor-agent` names the alert channels; `docker compose logs monitor` shows send errors |
+| Funnel: the address does not load outside the tailnet | `sudo tailscale funnel status` lists 443, 8443 and 10000 as Funnel on; the policy file has the `funnel` node attribute; wait a few minutes after the first time |
+| Funnel: terminal stays on "connecting" | `LAB_TERMINAL_URL` must be `wss://<server>.ts.net` (no port) and `/terminal` must be in `tailscale funnel status`; then `docker compose up -d` |
+| Funnel: Documentation tab is blank | `LAB_DOCS_URL` must name 8443 and 10000 (not 8444 and 8445) |
+| Funnel: someone cannot sign up | Expected with `SIGNUP_MODE=invite`: add them in Admin > Users |
 | The status page does not load | `docker compose ps monitor`; is `COMPOSE_PROFILES=monitoring` in `.env`, and 8446 in `tailscale serve status`? |
 
 Logs: `docker compose logs -f web lab-controller` (each container keeps at most 50 MB of logs).

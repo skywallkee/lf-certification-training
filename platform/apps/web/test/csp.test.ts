@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { docsSources, docsViewerUrl } from "@lfct/labs/docs";
-import { buildCsp } from "@/lib/csp";
+import { buildCsp, hstsHeader } from "@/lib/csp";
 
 describe("content security policy", () => {
   it("allows the nonce, the terminal socket and the docs viewer frames", () => {
@@ -31,5 +31,23 @@ describe("content security policy", () => {
     );
     expect(docsViewerUrl("https://helm.sh/docs/intro/?q=1#x", docsUrl, hosts)).toBe("https://box.tail1.ts.net:8445/docs/intro/?q=1#x");
     expect(docsViewerUrl("https://kubernetes.io/docs/", "helm.sh=https://box:8445", hosts)).toBeNull();
+  });
+
+  it("allows a terminal under the app's own address (Tailscale Funnel) and the docs on Funnel's other ports", () => {
+    const csp = buildCsp({
+      nonce: "abc",
+      dev: false,
+      terminalUrl: "wss://box.tail1234.ts.net",
+      docsUrl: "kubernetes.io=https://box.tail1234.ts.net:8443,helm.sh=https://box.tail1234.ts.net:10000",
+      github: false,
+    });
+    expect(csp).toContain("connect-src 'self' wss://box.tail1234.ts.net;");
+    expect(csp).toContain("frame-src https://box.tail1234.ts.net:8443 https://box.tail1234.ts.net:10000;");
+  });
+
+  it("sends HSTS only for an HTTPS app", () => {
+    expect(hstsHeader("https://box.tail1234.ts.net")).toBe("max-age=31536000");
+    expect(hstsHeader("http://localhost:4000")).toBeNull();
+    expect(hstsHeader(undefined)).toBeNull();
   });
 });

@@ -55,6 +55,9 @@ LAB_DOCS_URL=kubernetes.io=https://$host:8444,helm.sh=https://$host:8445
 
 # The account with this email becomes the admin when it signs up.
 ADMIN_EMAILS=$admin
+# Who can make an account: open (anyone who reaches the app) or invite (only admins add people, in Admin > Users).
+# scripts/tailscale-funnel.sh switches it to invite when it opens the app to the internet.
+SIGNUP_MODE=open
 
 BETTER_AUTH_SECRET=$(secret)
 LAB_CONTROLLER_SECRET=$(secret)
