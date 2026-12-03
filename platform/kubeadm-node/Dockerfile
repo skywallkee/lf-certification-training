@@ -30,8 +30,26 @@ containerd >/tmp/containerd.log 2>&1 &
 for _ in $(seq 1 60); do ctr version >/dev/null 2>&1 && break; sleep 1; done
 images=$(ctr -n k8s.io images ls -q | grep -E '^registry\.k8s\.io/(kube-(apiserver|controller-manager|scheduler|proxy)|etcd|coredns/coredns|pause):')
 [ -n "$images" ] || { echo "no control plane images found in the next version's node image"; cat /tmp/containerd.log; exit 1; }
-# shellcheck disable=SC2086
-ctr -n k8s.io images export /next/images.tar $images
+# Each blob in the archive is checked against its digest: a CI build once got an archive with an empty blob
+# ("short read") that only failed later, when the node stage imported it. A damaged archive is exported again.
+intact() {
+  dir=$(mktemp -d)
+  tar -xf /next/images.tar -C "$dir" blobs
+  ok=0
+  for blob in "$dir"/blobs/sha256/*; do
+    [ "$(sha256sum "$blob" | cut -d' ' -f1)" = "${blob##*/}" ] || { echo "damaged blob ${blob##*/}"; ok=1; }
+  done
+  rm -rf "$dir"
+  return "$ok"
+}
+for attempt in 1 2 3; do
+  # shellcheck disable=SC2086
+  ctr -n k8s.io images export /next/images.tar $images
+  intact && break
+  [ "$attempt" -lt 3 ] || { echo "the next version's images could not be exported intact"; exit 1; }
+  echo "exporting the next version's images again"
+  sleep 2
+done
 kubeadm version -o short > /next/version
 SH
 
