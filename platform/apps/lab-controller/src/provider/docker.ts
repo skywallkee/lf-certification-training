@@ -15,7 +15,7 @@ import type { ExecOptions, ExecResult, LabProvider, ProvisionContext, Resources,
  *   is a k3s server plus one k3s agent per worker. A kubeadm cluster is built with `kubeadm init` and
  *   `kubeadm join` on containers that run systemd (see kubeadm.ts). The first node of a cluster answers to the
  *   cluster's name on the session network and writes the admin kubeconfig to the volume; every node answers to
- *   its node name, and kubeadm nodes take ssh from the grader and the workstation with a key made per session;
+ *   its node name, and kubeadm nodes take ssh from the grader, the workstation and each other with a key made per session;
  * - `grader`: the lab tools image, idle, with cluster-admin rights; checks and the task setup run here, out of
  *   the learner's reach;
  * - `workstation`: the lab tools image serving tmux through ttyd as the unprivileged "candidate" user, with a
@@ -434,7 +434,8 @@ export class DockerProvider implements LabProvider {
   /**
    * Makes an ssh key for the session in the grader and lets it into every kubeadm node: the grader reaches a
    * node as root (task setup and checks: `ssh controlplane systemctl stop kubelet`), the learner as "candidate"
-   * from the workstation (`ssh node01`, then `sudo -i`). The key never leaves the session's containers.
+   * from the workstation (`ssh node01`, then `sudo -i`) and from one node to another (or to itself). The key never
+   * leaves the session's containers.
    */
   private async shareNodeKey(sessionId: string, resources: DockerResources, nodeIds: string[]): Promise<void> {
     const fail = (what: string, out: ExecResult) => new Error(`${what}: ${out.output.trim().slice(-300) || `exit ${out.exitCode}`}. If the lab tools image is old, rebuild it: docker compose build lab-tools`);
@@ -459,7 +460,7 @@ export class DockerProvider implements LabProvider {
     if (given.exitCode !== 0) throw fail("the ssh key could not be installed in the workstation", given);
     await Promise.all(
       nodeIds.map(async (id) => {
-        const out = await this.execRaw(id, ["bash", "-c", AUTHORIZE_KEY_SCRIPT], { stdin: pub.output, timeoutMs: 30_000 });
+        const out = await this.execRaw(id, ["bash", "-c", AUTHORIZE_KEY_SCRIPT], { stdin: priv.output, timeoutMs: 30_000 });
         if (out.exitCode !== 0) throw new Error(`the ssh key could not be installed on a node: ${out.output.trim().slice(-300)}`);
       }),
     );
