@@ -19,7 +19,7 @@ test("learners are sent from the admin page back to Today", async ({ page }) => 
 
 test("a disabled learner cannot sign in, and can again once enabled", async ({ page }) => {
   await signIn(page, "admin@example.com");
-  await page.goto("/admin");
+  await page.goto("/admin/users");
   await page.getByRole("button", { name: "Disable new@example.com" }).click();
   await expect(page.getByRole("button", { name: "Enable new@example.com" })).toBeVisible();
   await signOut(page);
@@ -29,7 +29,7 @@ test("a disabled learner cannot sign in, and can again once enabled", async ({ p
   await expect(page.getByText("This account is disabled. Contact the site admin.")).toBeVisible();
 
   await signIn(page, "admin@example.com");
-  await page.goto("/admin");
+  await page.goto("/admin/users");
   await page.getByRole("button", { name: "Enable new@example.com" }).click();
   await expect(page.getByRole("button", { name: "Disable new@example.com" })).toBeVisible();
 });
