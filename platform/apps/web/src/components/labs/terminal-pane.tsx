@@ -6,6 +6,7 @@ import { CLOSE_CODES } from "@lfct/labs/protocol";
 import type { FitAddon } from "@xterm/addon-fit";
 import type { Terminal } from "@xterm/xterm";
 import { Button } from "@/components/ui/button";
+import { readClipboard, terminalKeyAction, writeClipboard } from "@/lib/terminal-keys";
 
 type State = "connecting" | "connected" | "reconnecting" | "ended";
 
@@ -26,10 +27,17 @@ function troubleText(code: number | null, host: string): string {
   return `This browser cannot open the terminal connection to ${host}. Something between the browser and that address refuses it: a browser extension, a proxy or security tool, or an app address that the lab controller does not allow. The lab controller's log names the reason when the connection reaches it.`;
 }
 
+/** How long a clipboard note ("Copied", ...) stays in the toolbar. */
+const NOTICE_MS = 2500;
+
 /**
  * xterm.js terminal through the lab controller's relay. Asks the web app for a two-minute token on every
  * (re)connect, reconnects with backoff, never traps focus (F6 leaves the terminal), and keeps screen-reader
  * mode on.
+ *
+ * Copy and paste work like a desktop terminal: selecting text copies it, Ctrl+C copies while text is selected
+ * (and interrupts otherwise), Ctrl+Shift+C/V, Ctrl+V and Shift+Insert work, and right-click copies the selection
+ * or pastes when nothing is selected (see lib/terminal-keys.ts). Every other key goes to the shell.
  */
 export function TerminalPane({ sessionId, onEnded }: { sessionId: string; onEnded?: () => void }) {
   const host = useRef<HTMLDivElement>(null);
@@ -40,6 +48,16 @@ export function TerminalPane({ sessionId, onEnded }: { sessionId: string; onEnde
   const [fontSize, setFontSize] = useState(15);
   /** Set once the terminal has failed to connect several times in a row: what to tell the learner. */
   const [trouble, setTrouble] = useState<string | null>(null);
+  /** A short clipboard note in the toolbar, such as "Copied". */
+  const [notice, setNotice] = useState<string | null>(null);
+  const noticeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const say = (text: string) => {
+    setNotice(text);
+    clearTimeout(noticeTimer.current);
+    noticeTimer.current = setTimeout(() => setNotice(null), NOTICE_MS);
+  };
+  const sayRef = useRef(say);
+  sayRef.current = say;
   const onEndedRef = useRef(onEnded);
   onEndedRef.current = onEnded;
 
@@ -50,6 +68,7 @@ export function TerminalPane({ sessionId, onEnded }: { sessionId: string; onEnde
     let failures = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let observer: ResizeObserver | undefined;
+    let removeMouseHandlers: (() => void) | undefined;
 
     const send = (msg: object) => {
       const ws = wsRef.current;
@@ -66,6 +85,11 @@ export function TerminalPane({ sessionId, onEnded }: { sessionId: string; onEnde
         screenReaderMode: true,
         scrollback: 5000,
         theme: { background: "#0d1117", foreground: "#d4d4d8", cursor: "#d4d4d8", selectionBackground: "#3b4a63" },
+        // Right-click is copy/paste (below), not "select the word under the mouse".
+        rightClickSelectsWord: false,
+        // Option is Alt on a Mac, so Option+B/F move by word in bash; Option+drag still selects inside vim or less.
+        macOptionIsMeta: true,
+        macOptionClickForcesSelection: true,
       });
       const fit = new FitAddon();
       term.loadAddon(fit);
@@ -73,8 +97,66 @@ export function TerminalPane({ sessionId, onEnded }: { sessionId: string; onEnde
       fit.fit();
       termRef.current = term;
       fitRef.current = fit;
-      // F6 moves focus out of the terminal (handled by the player), so the terminal must not swallow it.
-      term.attachCustomKeyEventHandler((e) => e.key !== "F6");
+      const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+      const copySelection = async (quiet = false) => {
+        const text = term.getSelection();
+        if (!text) return;
+        const ok = await writeClipboard(text);
+        if (!quiet || !ok) sayRef.current(ok ? "Copied" : "Copy blocked by the browser: use the Copy button");
+      };
+      const pasteClipboard = async () => {
+        const text = await readClipboard();
+        if (text === null) sayRef.current("This browser does not let the page read the clipboard here: press Ctrl+V");
+        else if (text) term.paste(text);
+        term.focus();
+      };
+      term.attachCustomKeyEventHandler((e) => {
+        const action = terminalKeyAction(e, term.hasSelection(), isMac);
+        if (action === "terminal") return true;
+        // "page" (F6, which the player uses to move focus) and "paste" go to the browser: its paste event reaches
+        // xterm.js, which pastes (bracketed when the shell asks for it) without any clipboard permission.
+        if (action === "copy" && e.type === "keydown") {
+          e.preventDefault();
+          void copySelection().then(() => term.clearSelection());
+        } else if (action === "copy") {
+          e.preventDefault();
+        }
+        return false;
+      });
+      // Copy on select, like a Linux terminal and the exam's remote desktop: once a drag ends (it can end
+      // outside the terminal, so the release is watched on the whole page), or when a double or triple click
+      // selects a word or line.
+      let selecting = false;
+      const onMouseDown = (e: MouseEvent) => {
+        if (e.button === 0) selecting = true;
+      };
+      const onMouseUp = (e: MouseEvent) => {
+        if (e.button !== 0 || !selecting) return;
+        selecting = false;
+        setTimeout(() => {
+          if (term.hasSelection()) void copySelection(true);
+        });
+      };
+      term.onSelectionChange(() => {
+        if (!selecting && term.hasSelection()) void copySelection(true);
+      });
+      // Right-click: copy the selection if there is one, else paste (Windows Terminal, PuTTY). The browser's menu
+      // would hide the terminal's, so it is never shown over the terminal. Capture phase: before xterm.js sees it.
+      const onContextMenu = (e: MouseEvent) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (term.hasSelection()) void copySelection().then(() => term.clearSelection());
+        else void pasteClipboard();
+      };
+      const el = host.current;
+      el.addEventListener("mousedown", onMouseDown, true);
+      document.addEventListener("mouseup", onMouseUp);
+      el.addEventListener("contextmenu", onContextMenu, true);
+      removeMouseHandlers = () => {
+        el.removeEventListener("mousedown", onMouseDown, true);
+        document.removeEventListener("mouseup", onMouseUp);
+        el.removeEventListener("contextmenu", onContextMenu, true);
+      };
       term.onData((data) => send({ type: "input", data }));
       term.onResize(({ cols, rows }) => send({ type: "resize", cols, rows }));
       observer = new ResizeObserver(() => fit.fit());
@@ -138,6 +220,8 @@ export function TerminalPane({ sessionId, onEnded }: { sessionId: string; onEnde
       disposed = true;
       clearTimeout(timer);
       observer?.disconnect();
+      removeMouseHandlers?.();
+      clearTimeout(noticeTimer.current);
       wsRef.current?.close();
       wsRef.current = null;
       termRef.current?.dispose();
@@ -153,18 +237,15 @@ export function TerminalPane({ sessionId, onEnded }: { sessionId: string; onEnde
   }, [fontSize]);
 
   const paste = async () => {
-    try {
-      const text = await navigator.clipboard.readText();
-      const ws = wsRef.current;
-      if (text && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "input", data: text }));
-      termRef.current?.focus();
-    } catch {
-      // Clipboard permission denied: Ctrl+Shift+V or the browser's paste still work.
-    }
+    const text = await readClipboard();
+    if (text === null) say("This browser does not let the page read the clipboard here: press Ctrl+V in the terminal");
+    else if (text) termRef.current?.paste(text);
+    termRef.current?.focus();
   };
   const copy = async () => {
     const text = termRef.current?.getSelection();
-    if (text) await navigator.clipboard.writeText(text).catch(() => undefined);
+    if (text) say((await writeClipboard(text)) ? "Copied" : "Copy blocked by the browser");
+    else say("Select text in the terminal first");
     termRef.current?.focus();
   };
 
@@ -177,7 +258,10 @@ export function TerminalPane({ sessionId, onEnded }: { sessionId: string; onEnde
             className={`size-2 rounded-full ${state === "connected" ? "bg-green-400" : state === "ended" ? "bg-zinc-500" : "bg-amber-400"}`}
           />
           {LABEL[state]}
-          <span className="text-white/60">· candidate@workstation · F6 leaves the terminal</span>
+          <span className="text-white/60">· candidate@workstation · select to copy, right-click to paste · F6 leaves the terminal</span>
+        </span>
+        <span aria-live="polite" data-testid="terminal-notice" className="text-white/80">
+          {notice}
         </span>
         <span className="flex items-center gap-1">
           <Button type="button" size="sm" variant="ghost" className="text-terminal-foreground hover:bg-white/10 hover:text-white" onClick={copy}>

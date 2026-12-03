@@ -38,7 +38,9 @@ export function QuickSearch({ className }: { className?: string }) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const combo = (e.key === "k" || e.key === "K") && (e.metaKey || e.ctrlKey) && !e.altKey;
+      // Ctrl+K in the lab terminal is bash's "delete to the end of the line", so the terminal keeps it.
+      const inTerminal = e.target instanceof HTMLElement && Boolean(e.target.closest(".xterm"));
+      const combo = (e.key === "k" || e.key === "K") && (e.metaKey || e.ctrlKey) && !e.altKey && !inTerminal;
       const slash = e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey && !typingTarget(e.target);
       if (combo || slash) {
         e.preventDefault();

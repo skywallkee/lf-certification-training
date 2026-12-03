@@ -241,3 +241,79 @@ test("the lab player says what is wrong when the terminal cannot connect, and re
     await expect(page).toHaveURL(/\/labs\/history\//, { timeout: 30_000 });
   }
 });
+
+test("the lab terminal copies and pastes like a desktop terminal and passes line-editing keys to the shell", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const clipboard = {
+    read: () => page.evaluate(() => navigator.clipboard.readText()),
+    write: (text: string) => page.evaluate((t) => navigator.clipboard.writeText(t), text),
+  };
+  await signIn(page, "golden@example.com");
+  await page.goto(`/labs/${LAB}`);
+  await page.getByRole("button", { name: "Start lab" }).click();
+  await expect(page).toHaveURL(/\/labs\/sessions\//);
+  await page.locator("[data-region=terminal][data-state=connected]").waitFor({ timeout: 30_000 });
+  const terminal = page.getByTestId("terminal");
+  // The browser's own right-click menu must not open over the terminal: the event's default is prevented once it
+  // has been dispatched.
+  await page.evaluate(() => {
+    window.addEventListener("contextmenu", (e) => setTimeout(() => document.body.setAttribute("data-menu-blocked", String(e.defaultPrevented))), true);
+  });
+  try {
+    await terminal.click();
+
+    // Line-editing keys reach the shell as the bytes bash expects (the fake shell shows control bytes as ^X), and
+    // Ctrl+K stays in the terminal instead of opening the page's search.
+    for (const key of ["Control+A", "Control+E", "Alt+B", "Alt+F", "Control+ArrowLeft", "Control+ArrowRight", "Home", "End", "Control+K", "Control+U", "Control+R"]) {
+      await page.keyboard.press(key);
+    }
+    await expect(terminal).toContainText("^A^E^[b^[f^[[1;5D^[[1;5C^[[H^[[F^K^U^R");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    // Ctrl+C with nothing selected interrupts, as in bash.
+    await page.keyboard.press("Control+C");
+    await expect(terminal).toContainText("^R^C");
+
+    // Selecting text copies it (here a triple-click on a line).
+    await page.keyboard.type("echo copy-me-123");
+    await page.keyboard.press("Enter");
+    // Real mouse events at the row's place: the terminal's screen-reader layer sits on top of the rows.
+    const row = page.locator(".xterm-rows > div", { hasText: "fake: echo copy-me-123" });
+    const box = await row.boundingBox();
+    if (!box) throw new Error("the output row is not on screen");
+    const selectRow = () => page.mouse.click(box.x + 20, box.y + box.height / 2, { clickCount: 3 });
+    await selectRow();
+    await expect.poll(clipboard.read).toContain("fake: echo copy-me-123");
+
+    // Ctrl+C while text is selected copies it and does not interrupt.
+    await clipboard.write("stale");
+    const before = await terminal.innerText();
+    const ctrlCCount = (before.match(/\^C/g) ?? []).length;
+    await selectRow();
+    await clipboard.write("stale");
+    await page.keyboard.press("Control+C");
+    await expect.poll(clipboard.read).toContain("fake: echo copy-me-123");
+    expect(((await terminal.innerText()).match(/\^C/g) ?? []).length).toBe(ctrlCCount);
+    // ...and the selection is gone, so the next Ctrl+C interrupts again.
+    await page.keyboard.press("Control+C");
+    await expect.poll(async () => ((await terminal.innerText()).match(/\^C/g) ?? []).length).toBe(ctrlCCount + 1);
+
+    // Ctrl+V and Shift+Insert paste.
+    await clipboard.write("pasted-with-ctrl-v");
+    await page.keyboard.press("Control+V");
+    await expect(terminal).toContainText("pasted-with-ctrl-v");
+    await clipboard.write("pasted-with-shift-insert");
+    await page.keyboard.press("Shift+Insert");
+    await expect(terminal).toContainText("pasted-with-shift-insert");
+    await page.keyboard.press("Control+C");
+
+    // Right-click with nothing selected pastes, and the browser's menu stays closed.
+    await clipboard.write("pasted-with-right-click");
+    await terminal.click({ button: "right" });
+    await expect(terminal).toContainText("pasted-with-right-click");
+    await expect(page.locator("body")).toHaveAttribute("data-menu-blocked", "true");
+  } finally {
+    await page.getByRole("button", { name: "Finish" }).click();
+    await page.getByRole("button", { name: "Finish and delete cluster" }).click();
+    await expect(page).toHaveURL(/\/labs\/history\//, { timeout: 30_000 });
+  }
+});

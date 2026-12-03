@@ -87,6 +87,8 @@ RUN useradd --create-home --shell /bin/bash candidate \
 RUN printf '%s\n' 'Host *' '  StrictHostKeyChecking no' '  UserKnownHostsFile /dev/null' '  LogLevel ERROR' > /etc/ssh/ssh_config.d/lfct.conf
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/lab-entrypoint
 COPY --chmod=0644 tmux.conf /etc/tmux.conf
+# Line editing keys (Home/End, Ctrl+Left/Right, Ctrl+Delete...) as a desktop terminal on Ubuntu has them.
+COPY --chmod=0644 inputrc /etc/inputrc
 # Starts as root: the entrypoint installs the kubeconfigs for both users, then ttyd runs the learner's shell as
 # "candidate" (su), and the grader role only idles for `docker exec`.
 ENTRYPOINT ["/usr/local/bin/lab-entrypoint"]
