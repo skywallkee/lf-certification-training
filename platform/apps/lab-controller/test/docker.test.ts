@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseAllDocuments } from "yaml";
 import { METRICS_SERVER_IMAGE, TRAEFIK_IMAGE } from "../src/config.ts";
-import { describeClusters, k3sDisabledAddons, qualifiedImage } from "../src/provider/docker.ts";
+import { describeClusters, k3sDisabledAddons, mirrorReference, qualifiedImage } from "../src/provider/docker.ts";
 import { initScript, joinScript, kubeadmConfig, nodeContainerOptions, POD_SUBNET } from "../src/provider/kubeadm.ts";
 
 describe("qualifiedImage", () => {
@@ -66,5 +66,20 @@ describe("kubeadm clusters", () => {
     const options = nodeContainerOptions({ containerName: "c", hostname: "node01", image: "node:local", network: "net", aliases: ["node01"], labels: {}, binds: ["vol:/lfct/output"] });
     expect(options.HostConfig).toMatchObject({ Privileged: true, CgroupnsMode: "private", Tmpfs: { "/tmp": "", "/run": "" }, Binds: ["/lib/modules:/lib/modules:ro", "vol:/lfct/output"] });
     expect(options).toMatchObject({ Hostname: "node01", Tty: true, Volumes: { "/var": {} } });
+  });
+});
+
+describe("mirrorReference", () => {
+  it("finds a Docker Hub image on a mirror of Docker Hub", () => {
+    expect(mirrorReference("nginx:1.29-alpine", "mirror.gcr.io")).toBe("mirror.gcr.io/library/nginx:1.29-alpine");
+    expect(mirrorReference("rancher/k3s:v1.34.13-k3s1", "mirror.gcr.io")).toBe("mirror.gcr.io/rancher/k3s:v1.34.13-k3s1");
+    expect(mirrorReference("docker.io/library/busybox:1.37", "mirror.gcr.io")).toBe("mirror.gcr.io/library/busybox:1.37");
+  });
+
+  it("leaves other registries, digests and a missing mirror alone", () => {
+    expect(mirrorReference("registry.k8s.io/pause:3.10", "mirror.gcr.io")).toBeNull();
+    expect(mirrorReference("localhost:5000/shop:1", "mirror.gcr.io")).toBeNull();
+    expect(mirrorReference("nginx@sha256:abc", "mirror.gcr.io")).toBeNull();
+    expect(mirrorReference("nginx:1.29-alpine", "")).toBeNull();
   });
 });

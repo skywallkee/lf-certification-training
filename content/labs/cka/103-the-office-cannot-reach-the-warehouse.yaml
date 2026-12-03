@@ -1,0 +1,120 @@
+id: cka-switching-routing-the-office-cannot-reach-the-warehouse
+title: "The office cannot reach the warehouse"
+summary: "Two small networks hang off one Linux host that should route between them. Three things are wrong: a missing default route, a wrong gateway, and a router that does not forward."
+lessons: [cka-switching-routing-and-gateways]
+competencies:
+  - cka/cluster-architecture-installation-configuration/prepare-underlying-infrastructure-installing
+  - cka/troubleshooting/troubleshoot-services-networking
+type: fix
+level: 2
+minutes: 18
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+docs:
+  - title: "Kubernetes docs: Cluster Networking"
+    url: https://kubernetes.io/docs/concepts/cluster-administration/networking/
+  - title: "Kubernetes docs: Container Runtimes (network configuration)"
+    url: https://kubernetes.io/docs/setup/production-environment/container-runtimes/#prerequisite-ipv4-forwarding-optional
+
+scenario: |
+  Before Larkspur Outfitters had a cluster it had two networks and one Linux box between them, and the
+  network team rebuilt that setup on `node01` to train new colleagues. The office is the network namespace
+  `office` with the address `10.60.1.10/24`; the warehouse is the namespace `warehouse` with `10.60.2.10/24`.
+  `node01` itself is the router, with `10.60.1.1` on the interface `veth-office` and `10.60.2.1` on
+  `veth-warehouse`. Nobody in the office can reach the warehouse. Work on `node01` with `sudo`; a command runs
+  inside a namespace with `sudo ip netns exec office ...`.
+
+setup: |
+  ssh node01 'set -e
+    for net in office:1 warehouse:2; do
+      name=${net%:*}; n=${net#*:}
+      ip netns add $name
+      ip link add veth-$name type veth peer name eth0 netns $name
+      ip address add 10.60.$n.1/24 dev veth-$name
+      ip link set veth-$name up
+      ip -n $name link set lo up
+      ip -n $name address add 10.60.$n.10/24 dev eth0
+      ip -n $name link set eth0 up
+    done
+    ip -n warehouse route add default via 10.60.2.254
+    sysctl -qw net.ipv4.conf.veth-office.forwarding=0'
+
+tasks:
+  - id: office
+    title: The office reaches the warehouse
+    weight: 60
+    goal: |
+      A ping from the namespace `office` to `10.60.2.10` must be answered. Find out, hop by hop, where the
+      packets stop. The addresses of both networks are right and stay as they are: the two networks must
+      remain separate, with `node01` routing between them.
+    hints:
+      - "Check each hop on its own: can the office reach its own gateway `10.60.1.1`? Does it know where to send packets for another network (`ip netns exec office ip route`)? See 'The default gateway' in the lesson."
+      - "A request that arrives is only half a ping. The warehouse must know the way back, and its gateway must be an address that exists. See 'Routing: between networks' in the lesson."
+      - "With both default routes right, the router still has to pass packets from one interface to the other. `sysctl net.ipv4.conf.veth-office.forwarding` shows whether it does for packets that come in from the office. See 'A Linux host as a router' in the lesson."
+    checks:
+      - id: office-to-warehouse
+        description: The office can ping the warehouse
+        failMessage: A ping from the namespace office to 10.60.2.10 gets no answer.
+        script: |
+          ssh node01 'ip netns exec office ping -c 1 -W 2 10.60.2.10 >/dev/null'
+      - id: networks-unchanged
+        guard: true
+        description: Both networks keep their addresses and stay separate
+        failMessage: An address of the office, the warehouse or the router was changed, or the two namespaces were connected directly. The addressing is right; the routing is not.
+        script: |
+          [ "$(ssh node01 'ip -n office -brief address show dev eth0; ip -n warehouse -brief address show dev eth0; ip -brief address show dev veth-office; ip -brief address show dev veth-warehouse' | awk '{print $3}' | tr '\n' ' ')" = "10.60.1.10/24 10.60.2.10/24 10.60.1.1/24 10.60.2.1/24 " ]
+          [ "$(ssh node01 'ip -n office -brief link; ip -n warehouse -brief link' | grep -vc '^lo ')" = 2 ]
+
+  - id: warehouse
+    title: And the other way round
+    weight: 40
+    goal: |
+      The warehouse must be able to start a connection to the office as well: a ping from the namespace
+      `warehouse` to `10.60.1.10` must be answered.
+    hints:
+      - "Forwarding is switched per interface on which a packet comes in. The office's side may be open while the warehouse's is not, or the other way round."
+      - "Compare `sysctl net.ipv4.conf.veth-warehouse.forwarding` with the office's value, and check the warehouse's default route once more."
+      - "`sudo ip netns exec warehouse ping -c 1 10.60.1.10` is the test."
+    checks:
+      - id: warehouse-to-office
+        description: The warehouse can ping the office
+        failMessage: A ping from the namespace warehouse to 10.60.1.10 gets no answer.
+        script: |
+          ssh node01 'ip netns exec warehouse ping -c 1 -W 2 10.60.1.10 >/dev/null'
+      - id: node-still-works
+        guard: true
+        description: node01 is still a healthy node of the cluster
+        failMessage: node01 is no longer Ready. Something that the cluster needs was changed on it.
+        script: |
+          [ "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+
+solutions:
+  - title: Add the missing route, replace the wrong one, switch forwarding on for the interface
+    script: |
+      ssh node01 'sudo ip -n office route add default via 10.60.1.1'
+      ssh node01 'sudo ip -n warehouse route replace default via 10.60.2.1'
+      ssh node01 'sudo sysctl -w net.ipv4.conf.veth-office.forwarding=1'
+  - title: Routes for exactly the other network, forwarding through /proc
+    script: |
+      ssh node01 'sudo ip netns exec office ip route add 10.60.2.0/24 via 10.60.1.1'
+      ssh node01 'sudo ip netns exec warehouse ip route del default'
+      ssh node01 'sudo ip netns exec warehouse ip route add 10.60.1.0/24 via 10.60.2.1 dev eth0'
+      ssh node01 'echo 1 | sudo tee /proc/sys/net/ipv4/conf/veth-office/forwarding'
+
+wrong:
+  - title: Only the office's default route
+    fails: office-to-warehouse
+    script: |
+      ssh node01 'sudo ip -n office route add default via 10.60.1.1'
+  - title: Both routes, but the router still does not forward
+    fails: office-to-warehouse
+    script: |
+      ssh node01 'sudo ip -n office route add default via 10.60.1.1'
+      ssh node01 'sudo ip -n warehouse route replace default via 10.60.2.1'
+  - title: Putting the warehouse into the office's network
+    fails: networks-unchanged
+    script: |
+      ssh node01 'sudo ip -n warehouse address add 10.60.1.20/24 dev eth0'
+      ssh node01 'sudo ip link add direct type veth peer name direct0 netns office'

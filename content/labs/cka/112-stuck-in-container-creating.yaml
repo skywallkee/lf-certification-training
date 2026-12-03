@@ -1,0 +1,147 @@
+id: cka-cni-in-kubernetes-stuck-in-container-creating
+title: "Stuck in ContainerCreating"
+summary: "New pods on one node never get past ContainerCreating. Follow the trail from the pod's events to the node's CNI configuration, and find out which plugin really wires the pods of this cluster."
+lessons: [cka-cni-in-kubernetes]
+competencies:
+  - cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+  - cka/troubleshooting/troubleshoot-services-networking
+type: fix
+level: 2
+minutes: 15
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Network Plugins"
+    url: https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/
+  - title: "Kubernetes docs: Troubleshooting CNI plugin-related errors"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/migrating-from-dockershim/troubleshooting-cni-plugin-related-errors/
+
+scenario: |
+  A contractor "evaluated a faster network plugin" on `node01` of Larkspur Outfitters' cluster last week and
+  said he had removed everything again. Pods that were running then are still fine. But the returns desk,
+  rolled out this morning, sits in `ContainerCreating` and has for hours. The node is `Ready`, the images are
+  there, and the scheduler did its part.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: returns-desk
+    namespace: shop
+  spec:
+    replicas: 0
+    selector:
+      matchLabels:
+        app: returns-desk
+    template:
+      metadata:
+        labels:
+          app: returns-desk
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+
+# A second CNI configuration that sorts before the real one and names a plugin that is not installed.
+setup: |
+  ssh node01 'cat > /etc/cni/net.d/00-fastnet.conflist' <<CONFIG
+  {
+    "cniVersion": "1.0.0",
+    "name": "fastnet",
+    "plugins": [
+      { "type": "fastnet", "ipam": { "type": "host-local", "ranges": [[{ "subnet": "10.99.0.0/24" }]] } }
+    ]
+  }
+  CONFIG
+  sleep 5
+  kubectl -n shop scale deployment returns-desk --replicas=2
+  timeout 120 sh -c 'until kubectl -n shop get events --field-selector reason=FailedCreatePodSandBox -o name 2>/dev/null | grep -q .; do sleep 2; done'
+
+tasks:
+  - id: fix
+    title: Get the returns desk its network
+    weight: 65
+    goal: |
+      Find out why new pods on `node01` get no network and repair the node, so that both pods of the
+      Deployment `returns-desk` in `shop` run. The network plugin this cluster was built with must stay in use.
+    hints:
+      - "`kubectl -n shop describe pod` on one of the stuck pods: the events name the step that fails and the thing that is missing."
+      - "The container runtime reads the network configuration from a directory on the node and looks for the plugin's program in another. If there are several configuration files, it takes the first by name. See 'How it works' in the lesson."
+      - "`ssh node01 ls /etc/cni/net.d /opt/cni/bin`: one configuration file names a plugin that has no program in `/opt/cni/bin`. Remove that file."
+    checks:
+      - id: returns-desk-runs
+        description: Both pods of returns-desk run
+        failMessage: The Deployment returns-desk in shop does not have two available pods.
+        wait: 120s
+        script: |
+          [ "$(kubectl -n shop get deployment returns-desk -o jsonpath='{.status.availableReplicas}')" = 2 ]
+      - id: pods-on-cluster-network
+        description: The pods have addresses from node01's pod range
+        failMessage: The pods of returns-desk are not on the cluster's pod network of node01.
+        wait: 120s
+        script: |
+          cidr=$(kubectl get node node01 -o jsonpath='{.spec.podCIDR}')
+          [ "$(kubectl -n shop get pods -l app=returns-desk -o json | jq --arg p "${cidr%.*}." '[.items[] | select(.status.phase == "Running" and .spec.nodeName == "node01" and (.spec.hostNetwork // false) == false and (.status.podIP // "" | startswith($p)))] | length')" = 2 ]
+      - id: real-plugin-stays
+        guard: true
+        description: The cluster's own CNI configuration is still on node01
+        failMessage: The CNI configuration this cluster was built with is gone from /etc/cni/net.d on node01.
+        script: |
+          [ -n "$(ssh node01 'ls /etc/cni/net.d' | grep -i kindnet)" ]
+
+  - id: plugin
+    title: Name the plugin that wires the pods
+    weight: 35
+    goal: |
+      Once it works: which CNI plugin creates the network interface of a pod on `node01`? Read it from the
+      configuration the runtime uses and write the plugin's type, one word, to `/opt/answers/cni-plugin.txt`
+      on your workstation.
+    hints:
+      - "The configuration is a JSON file with a list of plugins. Each has a `type`, and the type is the name of a program."
+      - "The first plugin in the list creates the interface; its `ipam` part only chooses the address. See 'What it is made of' in the lesson."
+      - "`ssh node01 sudo cat /etc/cni/net.d/10-kindnet.conflist`: the `type` of the first entry under `plugins`."
+    checks:
+      - id: plugin-named
+        description: The file names the interface plugin of node01's CNI configuration
+        failMessage: /opt/answers/cni-plugin.txt does not hold the type of the plugin that creates the pods' interfaces on node01.
+        runIn: workstation
+        script: |
+          want=$(ssh node01 'cat /etc/cni/net.d/*kindnet*' | jq -r '.plugins[0].type')
+          [ -n "$want" ]
+          [ "$(tr -d '[:space:]' < /opt/answers/cni-plugin.txt)" = "$want" ]
+
+solutions:
+  - title: Remove the leftover configuration, read the type with jq
+    script: |
+      ssh node01 'sudo rm /etc/cni/net.d/00-fastnet.conflist'
+      ssh node01 'sudo cat /etc/cni/net.d/10-kindnet.conflist' | jq -r '.plugins[0].type' > /opt/answers/cni-plugin.txt
+  - title: Move it out of the directory, recreate the stuck pods
+    script: |
+      ssh node01 'sudo mv /etc/cni/net.d/00-fastnet.conflist /root/'
+      kubectl -n shop delete pods -l app=returns-desk --wait=false
+      ssh node01 'sudo grep -m1 "\"type\"" /etc/cni/net.d/10-kindnet.conflist' | sed 's/.*"type": *"\([^"]*\)".*/\1/' > /opt/answers/cni-plugin.txt
+
+wrong:
+  - title: Recreating the pods and restarting the kubelet
+    fails: returns-desk-runs
+    script: |
+      kubectl -n shop delete pods -l app=returns-desk --wait=false
+      ssh node01 'sudo systemctl restart kubelet'
+  - title: Host networking to get around the plugin
+    fails: pods-on-cluster-network
+    script: |
+      kubectl -n shop patch deployment returns-desk --type merge -p '{"spec":{"replicas":1,"template":{"spec":{"hostNetwork":true}}}}'
+  - title: The address plugin instead of the interface plugin
+    fails: plugin-named
+    script: |
+      ssh node01 'sudo rm /etc/cni/net.d/00-fastnet.conflist'
+      echo host-local > /opt/answers/cni-plugin.txt

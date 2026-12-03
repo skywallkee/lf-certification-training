@@ -1,0 +1,163 @@
+id: cka-service-networking-where-a-cluster-ip-lives
+title: "Where a ClusterIP lives"
+summary: "Follow a Service from its object to the node: find the range ClusterIPs come from, give a Service a fixed address in it, and find the rule on the node that makes the address work."
+lessons: [cka-service-networking]
+competencies:
+  - cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+  - cka/troubleshooting/troubleshoot-services-networking
+type: investigate
+level: 2
+minutes: 18
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Virtual IPs and Service Proxies"
+    url: https://kubernetes.io/docs/reference/networking/virtual-ips/
+  - title: "Kubernetes docs: Service ClusterIP allocation"
+    url: https://kubernetes.io/docs/concepts/services-networking/cluster-ip-allocation/
+
+scenario: |
+  An old billing system at Larkspur Outfitters cannot resolve names; it can only be given one IP address, once,
+  in a file nobody dares to touch. It has to reach the price list, so the price list needs a Service address
+  that never changes. The network team also wants it written down where that address actually exists, because
+  "it does not show up on any interface" was the last answer they got.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: price-list
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: price-list
+    template:
+      metadata:
+        labels:
+          app: price-list
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl -n shop rollout status deployment price-list --timeout=150s
+
+tasks:
+  - id: range
+    title: The range ClusterIPs come from
+    weight: 30
+    goal: |
+      Find the address range from which this cluster gives out ClusterIPs, and the mode in which kube-proxy
+      runs. Write two lines to `/opt/answers/service-network.txt` on your workstation: `range=` followed by
+      the range in CIDR form, and `mode=` followed by the mode, for example `range=172.20.0.0/16`.
+    hints:
+      - "The range is a setting of the component that hands the addresses out, not of kube-proxy."
+      - "The API server gets it as a flag, and kube-proxy keeps its settings in a ConfigMap in `kube-system`. See 'What it is made of' in the lesson."
+      - "`kubectl -n kube-system get pod kube-apiserver-controlplane -o yaml | grep service-cluster-ip-range` and `kubectl -n kube-system get configmap kube-proxy -o yaml | grep mode`."
+    checks:
+      - id: service-range
+        description: The file holds the cluster's service range and kube-proxy's mode
+        failMessage: /opt/answers/service-network.txt does not hold the range ClusterIPs come from and the mode of kube-proxy.
+        runIn: workstation
+        script: |
+          range=$(kubectl -n kube-system get pod kube-apiserver-controlplane -o json | jq -r '.spec.containers[0].command[] | select(startswith("--service-cluster-ip-range=")) | sub(".*="; "")')
+          [ -n "$range" ]
+          [ "$(tr -d ' \r' < /opt/answers/service-network.txt | grep -v '^$' | tr 'A-Z' 'a-z' | sort | tr '\n' ' ')" = "mode=iptables range=$range " ]
+
+  - id: fixed
+    title: A Service address that never changes
+    weight: 35
+    goal: |
+      Create a Service named `price-list` in `shop` for the pods of the Deployment `price-list`, on port 80,
+      with the ClusterIP `10.96.77.7`. A request to `http://10.96.77.7` from a pod in the cluster must be
+      answered by the price list.
+    hints:
+      - "A Service may ask for its address, as long as the address is inside the service range and free."
+      - "The field is `spec.clusterIP`. It can only be set when the Service is created. See 'Using it' in the lesson."
+      - "`kubectl -n shop expose deployment price-list --port=80 --cluster-ip=10.96.77.7`"
+    checks:
+      - id: fixed-address-answers
+        description: The Service price-list answers on 10.96.77.7
+        failMessage: There is no Service price-list in shop with the ClusterIP 10.96.77.7 that answers requests from inside the cluster with the price list's pods.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get service price-list -o jsonpath='{.spec.clusterIP} {.spec.ports[0].port} {.spec.selector.app}')" = "10.96.77.7 80 price-list" ]
+          kubectl -n default run "probe-$$-$RANDOM" --rm -i --quiet --restart=Never --image=busybox:1.37 -- wget -qO- -T 3 http://10.96.77.7 | grep -qi nginx
+
+  - id: rule
+    title: The rule behind the address
+    weight: 35
+    goal: |
+      No interface on any node carries `10.96.77.7`. On `node01`, find the chain in the `nat` table of
+      iptables to which kube-proxy sends packets for this address, and write the chain's name alone to
+      `/opt/answers/service-chain.txt`. It starts with `KUBE-SVC-`.
+    hints:
+      - "kube-proxy writes one rule per Service into a chain that every packet passes. The rule matches the ClusterIP and jumps."
+      - "`sudo iptables -t nat -S KUBE-SERVICES` on the node prints those rules, with the Service's name as a comment. See 'How it works' in the lesson."
+      - "`ssh node01 sudo iptables -t nat -S KUBE-SERVICES | grep 10.96.77.7`: the word after `-j` is the chain."
+    checks:
+      - id: service-chain
+        description: The file names the chain kube-proxy made for the Service
+        failMessage: /opt/answers/service-chain.txt does not hold the name of the chain that the rule for 10.96.77.7 jumps to on node01.
+        runIn: workstation
+        script: |
+          want=$(ssh node01 'iptables -t nat -S KUBE-SERVICES' | grep -- '-d 10.96.77.7/32' | grep -o 'KUBE-SVC-[A-Z0-9]*' | head -n 1)
+          [ -n "$want" ]
+          [ "$(tr -d '[:space:]' < /opt/answers/service-chain.txt)" = "$want" ]
+
+solutions:
+  - title: kubectl expose with a cluster IP, grep on the node's rules
+    script: |
+      range=$(kubectl -n kube-system get pod kube-apiserver-controlplane -o yaml | grep -o 'service-cluster-ip-range=.*' | cut -d= -f2)
+      mode=$(kubectl -n kube-system get configmap kube-proxy -o jsonpath='{.data.config\.conf}' | grep '^mode:' | awk '{print $2}' | tr -d '"')
+      printf 'range=%s\nmode=%s\n' "$range" "$mode" > /opt/answers/service-network.txt
+      kubectl -n shop expose deployment price-list --port=80 --cluster-ip=10.96.77.7
+      timeout 60 sh -c 'until ssh node01 sudo iptables -t nat -S KUBE-SERVICES | grep -q 10.96.77.7; do sleep 2; done'
+      ssh node01 sudo iptables -t nat -S KUBE-SERVICES | grep 10.96.77.7 | grep -o 'KUBE-SVC-[A-Z0-9]*' > /opt/answers/service-chain.txt
+  - title: A manifest, the range from kubeadm's own record, iptables-save
+    script: |
+      range=$(kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' | grep serviceSubnet | awk '{print $2}')
+      printf 'mode=iptables\nrange=%s\n' "$range" > /opt/answers/service-network.txt
+      kubectl apply -f - <<MANIFEST
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: price-list
+        namespace: shop
+      spec:
+        clusterIP: 10.96.77.7
+        selector:
+          app: price-list
+        ports:
+          - port: 80
+      MANIFEST
+      timeout 60 sh -c 'until ssh node01 sudo iptables-save -t nat | grep -q "10.96.77.7/32.*KUBE-SVC"; do sleep 2; done'
+      ssh node01 sudo iptables-save -t nat | grep -- '-A KUBE-SERVICES.*10.96.77.7/32' | sed 's/.*-j //' > /opt/answers/service-chain.txt
+
+wrong:
+  - title: The pod network instead of the service range
+    fails: service-range
+    script: |
+      printf 'range=10.244.0.0/16\nmode=iptables\n' > /opt/answers/service-network.txt
+  - title: A Service with whatever address it is given
+    fails: fixed-address-answers
+    script: |
+      kubectl -n shop expose deployment price-list --port=80
+  - title: The chain of the cluster's DNS Service
+    fails: service-chain
+    script: |
+      kubectl -n shop expose deployment price-list --port=80 --cluster-ip=10.96.77.7
+      sleep 10
+      ssh node01 sudo iptables -t nat -S KUBE-SERVICES | grep 'kube-dns:dns-tcp' | grep -o 'KUBE-SVC-[A-Z0-9]*' > /opt/answers/service-chain.txt
