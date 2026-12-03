@@ -58,6 +58,32 @@ describe("terminal relay: connections it turns away", () => {
     expect(warn.mock.calls.flat().join(" ")).toMatch(/closed a terminal connection: its token is missing, expired/);
   });
 
+  it("the probe answers the app's own origin with one ok message and a normal close", async () => {
+    const out = await new Promise<{ messages: string[]; closed: number }>((resolve, reject) => {
+      const messages: string[] = [];
+      const ws = new WebSocket(`ws://${base}/terminal/probe`, { origin: "http://localhost:4000" });
+      ws.on("message", (d) => messages.push(d.toString()));
+      ws.on("close", (code) => resolve({ messages, closed: code }));
+      ws.on("error", reject);
+    });
+    expect(out).toEqual({ messages: ['{"type":"probe","ok":true}'], closed: 1000 });
+  });
+
+  it("the probe refuses another origin the way a terminal would", async () => {
+    warn.mockClear();
+    const out = await new Promise<{ status: number; body: string }>((resolve) => {
+      const ws = new WebSocket(`ws://${base}/terminal/probe`, { origin: "http://100.64.0.1:4000" });
+      ws.on("unexpected-response", (_req, res) => {
+        let body = "";
+        res.on("data", (d: Buffer) => (body += d.toString()));
+        res.on("end", () => resolve({ status: res.statusCode!, body }));
+      });
+      ws.on("error", () => undefined);
+    });
+    expect(out.status).toBe(403);
+    expect(out.body).toContain("http://100.64.0.1:4000 is not allowed");
+  });
+
   it("says so when a terminal request arrives without its upgrade headers", async () => {
     warn.mockClear();
     const res = await fetch(`http://${base}${path}`);

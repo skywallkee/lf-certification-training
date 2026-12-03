@@ -61,6 +61,9 @@ export default async function AdminPage() {
             <Link href="/admin/analytics" className="text-sm font-medium">
               Analytics: learners and usage
             </Link>
+            <Link href="/admin/health" className="text-sm font-medium">
+              System health
+            </Link>
             <Link href="/admin/discussions" className="text-sm font-medium">
               Discussions: {openReports === 0 ? "moderation" : `${openReports} open report${openReports === 1 ? "" : "s"}`}
             </Link>

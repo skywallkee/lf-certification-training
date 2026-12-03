@@ -102,7 +102,7 @@ function PlanCard({ p, today, max, check }: { p: CertPlan; today: string; max: s
 
         {later.length > 0 ? (
           <details className="group" open={later.length <= 4}>
-            <summary className="min-h-6 cursor-pointer text-sm font-semibold">Weeks ahead ({later.length})</summary>
+            <summary className="cursor-pointer py-0.5 text-sm font-semibold">Weeks ahead ({later.length})</summary>
             <div className="mt-2 overflow-x-auto">
               <table className="w-full min-w-[360px] text-sm">
                 <caption className="sr-only">{code} plan, week by week</caption>
@@ -134,7 +134,7 @@ function PlanCard({ p, today, max, check }: { p: CertPlan; today: string; max: s
         ) : null}
 
         <details className="border-t pt-4">
-          <summary className="min-h-6 cursor-pointer text-sm font-semibold">Change the exam date</summary>
+          <summary className="cursor-pointer py-0.5 text-sm font-semibold">Change the exam date</summary>
           <div className="mt-3">
             <ExamDateForm cert={code} date={p.date.examOn} booked={p.date.booked} today={today} max={max} check={check} />
           </div>
@@ -230,7 +230,7 @@ export default async function PlanPage() {
 
         {others.length > 0 ? (
           <details className="rounded-lg border bg-card p-6">
-            <summary className="min-h-6 cursor-pointer text-base font-semibold">Plan another cert</summary>
+            <summary className="cursor-pointer text-base font-semibold">Plan another cert</summary>
             <p className="mt-2 text-[15px] text-muted-foreground">Add an exam date to any cert to get a plan for it too.</p>
             <div className="mt-4">
               <ExamDateForm cert={others[0]!.code} date={null} booked={false} today={today} max={max} choices={others.map((c) => ({ code: c.code, name: c.name }))} check={check} />

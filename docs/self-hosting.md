@@ -111,8 +111,10 @@ docker compose ps                   # web, lab-controller, postgres, mailpit, na
 scripts/tailscale-serve.sh          # HTTPS on the tailnet: 443, 8443, 8444, 8445, and 8446 for the status page
 ```
 
-Open `https://<server>.ts.net` from any device in your tailnet, sign up with the admin email, and start a lab to
-check that the terminal and the Documentation tab work. Docker starts on boot, the containers restart on their
+Run `scripts/smoke.sh` on the server: it checks the app, its database, the lab controller and that the terminal
+WebSocket at `LAB_TERMINAL_URL` accepts pages from `APP_URL`. Then open `https://<server>.ts.net` from any device in
+your tailnet, sign up with the admin email, open Admin > System health (it opens the terminal connection from that
+device's browser), and start a lab to check that the terminal and the Documentation tab work. Docker starts on boot, the containers restart on their
 own, and `tailscale serve` keeps its settings across reboots.
 
 ## 5. Invite people
@@ -262,7 +264,8 @@ Migrations and content load run automatically in the `setup` step. Running labs 
 |---------|-------|
 | A required variable is missing | `docker compose config` names it; run `scripts/selfhost-init.sh` or set it in `.env` |
 | The page does not load | `tailscale serve status`; `docker compose ps`; is MagicDNS on, and is the device in the tailnet? |
-| Terminal stays on "connecting" | `LAB_TERMINAL_URL` must be `wss://<server>.ts.net:8443`, and port 8443 must be in `tailscale serve status` |
+| Something does not work and you do not know what | `scripts/smoke.sh` on the server, and Admin > System health in the browser that has the problem |
+| Terminal stays on "connecting" | Admin > System health in that browser names the cause; `LAB_TERMINAL_URL` must be `wss://<server>.ts.net:8443`, and port 8443 must be in `tailscale serve status` |
 | The Documentation tab is blank | `LAB_DOCS_URL` must name 8444 and 8445 on the same server name; ports 4011 and 4012 must be up (`docker compose logs lab-controller`) |
 | Labs fail with "too many open files" | the inotify settings in step 1 |
 | Labs never start | `docker compose logs lab-controller`; free memory with `free -h` |
