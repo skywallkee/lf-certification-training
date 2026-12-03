@@ -102,6 +102,11 @@ export function loadConfig() {
        * (LAB_IMAGE_CACHE=false streams them into each cluster after its API is up, as before).
        */
       imageCache: (process.env.LAB_IMAGE_CACHE ?? "true") !== "false",
+      /**
+       * A registry that mirrors Docker Hub, such as mirror.gcr.io. Used only when Docker Hub itself refuses a
+       * pull (its limit on anonymous pulls, HTTP 429); the image is then tagged with its Docker Hub name.
+       */
+      imageMirror: (process.env.LAB_IMAGE_MIRROR ?? "").replace(/^https?:\/\//, "").replace(/\/+$/, ""),
     },
   };
 }

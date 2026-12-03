@@ -112,7 +112,10 @@ export class DockerProvider implements LabProvider {
     };
   }
 
-  /** Pulls an image unless it is already on this machine. */
+  /**
+   * Pulls an image unless it is already on this machine. A refused pull is tried again twice; after that a
+   * Docker Hub image comes from the mirror, if one is set, and gets its Docker Hub name.
+   */
   async ensureImage(image: string): Promise<void> {
     try {
       await this.docker.getImage(image).inspect();
@@ -120,6 +123,25 @@ export class DockerProvider implements LabProvider {
     } catch {
       // not present: pull below
     }
+    let failure: unknown;
+    for (const delay of [0, 5_000, 20_000]) {
+      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+      try {
+        await this.pull(image);
+        return;
+      } catch (err) {
+        failure = err;
+      }
+    }
+    const mirrored = mirrorReference(image, this.config.imageMirror);
+    if (!mirrored) throw failure;
+    console.warn(`[labs] could not pull ${image} (${failure instanceof Error ? failure.message : String(failure)}); pulling ${mirrored} instead`);
+    await this.pull(mirrored);
+    const at = image.lastIndexOf(":");
+    await this.docker.getImage(mirrored).tag(at > image.lastIndexOf("/") ? { repo: image.slice(0, at), tag: image.slice(at + 1) } : { repo: image });
+  }
+
+  private async pull(image: string): Promise<void> {
     const stream = await this.docker.pull(image);
     await new Promise<void>((resolve, reject) => {
       this.docker.modem.followProgress(stream, (err: Error | null) => (err ? reject(err) : resolve()));
@@ -763,4 +785,19 @@ export function qualifiedImage(ref: string): string {
   const last = name.slice(name.lastIndexOf("/") + 1);
   if (!last.includes(":") && !name.includes("@")) name += ":latest";
   return name;
+}
+
+/**
+ * Where a Docker Hub image is on a mirror of Docker Hub: `nginx:1.29` on mirror.gcr.io is
+ * `mirror.gcr.io/library/nginx:1.29`. Null without a mirror, for an image of another registry, and for an image
+ * named by digest (the tag step would not keep the digest).
+ */
+export function mirrorReference(image: string, mirror: string): string | null {
+  if (!mirror || image.includes("@")) return null;
+  const parts = image.split("/");
+  const first = parts[0]!;
+  const hasRegistry = parts.length > 1 && (first.includes(".") || first.includes(":") || first === "localhost");
+  if (hasRegistry && first !== "docker.io") return null;
+  const path = hasRegistry ? parts.slice(1) : parts;
+  return `${mirror}/${path.length === 1 ? "library/" : ""}${path.join("/")}`;
 }
