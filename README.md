@@ -38,6 +38,12 @@ the images (including the narrator's 120 MB voice model) and pulls k3s, so give 
 10 to 30 seconds. Data is kept in the `pgdata` volume across restarts (`docker compose down -v` wipes it).
 Settings and their defaults are in [`.env.example`](.env.example); copy it to `.env` to change them.
 
+To check that it works, run `scripts/smoke.sh` (Git Bash on Windows): it checks that the web app and its database,
+the main pages, the lab controller and the lab terminal WebSocket answer the way a browser needs, and says which one
+does not. In the app, Admin > System health runs the same checks from the server and opens the lab terminal
+connection from your browser, so a terminal that would not connect on one computer shows up there before you start
+a lab.
+
 Everything listens on 127.0.0.1 in the 4000s so it stays clear of other local apps: web 4000, lab controller 4001,
 Mailpit 4025 (SMTP 4026), the narrator 4880 and Postgres 4432, plus the status page on 4090 when monitoring is on
 (`COMPOSE_PROFILES=monitoring`). Change any of them with `WEB_PORT`, `LAB_CONTROLLER_PORT`, `MAILPIT_PORT`,
