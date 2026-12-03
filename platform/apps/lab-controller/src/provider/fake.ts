@@ -52,6 +52,16 @@ export class FakeProvider implements LabProvider {
             } else {
               emit(`\r\n${cmd ? `fake: ${cmd}\r\n` : ""}${prompt}`);
             }
+          } else if (ch === "\u0003") {
+            // Ctrl+C: like bash, drop the line and start a new prompt.
+            line = "";
+            emit(`^C\r\n${prompt}`);
+          } else if (ch < " ") {
+            // Other control keys show in caret notation (Ctrl+A as ^A, Escape as ^[), so tests can see which
+            // bytes the browser terminal sent.
+            const shown = `^${String.fromCharCode(ch.charCodeAt(0) + 64)}`;
+            line += shown;
+            emit(shown);
           } else if (ch === "\u007f") {
             if (line.length > 0) {
               line = line.slice(0, -1);
