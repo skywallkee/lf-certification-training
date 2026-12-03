@@ -128,18 +128,21 @@ const ResetPassword = z
   .refine((v) => v.password === v.confirm, { message: "The two passwords do not match." });
 
 export async function resetPasswordAction(_prev: FormState, form: FormData): Promise<FormState> {
+  const invite = form.get("invite") === "1";
   const parsed = ResetPassword.safeParse({ token: form.get("token"), password: form.get("password"), confirm: form.get("confirm") });
   if (!parsed.success) return { error: parsed.error.issues[0]?.message ?? "Check the form." };
   try {
     await getAuth().api.resetPassword({ body: { token: parsed.data.token, newPassword: parsed.data.password }, headers: await headers() });
   } catch (err) {
     if (err instanceof APIError) {
-      if (/token/i.test(err.message)) return { error: "This reset link has expired or was already used. Ask for a new one." };
+      if (/token/i.test(err.message)) {
+        return { error: invite ? "This invite link has expired or was already used. Ask your admin for a new invite." : "This reset link has expired or was already used. Ask for a new one." };
+      }
       return { error: err.message || "Could not change the password." };
     }
     throw err;
   }
-  redirect("/sign-in?reset=1");
+  redirect(invite ? "/sign-in?invited=1" : "/sign-in?reset=1");
 }
 
 export async function signOutAction(): Promise<void> {

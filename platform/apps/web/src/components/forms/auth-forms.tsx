@@ -89,23 +89,25 @@ export function ForgotPasswordForm({ email }: { email: string }) {
   );
 }
 
-export function ResetPasswordForm({ token }: { token: string }) {
+/** Also sets the first password of an invited user (`invite`), with the same token flow. */
+export function ResetPasswordForm({ token, invite = false }: { token: string; invite?: boolean }) {
   const [state, action, pending] = useActionState<FormState, FormData>(resetPasswordAction, {});
   return (
     <form action={action} className="flex flex-col gap-4" noValidate>
       <input type="hidden" name="token" value={token} />
+      {invite ? <input type="hidden" name="invite" value="1" /> : null}
       <div className="flex flex-col gap-1.5">
-        <Label htmlFor="password">New password</Label>
+        <Label htmlFor="password">{invite ? "Password" : "New password"}</Label>
         <Input id="password" name="password" type="password" autoComplete="new-password" minLength={10} required {...described(state.error, "password-hint")} />
         <FieldHint id="password-hint">At least 10 characters.</FieldHint>
       </div>
       <div className="flex flex-col gap-1.5">
-        <Label htmlFor="confirm">Repeat the new password</Label>
+        <Label htmlFor="confirm">{invite ? "Repeat the password" : "Repeat the new password"}</Label>
         <Input id="confirm" name="confirm" type="password" autoComplete="new-password" minLength={10} required {...described(state.error)} />
       </div>
       {state.error ? <FieldError id="form-error">{state.error}</FieldError> : null}
       <Button type="submit" disabled={pending}>
-        {pending ? "Saving…" : "Save new password"}
+        {pending ? "Saving…" : invite ? "Save password" : "Save new password"}
       </Button>
     </form>
   );

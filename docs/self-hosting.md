@@ -136,7 +136,17 @@ them to the app, add an access rule in the admin console (Access controls), for 
 
 That rule leaves out 8446, so the status page stays yours (add a rule for yourself with 8446 if you use access rules).
 
-They then sign up in the app like anyone else.
+They then sign up in the app like anyone else, or you add them yourself in **Admin > Users**: enter their name and
+email, pick Learner or Admin, and either email them an invite link (they choose their password; the link works once,
+for 7 days) or set a password for them. Without `SMTP_URL`, invites land in the Mailpit inbox on the server, so copy
+the link from there and send it to them.
+
+Admin > Users also makes someone an admin (or a learner again) and disables accounts. The site always keeps at least
+one active admin. If you are ever locked out of Admin, make an account admin from the server:
+
+```bash
+docker compose exec postgres psql -U postgres -d lfct -c "UPDATE \"user\" SET role = 'admin' WHERE email = 'you@example.com';"
+```
 
 ## Labs at once, and the waiting line
 

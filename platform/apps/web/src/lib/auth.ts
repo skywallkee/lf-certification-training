@@ -65,9 +65,13 @@ function createAuth() {
     databaseHooks: {
       user: {
         create: {
-          before: async (user) => ({
-            data: { ...user, role: env.adminEmails.includes(user.email.toLowerCase()) ? "admin" : "user" },
-          }),
+          // ADMIN_EMAILS makes the first admin on sign-up. Otherwise keep the role an admin picked in Admin > Users
+          // (sign-up cannot set one: the admin plugin marks role as server-only input).
+          before: async (user) => {
+            const picked = (user as { role?: string | null }).role;
+            const role = env.adminEmails.includes(user.email.toLowerCase()) ? "admin" : picked === "admin" ? "admin" : "user";
+            return { data: { ...user, role } };
+          },
         },
       },
     },

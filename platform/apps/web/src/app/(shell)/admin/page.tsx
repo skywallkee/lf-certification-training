@@ -2,7 +2,7 @@ import { count, desc, eq, isNotNull } from "drizzle-orm";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { ingestRun, question } from "@lfct/curriculum/db";
-import { resolveFlagAction, setUserDisabledAction } from "@/app/actions/admin";
+import { resolveFlagAction } from "@/app/actions/admin";
 import { CoverageBadge } from "@/components/coverage-badge";
 import { PageHeader } from "@/components/page-header";
 import { Card, CardTitle } from "@/components/ui/card";
@@ -22,18 +22,14 @@ const REASON: Record<string, string> = {
 };
 
 export default async function AdminPage() {
-  const admin = await requireAdmin();
+  await requireAdmin();
   const db = getDb();
   const catalog = await getCatalog();
-  const [runs, flags, known, users, [reportCount]] = await Promise.all([
+  const [runs, flags, known, [userCount], [reportCount]] = await Promise.all([
     db.select().from(ingestRun).orderBy(desc(ingestRun.id)).limit(5),
     db.select().from(flag).where(eq(flag.status, "open")).orderBy(desc(flag.createdAt)).limit(50),
     db.select({ id: question.id, issue: question.knownIssue, refs: question.competencyRefs }).from(question).where(isNotNull(question.knownIssue)),
-    db
-      .select({ id: userTable.id, name: userTable.name, email: userTable.email, role: userTable.role, banned: userTable.banned, createdAt: userTable.createdAt })
-      .from(userTable)
-      .orderBy(desc(userTable.createdAt))
-      .limit(100),
+    db.select({ n: count() }).from(userTable),
     db.select({ n: count() }).from(discussionReport).where(eq(discussionReport.status, "open")),
   ]);
   const openReports = reportCount?.n ?? 0;
@@ -52,6 +48,9 @@ export default async function AdminPage() {
         lead="Content, ingest, coverage, reported problems, users, discussions and analytics."
         actions={
           <>
+            <Link href="/admin/users" className="text-sm font-medium">
+              Users: add and manage ({userCount?.n ?? 0})
+            </Link>
             <Link href="/admin/content" className="text-sm font-medium">
               Content: create and edit
             </Link>
@@ -179,48 +178,6 @@ export default async function AdminPage() {
             </table>
           </div>
           <p className="mt-3 text-[13px] text-muted-foreground">The coverage_gaps tool of the curriculum MCP lists each missing competency, heaviest domains first.</p>
-        </Card>
-
-        <Card aria-labelledby="users">
-          <CardTitle id="users">Users</CardTitle>
-          <div className="relative mt-3 overflow-x-auto">
-            <table className="w-full min-w-[620px] text-left text-sm">
-              <thead className="text-muted-foreground">
-                <tr>
-                  <th scope="col" className="py-2 font-semibold">Name</th>
-                  <th scope="col" className="py-2 font-semibold">Email</th>
-                  <th scope="col" className="py-2 font-semibold">Role</th>
-                  <th scope="col" className="py-2 font-semibold">Joined</th>
-                  <th scope="col" className="py-2 font-semibold">Access</th>
-                </tr>
-              </thead>
-              <tbody>
-                {users.map((u) => (
-                  <tr key={u.id} className="border-t">
-                    <td className="py-2">{u.name}</td>
-                    <td className="py-2">{u.email}</td>
-                    <td className="py-2">{u.role ?? "user"}</td>
-                    <td className="py-2">{u.createdAt.toISOString().slice(0, 10)}</td>
-                    <td className="py-2">
-                      {u.id === admin.id ? (
-                        <span className="text-muted-foreground">You</span>
-                      ) : (
-                        <form action={setUserDisabledAction} className="flex items-center gap-3">
-                          <input type="hidden" name="userId" value={u.id} />
-                          <input type="hidden" name="disable" value={u.banned ? "0" : "1"} />
-                          <span className={u.banned ? "font-medium text-destructive" : "text-success"}>{u.banned ? "Disabled" : "Active"}</span>
-                          <button type="submit" className="min-h-6 text-primary hover:underline">
-                            {u.banned ? "Enable" : "Disable"}
-                            <span className="sr-only"> {u.email}</span>
-                          </button>
-                        </form>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
         </Card>
       </div>
     </>
