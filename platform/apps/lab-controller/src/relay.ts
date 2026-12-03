@@ -12,6 +12,11 @@ import type { Sessions } from "./sessions.ts";
  *
  * Every connection that is turned away is logged with its reason: the browser only ever shows "connection failed",
  * so this log is where a terminal that will not connect is explained.
+ *
+ * `GET /terminal/probe` is the health check of this path: it passes the same origin check as a terminal, upgrades,
+ * sends one `{"type":"probe","ok":true}` message and closes normally. The admin's System health page opens it from
+ * the browser, and scripts/smoke.sh and the monitor from outside, so a terminal that cannot connect shows up before
+ * a learner starts a lab. It needs no token and touches no session.
  */
 export class TerminalRelay {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
@@ -31,10 +36,11 @@ export class TerminalRelay {
 
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const url = new URL(req.url ?? "/", "http://localhost");
-    const match = /^\/terminal\/([0-9a-f-]{36})$/.exec(url.pathname);
+    const probe = url.pathname === "/terminal/probe";
+    const match = probe ? null : /^\/terminal\/([0-9a-f-]{36})$/.exec(url.pathname);
     const origin = req.headers.origin;
-    if (!match || (origin && !this.opts.allowedOrigins.includes(origin))) {
-      const reason = match
+    if ((!match && !probe) || (origin && !this.opts.allowedOrigins.includes(origin))) {
+      const reason = match || probe
         ? `the page's origin ${origin} is not allowed (LAB_ALLOWED_ORIGINS is ${this.opts.allowedOrigins.join(", ") || "empty"}): open the app at that address, or set APP_URL to the address you use`
         : `${url.pathname} is not a terminal address`;
       console.warn(`[relay] refused a terminal connection: ${reason}`);
@@ -43,7 +49,14 @@ export class TerminalRelay {
       return;
     }
     // Without this a socket error during the handshake would be an unhandled 'error' event.
-    socket.on("error", (err) => console.warn(`[relay ${match[1]}] socket error: ${err.message}`));
+    socket.on("error", (err) => console.warn(`[relay ${match?.[1] ?? "probe"}] socket error: ${err.message}`));
+    if (!match) {
+      this.wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.send(JSON.stringify({ type: "probe", ok: true }));
+        ws.close(1000, "probe ok");
+      });
+      return;
+    }
     this.wss.handleUpgrade(req, socket, head, (ws) => {
       void this.attach(ws, match[1]!, url).catch((err) => {
         console.error("[relay] attach failed", err);

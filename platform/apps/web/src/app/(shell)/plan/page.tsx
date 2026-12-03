@@ -102,7 +102,7 @@ function PlanCard({ p, today, max, check }: { p: CertPlan; today: string; max: s
 
         {later.length > 0 ? (
           <details className="group" open={later.length <= 4}>
-            <summary className="cursor-pointer text-sm font-semibold">Weeks ahead ({later.length})</summary>
+            <summary className="cursor-pointer py-0.5 text-sm font-semibold">Weeks ahead ({later.length})</summary>
             <div className="mt-2 overflow-x-auto">
               <table className="w-full min-w-[360px] text-sm">
                 <caption className="sr-only">{code} plan, week by week</caption>
@@ -134,7 +134,7 @@ function PlanCard({ p, today, max, check }: { p: CertPlan; today: string; max: s
         ) : null}
 
         <details className="border-t pt-4">
-          <summary className="cursor-pointer text-sm font-semibold">Change the exam date</summary>
+          <summary className="cursor-pointer py-0.5 text-sm font-semibold">Change the exam date</summary>
           <div className="mt-3">
             <ExamDateForm cert={code} date={p.date.examOn} booked={p.date.booked} today={today} max={max} check={check} />
           </div>

@@ -214,3 +214,30 @@ test("a lesson lab: found on its lesson, a scenario and goals, several reference
   // leaves). Other tests count this learner's finished lessons, so take that reading back.
   for (const table of ["lesson_progress", "lesson_activity"]) await query(`delete from ${table} where lesson_id = 'cka-role-based-access-controls'`);
 });
+
+test("the lab player says what is wrong when the terminal cannot connect, and recovers when it can", async ({ page }) => {
+  // Stands in for a browser whose terminal WebSocket never gets through (the bug seen on a Windows PC): every
+  // attempt closes without an answer. After three in a row the player explains instead of "Reconnecting" forever.
+  let refuse = true;
+  await page.routeWebSocket(/\/terminal\/[0-9a-f-]{36}/, (ws) => (refuse ? ws.close() : ws.connectToServer()));
+  await signIn(page, "golden@example.com");
+  await page.goto(`/labs/${LAB}`);
+  await page.getByRole("button", { name: "Start lab" }).click();
+  await expect(page).toHaveURL(/\/labs\/sessions\//);
+  try {
+    await expect(page.getByText(/This browser cannot open the terminal connection to localhost:\d+/)).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator("[data-region=terminal]")).toHaveAttribute("data-state", "reconnecting");
+    // Check my work still works: grading does not need the browser's terminal.
+    await page.getByRole("button", { name: "Check my work" }).click();
+    await expect(page.getByText("0 of 4 checks passed")).toBeVisible();
+
+    refuse = false;
+    await page.locator("[data-region=terminal][data-state=connected]").waitFor({ timeout: 30_000 });
+    await expect(page.getByTestId("terminal")).toContainText("Fake lab terminal");
+    await expect(page.getByText(/This browser cannot open the terminal connection/)).toHaveCount(0);
+  } finally {
+    await page.getByRole("button", { name: "Finish" }).click();
+    await page.getByRole("button", { name: "Finish and delete cluster" }).click();
+    await expect(page).toHaveURL(/\/labs\/history\//, { timeout: 30_000 });
+  }
+});
