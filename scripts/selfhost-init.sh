@@ -45,6 +45,8 @@ cat > .env <<ENV
 # LF Cert Trainer on this server, over Tailscale. Written by scripts/selfhost-init.sh on $(date -u +%Y-%m-%d).
 # Keep this file private: it holds the secrets. See docs/self-hosting.md.
 COMPOSE_FILE=compose.yaml:compose.selfhost.yaml
+# The ":" above works on Windows too only with this (Docker Compose on Windows splits on ";" by default).
+COMPOSE_PATH_SEPARATOR=:
 # Monitoring: a status page (https://$host:8446) and alerts when a service or this server has trouble.
 COMPOSE_PROFILES=monitoring
 
