@@ -2,8 +2,10 @@ import "server-only";
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { nextCookies } from "better-auth/next-js";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { admin } from "better-auth/plugins";
 import { getDb } from "@/db";
+import { INVITE_ONLY_MESSAGE, selfSignUpAllowed } from "@/lib/signup";
 import * as authSchema from "@/db/auth-schema";
 import { env } from "@/env";
 import { sendEmail } from "@/server/email";
@@ -60,8 +62,43 @@ function createAuth() {
       },
     },
     socialProviders: env.githubEnabled
-      ? { github: { clientId: env.githubClientId!, clientSecret: env.githubClientSecret! } }
+      ? {
+          github: {
+            clientId: env.githubClientId!,
+            clientSecret: env.githubClientSecret!,
+            // Invite-only: GitHub signs in existing accounts but never creates one.
+            disableSignUp: env.signupMode === "invite",
+          },
+        }
       : {},
+    /**
+     * Better Auth's limits for its own HTTP endpoints under /api/auth (anyone on the internet can call them once the
+     * app is public). The app's forms call `auth.api.*` from server actions, which skips this, and have their own
+     * limits in src/server/rate-limit.ts. The client address comes from X-Forwarded-For, which Tailscale serve and
+     * Funnel set to the real visitor's address.
+     */
+    rateLimit: {
+      enabled: process.env.NODE_ENV === "production",
+      // Every other endpoint keeps Better Auth's default of 100 requests per 10 seconds per address.
+      customRules: {
+        "/sign-in/*": { window: 60, max: 5 },
+        "/sign-up/*": { window: 60, max: 3 },
+        "/request-password-reset": { window: 300, max: 3 },
+        "/send-verification-email": { window: 300, max: 3 },
+        "/reset-password": { window: 300, max: 5 },
+      },
+    },
+    hooks: {
+      // SIGNUP_MODE=invite: the sign-up endpoint (the form and direct API calls alike) only takes ADMIN_EMAILS.
+      // Admins add everyone else through the admin plugin's createUser, which is not this endpoint.
+      before: createAuthMiddleware(async (ctx) => {
+        if (ctx.path !== "/sign-up/email") return;
+        const email = (ctx.body as { email?: string } | undefined)?.email;
+        if (!selfSignUpAllowed(env.signupMode, email, env.adminEmails)) {
+          throw new APIError("FORBIDDEN", { message: INVITE_ONLY_MESSAGE });
+        }
+      }),
+    },
     databaseHooks: {
       user: {
         create: {

@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { buttonVariants } from "@/components/ui/button";
 import { PATH_GROUPS } from "@/lib/path";
+import { env } from "@/env";
 import { en } from "@/messages/en";
 import { getCatalog } from "@/server/catalog";
 import { getUser } from "@/server/session";
@@ -26,8 +27,8 @@ export default async function HomePage() {
           <h1 className="text-4xl font-bold">{en.home.title}</h1>
           <p className="text-lg text-muted-foreground">{en.home.lead}</p>
           <div className="flex flex-wrap gap-3">
-            <Link href="/sign-up" className={buttonVariants()}>
-              {en.home.start}
+            <Link href={env.signupMode === "open" ? "/sign-up" : "/sign-in"} className={buttonVariants()}>
+              {env.signupMode === "open" ? en.home.start : en.nav.signIn}
             </Link>
             <Link href="/certs" className={buttonVariants({ variant: "outline" })}>
               {en.home.browse}

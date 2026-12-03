@@ -1,4 +1,5 @@
 import "server-only";
+import { parseSignupMode, type SignupMode } from "@/lib/signup";
 
 /** Server configuration, read once. Optional values switch features off rather than failing. */
 function required(name: string): string {
@@ -25,6 +26,15 @@ export const env = {
     .split(",")
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean),
+  /**
+   * Who may create an account (SIGNUP_MODE). "open": anyone can sign up (the default, fine on a laptop or a private
+   * tailnet). "invite": only admins add people (Admin > Users), and only the ADMIN_EMAILS can sign up themselves,
+   * so the first admin can still make an account. Use "invite" whenever the app is reachable from the internet
+   * (Tailscale Funnel, docs/self-hosting.md). Anything else reads as "invite", so a typo never opens sign-ups.
+   */
+  get signupMode(): SignupMode {
+    return parseSignupMode(process.env.SIGNUP_MODE);
+  },
   /**
    * Development only: show the last emails (verification links) on the verify page, for setups without an
    * SMTP server. Never set in production; APP_ENV=local allows it in the local Docker stack, which runs a

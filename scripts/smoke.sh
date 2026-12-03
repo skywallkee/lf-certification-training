@@ -66,6 +66,14 @@ case "$health" in
 esac
 for path in /sign-in /certs /certs/cka /certs/cka/lessons/cka-course-introduction /search?q=pod; do expect_page "$WEB_LOCAL" "$path"; done
 if [ "$APP_URL" != "$WEB_LOCAL" ]; then expect_page "$APP_URL" /sign-in; fi
+SIGNUP_MODE="${SIGNUP_MODE:-$(env_value SIGNUP_MODE)}"
+if [ "${SIGNUP_MODE:-open}" != "open" ]; then
+  # Invite-only: the sign-up API itself must refuse a stranger (the form is only one way in). No account is made.
+  code=$(curl -ksS -o /dev/null -w '%{http_code}' --max-time 10 -X POST -H 'Content-Type: application/json' -H "Origin: $APP_URL" \
+    -d '{"name":"Smoke test","email":"smoke-test-not-invited@example.com","password":"not-a-real-password-123"}' \
+    "$WEB_LOCAL/api/auth/sign-up/email" 2>/dev/null || true)
+  if [ "$code" = 403 ]; then pass "sign-ups are invite-only (the sign-up API refuses strangers)"; else fail "SIGNUP_MODE is $SIGNUP_MODE but the sign-up API answered '$code' (403 expected): run docker compose up -d after changing .env"; fi
+fi
 
 echo "Lab controller"
 controller=$(curl -ksS --max-time 10 "$CONTROLLER_LOCAL/health" 2>/dev/null || true)

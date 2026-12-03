@@ -12,7 +12,7 @@ function described(error: string | undefined, ...ids: string[]) {
   return { "aria-invalid": Boolean(error), "aria-describedby": all.length ? all.join(" ") : undefined };
 }
 
-export function SignInForm({ next }: { next: string }) {
+export function SignInForm({ next, signUpOpen = true }: { next: string; signUpOpen?: boolean }) {
   const [state, action, pending] = useActionState<FormState, FormData>(signInAction, {});
   return (
     <form action={action} className="flex flex-col gap-4" noValidate>
@@ -35,7 +35,13 @@ export function SignInForm({ next }: { next: string }) {
         {pending ? "Signing in…" : "Sign in with email"}
       </Button>
       <p className="text-sm text-muted-foreground">
-        New here? <Link href={`/sign-up${next !== "/today" ? `?next=${encodeURIComponent(next)}` : ""}`}>Create an account</Link>
+        {signUpOpen ? (
+          <>
+            New here? <Link href={`/sign-up${next !== "/today" ? `?next=${encodeURIComponent(next)}` : ""}`}>Create an account</Link>
+          </>
+        ) : (
+          "New here? Accounts on this server are by invitation: ask the site admin to add you."
+        )}
       </p>
     </form>
   );

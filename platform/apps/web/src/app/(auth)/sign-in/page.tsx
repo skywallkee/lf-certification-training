@@ -32,7 +32,7 @@ export default async function SignInPage({ searchParams }: { searchParams: Promi
           </div>
         </>
       ) : null}
-      <SignInForm next={next} />
+      <SignInForm next={next} signUpOpen={env.signupMode === "open"} />
     </div>
   );
 }

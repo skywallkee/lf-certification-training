@@ -37,3 +37,4 @@ in the code. To change a decision, add a new record that supersedes the old one.
 | [0032](0032-traefik-for-ingress-and-gateway-labs.md) | Ingress and Gateway API labs run on the Traefik that k3s ships, switched on per lab and set up for the lessons' manifests | Accepted |
 | [0033](0033-multi-node-and-kubeadm-lab-clusters.md) | Lab clusters with worker nodes, and a kubeadm cluster type on kind's node image: static pods, etcd, ssh to nodes, offline upgrade | Accepted |
 | [0034](0034-grading-runs-in-the-background.md) | Grading runs in the background with live progress, and a lab's tasks wait for their outcomes side by side | Accepted |
+| [0035](0035-public-access-with-tailscale-funnel.md) | Public access with Tailscale Funnel: the terminal under the app's port, docs on 8443 and 10000, and invite-only sign-ups | Accepted |
