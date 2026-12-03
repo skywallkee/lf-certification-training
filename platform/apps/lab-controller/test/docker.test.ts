@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseAllDocuments } from "yaml";
 import { METRICS_SERVER_IMAGE, TRAEFIK_IMAGE } from "../src/config.ts";
 import { describeClusters, k3sDisabledAddons, mirrorReference, qualifiedImage } from "../src/provider/docker.ts";
-import { initScript, joinScript, kubeadmConfig, nodeContainerOptions, POD_SUBNET } from "../src/provider/kubeadm.ts";
+import { AUTHORIZE_KEY_SCRIPT, initScript, joinScript, kubeadmConfig, nodeContainerOptions, POD_SUBNET } from "../src/provider/kubeadm.ts";
 
 describe("qualifiedImage", () => {
   it("names images the way containerd lists them", () => {
@@ -36,6 +36,12 @@ describe("describeClusters", () => {
 });
 
 describe("kubeadm clusters", () => {
+  it("gives every node the session's key, so that ssh works from node to node without a host key prompt", () => {
+    expect(AUTHORIZE_KEY_SCRIPT).toContain("for home in /root /home/candidate; do");
+    expect(AUTHORIZE_KEY_SCRIPT).toContain('> "$home/.ssh/id_ed25519"');
+    expect(AUTHORIZE_KEY_SCRIPT).toContain('>> "$home/.ssh/authorized_keys"');
+    expect(AUTHORIZE_KEY_SCRIPT).toContain("StrictHostKeyChecking no");
+  });
   it("writes a kubeadm config that answers on the cluster's name and suits a node in a container", () => {
     const config = parseAllDocuments(kubeadmConfig({ cluster: "blue", version: "v1.36.4", nodeName: "blue-controlplane" })).map((d) => d.toJS());
     expect(config.map((d) => d.kind)).toEqual(["ClusterConfiguration", "InitConfiguration", "KubeletConfiguration", "KubeProxyConfiguration"]);

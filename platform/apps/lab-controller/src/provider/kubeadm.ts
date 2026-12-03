@@ -94,17 +94,25 @@ export function importCacheScript(cacheKey: string): string {
 
 /**
  * Shell that lets the session's key in: for root (the grader's setup and checks) and for "candidate" (the
- * learner, who becomes root with sudo). The public key arrives on stdin.
+ * learner, who becomes root with sudo). The private key arrives on stdin and is kept by both users too, so that
+ * from any node `ssh node01` or `ssh controlplane` works, the node itself included, as between the nodes of the
+ * exam. Host keys are not checked, as in the workstation: the nodes are made fresh for each session.
  */
 export const AUTHORIZE_KEY_SCRIPT = [
   "set -e",
   "key=$(cat)",
   "install -d -m 0700 /root/.ssh",
   "install -d -m 0700 -o candidate -g candidate /home/candidate/.ssh",
-  'printf "%s\\n" "$key" >> /root/.ssh/authorized_keys',
-  'printf "%s\\n" "$key" >> /home/candidate/.ssh/authorized_keys',
-  "chown candidate:candidate /home/candidate/.ssh/authorized_keys",
-  "chmod 600 /root/.ssh/authorized_keys /home/candidate/.ssh/authorized_keys",
+  "for home in /root /home/candidate; do",
+  '  printf "%s\\n" "$key" > "$home/.ssh/id_ed25519"',
+  '  chmod 600 "$home/.ssh/id_ed25519"',
+  '  ssh-keygen -y -f "$home/.ssh/id_ed25519" > "$home/.ssh/id_ed25519.pub"',
+  '  cat "$home/.ssh/id_ed25519.pub" >> "$home/.ssh/authorized_keys"',
+  '  chmod 600 "$home/.ssh/authorized_keys"',
+  "done",
+  "chown -R candidate:candidate /home/candidate/.ssh",
+  "install -d /etc/ssh/ssh_config.d",
+  "printf '%s\\n' 'Host *' '  StrictHostKeyChecking no' '  UserKnownHostsFile /dev/null' '  LogLevel ERROR' > /etc/ssh/ssh_config.d/lfct.conf",
 ].join("\n");
 
 /**
