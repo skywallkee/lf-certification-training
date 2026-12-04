@@ -1,0 +1,278 @@
+id: cka-jobs-photos-and-prices
+title: "Photos in batches, prices that never import"
+summary: "Run a batch task as a parallel Job with retry and clean-up rules, and repair a Job that ran out of retries."
+lessons: [cka-jobs]
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+  - cka/troubleshooting/manage-evaluate-container-output-streams
+type: build
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Jobs"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/job/
+  - title: "Kubernetes docs: Automatic cleanup for finished Jobs"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/ttlafterfinished/
+
+scenario: |
+  The new season's catalogue arrives at Larkspur Outfitters as six batches of product photos, and the shop team
+  wants them resized by tonight. Meanwhile the morning price import failed: the Job `price-import` in `shop`
+  gave up after its retries, so the storefront still shows last week's prices.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: price-feed
+    namespace: shop
+  data:
+    default.conf: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "sku=tent-2p price=189.00\nsku=stove-mini price=42.50\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: price-feed
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: price-feed
+    template:
+      metadata:
+        labels:
+          app: price-feed
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: feed
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - name: conf
+                mountPath: /etc/nginx/conf.d
+        volumes:
+          - name: conf
+            configMap:
+              name: price-feed
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: price-feed
+    namespace: shop
+  spec:
+    selector:
+      app: price-feed
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: price-import
+    namespace: shop
+  spec:
+    backoffLimit: 1
+    template:
+      spec:
+        restartPolicy: Never
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: import
+            image: busybox:1.37
+            command: ["sh", "-c", "wget -qO- -T 5 http://price-feed:8080/ && echo import finished"]
+
+setup: |
+  kubectl -n shop rollout status deployment/price-feed --timeout=150s
+  kubectl -n shop wait --for=condition=Failed job/price-import --timeout=150s
+
+tasks:
+  - id: photos
+    title: Resize the photos in batches
+    weight: 50
+    goal: |
+      Create a Job named `photo-resize` in `shop` that runs the image `busybox:1.37` with the command
+      `sh -c 'echo resizing a batch; sleep 3; echo batch done'`.
+
+      - It must finish only after **6** successful runs, one per batch.
+      - At most **2** Pods may run at the same time, so the image store is not overloaded.
+      - If Pods keep failing, the Job must give up after **3** retries.
+      - The finished Job must delete itself **10 minutes** after it completes, so nobody has to clean up.
+    hints:
+      - "A plain Job runs one Pod to one success. Which fields of the Job spec count successes, limit the Pods running at once and count retries?"
+      - "See 'Parallel Jobs' and 'Cleaning up' in the lesson: completions, parallelism, backoffLimit and ttlSecondsAfterFinished."
+      - "`kubectl create job photo-resize --image=busybox:1.37 --dry-run=client -o yaml -- sh -c '...'` gives a skeleton. Add the four fields to the Job spec, not to the Pod template."
+    checks:
+      - id: photo-complete
+        description: The Job photo-resize finished with 6 successful Pods
+        failMessage: The Job photo-resize in shop has not completed 6 successful runs yet.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n shop get job photo-resize -o jsonpath='{.status.conditions[?(@.type=="Complete")].status}')" = True ]
+          [ "$(kubectl -n shop get job photo-resize -o jsonpath='{.status.succeeded}')" = 6 ]
+      - id: photo-batches
+        description: The Job needs 6 completions and runs at most 2 Pods at once
+        failMessage: The Job photo-resize does not ask for 6 completions with at most 2 Pods at a time.
+        assert:
+          apiVersion: batch/v1
+          kind: Job
+          metadata: { name: photo-resize, namespace: shop }
+          spec: { completions: 6, parallelism: 2 }
+      - id: photo-retries
+        description: The Job gives up after 3 retries
+        failMessage: The Job photo-resize does not give up after 3 retries.
+        assert:
+          apiVersion: batch/v1
+          kind: Job
+          metadata: { name: photo-resize, namespace: shop }
+          spec: { backoffLimit: 3 }
+      - id: photo-cleanup
+        description: The finished Job deletes itself after 10 minutes
+        failMessage: The Job photo-resize is not set to be deleted 10 minutes after it finishes.
+        assert:
+          apiVersion: batch/v1
+          kind: Job
+          metadata: { name: photo-resize, namespace: shop }
+          spec: { ttlSecondsAfterFinished: 600 }
+      - id: photo-command
+        description: The Pods run the resize command from busybox
+        failMessage: The Job photo-resize does not run the given command with busybox:1.37.
+        script: |
+          kubectl -n shop get job photo-resize -o jsonpath='{.spec.template.spec.containers[0].image}' | grep -qx 'busybox:1.37'
+          kubectl -n shop logs job/photo-resize | grep -q 'batch done'
+
+  - id: prices
+    title: Get the price import through
+    weight: 50
+    goal: |
+      The Job `price-import` in `shop` failed. Find out why, and make a Job named `price-import` in `shop`
+      complete successfully, so that its log shows the prices from the price feed and the line `import finished`.
+
+      The Service `price-feed` is used by other apps as well: leave it as it is.
+    hints:
+      - "Start with the Job's events and the logs of its failed Pods: `kubectl -n shop describe job price-import`, `kubectl -n shop logs job/price-import`."
+      - "Compare the address the import calls with the ports the Service `price-feed` offers. A Job's Pod template cannot be edited after the Job is created: see 'Changing a Job' in the lesson."
+      - "Save the Job as YAML, fix the address, delete the failed Job and create it again."
+    checks:
+      - id: prices-imported
+        description: A Job price-import completed and logged the prices
+        failMessage: There is no completed Job price-import in shop whose log shows the prices and "import finished".
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get job price-import -o jsonpath='{.status.conditions[?(@.type=="Complete")].status}')" = True ]
+          kubectl -n shop logs job/price-import > /tmp/prices.log
+          grep -q 'sku=tent-2p price=189.00' /tmp/prices.log
+          grep -qx 'import finished' /tmp/prices.log
+      - id: feed-unchanged
+        guard: true
+        description: The Service price-feed still answers on port 80
+        failMessage: The Service price-feed was changed. Other apps use it on port 80; fix the import instead.
+        script: |
+          [ "$(kubectl -n shop get service price-feed -o jsonpath='{.spec.ports[*].port}')" = 80 ]
+
+solutions:
+  - title: Write the photo Job as YAML, recreate the import with the right port
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: batch/v1
+      kind: Job
+      metadata:
+        name: photo-resize
+        namespace: shop
+      spec:
+        completions: 6
+        parallelism: 2
+        backoffLimit: 3
+        ttlSecondsAfterFinished: 600
+        template:
+          spec:
+            restartPolicy: Never
+            containers:
+              - name: resize
+                image: busybox:1.37
+                command: ["sh", "-c", "echo resizing a batch; sleep 3; echo batch done"]
+      YAML
+      kubectl -n shop get job price-import -o json \
+        | jq 'del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.labels, .status,
+                  .spec.selector, .spec.template.metadata.labels)
+              | .spec.template.spec.containers[0].command[2] |= sub("price-feed:8080"; "price-feed")' > /tmp/price-import.json
+      kubectl -n shop delete job price-import
+      kubectl create -f /tmp/price-import.json
+  - title: Generate the photo Job imperatively, rewrite the import with OnFailure
+    script: |
+      kubectl -n shop create job photo-resize --image=busybox:1.37 --dry-run=client -o yaml \
+        -- sh -c 'echo resizing a batch; sleep 3; echo batch done' > /tmp/photo.yaml
+      kubectl patch --local -f /tmp/photo.yaml --type=merge -o yaml \
+        -p '{"spec":{"completions":6,"parallelism":2,"backoffLimit":3,"ttlSecondsAfterFinished":600}}' \
+        | kubectl apply -f -
+      kubectl -n shop delete job price-import
+      kubectl apply -f - <<'YAML'
+      apiVersion: batch/v1
+      kind: Job
+      metadata:
+        name: price-import
+        namespace: shop
+      spec:
+        backoffLimit: 2
+        template:
+          spec:
+            restartPolicy: OnFailure
+            containers:
+              - name: import
+                image: busybox:1.37
+                command: ["sh", "-c", "wget -qO- -T 5 http://price-feed.shop.svc.cluster.local/ && echo import finished"]
+      YAML
+
+wrong:
+  - title: Six completions but the default parallelism of one
+    fails: photo-batches
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: batch/v1
+      kind: Job
+      metadata:
+        name: photo-resize
+        namespace: shop
+      spec:
+        completions: 6
+        backoffLimit: 3
+        ttlSecondsAfterFinished: 600
+        template:
+          spec:
+            restartPolicy: Never
+            containers:
+              - name: resize
+                image: busybox:1.37
+                command: ["sh", "-c", "echo resizing a batch; sleep 3; echo batch done"]
+      YAML
+  - title: Only more retries for the failing import
+    fails: prices-imported
+    script: |
+      kubectl -n shop get job price-import -o json \
+        | jq 'del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.labels, .status,
+                  .spec.selector, .spec.template.metadata.labels) | .spec.backoffLimit = 4' > /tmp/price-import.json
+      kubectl -n shop delete job price-import
+      kubectl create -f /tmp/price-import.json
+  - title: Moving the Service to the port the import expects
+    fails: feed-unchanged
+    script: |
+      kubectl -n shop patch service price-feed --type=json -p '[{"op":"replace","path":"/spec/ports/0/port","value":8080}]'
+      kubectl -n shop get job price-import -o json \
+        | jq 'del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.labels, .status,
+                  .spec.selector, .spec.template.metadata.labels)' > /tmp/price-import.json
+      kubectl -n shop delete job price-import
+      kubectl create -f /tmp/price-import.json

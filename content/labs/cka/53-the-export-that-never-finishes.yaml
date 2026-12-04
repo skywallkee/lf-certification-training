@@ -1,0 +1,153 @@
+id: cka-sidecar-the-export-that-never-finishes
+title: "The export that never finishes"
+summary: "A log shipper keeps a Job running forever. Turn it into a native sidecar so the Job completes and no line is lost."
+lessons: [cka-multi-container-pods, cka-multi-container-pods-design-pattern, cka-jobs]
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: fix
+level: 2
+minutes: 15
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Sidecar containers"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/
+  - title: "Kubernetes docs: Jobs"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/job/
+
+scenario: |
+  Every night the Job `nightly-export` in `reports` exports orders for the accountants. The platform team added a
+  log shipper next to the export, so that every line the export writes reaches the central log store. Since then
+  the Job never finishes: the export is done in a few seconds, but the Job stays active all night and the next
+  night's run piles up behind it.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: nightly-export
+    namespace: reports
+  spec:
+    backoffLimit: 2
+    template:
+      spec:
+        restartPolicy: Never
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: export
+            image: busybox:1.37
+            command:
+              - sh
+              - -c
+              - |
+                for i in 1 2 3 4 5; do echo "exported batch $i" >> /var/log/export/out.log; sleep 1; done
+                echo "export done" >> /var/log/export/out.log
+                sleep 2
+            volumeMounts:
+              - name: logs
+                mountPath: /var/log/export
+          - name: log-shipper
+            image: busybox:1.37
+            command:
+              - sh
+              - -c
+              - until [ -f /var/log/export/out.log ]; do sleep 1; done; exec tail -n +1 -f /var/log/export/out.log
+            volumeMounts:
+              - name: logs
+                mountPath: /var/log/export
+        volumes:
+          - name: logs
+            emptyDir: {}
+
+setup: |
+  until kubectl -n reports get pods -l job-name=nightly-export -o jsonpath='{.items[0].status.containerStatuses[?(@.name=="export")].state.terminated.reason}' 2>/dev/null | grep -q Completed; do sleep 2; done
+
+tasks:
+  - id: finish
+    title: Let the export finish
+    weight: 100
+    goal: |
+      A Job named `nightly-export` in `reports` must **complete** once the export container has finished, and the
+      log shipper must still forward every line the export writes, down to the last line `export done`.
+
+      Both containers belong to other teams: keep their images and commands exactly as they are. Only how the
+      Pod runs them may change.
+    hints:
+      - "Look at the Pod: which container is still running after the export has exited? A Job completes only when its Pod has finished."
+      - "A helper that must start before the app and stop by itself when the app is done is what the lesson calls a sidecar. Read how a native sidecar is declared: an init container with its own restart policy."
+      - "Move `log-shipper` to `initContainers` with `restartPolicy: Always`. A Job's Pod template cannot be changed, so delete the Job and create it again."
+    checks:
+      - id: job-complete
+        description: The Job nightly-export completed
+        failMessage: The Job nightly-export in reports has not completed.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n reports get job nightly-export -o jsonpath='{.status.conditions[?(@.type=="Complete")].status}')" = True ]
+      - id: every-line-shipped
+        description: The shipper forwarded every line, down to "export done"
+        failMessage: The log shipper of the completed run did not forward every line, down to "export done".
+        wait: 20s
+        script: |
+          pod="$(kubectl -n reports get pods -l job-name=nightly-export --field-selector=status.phase=Succeeded -o name | head -n 1)"
+          [ -n "$pod" ]
+          kubectl -n reports logs "$pod" -c log-shipper > /tmp/shipped.log
+          for i in 1 2 3 4 5; do grep -qx "exported batch $i" /tmp/shipped.log; done
+          grep -qx 'export done' /tmp/shipped.log
+      - id: same-containers
+        guard: true
+        description: Both containers keep their images and commands
+        failMessage: The export or the log shipper no longer runs its original image and command.
+        script: |
+          kubectl -n reports get job nightly-export -o json | jq -e '
+            [.spec.template.spec.containers[]?, .spec.template.spec.initContainers[]?] as $all
+            | ($all | map(select(.name == "export"))[0]) as $e
+            | ($all | map(select(.name == "log-shipper"))[0]) as $s
+            | $e.image == "busybox:1.37" and $s.image == "busybox:1.37"
+              and ($e.command | join(" ") | contains("export done"))
+              and ($s.command | join(" ") | contains("exec tail -n +1 -f /var/log/export/out.log"))
+              and ($e.args == null) and ($s.args == null)' >/dev/null
+
+solution: |
+  kubectl -n reports get job nightly-export -o json \
+    | jq 'del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.labels, .status,
+              .spec.selector, .spec.template.metadata.labels)
+          | (.spec.template.spec.containers[] | select(.name == "log-shipper")) as $s
+          | .spec.template.spec.initContainers = [$s + {restartPolicy: "Always"}]
+          | .spec.template.spec.containers |= map(select(.name != "log-shipper"))' > /tmp/export.json
+  kubectl -n reports delete job nightly-export
+  kubectl create -f /tmp/export.json
+  kubectl -n reports wait --for=condition=Complete job/nightly-export --timeout=60s
+
+wrong:
+  - title: A plain init container, which must finish before the export may start
+    fails: job-complete
+    script: |
+      kubectl -n reports get job nightly-export -o json \
+        | jq 'del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.labels, .status,
+                  .spec.selector, .spec.template.metadata.labels)
+              | (.spec.template.spec.containers[] | select(.name == "log-shipper")) as $s
+              | .spec.template.spec.initContainers = [$s]
+              | .spec.template.spec.containers |= map(select(.name != "log-shipper"))' > /tmp/export.json
+      kubectl -n reports delete job nightly-export
+      kubectl create -f /tmp/export.json
+  - title: A deadline that kills the Job instead of letting it finish
+    fails: job-complete
+    script: |
+      kubectl -n reports get job nightly-export -o json \
+        | jq 'del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.labels, .status,
+                  .spec.selector, .spec.template.metadata.labels) | .spec.activeDeadlineSeconds = 20' > /tmp/export.json
+      kubectl -n reports delete job nightly-export
+      kubectl create -f /tmp/export.json
+  - title: Dropping the shipper
+    fails: same-containers
+    script: |
+      kubectl -n reports get job nightly-export -o json \
+        | jq 'del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.labels, .status,
+                  .spec.selector, .spec.template.metadata.labels)
+              | .spec.template.spec.containers |= map(select(.name != "log-shipper"))' > /tmp/export.json
+      kubectl -n reports delete job nightly-export
+      kubectl create -f /tmp/export.json

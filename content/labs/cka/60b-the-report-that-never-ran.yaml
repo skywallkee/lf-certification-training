@@ -1,0 +1,209 @@
+id: cka-cronjobs-the-report-that-never-ran
+title: "The nightly report that never ran"
+summary: "Repair a CronJob: its schedule and time zone, overlapping runs, history limits and a job template that fails."
+lessons: [cka-cronjobs]
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+  - cka/troubleshooting/manage-evaluate-container-output-streams
+type: fix
+level: 2
+minutes: 20
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: CronJob"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/
+  - title: "Kubernetes docs: Running automated tasks with a CronJob"
+    url: https://kubernetes.io/docs/tasks/job/automated-tasks-with-cron-jobs/
+
+scenario: |
+  The finance team in Bucharest opens the sales report from the CronJob `sales-report` in `reports` every morning.
+  It has not appeared for a week. Someone paused the CronJob during an incident and never resumed it, and the last
+  manual run failed. The cluster's clock runs on UTC.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: batch/v1
+  kind: CronJob
+  metadata:
+    name: sales-report
+    namespace: reports
+  spec:
+    schedule: "30 2 * * 1"
+    suspend: true
+    concurrencyPolicy: Allow
+    jobTemplate:
+      spec:
+        backoffLimit: 0
+        template:
+          spec:
+            restartPolicy: Never
+            terminationGracePeriodSeconds: 2
+            containers:
+              - name: report
+                image: busybox:1.37
+                command: ["sh", "-c", "cd /reports && date > last-run && echo sales report ready"]
+
+setup: |
+  until kubectl -n reports get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl -n reports create job sales-report-manual --from=cronjob/sales-report
+  kubectl -n reports wait --for=condition=Failed job/sales-report-manual --timeout=120s
+
+tasks:
+  - id: schedule
+    title: Put the report back on its schedule
+    weight: 50
+    goal: |
+      The CronJob `sales-report` in `reports` must:
+
+      - run **every day at 02:30 Bucharest time** (time zone `Europe/Bucharest`), whatever the cluster's clock says;
+      - be active again;
+      - never run two reports at once: when a report is still running at the next start time, that start is
+        **skipped** and the running report carries on;
+      - keep the last **5** successful runs and the last **2** failed runs, for the auditors.
+    hints:
+      - "`kubectl -n reports get cronjob sales-report -o yaml` shows every setting at once. Compare each one with the list."
+      - "The lesson's sections 'The schedule', 'Time zones', 'Overlapping runs: concurrencyPolicy' and 'Suspending and resuming' cover one item each."
+      - "Five fields of the CronJob spec change: schedule, timeZone, suspend, concurrencyPolicy and the two history limits. `kubectl edit` or `kubectl patch` both work on a CronJob."
+    checks:
+      - id: daily-0230
+        description: The CronJob runs every day at 02:30
+        failMessage: The schedule of sales-report does not mean every day at 02:30.
+        script: |
+          s="$(kubectl -n reports get cronjob sales-report -o jsonpath='{.spec.schedule}')"
+          norm="$(echo "$s" | awk '{ for (i = 1; i <= NF; i++) { f = $i; if (f ~ /^[0-9]+$/) f = f + 0; if (f == "?") f = "*"; printf "%s%s", f, (i < NF ? " " : "") } }')"
+          case "$norm" in "30 2 * * *"|"30 2 * * 0-6"|"30 2 * * 0-7"|"30 2 * * 1-7"|"30 2 * * 0,1,2,3,4,5,6") ;; *) exit 1 ;; esac
+      - id: bucharest-time
+        description: The schedule is read in Bucharest time
+        failMessage: sales-report does not use the time zone Europe/Bucharest.
+        assert:
+          apiVersion: batch/v1
+          kind: CronJob
+          metadata: { name: sales-report, namespace: reports }
+          spec: { timeZone: Europe/Bucharest }
+      - id: active
+        description: The CronJob is no longer suspended
+        failMessage: sales-report is still suspended.
+        script: |
+          [ "$(kubectl -n reports get cronjob sales-report -o jsonpath='{.spec.suspend}')" != true ]
+      - id: no-overlap
+        description: A start is skipped while a report still runs
+        failMessage: sales-report does not skip a start while the previous report is still running.
+        assert:
+          apiVersion: batch/v1
+          kind: CronJob
+          metadata: { name: sales-report, namespace: reports }
+          spec: { concurrencyPolicy: Forbid }
+      - id: history
+        description: The CronJob keeps 5 successful runs and 2 failed runs
+        failMessage: sales-report does not keep the last 5 successful runs and the last 2 failed runs.
+        assert:
+          apiVersion: batch/v1
+          kind: CronJob
+          metadata: { name: sales-report, namespace: reports }
+          spec: { successfulJobsHistoryLimit: 5, failedJobsHistoryLimit: 2 }
+
+  - id: test-run
+    title: Prove the report works
+    weight: 50
+    goal: |
+      Find out why the manual run `sales-report-manual` failed, and repair the CronJob's job template so the report
+      works. Then don't wait for tonight: start a run of the CronJob by hand now and let it finish successfully.
+      Its log must end with `sales report ready`.
+    hints:
+      - "`kubectl -n reports logs job/sales-report-manual` shows what the report said before it failed."
+      - "The report changes into a folder that does not exist in the container. Either give it that folder (a volume) or stop changing into it. See 'Using it' in the lesson for starting a CronJob's Job by hand."
+      - "Fix `.spec.jobTemplate` of the CronJob, then `kubectl -n reports create job <name> --from=cronjob/sales-report`. Jobs created before the fix keep the old template."
+    checks:
+      - id: template-works
+        description: A Job started from the current template completed and printed the report line
+        failMessage: No Job in reports created from sales-report after its repair has completed with "sales report ready" in its log.
+        wait: 60s
+        script: |
+          want="$(kubectl -n reports get cronjob sales-report -o json | jq -cS '.spec.jobTemplate.spec.template.spec.containers | map({image, command, args})')"
+          ok=no
+          for j in $(kubectl -n reports get jobs -o name); do
+            [ "$(kubectl -n reports get "$j" -o jsonpath='{.status.conditions[?(@.type=="Complete")].status}')" = True ] || continue
+            got="$(kubectl -n reports get "$j" -o json | jq -cS '.spec.template.spec.containers | map({image, command, args})')"
+            [ "$got" = "$want" ] || continue
+            if kubectl -n reports logs "$j" | tail -n 1 | grep -qx 'sales report ready'; then ok=yes; fi
+          done
+          [ "$ok" = yes ]
+      - id: same-cronjob
+        guard: true
+        description: The report still runs busybox from the CronJob sales-report
+        failMessage: The CronJob sales-report is missing, or its report no longer runs the image busybox:1.37.
+        script: |
+          kubectl -n reports get cronjob sales-report -o jsonpath='{.spec.jobTemplate.spec.template.spec.containers[0].image}' | grep -qx 'busybox:1.37'
+
+solutions:
+  - title: Patch the CronJob, drop the folder change, run it by hand
+    script: |
+      kubectl -n reports patch cronjob sales-report --type=merge -p '{"spec":{
+        "schedule":"30 2 * * *","timeZone":"Europe/Bucharest","suspend":false,"concurrencyPolicy":"Forbid",
+        "successfulJobsHistoryLimit":5,"failedJobsHistoryLimit":2}}'
+      kubectl -n reports patch cronjob sales-report --type=json -p '[{"op":"replace",
+        "path":"/spec/jobTemplate/spec/template/spec/containers/0/command",
+        "value":["sh","-c","date > /tmp/last-run && echo sales report ready"]}]'
+      kubectl -n reports create job sales-report-test --from=cronjob/sales-report
+      kubectl -n reports wait --for=condition=Complete job/sales-report-test --timeout=60s
+  - title: Give the report its folder as a volume, apply the whole CronJob
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: batch/v1
+      kind: CronJob
+      metadata:
+        name: sales-report
+        namespace: reports
+      spec:
+        schedule: "30 02 * * *"
+        timeZone: Europe/Bucharest
+        suspend: false
+        concurrencyPolicy: Forbid
+        successfulJobsHistoryLimit: 5
+        failedJobsHistoryLimit: 2
+        jobTemplate:
+          spec:
+            backoffLimit: 0
+            template:
+              spec:
+                restartPolicy: Never
+                terminationGracePeriodSeconds: 2
+                containers:
+                  - name: report
+                    image: busybox:1.37
+                    command: ["sh", "-c", "cd /reports && date > last-run && echo sales report ready"]
+                    volumeMounts:
+                      - name: reports
+                        mountPath: /reports
+                volumes:
+                  - name: reports
+                    emptyDir: {}
+      YAML
+      kubectl -n reports create job now --from=cronjob/sales-report
+      kubectl -n reports wait --for=condition=Complete job/now --timeout=60s
+
+wrong:
+  - title: Replace instead of Forbid, which cancels the running report
+    fails: no-overlap
+    script: |
+      kubectl -n reports patch cronjob sales-report --type=merge -p '{"spec":{
+        "schedule":"30 2 * * *","timeZone":"Europe/Bucharest","suspend":false,"concurrencyPolicy":"Replace",
+        "successfulJobsHistoryLimit":5,"failedJobsHistoryLimit":2}}'
+  - title: 02:30 UTC, which is not 02:30 in Bucharest
+    fails: bucharest-time
+    script: |
+      kubectl -n reports patch cronjob sales-report --type=merge -p '{"spec":{
+        "schedule":"30 2 * * *","suspend":false,"concurrencyPolicy":"Forbid",
+        "successfulJobsHistoryLimit":5,"failedJobsHistoryLimit":2}}'
+  - title: Running the old template again without repairing it
+    fails: template-works
+    script: |
+      kubectl -n reports create job sales-report-retry --from=cronjob/sales-report
+  - title: A hand-made Job with a fixed command, while the CronJob keeps the broken one
+    fails: template-works
+    script: |
+      kubectl -n reports create job sales-report-test --image=busybox:1.37 -- sh -c 'echo sales report ready'

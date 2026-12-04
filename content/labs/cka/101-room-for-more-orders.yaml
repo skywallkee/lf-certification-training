@@ -1,0 +1,158 @@
+id: cka-storage-room-for-more-orders
+title: "Room for more orders"
+summary: "Grow a PersistentVolumeClaim in place, after allowing expansion on its StorageClass, without losing the data on it."
+lessons: [cka-storage-class, cka-persistent-volume-claims]
+competencies:
+  - cka/storage/implement-storage-classes-dynamic-volume
+  - cka/storage/manage-persistent-volumes-persistent-volume
+type: fix
+level: 2
+minutes: 15
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+docs:
+  - title: "Kubernetes docs: Expanding Persistent Volumes Claims"
+    url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#expanding-persistent-volumes-claims
+  - title: "Kubernetes docs: Storage Classes, allow volume expansion"
+    url: https://kubernetes.io/docs/concepts/storage/storage-classes/#allow-volume-expansion
+
+scenario: |
+  The order history of Larkspur Outfitters lives on the claim `order-history` in `reports`, used by the Deployment
+  `order-history`. The season was good and the claim is nearly full. The reports team asks for it to be grown to
+  3Gi today, in place: the orders on it are the only copy.
+
+  This lab's storage driver (local-path) records the new size but does not grow the folder behind it; on a cloud
+  disk the driver also grows the disk and its file system. The steps on the Kubernetes side are the same.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: storage.k8s.io/v1
+  kind: StorageClass
+  metadata:
+    name: orders-disk
+  provisioner: rancher.io/local-path
+  reclaimPolicy: Delete
+  volumeBindingMode: WaitForFirstConsumer
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: order-history
+    namespace: reports
+  spec:
+    storageClassName: orders-disk
+    accessModes: ["ReadWriteOnce"]
+    resources:
+      requests:
+        storage: 1Gi
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: order-history
+    namespace: reports
+  spec:
+    replicas: 1
+    strategy:
+      type: Recreate
+    selector:
+      matchLabels:
+        app: order-history
+    template:
+      metadata:
+        labels:
+          app: order-history
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: history
+            image: busybox:1.37
+            command: ["sh", "-c", "[ -f /data/orders.csv ] || echo 'order 1001, tent-2p, 189.00' > /data/orders.csv; exec sleep 1d"]
+            volumeMounts:
+              - name: data
+                mountPath: /data
+        volumes:
+          - name: data
+            persistentVolumeClaim:
+              claimName: order-history
+
+setup: |
+  kubectl -n reports rollout status deployment/order-history --timeout=150s
+  kubectl -n reports exec deploy/order-history -- sh -c 'echo "order 1002, stove-mini, 42.50" >> /data/orders.csv'
+  # Remember which volume holds the orders, for the checks.
+  kubectl -n reports annotate pvc order-history lab.lfct.io/original-volume="$(kubectl -n reports get pvc order-history -o jsonpath='{.spec.volumeName}')"
+
+tasks:
+  - id: grow
+    title: Grow the claim to 3Gi
+    weight: 100
+    goal: |
+      The claim `order-history` in `reports` must request **3Gi** and stay bound to the volume it has now, with
+      the orders on it. The Deployment `order-history` must keep running with the claim mounted.
+    hints:
+      - "Try it first: `kubectl -n reports patch pvc order-history -p '{\"spec\":{\"resources\":{\"requests\":{\"storage\":\"3Gi\"}}}}'`. Read the error."
+      - "Only a claim whose StorageClass allows expansion may grow. Most fields of a StorageClass are fixed, but not that one: see 'Common mistakes' and 'Recap' in the StorageClass lesson."
+      - "Set `allowVolumeExpansion: true` on the class `orders-disk`, then raise the claim's request to 3Gi. Do not delete the claim: with the reclaim policy Delete, its volume and the orders go with it."
+    checks:
+      - id: requests-3gi
+        description: The claim order-history requests 3Gi
+        failMessage: The claim order-history in reports does not request 3Gi.
+        wait: 10s
+        script: |
+          [ "$(kubectl -n reports get pvc order-history -o jsonpath='{.spec.resources.requests.storage}')" = 3Gi ]
+      - id: same-volume
+        description: The claim is still bound to its original volume
+        failMessage: The claim order-history is not bound to the volume that held the orders. Was it recreated?
+        script: |
+          orig="$(kubectl -n reports get pvc order-history -o jsonpath='{.metadata.annotations.lab\.lfct\.io/original-volume}')"
+          [ -n "$orig" ]
+          [ "$(kubectl -n reports get pvc order-history -o jsonpath='{.spec.volumeName}')" = "$orig" ]
+          [ "$(kubectl -n reports get pvc order-history -o jsonpath='{.status.phase}')" = Bound ]
+      - id: orders-kept
+        guard: true
+        description: The app runs with the orders still on the claim
+        failMessage: The order-history Pod is not running with both orders on its claim.
+        wait: 30s
+        script: |
+          kubectl -n reports exec deploy/order-history -- cat /data/orders.csv > /tmp/orders.csv
+          grep -q 'order 1001' /tmp/orders.csv
+          grep -q 'order 1002' /tmp/orders.csv
+
+solutions:
+  - title: Patch the class, then the claim
+    script: |
+      kubectl patch storageclass orders-disk -p '{"allowVolumeExpansion": true}'
+      kubectl -n reports patch pvc order-history -p '{"spec":{"resources":{"requests":{"storage":"3Gi"}}}}'
+  - title: Replace both objects with the changed fields
+    script: |
+      kubectl get storageclass orders-disk -o json | jq '.allowVolumeExpansion = true' | kubectl replace -f -
+      kubectl -n reports get pvc order-history -o json \
+        | jq '.spec.resources.requests.storage = "3Gi" | del(.status)' | kubectl replace -f -
+
+wrong:
+  - title: A new claim of 3Gi in place of the old one
+    fails: same-volume
+    script: |
+      kubectl -n reports scale deployment order-history --replicas=0
+      kubectl -n reports delete pvc order-history --wait=true
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: order-history
+        namespace: reports
+      spec:
+        storageClassName: orders-disk
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 3Gi
+      YAML
+      kubectl -n reports scale deployment order-history --replicas=1
+  - title: Allowing expansion on the class but never asking for more
+    fails: requests-3gi
+    script: |
+      kubectl patch storageclass orders-disk -p '{"allowVolumeExpansion": true}'

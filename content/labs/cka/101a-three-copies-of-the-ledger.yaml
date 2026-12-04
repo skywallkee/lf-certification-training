@@ -1,0 +1,348 @@
+id: cka-statefulsets-three-copies-of-the-ledger
+title: "Three copies of the ledger"
+summary: "Run a replicated app as a StatefulSet with a headless Service, so each copy has its own name and its own volume."
+lessons: [cka-statefulsets]
+competencies:
+  - cka/storage/manage-persistent-volumes-persistent-volume
+  - cka/storage/implement-storage-classes-dynamic-volume
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: build
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine, rancher/mirrored-library-busybox:1.37.0]
+docs:
+  - title: "Kubernetes docs: StatefulSets"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/
+  - title: "Kubernetes docs: Headless Services"
+    url: https://kubernetes.io/docs/concepts/services-networking/service/#headless-services
+
+scenario: |
+  The payments team is moving its ledger into the cluster. The ledger runs three copies that copy changes to each
+  other: each copy must find the others by a name that never changes, and each keeps its own data, which must
+  survive a restart. Nothing for the ledger exists yet in `payments`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+
+setup: |
+  until kubectl -n payments get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+
+tasks:
+  - id: copies
+    title: Three copies with names that last
+    weight: 50
+    goal: |
+      Run the ledger in `payments` as three copies of the image `nginx:1.29-alpine`, labelled `app=ledger`. The
+      copies must be named `ledger-0`, `ledger-1` and `ledger-2`, and every copy must be reachable inside the
+      cluster under its own DNS name, such as `ledger-0.ledger.payments.svc.cluster.local`, also after it is
+      recreated.
+    hints:
+      - "Which workload gives Pods numbered names that stay the same when a Pod is replaced?"
+      - "Per-Pod DNS names come from a headless Service (`clusterIP: None`) that the StatefulSet names in `serviceName`. See 'Names on the network: the headless Service' in the lesson."
+      - "Create a headless Service `ledger` selecting `app=ledger` on port 80 first, then a StatefulSet `ledger` with `serviceName: ledger` and 3 replicas."
+    checks:
+      - id: three-ready
+        description: ledger-0, ledger-1 and ledger-2 are running and ready
+        failMessage: The Pods ledger-0, ledger-1 and ledger-2 are not all running and ready in payments.
+        wait: 90s
+        script: |
+          for i in 0 1 2; do
+            [ "$(kubectl -n payments get pod ledger-$i -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+            kubectl -n payments get pod ledger-$i -o jsonpath='{.metadata.labels.app}' | grep -qx ledger
+          done
+      - id: stable-dns
+        description: Each copy has its own DNS name through a headless Service
+        failMessage: ledger-0.ledger.payments.svc.cluster.local and its siblings do not all resolve to their Pods through a headless Service.
+        wait: 30s
+        script: |
+          # Per-Pod names are only guaranteed through the headless Service that governs the StatefulSet.
+          svc="$(kubectl -n payments get statefulset -o json | jq -r '[.items[] | select(.spec.template.metadata.labels.app == "ledger") | .spec.serviceName][0] // empty')"
+          [ "$svc" = ledger ]
+          [ "$(kubectl -n payments get service ledger -o jsonpath='{.spec.clusterIP}')" = None ]
+          kubectl -n payments exec ledger-0 -- getent hosts ledger-2.ledger.payments.svc.cluster.local > /tmp/dns
+          [ "$(awk '{print $1}' /tmp/dns)" = "$(kubectl -n payments get pod ledger-2 -o jsonpath='{.status.podIP}')" ]
+          kubectl -n payments exec ledger-2 -- getent hosts ledger-0.ledger.payments.svc.cluster.local > /tmp/dns
+          [ "$(awk '{print $1}' /tmp/dns)" = "$(kubectl -n payments get pod ledger-0 -o jsonpath='{.status.podIP}')" ]
+          kubectl -n payments exec ledger-0 -- getent hosts ledger-1.ledger.payments.svc.cluster.local > /tmp/dns
+          [ "$(awk '{print $1}' /tmp/dns)" = "$(kubectl -n payments get pod ledger-1 -o jsonpath='{.status.podIP}')" ]
+
+  - id: storage
+    title: Each copy keeps its own data
+    weight: 50
+    goal: |
+      Each copy must keep its data in `/usr/share/nginx/html` on a volume of its own of at least **64Mi**, from the
+      cluster's default StorageClass. When a copy's Pod is deleted, the new Pod with the same name must find the
+      same data again. No two copies may share a volume.
+    hints:
+      - "One PersistentVolumeClaim for all three would be shared. What creates one claim per Pod, named after it?"
+      - "See 'Storage that follows the number' in the lesson: `volumeClaimTemplates` in the StatefulSet spec."
+      - "Add a claim template (ReadWriteOnce, 64Mi) and mount it at /usr/share/nginx/html. Templates cannot be added to an existing StatefulSet: delete it and create it again (the Pods' names come back)."
+    checks:
+      - id: own-claims
+        description: Each copy mounts its own bound claim of 64Mi or more at /usr/share/nginx/html
+        failMessage: The three ledger Pods do not each mount a separate, bound claim of at least 64Mi at /usr/share/nginx/html.
+        wait: 30s
+        script: |
+          claims=""
+          for i in 0 1 2; do
+            c="$(kubectl -n payments get pod ledger-$i -o json | jq -r '
+              (.spec.containers[0].volumeMounts[] | select(.mountPath == "/usr/share/nginx/html") | .name) as $v
+              | .spec.volumes[] | select(.name == $v) | .persistentVolumeClaim.claimName // empty')"
+            [ -n "$c" ]
+            [ "$(kubectl -n payments get pvc "$c" -o jsonpath='{.status.phase}')" = Bound ]
+            req="$(kubectl -n payments get pvc "$c" -o jsonpath='{.spec.resources.requests.storage}')"
+            case "$req" in [0-9]*Gi|[0-9]*Ti) ;; [0-9]*Mi) [ "${req%Mi}" -ge 64 ] ;; *) exit 1 ;; esac
+            claims="$claims $c"
+          done
+          [ "$(echo $claims | tr ' ' '\n' | sort -u | wc -l)" = 3 ]
+      - id: survives-restart
+        description: Data written to ledger-1 is still there after its Pod is recreated
+        failMessage: Data written to ledger-1 was gone after the Pod was deleted and came back.
+        wait: 30s
+        script: |
+          token="ledger-$RANDOM-$RANDOM"
+          kubectl -n payments exec ledger-1 -- sh -c "echo $token > /usr/share/nginx/html/selftest.txt"
+          kubectl -n payments exec ledger-0 -- sh -c "echo other > /usr/share/nginx/html/selftest.txt"
+          kubectl -n payments delete pod ledger-1 --wait=true
+          kubectl -n payments wait --for=condition=Ready pod/ledger-1 --timeout=90s
+          [ "$(kubectl -n payments exec ledger-1 -- cat /usr/share/nginx/html/selftest.txt)" = "$token" ]
+
+solutions:
+  - title: Headless Service and StatefulSet with a claim template
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: ledger
+        namespace: payments
+      spec:
+        clusterIP: None
+        selector:
+          app: ledger
+        ports:
+          - port: 80
+      ---
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: ledger
+        namespace: payments
+      spec:
+        serviceName: ledger
+        replicas: 3
+        selector:
+          matchLabels:
+            app: ledger
+        template:
+          metadata:
+            labels:
+              app: ledger
+          spec:
+            terminationGracePeriodSeconds: 2
+            containers:
+              - name: ledger
+                image: nginx:1.29-alpine
+                volumeMounts:
+                  - name: data
+                    mountPath: /usr/share/nginx/html
+        volumeClaimTemplates:
+          - metadata:
+              name: data
+            spec:
+              accessModes: ["ReadWriteOnce"]
+              resources:
+                requests:
+                  storage: 64Mi
+      YAML
+      kubectl -n payments rollout status statefulset/ledger --timeout=120s
+  - title: Parallel start, a larger claim and a Service created imperatively
+    script: |
+      kubectl -n payments create service clusterip ledger --clusterip=None --tcp=80:80
+      kubectl -n payments set selector service ledger app=ledger
+      kubectl apply -f - <<'YAML'
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: ledger
+        namespace: payments
+      spec:
+        serviceName: ledger
+        replicas: 3
+        podManagementPolicy: Parallel
+        selector:
+          matchLabels:
+            app: ledger
+        template:
+          metadata:
+            labels:
+              app: ledger
+              tier: payments
+          spec:
+            containers:
+              - name: web
+                image: nginx:1.29-alpine
+                volumeMounts:
+                  - name: pages
+                    mountPath: /usr/share/nginx/html
+        volumeClaimTemplates:
+          - metadata:
+              name: pages
+            spec:
+              accessModes: ["ReadWriteOnce"]
+              storageClassName: local-path
+              resources:
+                requests:
+                  storage: 1Gi
+      YAML
+      kubectl -n payments rollout status statefulset/ledger --timeout=120s
+
+wrong:
+  - title: A StatefulSet behind a normal ClusterIP Service
+    fails: stable-dns
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: ledger
+        namespace: payments
+      spec:
+        selector:
+          app: ledger
+        ports:
+          - port: 80
+      ---
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: ledger
+        namespace: payments
+      spec:
+        serviceName: ledger
+        replicas: 3
+        selector:
+          matchLabels:
+            app: ledger
+        template:
+          metadata:
+            labels:
+              app: ledger
+          spec:
+            terminationGracePeriodSeconds: 2
+            containers:
+              - name: ledger
+                image: nginx:1.29-alpine
+                volumeMounts:
+                  - name: data
+                    mountPath: /usr/share/nginx/html
+        volumeClaimTemplates:
+          - metadata:
+              name: data
+            spec:
+              accessModes: ["ReadWriteOnce"]
+              resources:
+                requests:
+                  storage: 64Mi
+      YAML
+  - title: Scratch space instead of claims, which is lost with the Pod
+    fails: own-claims
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: ledger
+        namespace: payments
+      spec:
+        clusterIP: None
+        selector:
+          app: ledger
+        ports:
+          - port: 80
+      ---
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: ledger
+        namespace: payments
+      spec:
+        serviceName: ledger
+        replicas: 3
+        selector:
+          matchLabels:
+            app: ledger
+        template:
+          metadata:
+            labels:
+              app: ledger
+          spec:
+            terminationGracePeriodSeconds: 2
+            containers:
+              - name: ledger
+                image: nginx:1.29-alpine
+                volumeMounts:
+                  - name: data
+                    mountPath: /usr/share/nginx/html
+            volumes:
+              - name: data
+                emptyDir: {}
+      YAML
+  - title: One shared claim for all three copies
+    fails: own-claims
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: ledger-data
+        namespace: payments
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 64Mi
+      ---
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: ledger
+        namespace: payments
+      spec:
+        clusterIP: None
+        selector:
+          app: ledger
+        ports:
+          - port: 80
+      ---
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: ledger
+        namespace: payments
+      spec:
+        serviceName: ledger
+        replicas: 3
+        selector:
+          matchLabels:
+            app: ledger
+        template:
+          metadata:
+            labels:
+              app: ledger
+          spec:
+            terminationGracePeriodSeconds: 2
+            containers:
+              - name: ledger
+                image: nginx:1.29-alpine
+                volumeMounts:
+                  - name: data
+                    mountPath: /usr/share/nginx/html
+            volumes:
+              - name: data
+                persistentVolumeClaim:
+                  claimName: ledger-data
+      YAML
