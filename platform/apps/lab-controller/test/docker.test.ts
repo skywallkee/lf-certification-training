@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseAllDocuments } from "yaml";
 import { METRICS_SERVER_IMAGE, TRAEFIK_IMAGE } from "../src/config.ts";
 import { describeClusters, k3sDisabledAddons, mirrorReference, qualifiedImage } from "../src/provider/docker.ts";
-import { AUTHORIZE_KEY_SCRIPT, initScript, joinScript, kubeadmConfig, nodeContainerOptions, POD_SUBNET } from "../src/provider/kubeadm.ts";
+import { AUTHORIZE_KEY_SCRIPT, bareNodeScript, initScript, joinScript, kubeadmConfig, loadBalancerConfig, nodeContainerOptions, POD_SUBNET, STARTER_CONFIG, STARTER_CONFIG_PATH } from "../src/provider/kubeadm.ts";
 
 describe("qualifiedImage", () => {
   it("names images the way containerd lists them", () => {
@@ -66,6 +66,27 @@ describe("kubeadm clusters", () => {
     expect(joinScript("kubeadm join k8s:6443 --token abc.def --discovery-token-ca-cert-hash sha256:00\n", "node01")).toMatch(
       /^kubeadm join k8s:6443 --token abc\.def --discovery-token-ca-cert-hash sha256:00 --node-name node01 --skip-phases=preflight /,
     );
+  });
+
+  it("gives the first bare node a starter config that leaves the lab's choices to the learner", () => {
+    const config = parseAllDocuments(STARTER_CONFIG.replace("__VERSION__", "v1.36.4")).map((d) => d.toJS());
+    expect(config.map((d) => d.kind)).toEqual(["InitConfiguration", "ClusterConfiguration", "KubeletConfiguration", "KubeProxyConfiguration"]);
+    expect(config[0].nodeRegistration.ignorePreflightErrors).toEqual(["SystemVerification"]);
+    expect(config[1]).toEqual({ apiVersion: "kubeadm.k8s.io/v1beta4", kind: "ClusterConfiguration", kubernetesVersion: "v1.36.4" });
+    expect(config[2]).toMatchObject({ cgroupRoot: "/kubelet", failSwapOn: false, failCgroupV1: false });
+    expect(config[3].conntrack).toEqual({ maxPerCore: 0 });
+    expect(bareNodeScript({ starter: true })).toContain(`> ${STARTER_CONFIG_PATH}`);
+    expect(bareNodeScript({ starter: false })).not.toContain(STARTER_CONFIG_PATH);
+    // The kind image's own kubelet flag stays.
+    expect(bareNodeScript({ starter: false })).toContain("--runtime-cgroups=/system.slice/containerd.service --cgroup-root=/kubelet");
+  });
+
+  it("puts a load balancer in front of every node's API server, checked on /readyz", () => {
+    const config = loadBalancerConfig(["controlplane", "node01", "node02"]);
+    expect(config).toContain("bind :6443");
+    expect(config).toContain("http-check send meth GET uri /readyz");
+    expect(config.match(/^ {2}server /gm)).toHaveLength(3);
+    expect(config).toContain("  server node02 node02:6443");
   });
 
   it("creates a node the way the kind project runs its node image", () => {

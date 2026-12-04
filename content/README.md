@@ -409,6 +409,32 @@ On a kubeadm cluster:
 - **Storage and network**: a default StorageClass (`standard`, local path) and the kindnet CNI, which enforces
   NetworkPolicies. There is no ingress controller and no metrics-server.
 
+**Labs that build or grow a cluster** use two more fields on a kubeadm cluster:
+
+```yaml
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 2
+    bare: 2             # the last 2 nodes boot with containerd, kubelet and kubeadm, never initialised or joined
+    loadBalancer: true  # an HAProxy answers to "k8s" and forwards :6443 to every node whose /readyz answers
+```
+
+- **`bare`** counts nodes from the last. They have the kubelet's container settings in `/etc/default/kubelet`, so a
+  learner's own `kubeadm init` or `join` works. With every node bare (`workers: 1, bare: 2`) there is no cluster at
+  all: no kubeconfig on the workstation or in the grader, so `setup` and checks reach the cluster through a node
+  (`ssh controlplane cat /etc/kubernetes/admin.conf > "$KUBECONFIG"`), and `seed` cannot be used. The first node
+  then has `/root/kubeadm-config.yaml`, the settings a node in a container needs and nothing else (no pod network,
+  no endpoint): the learner adds what the lab asks for and runs `kubeadm init --config`. kubeadm's defaults alone
+  give a kube-proxy that cannot start in a container. `kubeadm join` needs `--ignore-preflight-errors=SystemVerification`;
+  say so in the scenario. The kindnet manifest is `/kind/manifests/default-cni.yaml` on every node, with
+  `{{ .PodSubnet }}` to fill in.
+- **`loadBalancer`** takes the cluster's name (`k8s:6443`, the server in every kubeconfig) away from the first node
+  and gives it to the load balancer, and the cluster is built with that name as its `controlPlaneEndpoint`. With
+  bare nodes, the learner joins them with `--control-plane` to make an HA control plane
+  ([`labs/cka/154-three-control-planes-behind-one-address.yaml`](labs/cka/154-three-control-planes-behind-one-address.yaml)).
+  The load balancer has no shell; the scenario describes it.
+
 Two fixture labs show both types end to end:
 [`two-workers.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cka/two-workers.yaml) and
 [`kubeadm-nodes.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cka/kubeadm-nodes.yaml).
