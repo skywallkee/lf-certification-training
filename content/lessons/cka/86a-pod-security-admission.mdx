@@ -1,0 +1,519 @@
+---
+id: cka-pod-security-admission
+section: security
+title: "Pod Security Admission: safe Pods per namespace"
+summary: "How the built-in PodSecurity admission controller checks every Pod against the privileged, baseline and restricted Pod Security Standards, what the enforce, audit and warn labels on a namespace do, how to roll a level out safely, and how to fix a rejected Pod."
+minutes: 17
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+  - cka/troubleshooting/troubleshoot-cluster-components
+docs:
+  - title: "Kubernetes docs: Pod Security Admission"
+    url: https://kubernetes.io/docs/concepts/security/pod-security-admission/
+  - title: "Kubernetes docs: Pod Security Standards"
+    url: https://kubernetes.io/docs/concepts/security/pod-security-standards/
+  - title: "Kubernetes docs: Enforce Pod Security Standards with Namespace Labels"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/enforce-standards-namespace-labels/
+  - title: "Kubernetes docs: Enforce Pod Security Standards by Configuring the Built-in Admission Controller"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/enforce-standards-admission-controller/
+  - title: "Kubernetes docs: Migrate from PodSecurityPolicy to the Built-In PodSecurity Admission Controller"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/migrate-from-psp/
+mock: false
+diagrams:
+  check:
+    title: "Where the check happens"
+    caption: "A Pod create request passes authentication and RBAC, then admission. The PodSecurity admission controller reads the labels of the Pod's namespace and checks the Pod against the chosen level. A violation of the enforce level is rejected; warn and audit only report."
+    nodes:
+      - { id: user, label: "kubectl apply", sub: "pod.yaml", icon: user, col: 0, row: 1 }
+      - { id: api, label: "kube-apiserver", sub: "authn, RBAC", icon: control-plane, col: 1, row: 1, tone: muted }
+      - { id: psa, label: "PodSecurity", sub: "admission", icon: policy, col: 2, row: 1, tone: primary }
+      - { id: ns, label: "Namespace labels", sub: "enforce: baseline", icon: config, col: 2, row: 0, tone: muted }
+      - { id: etcd, label: "etcd", sub: "Pod stored", icon: database, col: 3, row: 2, tone: success }
+      - { id: deny, label: "403 Forbidden", sub: "violates PodSecurity", icon: generic, col: 3, row: 0, tone: warning }
+    edges:
+      - { from: user, to: api }
+      - { from: api, to: psa }
+      - { from: ns, to: psa, label: "reads", dashed: true }
+      - { from: psa, to: etcd, label: "passes" }
+      - { from: psa, to: deny, label: "violates" }
+  levels:
+    title: "Three levels, each stricter than the last"
+    caption: "privileged allows everything. baseline blocks the settings that let a Pod take over its node. restricted also requires the hardening of a well-behaved application: non-root, no privilege escalation, all capabilities dropped, a seccomp profile."
+    nodes:
+      - { id: priv, label: "privileged", sub: "no rules", icon: policy, col: 0, row: 0, tone: warning }
+      - { id: base, label: "baseline", sub: "no host access", icon: policy, col: 1, row: 0, tone: primary }
+      - { id: rest, label: "restricted", sub: "hardened", icon: policy, col: 2, row: 0, tone: success }
+      - { id: priv-use, label: "CNI, CSI, kube-proxy", sub: "system namespaces", icon: process, col: 0, row: 1, tone: muted }
+      - { id: base-use, label: "Most applications", sub: "unchanged images", icon: pod, col: 1, row: 1, tone: muted }
+      - { id: rest-use, label: "Hardened apps", sub: "non-root images", icon: pod, col: 2, row: 1, tone: muted }
+    edges:
+      - { from: priv, to: base, label: "stricter" }
+      - { from: base, to: rest, label: "stricter" }
+      - { from: priv, to: priv-use }
+      - { from: base, to: base-use }
+      - { from: rest, to: rest-use }
+  modes:
+    title: "Three modes, one level each"
+    caption: "A namespace can set a different level for each mode. A common rollout: enforce baseline now, and warn and audit at restricted, so you see what would break before you tighten enforce."
+    nodes:
+      - { id: ns, label: "Namespace shop", sub: "three labels", icon: config, col: 0, row: 1, tone: primary }
+      - { id: enforce, label: "enforce=baseline", sub: "rejects the Pod", icon: policy, col: 1, row: 0, tone: warning }
+      - { id: warn, label: "warn=restricted", sub: "warning to kubectl", icon: policy, col: 1, row: 1 }
+      - { id: audit, label: "audit=restricted", sub: "note in audit log", icon: policy, col: 1, row: 2 }
+    edges:
+      - { from: ns, to: enforce }
+      - { from: ns, to: warn }
+      - { from: ns, to: audit }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Pod Security Admission"
+      narration: >-
+        A security context lets a Pod ask for less power. Nothing so far stops a Pod from asking for more: root on the
+        node, the host network, a privileged container. Pod Security Admission is the built-in guard that does. In this
+        lesson you will see its three levels and three modes, and how to apply them to a namespace with one label.
+      visual:
+        kind: title
+        heading: "Pod Security Admission"
+        subheading: "Safe Pods, per namespace"
+    - id: check
+      title: "Where the check happens"
+      narration: >-
+        You apply a Pod. The API server authenticates you and checks R B A C, so you may create Pods here. Then the Pod
+        security admission controller takes over. It reads the labels of the Pod's namespace to learn the required
+        level. A Pod that meets the level is stored. A Pod that violates the enforce level is rejected with a forbidden
+        error that lists every problem.
+      visual:
+        kind: diagram
+        diagram: check
+        steps:
+          - [user]
+          - [api, user-api]
+          - [psa, api-psa]
+          - [ns, ns-psa]
+          - [etcd, psa-etcd]
+          - [deny, psa-deny]
+    - id: levels
+      title: "Three levels"
+      narration: >-
+        The Pod Security Standards define three levels. Privileged has no rules at all, and is meant for system
+        components such as the network plugin. Baseline blocks what lets a Pod take over its node, such as privileged
+        containers, host namespaces and host path volumes. Most images run under baseline unchanged. Restricted adds the
+        hardening of a well-behaved app: run as non root, no privilege escalation, drop all capabilities, and a seccomp
+        profile.
+      visual:
+        kind: diagram
+        diagram: levels
+        steps:
+          - [priv, base, rest, priv-base, base-rest]
+          - [priv-use, priv-priv-use]
+          - [base-use, base-base-use]
+          - [base-use]
+          - [rest-use, rest-rest-use]
+    - id: modes
+      title: "Three modes"
+      narration: >-
+        Each level is applied in a mode. Enforce rejects Pods that violate the level. Warn lets them in, but sends a
+        warning back to kubectl. Audit lets them in and writes a note into the API server's audit log. A namespace can
+        use all three at once, with a different level in each.
+      visual:
+        kind: diagram
+        diagram: modes
+        steps:
+          - [enforce, ns-enforce, ns]
+          - [warn, ns-warn]
+          - [audit, ns-audit]
+          - [ns]
+    - id: labels
+      title: "The labels"
+      narration: >-
+        Everything is configured with labels on the namespace. The key names the mode, and the value names the level.
+        Here enforce is baseline, while warn and audit are restricted. The optional version label pins the rules to a
+        Kubernetes release, so an upgrade cannot make them stricter by surprise.
+      visual:
+        kind: code
+        lang: yaml
+        code: |
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: shop
+            labels:
+              pod-security.kubernetes.io/enforce: baseline
+              pod-security.kubernetes.io/warn: restricted
+              pod-security.kubernetes.io/audit: restricted
+              pod-security.kubernetes.io/enforce-version: v1.34
+        steps: ["1-5", "6-8", "6", "9"]
+    - id: example
+      title: "Label, test, fix"
+      narration: >-
+        Label the namespace with kubectl label. A privileged Pod is now rejected, and the error names the setting that
+        broke the rule. Before you enforce a stricter level on a namespace that already runs Pods, try the label with a
+        server side dry run. It changes nothing, and it prints a warning for every running Pod that would fail.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl label ns shop pod-security.kubernetes.io/enforce=baseline"
+            out: "namespace/shop labeled"
+          - cmd: "kubectl -n shop apply -f privileged-pod.yaml"
+            out: "Error from server (Forbidden): error when creating \"privileged-pod.yaml\": pods \"debug\" is forbidden: violates PodSecurity \"baseline:latest\": privileged (container \"debug\" must not set securityContext.privileged=true)"
+          - cmd: "kubectl label --dry-run=server --overwrite ns shop pod-security.kubernetes.io/enforce=restricted"
+            out: "Warning: existing pods in namespace \"shop\" violate the new PodSecurity enforce level \"restricted:latest\"\nWarning: web-6d4b9c-2kxzq: allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile\nnamespace/shop labeled (server dry run)"
+    - id: workloads
+      title: "Deployments slip past enforce"
+      narration: >-
+        Enforce checks Pods, not the Deployments that create them. So a Deployment with a privileged template is
+        accepted, and its ReplicaSet then fails to create Pods. The error shows up only in the ReplicaSet's events.
+        Warn and audit do check workload templates, which is one more reason to set warn alongside enforce.
+      visual:
+        kind: points
+        heading: "Enforce sees Pods only"
+        items:
+          - "Deployment with a bad template: accepted"
+          - "ReplicaSet cannot create Pods: FailedCreate event"
+          - "warn and audit also check templates"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Pod Security Admission is built into the API server and on by default. Three levels say what a Pod may do:
+        privileged, baseline and restricted. Three modes say what happens to a violation: enforce, warn and audit. You
+        set them with labels on the namespace. Now try it yourself in the quiz below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Built in, on by default, configured per namespace"
+          - "Levels: privileged, baseline, restricted"
+          - "Modes: enforce, warn, audit"
+          - "pod-security.kubernetes.io/MODE=LEVEL"
+---
+
+## Why Pod Security Admission exists
+
+The previous lesson showed how a `securityContext` makes a container **give up** power: run as a normal user, drop
+capabilities, refuse privilege escalation. That protects you only if every Pod author does it. The same fields can also
+**ask for** power:
+
+```yaml
+spec:
+  hostPID: true                     # see every process on the node
+  hostNetwork: true                 # use the node's network stack
+  containers:
+    - name: debug
+      image: busybox:1.36
+      securityContext:
+        privileged: true            # full access to the node's devices and kernel
+      volumeMounts:
+        - { name: root, mountPath: /host }
+  volumes:
+    - name: root
+      hostPath: { path: / }         # the node's whole filesystem
+```
+
+Anyone allowed to create a Pod like this owns the node: they can read the kubelet's credentials, the other Pods'
+secrets, and everything on the disk. RBAC cannot stop it, because RBAC only decides **whether** you may create Pods,
+not **what** is inside them.
+
+**Pod Security Admission** (PSA) fills that gap. It is an admission controller built into the API server, called
+`PodSecurity`, that checks each Pod against a set of rules called the **Pod Security Standards** and can reject the
+ones that ask for too much. It is turned on by default since Kubernetes 1.25, and you configure it with **labels on
+namespaces**.
+
+<KeyIdea>
+Pod Security Admission checks every Pod against one of three Pod Security Standards (privileged, baseline,
+restricted), chosen per namespace by a label. In enforce mode a violating Pod is rejected; in warn and audit mode it is
+only reported.
+</KeyIdea>
+
+<Diagram id="check" />
+
+## The three levels: Pod Security Standards
+
+<Diagram id="levels" />
+
+The Pod Security Standards are three fixed, cumulative levels. You cannot write your own rules with PSA; you choose a
+level.
+
+| Level | Idea | Typical users |
+|-------|------|---------------|
+| `privileged` | No restrictions at all | System components that need the node: CNI and CSI agents, kube-proxy, monitoring agents |
+| `baseline` | Block known ways to escalate to the node; allow the default Pod | Almost every ordinary application, unchanged |
+| `restricted` | Baseline plus current hardening best practice | Applications built to run as non-root, security-sensitive namespaces |
+
+What **baseline** forbids (the main rules):
+
+| Rule | Not allowed |
+|------|-------------|
+| Host namespaces | `hostNetwork: true`, `hostPID: true`, `hostIPC: true` |
+| Privileged containers | `securityContext.privileged: true` |
+| Capabilities | Adding capabilities beyond the default set (for example `NET_ADMIN`, `SYS_ADMIN`) |
+| HostPath volumes | Any `hostPath` volume |
+| Host ports | `hostPort` (other than 0) |
+| Other kernel features | Unsafe sysctls, a custom AppArmor or SELinux type that weakens isolation, `procMount: Unmasked`, `seccompProfile: Unconfined` |
+
+What **restricted** requires in addition:
+
+| Rule | Required |
+|------|----------|
+| Non-root | `runAsNonRoot: true` (Pod or every container), and `runAsUser` not 0 |
+| No privilege escalation | `allowPrivilegeEscalation: false` on every container |
+| Capabilities | `capabilities.drop: ["ALL"]` on every container; only `NET_BIND_SERVICE` may be added back |
+| Seccomp | `seccompProfile.type: RuntimeDefault` or `Localhost` (Pod or every container) |
+| Volume types | Only ConfigMap, Secret, emptyDir, projected, downwardAPI, PVC, ephemeral, CSI and a few more; no hostPath, NFS and the like directly |
+
+A Pod that passes **restricted** looks like this. These lines are worth knowing by heart:
+
+```yaml
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: web
+      image: nginxinc/nginx-unprivileged:1.27     # an image that runs as a non-root user
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+```
+
+<Callout kind="warning" title="restricted needs a non-root image">
+`runAsNonRoot: true` only says "refuse to start as root". If the image's default user is root (like `nginx:1.27` or
+`busybox:1.36`), the Pod is admitted but the kubelet refuses to start the container, with the status
+`CreateContainerConfigError` and the message `container has runAsNonRoot and image will run as root`. Either use an
+image built for a non-root user, or set `runAsUser: 1000` (and check that the application still works as that user).
+</Callout>
+
+## The three modes
+
+<Diagram id="modes" />
+
+A level alone does nothing; it is applied in a **mode**:
+
+| Mode | A Pod that violates the level... | Where you see it |
+|------|----------------------------------|------------------|
+| `enforce` | Is **rejected** | `Error from server (Forbidden)` in kubectl |
+| `warn` | Is admitted | `Warning:` lines printed by kubectl |
+| `audit` | Is admitted | An annotation on the event in the API server's audit log |
+
+A namespace can set any combination, with a different level per mode. That is the key to rolling out a stricter level
+without breaking anything: keep `enforce` where it is, and set `warn` and `audit` one level stricter. Developers see
+warnings on every apply, the audit log collects the offenders, and once the warnings stop you raise `enforce`.
+
+## Configuring it: namespace labels
+
+Everything is a label on the namespace, in the form `pod-security.kubernetes.io/<MODE>: <LEVEL>`:
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/enforce-version: v1.34
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+    pod-security.kubernetes.io/audit: restricted
+```
+
+| Label | Values |
+|-------|--------|
+| `pod-security.kubernetes.io/enforce`, `/warn`, `/audit` | `privileged`, `baseline` or `restricted` |
+| `pod-security.kubernetes.io/enforce-version`, `/warn-version`, `/audit-version` | `latest` (default) or a minor version such as `v1.34` |
+
+The **version** labels exist because the standards grow over time: a new release can add a check to `restricted`.
+With `latest`, an upgrade of the control plane can suddenly reject Pods that were fine yesterday. Pinning
+`enforce-version: v1.34` keeps the 1.34 rules until you change the label. A common pattern is to pin `enforce` and leave
+`warn` on `latest`, so you hear about new checks before they bite.
+
+A namespace with **no** labels is checked against the cluster default, which is `privileged` in all three modes unless
+an administrator changed it (see below). That is why a fresh cluster lets you create the dangerous Pod above.
+
+Labelling is a normal namespace update, so it needs RBAC permission to `update` or `patch` the namespace. Giving
+someone that permission lets them choose their own level.
+
+## How it works
+
+<Flow label="What PodSecurity does with a Pod request" steps={["Pod create (or update) reaches admission", "Read the labels of the Pod's namespace", "Evaluate the Pod spec against each mode's level and version", "enforce violated: reject with 403 and every reason", "warn violated: add Warning headers", "audit violated: annotate the audit event", "Otherwise: admit"]} />
+
+A few details decide how it behaves in practice:
+
+- **Only Pods are enforced.** `enforce` checks Pod objects. A Deployment, StatefulSet, Job or CronJob with a bad
+  template is **accepted**; it is the Pods it tries to create that are rejected, by the controller's requests. `warn`
+  and `audit` also check the Pod templates of workload objects, so a warning appears on `kubectl apply -f
+  deployment.yaml`.
+- **Running Pods are left alone.** Labelling a namespace does not evict anything. The API server checks the existing
+  Pods once and returns warnings for those that violate the new `enforce` level, but they keep running. They are
+  rejected only when they are recreated.
+- **Some updates are never blocked.** An update to a running Pod that only changes its metadata (labels, most
+  annotations), `activeDeadlineSeconds` or `tolerations` is allowed even if the Pod violates the level, so a
+  non-compliant Pod can still be labelled.
+- **Exemptions skip all checks.** Pods in namespaces, created by usernames or using RuntimeClasses listed as exemptions
+  in the admission configuration are not checked in any mode.
+
+<DeepDive title="Cluster-wide defaults and exemptions: the admission configuration">
+The namespace labels are the everyday way. An administrator can also give PodSecurity a configuration file, through the
+API server flag `--admission-control-config-file`:
+
+```yaml
+apiVersion: apiserver.config.k8s.io/v1
+kind: AdmissionConfiguration
+plugins:
+  - name: PodSecurity
+    configuration:
+      apiVersion: pod-security.admission.config.k8s.io/v1
+      kind: PodSecurityConfiguration
+      defaults:                       # for namespaces without labels
+        enforce: baseline
+        enforce-version: latest
+        audit: restricted
+        warn: restricted
+      exemptions:
+        usernames: []                 # requests by these users are not checked
+        runtimeClasses: []            # Pods with these RuntimeClasses are not checked
+        namespaces: [kube-system]     # Pods in these namespaces are not checked
+```
+
+On a kubeadm cluster the API server is a static Pod, so the file has to be mounted into it by editing
+`/etc/kubernetes/manifests/kube-apiserver.yaml` (flag, `volumes` and `volumeMounts`), exactly like the encryption
+configuration in the Secrets lessons. Namespace labels always win over the defaults; exemptions win over both.
+
+Exempting a username has a catch: Pods created by controllers are created by the controller's identity, not by the
+user who made the Deployment. Exempting a user exempts only the Pods that user creates directly.
+</DeepDive>
+
+<DeepDive title="PSA replaced PodSecurityPolicy">
+Older material mentions **PodSecurityPolicy** (PSP), a cluster-scoped object that Pods had to be authorised to "use"
+through RBAC. It was hard to reason about (which policy applies to which Pod?) and could also change Pods. It was
+deprecated in 1.21 and **removed in 1.25**, the same release in which Pod Security Admission became stable. If an exam
+task or a blog post mentions `kind: PodSecurityPolicy` or `policy/v1beta1`, it describes something that no longer
+exists.
+
+When the three fixed levels are not enough (for example "images must come from our registry" or "every Pod needs a
+team label"), clusters add a policy engine as a validating webhook, such as Kyverno or OPA Gatekeeper, or write a
+`ValidatingAdmissionPolicy` in CEL. Those are covered in the admission controller lessons.
+</DeepDive>
+
+## Using it
+
+<Example title="Enforce baseline on a namespace">
+The task: "Pods in namespace `team-a` must not be able to run privileged containers or use the host's namespaces".
+
+```bash
+kubectl label ns team-a pod-security.kubernetes.io/enforce=baseline
+kubectl get ns team-a --show-labels
+```
+
+Check that it works:
+
+```bash
+kubectl -n team-a run test --image=busybox:1.36 --restart=Never \
+  --overrides='{"spec":{"containers":[{"name":"test","image":"busybox:1.36","command":["sleep","3600"],"securityContext":{"privileged":true}}]}}'
+# Error from server (Forbidden): pods "test" is forbidden: violates PodSecurity "baseline:latest":
+#   privileged (container "test" must not set securityContext.privileged=true)
+kubectl -n team-a run ok --image=busybox:1.36 --restart=Never -- sleep 3600   # created
+```
+</Example>
+
+<Example title="Find out what restricted would break, before enforcing it">
+```bash
+kubectl label --dry-run=server --overwrite ns team-a pod-security.kubernetes.io/enforce=restricted
+# Warning: existing pods in namespace "team-a" violate the new PodSecurity enforce level "restricted:latest"
+# Warning: ok: allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
+# namespace/team-a labeled (server dry run)
+```
+
+`--dry-run=server` sends the change to the API server, which runs the checks and then throws the change away. To
+check **every** namespace at once, use `kubectl label --dry-run=server --overwrite ns --all
+pod-security.kubernetes.io/enforce=baseline`. Then roll out safely:
+
+```bash
+kubectl label --overwrite ns team-a pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted
+# fix the workloads until applying them prints no warnings, then:
+kubectl label --overwrite ns team-a pod-security.kubernetes.io/enforce=restricted
+```
+</Example>
+
+<Example title="A Deployment whose Pods never appear">
+After someone labelled namespace `shop` with `enforce=restricted`, `kubectl rollout restart deploy/web` leaves the
+Deployment at `0/2` ready with no new Pods.
+
+```bash
+kubectl -n shop get rs                        # the newest ReplicaSet: DESIRED 2, CURRENT 0
+kubectl -n shop describe rs web-7f9c8d5b6c | tail -n 3
+# Warning  FailedCreate  replicaset-controller  Error creating: pods "web-7f9c8d5b6c-x2k4q" is forbidden:
+#   violates PodSecurity "restricted:latest": allowPrivilegeEscalation != false (container "web" must set
+#   securityContext.allowPrivilegeEscalation=false), unrestricted capabilities (...), runAsNonRoot != true (...),
+#   seccompProfile (...)
+```
+
+Nothing is wrong with the Deployment object itself, which is why `kubectl describe deploy` shows little. The message
+lists every field to add. Edit the Deployment's Pod template with the restricted block shown earlier, and the
+ReplicaSet creates the Pods. If the image runs as root, also set `runAsUser`, or the Pods are admitted but fail with
+`CreateContainerConfigError`.
+</Example>
+
+<Example title="Let a system namespace run privileged Pods">
+A monitoring agent's DaemonSet needs `hostPID` and `hostPath`. In a cluster whose default is `baseline`, give its
+namespace an explicit label:
+
+```bash
+kubectl label --overwrite ns monitoring pod-security.kubernetes.io/enforce=privileged
+```
+
+Keep such namespaces few, and make sure only administrators can create Pods in them, because any Pod there may take
+over a node.
+</Example>
+
+## Tricks
+
+<Trick title="Spell the label from memory">
+`pod-security.kubernetes.io/enforce=baseline`. The prefix is the same for all six labels; only the mode (`enforce`,
+`warn`, `audit`) and the optional `-version` suffix change. If you blank on it, the "Enforce Pod Security Standards with
+Namespace Labels" page in the documentation shows it in its first examples.
+</Trick>
+
+<Trick title="A typo in the value fails quietly">
+`pod-security.kubernetes.io/enforce=restriced` (missing `t`) is accepted as a label, and PodSecurity evaluates an invalid
+level as the strictest one, `restricted`, so Pods start failing for reasons you did not intend. Always run one test Pod after
+labelling, and read the level in the error: `violates PodSecurity "baseline:latest"` tells you exactly which level and
+version were applied.
+</Trick>
+
+<Trick title="Read the reasons, they are the fix list">
+A rejection lists each violated check with the exact field to set, for example `allowPrivilegeEscalation != false
+(container "web" must set securityContext.allowPrivilegeEscalation=false)`. Work down the list; you do not need to
+remember the standard in detail.
+</Trick>
+
+<Trick title="Where to look for each symptom">
+A bare Pod rejected: the error is in your terminal. A Deployment, StatefulSet, DaemonSet or Job without Pods: `kubectl
+describe` its ReplicaSet, the StatefulSet, the DaemonSet or the Job, and read the `FailedCreate` event. A Pod admitted
+but not starting with `CreateContainerConfigError`: that is the kubelet's `runAsNonRoot` check, not PSA.
+</Trick>
+
+## Common mistakes
+
+- **Labelling the Pod or the Deployment instead of the namespace.** PSA reads only namespace labels.
+- **Expecting running Pods to be evicted.** A new level applies to Pods created afterwards.
+- **Looking for the error on the Deployment.** Enforce rejects the Pods; the event is on the ReplicaSet.
+- **Writing `PodSecurityPolicy`.** It was removed in 1.25.
+- **Using a root image under restricted.** The Pod passes admission with `runAsNonRoot: true` and then fails to start.
+- **Forgetting `drop: ["ALL"]` or the seccomp profile.** Restricted needs all four settings, not just non-root.
+- **Leaving the version on `latest` in production.** A control plane upgrade can add checks; pin `enforce-version`.
+
+## Recap
+
+- **Pod Security Admission** is the built-in `PodSecurity` admission controller, on by default. It checks Pods against
+  the **Pod Security Standards**: `privileged` (anything), `baseline` (no host access, no privileged containers),
+  `restricted` (also non-root, no privilege escalation, drop ALL capabilities, seccomp RuntimeDefault).
+- Modes: **`enforce`** rejects, **`warn`** prints warnings, **`audit`** writes to the audit log. Each mode has its own
+  level, set by `pod-security.kubernetes.io/<mode>=<level>` on the **namespace**, optionally pinned with `-version`.
+- Enforce checks Pods only: a Deployment with a bad template is accepted and its ReplicaSet reports `FailedCreate`.
+  Running Pods are never evicted by a new label.
+- Roll out with `kubectl label --dry-run=server`, then warn and audit at the stricter level, then enforce.
