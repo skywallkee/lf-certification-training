@@ -6,13 +6,15 @@
 # 127.0.0.1 as the server and "default" as the cluster, user and context names. They are rewritten to the
 # cluster's address on the session network and to the cluster's name, then merged into one kubeconfig with a
 # context per cluster; the first cluster is the current context. Single-cluster kubeconfigs stay in
-# ~/.kube/clusters/<name>.yaml for the grader.
+# ~/.kube/clusters/<name>.yaml for the grader. An empty LAB_CLUSTERS means no cluster exists yet (a lab where
+# the learner builds one with kubeadm): there is no kubeconfig to wait for.
 set -euo pipefail
 role="${1:-workstation}"
-read -r -a clusters <<< "${LAB_CLUSTERS:-k8s}"
+read -r -a clusters <<< "${LAB_CLUSTERS-k8s}"
 
 install_kubeconfig() { # $1 = home directory, $2 = owner
   local dir="$1/.kube" paths=()
+  [ "${#clusters[@]}" -gt 0 ] || return 0
   mkdir -p "$dir/clusters"
   for name in "${clusters[@]}"; do
     for _ in $(seq 1 300); do [ -s "/lab/$name.yaml" ] && break; sleep 1; done

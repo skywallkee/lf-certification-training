@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { stringify } from "yaml";
-import { clusterNodeNames, clusterUnits, compareFileOrder, ContentError, labColumns, labSolutions, loadContent, loadCurriculum, mockProblems, TEST_FIXTURES_DIR, type Curriculum, type LabInput } from "../src/index.ts";
+import { clusterNodeNames, clusterSpecs, ClusterSpecSchema, clusterUnits, isBareCluster, compareFileOrder, ContentError, labColumns, labSolutions, loadContent, loadCurriculum, mockProblems, TEST_FIXTURES_DIR, type Curriculum, type LabInput } from "../src/index.ts";
 
 describe("content in the repository", () => {
   let curriculum: Curriculum;
@@ -187,6 +187,17 @@ describe("content in the repository", () => {
     expect(clusterNodeNames("k8s", { type: "kubeadm", workers: 0 }, 1)).toEqual(["controlplane"]);
     expect(clusterNodeNames("blue", { type: "kubeadm", workers: 1 }, 2)).toEqual(["blue-controlplane", "blue-node01"]);
     expect(clusterNodeNames("green", { type: "k3s", workers: 0 }, 2)).toEqual(["green-node"]);
+  });
+
+  it("takes bare nodes and a load balancer only on kubeadm clusters, and keeps them in the cluster specs", () => {
+    const ok = ClusterSpecSchema.parse({ name: "k8s", type: "kubeadm", workers: 2, bare: 2, loadBalancer: true });
+    expect(clusterSpecs({ clusters: [ok] })).toEqual({ k8s: { type: "kubeadm", workers: 2, bare: 2, loadBalancer: true } });
+    expect(clusterSpecs({ clusters: [ClusterSpecSchema.parse({ name: "k8s", type: "kubeadm", workers: 1 })] })).toEqual({ k8s: { type: "kubeadm", workers: 1 } });
+    expect(ClusterSpecSchema.safeParse({ name: "k8s", workers: 1, bare: 1 }).success).toBe(false);
+    expect(ClusterSpecSchema.safeParse({ name: "k8s", type: "kubeadm", workers: 1, bare: 3 }).success).toBe(false);
+    expect(isBareCluster({ type: "kubeadm", workers: 1, bare: 2 })).toBe(true);
+    expect(isBareCluster({ type: "kubeadm", workers: 2, bare: 2 })).toBe(false);
+    expect(isBareCluster({ type: "kubeadm", workers: 0 })).toBe(false);
   });
 
   it("keeps exactly one deliberately broken question, with a known issue and no correct option", async () => {

@@ -220,6 +220,8 @@ export interface LabCheckJson {
 export interface ClusterSpecJson {
   type: "k3s" | "kubeadm";
   workers: number;
+  bare?: number;
+  loadBalancer?: boolean;
 }
 
 /** A named script: a reference solution, or (with `fails`) a wrong answer the self-test expects a check to reject. */

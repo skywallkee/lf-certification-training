@@ -1,0 +1,147 @@
+id: cka-kubeadm-three-control-planes
+title: "Three control planes behind one address"
+summary: "Larkspur's cluster has one control plane node and a load balancer already in front of it. Join two prepared machines as control plane nodes, so that the cluster and its etcd keep working when one of them is down."
+lessons: [cka-build-an-ha-cluster-with-kubeadm, cka-high-availability-control-plane, cka-kubeadm-init-and-join]
+competencies:
+  - cka/cluster-architecture-installation-configuration/implement-configure-highly-available-control
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+type: build
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 2
+    bare: 2
+    loadBalancer: true
+docs:
+  - title: "Kubernetes docs: Creating Highly Available Clusters with kubeadm"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/high-availability/
+  - title: "Kubernetes docs: Options for Highly Available Topology"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/ha-topology/
+  - title: "Kubernetes docs: kubeadm init phase upload-certs"
+    url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-init-phase/#cmd-phase-upload-certs
+  - title: "Kubernetes docs: kubeadm join"
+    url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-join/
+
+scenario: |
+  Larkspur's cluster runs its whole control plane, etcd included, on `controlplane`. It was built for growth:
+  its endpoint is `k8s:6443`, an HAProxy load balancer that forwards to port 6443 of `controlplane`, `node01`
+  and `node02`, and sends traffic only to the nodes whose API server answers its health check. `node01` and
+  `node02` are prepared machines with containerd, kubelet and kubeadm of the cluster's version, and are not part
+  of the cluster yet. Reach the machines with `ssh controlplane`, `ssh node01` and `ssh node02`, and become root
+  with `sudo -i`. They are containers, so `kubeadm join` needs `--ignore-preflight-errors=SystemVerification`
+  here.
+
+tasks:
+  - id: control-planes
+    title: Join node01 and node02 as control plane nodes
+    weight: 50
+    goal: |
+      `controlplane`, `node01` and `node02` must all be `Ready` control plane nodes of the cluster, each running
+      its own API server.
+    hints:
+      - "A worker only needs a bootstrap token to join. A new control plane node also needs the cluster's certificate authorities and keys (cluster CA, front proxy CA, etcd CA, service account keys), and it has to get them from somewhere."
+      - "`kubeadm init phase upload-certs --upload-certs` on controlplane encrypts those certificates into a Secret in the cluster for two hours and prints the key to decrypt them. `kubeadm token create --print-join-command` prints the join line; for a control plane node it takes `--control-plane --certificate-key <key>` on top."
+      - "Run the join line with `--control-plane --certificate-key <key> --ignore-preflight-errors=SystemVerification` as root on node01, wait for it to finish, then on node02. Join control plane nodes one at a time: each one adds a member to etcd."
+    checks:
+      - id: three-control-planes
+        description: controlplane, node01 and node02 are Ready control plane nodes
+        failMessage: The cluster's control plane nodes are not controlplane, node01 and node02, or one of them is not Ready yet.
+        wait: 120s
+        script: |
+          [ "$(kubectl get nodes -l node-role.kubernetes.io/control-plane -o jsonpath='{.items[*].metadata.name}')" = "controlplane node01 node02" ]
+          [ "$(kubectl get nodes -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{" "}{end}')" = "True True True " ]
+      - id: api-server-per-node
+        description: An API server runs on every control plane node
+        failMessage: The static API server pod is not running and ready on each of controlplane, node01 and node02.
+        wait: 60s
+        script: |
+          for node in controlplane node01 node02; do
+            [ "$(kubectl -n kube-system get pod "kube-apiserver-$node" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+          done
+
+  - id: etcd
+    title: An etcd member on every control plane node
+    weight: 20
+    goal: |
+      The cluster's etcd must have three started members, one on each control plane node, and all of them must be
+      healthy.
+    hints:
+      - "With kubeadm's stacked topology, every control plane node that joins runs an etcd static pod and adds it to the cluster as a new member."
+      - "On controlplane, as root: `etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key member list -w table`."
+      - "Add `endpoint health --cluster` (instead of `member list`) to ask every member. If a member is missing, its node did not join as a control plane node."
+    checks:
+      - id: etcd-three-members
+        description: etcd has three started, healthy members on controlplane, node01 and node02
+        failMessage: etcd does not have three started members named controlplane, node01 and node02, or one of them is not healthy.
+        wait: 60s
+        script: |
+          e='etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key'
+          members=$(ssh controlplane "$e member list -w simple")
+          [ "$(printf '%s\n' "$members" | grep -c ', started, ')" = 3 ]
+          [ "$(printf '%s\n' "$members" | awk -F', ' '{print $3}' | sort | tr '\n' ' ')" = "controlplane node01 node02 " ]
+          [ "$(ssh controlplane "$e endpoint health --cluster" 2>&1 | grep -c 'is healthy')" = 3 ]
+
+  - id: survive
+    title: Keep the cluster up without controlplane
+    weight: 30
+    goal: |
+      With every control plane component on `controlplane` stopped, etcd included, the cluster must still answer
+      and accept changes through its endpoint `k8s:6443`.
+    hints:
+      - "This goal is graded by stopping every static pod on controlplane for a moment, then using the cluster through `k8s:6443`. You can try it yourself: move the files out of `/etc/kubernetes/manifests` on controlplane, and move them back afterwards."
+      - "The load balancer takes care of the API servers. etcd is the harder part: it only accepts writes while a majority (a quorum) of its members is up. With two members, a quorum is two, so losing one stops the whole cluster."
+      - "Three members survive the loss of one; that is why HA control planes come in odd numbers. Make sure both node01 and node02 joined with `--control-plane`."
+    checks:
+      - id: survives-controlplane-loss
+        description: With controlplane's control plane stopped, the cluster still reads and writes through k8s:6443
+        failMessage: With the static pods of controlplane stopped, the cluster did not answer or did not accept a change through k8s:6443 within 45 seconds.
+        wait: 120s
+        script: |
+          paused=/etc/kubernetes/lfct-paused
+          restore() {
+            ssh controlplane "if [ -d $paused ]; then mv $paused/*.yaml /etc/kubernetes/manifests/ 2>/dev/null; rmdir $paused; fi"
+            timeout 60 sh -c 'until ssh controlplane "curl -ksf https://127.0.0.1:6443/readyz" >/dev/null 2>&1; do sleep 2; done' || true
+          }
+          restore
+          trap restore EXIT
+          ssh controlplane "mkdir -p $paused && mv /etc/kubernetes/manifests/*.yaml $paused/"
+          # The kubelet stops static pods whose files are gone, but grants the API server a long grace period.
+          ssh controlplane 'crictl ps -q --name "kube-apiserver|etcd" | xargs -r crictl stop -t 0 >/dev/null'
+          ssh controlplane 'timeout 30 sh -c "while crictl ps -q --name \"kube-apiserver|etcd\" | grep -q .; do sleep 1; done"'
+          name="lfct-ha-probe-$$"
+          timeout 45 sh -c "until kubectl -n default create configmap $name --from-literal=at=\$(date +%s) >/dev/null 2>&1; do sleep 2; done"
+          kubectl -n default get configmap "$name" -o name >/dev/null
+          kubectl -n default delete configmap "$name" --wait=false >/dev/null
+
+solutions:
+  - title: Upload the certificates, print the join line, join node01 then node02 as control plane nodes
+    script: |
+      key=$(ssh controlplane "sudo kubeadm init phase upload-certs --upload-certs" | tail -n 1)
+      join=$(ssh controlplane "sudo kubeadm token create --print-join-command")
+      for node in node01 node02; do
+        ssh "$node" "sudo $join --control-plane --certificate-key $key --ignore-preflight-errors=SystemVerification"
+      done
+  - title: A key of your own, and a token that prints the whole control plane join line
+    script: |
+      key=$(ssh controlplane "sudo kubeadm certs certificate-key")
+      ssh controlplane "sudo kubeadm init phase upload-certs --upload-certs --certificate-key $key"
+      join=$(ssh controlplane "sudo kubeadm token create --ttl 1h --print-join-command --certificate-key $key")
+      ssh node01 "sudo $join --ignore-preflight-errors=SystemVerification"
+      ssh node02 "sudo $join --ignore-preflight-errors=SystemVerification"
+
+wrong:
+  - title: Both machines joined as workers
+    fails: three-control-planes
+    script: |
+      join=$(ssh controlplane "sudo kubeadm token create --print-join-command")
+      ssh node01 "sudo $join --ignore-preflight-errors=SystemVerification"
+      ssh node02 "sudo $join --ignore-preflight-errors=SystemVerification"
+  - title: Only node01 as a second control plane, node02 as a worker, so etcd has two members and no spare
+    fails: survives-controlplane-loss
+    script: |
+      key=$(ssh controlplane "sudo kubeadm init phase upload-certs --upload-certs" | tail -n 1)
+      join=$(ssh controlplane "sudo kubeadm token create --print-join-command")
+      ssh node01 "sudo $join --control-plane --certificate-key $key --ignore-preflight-errors=SystemVerification"
+      ssh node02 "sudo $join --ignore-preflight-errors=SystemVerification"
