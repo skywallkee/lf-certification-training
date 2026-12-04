@@ -270,6 +270,52 @@ docker compose up -d
 
 The PC serves the app only while it is on, signed in and running Docker Desktop and Tailscale.
 
+### Or: give the app its own address with the funnel container
+
+Instead of running `tailscale funnel` on the computer itself, the stack can run its own Tailscale device: the
+`funnel` service in `compose.yaml` (Tailscale's official image). It joins your tailnet as a separate machine with a
+name you choose, for example `https://lf-cert-training.<your-tailnet>.ts.net`, and publishes the same layout as
+above (the app and `/terminal` on 443, the docs pane on 8443 and 10000, the status page on 8446 for your tailnet
+only). The computer keeps its own name, needs no `tailscale funnel` commands, and the address comes back by itself
+after a restart. The computer does not even need Tailscale installed.
+
+1. **Allow Funnel** in the policy file, as in [step 1](#1-allow-funnel-in-your-tailnet-admin-console-once)
+   (`autogroup:member` covers this device too).
+2. **Create an auth key**: admin console > **Settings** > **Keys** > **Generate auth key**. Leave Reusable and
+   Ephemeral off, and press Generate. Copy the `tskey-auth-...` value (it is shown once). The key is used only for
+   the first sign-in, so it may expire afterwards.
+3. **Find your tailnet name**: admin console > **DNS** > **Tailnet DNS name**, for example `tail1234.ts.net`. The
+   app's address will be `<name you pick>.<that>`.
+4. **Write `.env` and start it.** On CentOS:
+
+   ```sh
+   scripts/tailscale-funnel.sh container lf-cert-training.tail1234.ts.net tskey-auth-XXXX
+   docker compose up -d
+   docker compose logs funnel      # "Startup complete" and no errors
+   scripts/smoke.sh
+   ```
+
+   On Windows, in PowerShell in the repository folder:
+
+   ```powershell
+   & "$env:ProgramFiles\Git\bin\bash.exe" scripts/tailscale-funnel.sh container lf-cert-training.tail1234.ts.net tskey-auth-XXXX
+   docker compose up -d
+   docker compose logs funnel
+   ```
+
+   The script sets `APP_URL`, `LAB_TERMINAL_URL`, `LAB_DOCS_URL`, `SIGNUP_MODE=invite`, `TS_HOSTNAME`, `TS_AUTHKEY`
+   and adds `funnel` to `COMPOSE_PROFILES` (the old file is kept as `.env.before-funnel`).
+5. **Stop the computer's own Funnel** if you turned it on earlier (it would still serve the old address with the
+   wrong settings): `sudo tailscale serve reset` on CentOS, `tailscale serve reset` in an administrator PowerShell
+   on Windows.
+6. **Turn off key expiry** for the new machine: admin console > **Machines** > `lf-cert-training` > ... > **Disable
+   key expiry**. Otherwise Tailscale signs it out after 180 days and the address goes offline.
+
+If the name is already taken in your tailnet, Tailscale adds `-1`; `docker compose logs funnel` and the Machines
+page show the real name, and step 4 must use that one. To stop publishing, remove `funnel` from
+`COMPOSE_PROFILES` in `.env` and run `docker compose stop funnel` (delete the machine in the admin console to
+remove it for good). Everyone signs in again once after the address changes.
+
 ### Invite people
 
 Admin > Users: add a person with their email; they get an email to set their password, then sign in at
@@ -423,6 +469,7 @@ Migrations and content load run automatically in the `setup` step. Running labs 
 | Funnel: the address does not load outside the tailnet | `sudo tailscale funnel status` lists 443, 8443 and 10000 as Funnel on; the policy file has the `funnel` node attribute; wait a few minutes after the first time |
 | Funnel: terminal stays on "connecting" | `LAB_TERMINAL_URL` must be `wss://<server>.ts.net` (no port) and `/terminal` must be in `tailscale funnel status`; then `docker compose up -d` |
 | Funnel: Documentation tab is blank | `LAB_DOCS_URL` must name 8443 and 10000 (not 8444 and 8445) |
+| Funnel container: the address does not load | `docker compose logs funnel` (a used or invalid `TS_AUTHKEY` shows here; make a new key, remove the old state with `docker compose rm -sf funnel` and `docker volume rm lfct_funnel-state`, and start again); the name in `APP_URL` must match the machine name |
 | Funnel: someone cannot sign up | Expected with `SIGNUP_MODE=invite`: add them in Admin > Users |
 | The status page does not load | `docker compose ps monitor`; is `COMPOSE_PROFILES=monitoring` in `.env`, and 8446 in `tailscale serve status`? |
 
