@@ -55,3 +55,15 @@ clusters are privileged containers (ADR 0024), so a stranger with an account cou
 - Anyone invited can start labs, and labs are privileged; the guide says to invite only people trusted with the
   server, as before.
 - Funnel traffic is relayed by Tailscale, which limits its bandwidth; fine for text, terminals and docs pages.
+
+## Addendum (2026-12-04): the funnel container
+
+The owner asked for the app to have its own address on the same computer. A Tailscale node has one name, so the
+stack can now run a second node: the optional `funnel` service (`tailscale/tailscale`, profile `funnel`), signed in
+with `TS_AUTHKEY` once and kept signed in by the `funnel-state` volume. Its serve config
+(`platform/funnel/serve.json`, with Tailscale's `${TS_CERT_DOMAIN}` placeholder) is the same layout as
+`scripts/tailscale-funnel.sh`, proxying over the Compose network to `web`, `lab-controller` and `monitor` instead of
+127.0.0.1. Userspace networking, so it needs no privileges or TUN device and works the same on Docker Desktop.
+`scripts/tailscale-funnel.sh container <name>` writes the matching `.env`. The host's own Tailscale is then not
+needed for the app at all.
+

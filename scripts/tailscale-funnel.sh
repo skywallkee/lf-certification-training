@@ -13,6 +13,10 @@
 #
 #   scripts/tailscale-funnel.sh        turn Funnel on (and update .env to match)
 #   scripts/tailscale-funnel.sh off    back to tailnet-only (scripts/tailscale-serve.sh's layout)
+#   scripts/tailscale-funnel.sh container lf-cert-training.tailXXXX.ts.net [tskey-auth-...]
+#                                      instead of this computer's Tailscale, publish through the `funnel` service in
+#                                      compose.yaml: a Tailscale device of its own, with its own name. Only writes
+#                                      .env (no tailscale CLI needed); then run `docker compose up -d`.
 #
 # It also edits .env: the terminal and docs URLs for the layout above, and SIGNUP_MODE=invite (so strangers cannot
 # make accounts; admins add people in Admin > Users). A copy of the old file is kept as .env.before-funnel.
@@ -23,19 +27,11 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-command -v tailscale > /dev/null 2>&1 || { echo "Tailscale is not installed (see docs/self-hosting.md)." >&2; exit 1; }
 [ -f .env ] || { echo "No .env here. Run scripts/selfhost-init.sh first (docs/self-hosting.md)." >&2; exit 1; }
 ts="tailscale"
 if [ "$(id -u)" != "0" ] && command -v sudo > /dev/null 2>&1; then ts="sudo tailscale"; fi
 
 env_value() { sed -n "s/^$1=//p" .env | tail -n 1 | sed 's/^["'\'']//; s/["'\'']$//'; }
-
-app_url=$(env_value APP_URL)
-host=$(printf '%s' "$app_url" | sed -n 's#^https://\([^/:]*\).*#\1#p')
-case "$host" in
-  *.ts.net) ;;
-  *) echo "APP_URL in .env is '$app_url'; Funnel needs https://<name>.<tailnet>.ts.net (see docs/self-hosting.md)." >&2; exit 1 ;;
-esac
 
 # Sets KEY=value in .env, replacing the line if there is one, keeping the file private.
 set_env() {
@@ -49,6 +45,44 @@ set_env() {
   fi
   mv "$tmp" .env
 }
+
+if [ "${1:-}" = "container" ]; then
+  name="${2:-}"
+  case "$name" in
+    *.*.ts.net) ;;
+    *) echo "Usage: scripts/tailscale-funnel.sh container <name>.<tailnet>.ts.net [auth key]" >&2
+       echo "The tailnet part is in the admin console under DNS (Tailnet DNS name), e.g. lf-cert-training.tail1234.ts.net." >&2
+       exit 1 ;;
+  esac
+  [ -e .env.before-funnel ] || { umask 077; cp .env .env.before-funnel; }
+  set_env TS_HOSTNAME "${name%%.*}"
+  [ -n "${3:-}" ] && set_env TS_AUTHKEY "$3"
+  set_env APP_URL "https://$name"
+  set_env LAB_TERMINAL_URL "wss://$name"
+  set_env LAB_DOCS_URL "kubernetes.io=https://$name:8443,helm.sh=https://$name:10000"
+  set_env SIGNUP_MODE invite
+  profiles=$(env_value COMPOSE_PROFILES)
+  case ",$profiles," in
+    *,funnel,*) ;;
+    ,,) set_env COMPOSE_PROFILES funnel ;;
+    *) set_env COMPOSE_PROFILES "$profiles,funnel" ;;
+  esac
+  [ -n "$(env_value TS_AUTHKEY)" ] || echo "Add TS_AUTHKEY=tskey-auth-... to .env before starting (admin console > Settings > Keys)." >&2
+  echo "Updated .env for https://$name through the funnel container (old file kept as .env.before-funnel)."
+  echo "If this computer also runs 'tailscale funnel' for the app, turn that off: tailscale serve reset (as administrator)."
+  echo "Next: docker compose up -d   (then docker compose logs funnel, and scripts/smoke.sh)"
+  exit 0
+fi
+
+command -v tailscale > /dev/null 2>&1 || { echo "Tailscale is not installed (see docs/self-hosting.md)." >&2; exit 1; }
+
+app_url=$(env_value APP_URL)
+host=$(printf '%s' "$app_url" | sed -n 's#^https://\([^/:]*\).*#\1#p')
+case "$host" in
+  *.ts.net) ;;
+  *) echo "APP_URL in .env is '$app_url'; Funnel needs https://<name>.<tailnet>.ts.net (see docs/self-hosting.md)." >&2; exit 1 ;;
+esac
+
 
 web="$(env_value WEB_PORT)"; web="${web:-4000}"
 controller="$(env_value LAB_CONTROLLER_PORT)"; controller="${controller:-4001}"
