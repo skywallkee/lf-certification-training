@@ -1,0 +1,260 @@
+id: cka-psa-lock-down-payments
+title: "Lock down the payments namespace"
+summary: "Enforce the restricted Pod Security Standard on a namespace and make the app that already runs there comply."
+lessons: [cka-pod-security-admission, cka-security-contexts]
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: build
+level: 2
+minutes: 20
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Pod Security Admission"
+    url: https://kubernetes.io/docs/concepts/security/pod-security-admission/
+  - title: "Kubernetes docs: Pod Security Standards"
+    url: https://kubernetes.io/docs/concepts/security/pod-security-standards/
+  - title: "Kubernetes docs: Enforce Pod Security Standards with namespace labels"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/enforce-standards-namespace-labels/
+
+scenario: |
+  The card auditors visit Larkspur Outfitters next month. Their first question will be: can anyone start a
+  privileged container, or one that runs as root, next to the card data in `payments`? Today the answer is yes.
+  The card vault, the only app in `payments`, runs as root because nobody ever told it otherwise.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: card-vault
+    namespace: payments
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: card-vault
+    template:
+      metadata:
+        labels:
+          app: card-vault
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: vault
+            image: busybox:1.37
+            command: ["sh", "-c", "mkdir -p /tmp/www && echo vault ok > /tmp/www/index.html && exec httpd -f -p 8080 -h /tmp/www"]
+            ports:
+              - containerPort: 8080
+            readinessProbe:
+              httpGet:
+                path: /
+                port: 8080
+              periodSeconds: 2
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: card-vault
+    namespace: payments
+  spec:
+    selector:
+      app: card-vault
+    ports:
+      - port: 80
+        targetPort: 8080
+
+setup: |
+  kubectl -n payments rollout status deployment/card-vault --timeout=150s
+
+tasks:
+  - id: enforce
+    title: Refuse unsafe Pods in payments
+    weight: 50
+    goal: |
+      From now on, the API server must **refuse** any new Pod in `payments` that breaks the **restricted** Pod
+      Security Standard, whatever creates it: a person, a Deployment or a Job. Use the cluster's built-in Pod
+      Security Admission, not a webhook or a policy engine.
+    hints:
+      - "Pod Security Admission is configured per namespace, with labels. Which label refuses Pods, rather than only warning about them?"
+      - "See 'The three modes' and 'Configuring it: namespace labels' in the lesson. You can test with `kubectl -n payments run t --image=busybox:1.37 --dry-run=server -- sleep 1`."
+      - "Label the namespace with `pod-security.kubernetes.io/enforce=restricted`. The warnings that kubectl prints show which existing Pods would break the rule."
+    checks:
+      - id: privileged-refused
+        description: A privileged Pod is refused in payments
+        failMessage: A privileged Pod can still be created in payments.
+        script: |
+          cat > /tmp/priv.yaml <<'YAML'
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: psa-probe-privileged
+            namespace: payments
+          spec:
+            containers:
+              - name: c
+                image: busybox:1.37
+                command: ["sleep", "1"]
+                securityContext:
+                  privileged: true
+          YAML
+          if kubectl create --dry-run=server -f /tmp/priv.yaml >/dev/null 2>&1; then exit 1; fi
+      - id: root-refused
+        description: A Pod that may run as root is refused in payments
+        failMessage: A Pod that runs as root without other privileges can still be created in payments. The baseline level allows it; restricted does not.
+        script: |
+          cat > /tmp/root.yaml <<'YAML'
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: psa-probe-root
+            namespace: payments
+          spec:
+            containers:
+              - name: c
+                image: busybox:1.37
+                command: ["sleep", "1"]
+          YAML
+          if kubectl create --dry-run=server -f /tmp/root.yaml >/dev/null 2>&1; then exit 1; fi
+      - id: restricted-allowed
+        guard: true
+        description: A Pod that meets the restricted standard is still accepted
+        failMessage: Even a Pod that meets the restricted standard is refused in payments. Refuse unsafe Pods only.
+        script: |
+          cat > /tmp/ok.yaml <<'YAML'
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: psa-probe-ok
+            namespace: payments
+          spec:
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 1000
+              seccompProfile:
+                type: RuntimeDefault
+            containers:
+              - name: c
+                image: busybox:1.37
+                command: ["sleep", "1"]
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: ["ALL"]
+          YAML
+          kubectl create --dry-run=server -f /tmp/ok.yaml >/dev/null
+
+  - id: vault
+    title: Keep the card vault running
+    weight: 50
+    goal: |
+      The Deployment `card-vault` must meet the restricted standard too, so that its Pods can be recreated under
+      the new rule at any time. Both copies must be ready and run from the compliant Pod template, and the vault
+      must keep answering on its Service `card-vault` (port 80).
+    hints:
+      - "Pod Security Admission checks Pods only when they are created: the Pods running now were never checked. What happens to them on the next rollout?"
+      - "The lesson's table of the restricted level lists four settings almost every Pod needs. See 'Using it' for a compliant securityContext."
+      - "In the Pod template: run as a non-root user ID (busybox runs as root unless told otherwise), forbid privilege escalation, drop all capabilities, and use the RuntimeDefault seccomp profile."
+    checks:
+      - id: vault-compliant
+        description: The card-vault Pod template meets the restricted standard
+        failMessage: A Pod made from the card-vault template would be refused by the restricted standard.
+        script: |
+          # Judge the template in a throwaway namespace that enforces restricted, whatever payments enforces.
+          ns="psa-probe-$RANDOM"
+          kubectl create namespace "$ns" >/dev/null
+          kubectl label namespace "$ns" pod-security.kubernetes.io/enforce=restricted >/dev/null
+          rc=0
+          kubectl -n payments get deployment card-vault -o json \
+            | jq --arg ns "$ns" '{apiVersion: "v1", kind: "Pod",
+                   metadata: {name: "psa-probe-vault", namespace: $ns, labels: .spec.template.metadata.labels},
+                   spec: .spec.template.spec}' \
+            | kubectl create --dry-run=server -f - >/dev/null 2>&1 || rc=1
+          kubectl delete namespace "$ns" --wait=false >/dev/null
+          exit $rc
+      - id: vault-rolled-out
+        description: Both card-vault copies are ready and run the current template
+        failMessage: card-vault does not have 2 ready copies from its current Pod template.
+        wait: 60s
+        script: |
+          d="$(kubectl -n payments get deployment card-vault -o json)"
+          [ "$(echo "$d" | jq '.status.observedGeneration == .metadata.generation')" = true ]
+          [ "$(echo "$d" | jq '.status.updatedReplicas')" = 2 ]
+          [ "$(echo "$d" | jq '.status.readyReplicas')" = 2 ]
+          [ "$(echo "$d" | jq '.status.replicas')" = 2 ]
+      - id: vault-answers
+        description: The vault answers on its Service
+        failMessage: The Service card-vault does not answer on port 80 with the vault's page.
+        wait: 30s
+        script: |
+          kubectl -n payments exec deploy/card-vault -- wget -qO- -T 3 http://card-vault.payments.svc.cluster.local | grep -qx 'vault ok'
+
+solutions:
+  - title: Label the namespace, patch the template at Pod and container level
+    script: |
+      kubectl label namespace payments pod-security.kubernetes.io/enforce=restricted
+      kubectl -n payments patch deployment card-vault --type=strategic -p '
+      spec:
+        template:
+          spec:
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 1000
+              runAsGroup: 1000
+              seccompProfile:
+                type: RuntimeDefault
+            containers:
+              - name: vault
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: ["ALL"]
+      '
+      kubectl -n payments rollout status deployment/card-vault --timeout=90s
+  - title: Pin the policy version, warn and audit too, everything in the container's securityContext
+    script: |
+      kubectl label namespace payments \
+        pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=latest \
+        pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted
+      kubectl -n payments get deployment card-vault -o json \
+        | jq '.spec.template.spec.containers[0].securityContext = {
+                runAsNonRoot: true, runAsUser: 65534, allowPrivilegeEscalation: false,
+                capabilities: {drop: ["ALL"]}, seccompProfile: {type: "RuntimeDefault"}}' \
+        | kubectl apply -f -
+      kubectl -n payments rollout status deployment/card-vault --timeout=90s
+
+wrong:
+  - title: Warnings only, nothing refused
+    fails: privileged-refused
+    script: |
+      kubectl label namespace payments pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted
+  - title: The baseline level, which still allows root
+    fails: root-refused
+    script: |
+      kubectl label namespace payments pod-security.kubernetes.io/enforce=baseline
+  - title: The label alone, leaving the vault's template as it was
+    fails: vault-compliant
+    script: |
+      kubectl label namespace payments pod-security.kubernetes.io/enforce=restricted
+  - title: A non-root user but no seccomp profile
+    fails: vault-compliant
+    script: |
+      kubectl label namespace payments pod-security.kubernetes.io/enforce=restricted
+      kubectl -n payments patch deployment card-vault --type=strategic -p '
+      spec:
+        template:
+          spec:
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 1000
+            containers:
+              - name: vault
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: ["ALL"]
+      '

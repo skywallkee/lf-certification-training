@@ -32,7 +32,7 @@ export function timeNote(targetMinutes: number): string {
 
 interface ClusterFacts {
   clusters: string[];
-  clusterSpecs: Record<string, { type: "k3s" | "kubeadm"; workers: number }>;
+  clusterSpecs: Record<string, { type: "k3s" | "kubeadm"; workers: number; bare?: number; loadBalancer?: boolean }>;
 }
 
 /** "a fresh three-node kubeadm cluster with ssh to its nodes" or "2 fresh clusters (blue, green), one kubectl context each": what the lab boots. */
@@ -43,6 +43,15 @@ export function clustersNote(lab: ClusterFacts): string {
     return { nodes: count[1 + spec.workers] ?? `${1 + spec.workers}-node`, kubeadm: spec.type === "kubeadm" };
   };
   if (lab.clusters.length <= 1) {
+    const spec = lab.clusterSpecs[lab.clusters[0] ?? "k8s"];
+    const bare = spec?.type === "kubeadm" ? Math.min(spec.bare ?? 0, spec.workers + 1) : 0;
+    if (spec && bare > 0) {
+      // Labs that build or grow a cluster: say what is there and what is not.
+      const total = spec.workers + 1;
+      const lb = spec.loadBalancer ? ", behind a load balancer" : "";
+      if (bare === total) return `${total === 1 ? "a fresh machine" : `${count[total]?.replace("-node", "") ?? total} fresh machines`} with kubeadm installed and no cluster yet, with ssh to each${lb}`;
+      return `a fresh ${count[total - bare]} kubeadm cluster${lb}, ${bare === 1 ? "one more machine" : `${bare} more machines`} ready to join, and ssh to every node`;
+    }
     const c = one(lab.clusters[0] ?? "k8s");
     return `a fresh ${c.nodes} ${c.kubeadm ? "kubeadm cluster with ssh to its nodes" : "cluster"}`;
   }

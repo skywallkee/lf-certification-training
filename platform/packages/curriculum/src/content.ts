@@ -194,6 +194,10 @@ export type ClusterType = (typeof CLUSTER_TYPES)[number];
 export interface ClusterSpec {
   type: ClusterType;
   workers: number;
+  /** kubeadm only: how many nodes, counted from the last, boot without kubeadm (installed, not joined). */
+  bare?: number;
+  /** kubeadm only: an HAProxy in front of every node's API server answers to the cluster's name. */
+  loadBalancer?: boolean;
 }
 
 /**
@@ -208,11 +212,26 @@ export interface ClusterSpec {
  * workers are `node01` and `node02`. In a lab with several clusters every node name starts with the cluster's
  * name (`blue-controlplane`, `blue-node01`).
  */
-export const ClusterSpecSchema = z.strictObject({
-  name: ClusterNameSchema,
-  type: z.enum(CLUSTER_TYPES).default("k3s"),
-  workers: z.int().min(0).max(2).default(0),
-});
+export const ClusterSpecSchema = z
+  .strictObject({
+    name: ClusterNameSchema,
+    type: z.enum(CLUSTER_TYPES).default("k3s"),
+    workers: z.int().min(0).max(2).default(0),
+    /**
+     * kubeadm only, for labs that build or grow a cluster: the last `bare` nodes boot with containerd, kubelet
+     * and kubeadm installed but never run `kubeadm init` or `join`. With every node bare there is no cluster at
+     * all until the learner makes one, and no kubectl context on the workstation.
+     */
+    bare: z.int().min(0).max(3).optional(),
+    /**
+     * kubeadm only: an HAProxy container takes the cluster's name on the session network and forwards port 6443
+     * to the API server of every node that answers its health check, as in front of an HA control plane. The
+     * cluster is built with that name as its `controlPlaneEndpoint`, so more control plane nodes can join.
+     */
+    loadBalancer: z.boolean().optional(),
+  })
+  .refine((c) => c.type === "kubeadm" || (c.bare === undefined && c.loadBalancer === undefined), "bare and loadBalancer need type: kubeadm")
+  .refine((c) => (c.bare ?? 0) <= c.workers + 1, "bare cannot be more than the cluster's nodes (workers + 1)");
 
 type ClusterEntry = string | z.infer<typeof ClusterSpecSchema>;
 
@@ -228,7 +247,14 @@ export function clusterNames(lab: { clusters: readonly ClusterEntry[] }): string
 
 /** Type and workers of every cluster of the lab, by name. */
 export function clusterSpecs(lab: { clusters: readonly ClusterEntry[] }): Record<string, ClusterSpec> {
-  return Object.fromEntries(lab.clusters.map((c) => [clusterName(c), typeof c === "string" ? { type: "k3s" as const, workers: 0 } : { type: c.type, workers: c.workers }]));
+  return Object.fromEntries(
+    lab.clusters.map((c) => [
+      clusterName(c),
+      typeof c === "string"
+        ? { type: "k3s" as const, workers: 0 }
+        : { type: c.type, workers: c.workers, ...(c.bare ? { bare: c.bare } : {}), ...(c.loadBalancer ? { loadBalancer: true } : {}) },
+    ]),
+  );
 }
 
 /**
@@ -242,6 +268,11 @@ export function clusterUnits(spec: ClusterSpec): number {
 /** The units of all of a lab's clusters together. */
 export function capacityUnits(specs: Record<string, ClusterSpec>): number {
   return Math.max(1, Object.values(specs).reduce((sum, s) => sum + clusterUnits(s), 0));
+}
+
+/** True when no node of the cluster is built: the learner runs `kubeadm init` and there is no kubeconfig until then. */
+export function isBareCluster(spec: ClusterSpec): boolean {
+  return (spec.bare ?? 0) >= spec.workers + 1;
 }
 
 /** The node names of one cluster, control plane first. See ClusterSpecSchema for the naming. */

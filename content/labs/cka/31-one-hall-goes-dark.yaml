@@ -1,0 +1,322 @@
+id: cka-topology-spread-one-hall-goes-dark
+title: "When one hall goes dark"
+summary: "Spread a Deployment evenly over zones with a topology spread constraint, and keep cache copies on separate nodes with Pod anti-affinity."
+lessons: [cka-node-affinity, cka-labels-and-selectors]
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+type: build
+level: 3
+minutes: 20
+clusters:
+  - name: k8s
+    workers: 2
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Pod Topology Spread Constraints"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/
+  - title: "Kubernetes docs: Inter-pod affinity and anti-affinity"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#inter-pod-affinity-and-anti-affinity
+
+scenario: |
+  Larkspur's data centre has three halls with their own power, and each node of this cluster stands in a different
+  hall: the node label `topology.kubernetes.io/zone` says which. Last month a power cut took out one hall, and with
+  it every copy of the storefront, because all of them happened to run there. The storefront and the search cache
+  are about to be started again in `shop` (both Deployments exist with 0 replicas), and this time a lost hall must
+  not take an app down.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 0
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: search-cache
+    namespace: shop
+  spec:
+    replicas: 0
+    selector:
+      matchLabels:
+        app: search-cache
+    template:
+      metadata:
+        labels:
+          app: search-cache
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: cache
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl label node controlplane topology.kubernetes.io/zone=hall-a --overwrite
+  kubectl label node node01 topology.kubernetes.io/zone=hall-b --overwrite
+  kubectl label node node02 topology.kubernetes.io/zone=hall-c --overwrite
+
+tasks:
+  - id: spread
+    title: Spread the storefront over the halls
+    weight: 50
+    goal: |
+      Run **6** copies of the Deployment `storefront` in `shop`, spread over the halls (node label
+      `topology.kubernetes.io/zone`) so that no hall ever has more than **one** copy more than another.
+      This must be a hard rule for the scheduler: when a copy cannot be placed without breaking the balance,
+      it must wait as Pending rather than go to the wrong hall.
+    hints:
+      - "`kubectl get nodes -L topology.kubernetes.io/zone` shows the halls. Node affinity picks nodes; it cannot balance Pods between them. Which Pod field counts Pods per topology domain?"
+      - "Topology spread constraints have a key (the node label that defines a domain), a maximum skew, which Pods to count, and what to do when the rule cannot be met. The docs link above has an example."
+      - "Add a constraint to the Pod template: `topologyKey: topology.kubernetes.io/zone`, `maxSkew: 1`, `whenUnsatisfiable: DoNotSchedule`, and a `labelSelector` matching `app: storefront`. Then scale to 6."
+    checks:
+      - id: storefront-two-per-hall
+        description: Six storefront copies are ready, two in each hall
+        failMessage: The storefront does not have 6 ready copies with 2 in every hall.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.readyReplicas}')" = 6 ]
+          for z in hall-a hall-b hall-c; do
+            n=0
+            for node in $(kubectl get nodes -l topology.kubernetes.io/zone=$z -o name | cut -d/ -f2); do
+              c="$(kubectl -n shop get pods -l app=storefront --field-selector=spec.nodeName=$node,status.phase=Running -o name | wc -l)"
+              n=$((n + c))
+            done
+            [ "$n" = 2 ]
+          done
+      - id: storefront-hard-rule
+        description: The storefront has a hard rule for at most one copy of difference between halls
+        failMessage: The storefront's Pod template has no hard spread rule over topology.kubernetes.io/zone with a skew of 1 that counts the storefront's own Pods.
+        script: |
+          kubectl -n shop get deployment storefront -o json | jq -e '
+            def selects($l): ((.matchLabels // {}) | to_entries | all(.[]; $l[.key] == .value))
+              and ((.matchExpressions // []) | all(.[]; . as $e | $e.operator == "In" and ($e.values | index($l[$e.key])) != null))
+              and (((.matchLabels // {}) | length) + ((.matchExpressions // []) | length) > 0);
+            .spec.template.metadata.labels as $l
+            | [.spec.template.spec.topologySpreadConstraints[]?
+               | select(.topologyKey == "topology.kubernetes.io/zone" and .maxSkew == 1
+                        and .whenUnsatisfiable == "DoNotSchedule" and (.labelSelector | selects($l)))]
+            | length > 0' >/dev/null
+
+  - id: cache
+    title: Never two cache copies on one node
+    weight: 50
+    goal: |
+      Run **3** copies of the Deployment `search-cache` in `shop`. No node may ever run two copies of it: if the
+      Deployment is later scaled beyond the number of nodes, the extra copies must stay Pending.
+    hints:
+      - "A spread rule with skew 1 still allows two copies on a node once there are more copies than nodes. Which rule says 'not next to a Pod like me'?"
+      - "Pod anti-affinity with `requiredDuringSchedulingIgnoredDuringExecution` is a hard rule; the topology key `kubernetes.io/hostname` makes every node its own domain."
+      - "In the template: `affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution` with a `labelSelector` for `app: search-cache` and `topologyKey: kubernetes.io/hostname`. Then scale to 3."
+    checks:
+      - id: cache-one-per-node
+        description: Three search-cache copies are ready, each on a different node
+        failMessage: search-cache does not have 3 ready copies on 3 different nodes.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deployment search-cache -o jsonpath='{.status.readyReplicas}')" = 3 ]
+          [ "$(kubectl -n shop get pods -l app=search-cache --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort -u | wc -l)" = 3 ]
+      - id: cache-hard-rule
+        description: The cache has a hard rule against two copies on one node
+        failMessage: The search-cache Pod template has no required Pod anti-affinity per node against its own Pods.
+        script: |
+          kubectl -n shop get deployment search-cache -o json | jq -e '
+            def selects($l): ((.matchLabels // {}) | to_entries | all(.[]; $l[.key] == .value))
+              and ((.matchExpressions // []) | all(.[]; . as $e | $e.operator == "In" and ($e.values | index($l[$e.key])) != null))
+              and (((.matchLabels // {}) | length) + ((.matchExpressions // []) | length) > 0);
+            .spec.template.metadata.labels as $l
+            | [.spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution[]?
+               | select(.topologyKey == "kubernetes.io/hostname" and (.labelSelector | selects($l))
+                        and ((.namespaces // []) | length == 0 or index("shop") != null))]
+            | length > 0' >/dev/null
+      - id: same-nodes
+        guard: true
+        description: The nodes keep their hall labels and stay schedulable
+        failMessage: A node lost its hall label or was cordoned. The halls are facts about the building; change the Pods instead.
+        script: |
+          [ "$(kubectl get node controlplane -o jsonpath='{.metadata.labels.topology\.kubernetes\.io/zone}')" = hall-a ]
+          [ "$(kubectl get node node01 -o jsonpath='{.metadata.labels.topology\.kubernetes\.io/zone}')" = hall-b ]
+          [ "$(kubectl get node node02 -o jsonpath='{.metadata.labels.topology\.kubernetes\.io/zone}')" = hall-c ]
+          [ -z "$(kubectl get nodes -o jsonpath='{.items[*].spec.unschedulable}')" ]
+
+solutions:
+  - title: A spread constraint and a required anti-affinity, patched in
+    script: |
+      kubectl -n shop patch deployment storefront --type=strategic -p '
+      spec:
+        replicas: 6
+        template:
+          spec:
+            topologySpreadConstraints:
+              - maxSkew: 1
+                topologyKey: topology.kubernetes.io/zone
+                whenUnsatisfiable: DoNotSchedule
+                labelSelector:
+                  matchLabels:
+                    app: storefront
+      '
+      kubectl -n shop patch deployment search-cache --type=strategic -p '
+      spec:
+        replicas: 3
+        template:
+          spec:
+            affinity:
+              podAntiAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  - topologyKey: kubernetes.io/hostname
+                    labelSelector:
+                      matchLabels:
+                        app: search-cache
+      '
+      kubectl -n shop rollout status deployment/storefront --timeout=90s
+      kubectl -n shop rollout status deployment/search-cache --timeout=90s
+  - title: Expressions, matchLabelKeys and a second spread rule, applied whole
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: storefront
+        namespace: shop
+      spec:
+        replicas: 6
+        selector:
+          matchLabels:
+            app: storefront
+        template:
+          metadata:
+            labels:
+              app: storefront
+          spec:
+            terminationGracePeriodSeconds: 2
+            topologySpreadConstraints:
+              - maxSkew: 1
+                topologyKey: topology.kubernetes.io/zone
+                whenUnsatisfiable: DoNotSchedule
+                labelSelector:
+                  matchExpressions:
+                    - { key: app, operator: In, values: [storefront] }
+                matchLabelKeys: [pod-template-hash]
+              - maxSkew: 1
+                topologyKey: kubernetes.io/hostname
+                whenUnsatisfiable: ScheduleAnyway
+                labelSelector:
+                  matchLabels:
+                    app: storefront
+            containers:
+              - name: web
+                image: nginx:1.29-alpine
+      ---
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: search-cache
+        namespace: shop
+      spec:
+        replicas: 3
+        selector:
+          matchLabels:
+            app: search-cache
+        template:
+          metadata:
+            labels:
+              app: search-cache
+          spec:
+            terminationGracePeriodSeconds: 2
+            affinity:
+              podAntiAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  - topologyKey: kubernetes.io/hostname
+                    labelSelector:
+                      matchExpressions:
+                        - { key: app, operator: In, values: [search-cache] }
+            containers:
+              - name: cache
+                image: nginx:1.29-alpine
+      YAML
+      kubectl -n shop rollout status deployment/storefront --timeout=90s
+      kubectl -n shop rollout status deployment/search-cache --timeout=90s
+
+wrong:
+  - title: A soft spread rule that gives way when it is inconvenient
+    fails: storefront-hard-rule
+    script: |
+      kubectl -n shop patch deployment storefront --type=strategic -p '
+      spec:
+        replicas: 6
+        template:
+          spec:
+            topologySpreadConstraints:
+              - maxSkew: 1
+                topologyKey: topology.kubernetes.io/zone
+                whenUnsatisfiable: ScheduleAnyway
+                labelSelector:
+                  matchLabels:
+                    app: storefront
+      '
+  - title: A spread rule without a selector, which counts no Pods
+    fails: storefront-hard-rule
+    script: |
+      kubectl -n shop patch deployment storefront --type=strategic -p '
+      spec:
+        replicas: 6
+        template:
+          spec:
+            topologySpreadConstraints:
+              - maxSkew: 1
+                topologyKey: topology.kubernetes.io/zone
+                whenUnsatisfiable: DoNotSchedule
+      '
+  - title: A preferred anti-affinity, which allows two copies on a node
+    fails: cache-hard-rule
+    script: |
+      kubectl -n shop patch deployment search-cache --type=strategic -p '
+      spec:
+        replicas: 3
+        template:
+          spec:
+            affinity:
+              podAntiAffinity:
+                preferredDuringSchedulingIgnoredDuringExecution:
+                  - weight: 100
+                    podAffinityTerm:
+                      topologyKey: kubernetes.io/hostname
+                      labelSelector:
+                        matchLabels:
+                          app: search-cache
+      '
+  - title: A spread rule per node for the cache, which allows two once it grows
+    fails: cache-hard-rule
+    script: |
+      kubectl -n shop patch deployment search-cache --type=strategic -p '
+      spec:
+        replicas: 3
+        template:
+          spec:
+            topologySpreadConstraints:
+              - maxSkew: 1
+                topologyKey: kubernetes.io/hostname
+                whenUnsatisfiable: DoNotSchedule
+                labelSelector:
+                  matchLabels:
+                    app: search-cache
+      '
