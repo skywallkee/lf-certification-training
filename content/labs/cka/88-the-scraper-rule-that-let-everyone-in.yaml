@@ -1,0 +1,379 @@
+id: cka-netpol-the-scraper-rule-that-let-everyone-in
+title: "The scraper rule that let everyone in"
+summary: "Find why a network policy lets a whole namespace through, and fix the selector so only the intended Pods get in."
+lessons: [cka-developing-network-policies, cka-network-policy]
+competencies:
+  - cka/servicing-networking/define-enforce-network-policies
+  - cka/servicing-networking/connectivity-between-pods
+type: fix
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Network Policies, behaviour of to and from selectors"
+    url: https://kubernetes.io/docs/concepts/services-networking/network-policies/#behavior-of-to-and-from-selectors
+
+scenario: |
+  The payments team protects its `ledger-api` with the network policy `ledger-api-ingress` in `payments`. It was
+  meant to let in exactly two clients: the metrics scraper of the operations team (namespace `ops`, label
+  `app=scraper`) and the payments team's own `ledger-worker`. During a security review, someone opened a debug
+  shell in `ops` and read the ledger without trouble. Nobody can see what is wrong with the policy.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+    labels:
+      team: payments
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: ops
+    labels:
+      team: ops
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+    labels:
+      team: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: ledger-api
+    namespace: payments
+  data:
+    default.conf: |
+      server {
+        listen 8080;
+        location / {
+          default_type text/plain;
+          return 200 "ledger-api: balance 48210.77\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger-api
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: ledger-api
+    template:
+      metadata:
+        labels:
+          app: ledger-api
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: api
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - name: conf
+                mountPath: /etc/nginx/conf.d
+        volumes:
+          - name: conf
+            configMap:
+              name: ledger-api
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: ledger-api
+    namespace: payments
+  spec:
+    selector:
+      app: ledger-api
+    ports:
+      - port: 8080
+        targetPort: 8080
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: ledger-api-ingress
+    namespace: payments
+  spec:
+    podSelector:
+      matchLabels:
+        app: ledger-api
+    policyTypes:
+      - Ingress
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                team: ops
+          - podSelector:
+              matchLabels:
+                app: scraper
+          - podSelector:
+              matchLabels:
+                app: ledger-worker
+        ports:
+          - protocol: TCP
+            port: 8080
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger-worker
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: ledger-worker
+    template:
+      metadata:
+        labels:
+          app: ledger-worker
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: worker
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: scraper
+    namespace: ops
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: scraper
+    template:
+      metadata:
+        labels:
+          app: scraper
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: scraper
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: debug-shell
+    namespace: ops
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: debug-shell
+    template:
+      metadata:
+        labels:
+          app: debug-shell
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: shell
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: scraper
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: scraper
+    template:
+      metadata:
+        labels:
+          app: scraper
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: scraper
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl -n payments wait --for=condition=Available deployment --all --timeout=150s
+  kubectl -n ops wait --for=condition=Available deployment --all --timeout=150s
+  kubectl -n shop wait --for=condition=Available deployment --all --timeout=150s
+
+tasks:
+  - id: fix
+    title: Let in only the two intended clients
+    weight: 100
+    goal: |
+      The `ledger-api` Pods in `payments` must accept connections on port 8080 only from:
+
+      - Pods labelled `app=scraper` in the namespace `ops`, and
+      - Pods labelled `app=ledger-worker` in `payments`.
+
+      Every other Pod must be refused, including other Pods in `ops` and Pods labelled `app=scraper` in other
+      namespaces (the shop team runs a scraper of its own in `shop`).
+
+      Test from inside a Pod, with a timeout:
+      `kubectl -n ops exec deploy/debug-shell -- wget -qO- -T 3 http://ledger-api.payments:8080`
+    hints:
+      - "Test each client: the scraper and the debug shell in ops, the worker in payments, the scraper in shop. Which ones get in that should not?"
+      - "Each item of a `from` list is a separate way in, and the items are ORed. A namespaceSelector and a podSelector in the *same* item are ANDed. See 'AND and OR in the selectors' in the lesson."
+      - "Make the namespace selector and the scraper's Pod selector one item (no dash before `podSelector`). Keep the worker's Pod selector as its own item."
+    checks:
+      - id: scraper-gets-in
+        description: The scraper in ops reaches the ledger API
+        failMessage: The scraper in ops cannot reach the ledger API on port 8080.
+        wait: 20s
+        script: |
+          kubectl -n ops exec deploy/scraper -- wget -qO- -T 3 http://ledger-api.payments:8080 | grep -q 'ledger-api'
+      - id: worker-gets-in
+        description: The ledger worker in payments reaches the ledger API
+        failMessage: The ledger worker in payments cannot reach the ledger API on port 8080.
+        wait: 20s
+        script: |
+          kubectl -n payments exec deploy/ledger-worker -- wget -qO- -T 3 http://ledger-api:8080 | grep -q 'ledger-api'
+      - id: debug-shell-refused
+        description: Other Pods in ops cannot reach the ledger API
+        failMessage: The debug shell in ops can still reach the ledger API, or it is no longer running.
+        wait: 20s
+        script: |
+          kubectl -n ops exec deploy/debug-shell -- true
+          # Tried again until it passes, so a door counts as closed only when two attempts in a row fail.
+          for i in 1 2; do
+            if kubectl -n ops exec deploy/debug-shell -- wget -qO /dev/null -T 3 http://ledger-api.payments:8080; then exit 1; fi
+          done
+      - id: shop-scraper-refused
+        description: A scraper in another namespace cannot reach the ledger API
+        failMessage: The scraper in shop can reach the ledger API, or it is no longer running. Only the scraper in ops may.
+        wait: 20s
+        script: |
+          kubectl -n shop exec deploy/scraper -- true
+          # Tried again until it passes, so a door counts as closed only when two attempts in a row fail.
+          for i in 1 2; do
+            if kubectl -n shop exec deploy/scraper -- wget -qO /dev/null -T 3 http://ledger-api.payments:8080; then exit 1; fi
+          done
+      - id: same-pods
+        guard: true
+        description: The Pods and namespaces keep their labels
+        failMessage: A Pod or namespace label changed, or an app was scaled. Fix the policy, not the clients.
+        script: |
+          [ "$(kubectl get namespace ops -o jsonpath='{.metadata.labels.team}')" = ops ]
+          [ "$(kubectl -n ops get pods -l app=debug-shell --field-selector=status.phase=Running -o name | wc -l)" = 1 ]
+          [ "$(kubectl -n ops get pods -l app=scraper --field-selector=status.phase=Running -o name | wc -l)" = 1 ]
+          [ "$(kubectl -n shop get pods -l app=scraper --field-selector=status.phase=Running -o name | wc -l)" = 1 ]
+          [ "$(kubectl -n payments get pods -l app=ledger-api --field-selector=status.phase=Running -o name | wc -l)" = 1 ]
+
+solutions:
+  - title: Join the namespace and Pod selectors in one peer
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: ledger-api-ingress
+        namespace: payments
+      spec:
+        podSelector:
+          matchLabels:
+            app: ledger-api
+        policyTypes:
+          - Ingress
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels:
+                    team: ops
+                podSelector:
+                  matchLabels:
+                    app: scraper
+              - podSelector:
+                  matchLabels:
+                    app: ledger-worker
+            ports:
+              - protocol: TCP
+                port: 8080
+      YAML
+  - title: Two rules, the namespace named by its automatic label
+    script: |
+      kubectl -n payments delete networkpolicy ledger-api-ingress
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: ledger-api-clients
+        namespace: payments
+      spec:
+        podSelector:
+          matchLabels:
+            app: ledger-api
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: ops
+                podSelector:
+                  matchLabels:
+                    app: scraper
+            ports:
+              - port: 8080
+          - from:
+              - podSelector:
+                  matchLabels:
+                    app: ledger-worker
+            ports:
+              - port: 8080
+      YAML
+
+wrong:
+  - title: Dropping the namespace selector, which keeps the ops scraper out
+    fails: scraper-gets-in
+    script: |
+      kubectl -n payments patch networkpolicy ledger-api-ingress --type=json \
+        -p '[{"op":"remove","path":"/spec/ingress/0/from/0"}]'
+  - title: Any namespace with a scraper, which lets the shop's scraper in
+    fails: shop-scraper-refused
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: ledger-api-ingress
+        namespace: payments
+      spec:
+        podSelector:
+          matchLabels:
+            app: ledger-api
+        policyTypes:
+          - Ingress
+        ingress:
+          - from:
+              - namespaceSelector: {}
+                podSelector:
+                  matchLabels:
+                    app: scraper
+              - podSelector:
+                  matchLabels:
+                    app: ledger-worker
+            ports:
+              - port: 8080
+      YAML
+  - title: Adding a deny-all next to the leaky policy, which changes nothing
+    fails: debug-shell-refused
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: default-deny
+        namespace: payments
+      spec:
+        podSelector: {}
+        policyTypes:
+          - Ingress
+      YAML

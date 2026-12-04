@@ -1,0 +1,371 @@
+id: cka-gateway-https-for-the-storefront
+title: "HTTPS for the storefront, across three namespaces"
+summary: "Add a TLS listener that uses a certificate from another namespace, and let a route reach a Service in another namespace, with ReferenceGrants."
+lessons: [cka-practical-guide-to-gateway-api, cka-gateway-api]
+competencies:
+  - cka/servicing-networking/gateway-api-manage-ingress-traffic
+type: fix
+level: 3
+minutes: 20
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+docs:
+  - title: "Gateway API docs: HTTPS listeners and TLS"
+    url: https://gateway-api.sigs.k8s.io/guides/tls/
+  - title: "Gateway API docs: ReferenceGrant"
+    url: https://gateway-api.sigs.k8s.io/api-types/referencegrant/
+
+scenario: |
+  Larkspur's storefront must move to HTTPS before the winter sale. Three teams own the pieces: the platform team
+  owns the Gateway `larkspur` and its routes in `gateways`, the security team keeps the certificate in the Secret
+  `shop-tls` in `certs` and never hands out copies, and the shop team runs the Service `storefront` in `shop`.
+  The platform team has written a route `storefront` in `gateways`, but nothing answers yet.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: gateways
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: certs
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: echo
+    namespace: shop
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=${APP} path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            env:
+              - name: APP
+                value: storefront
+            volumeMounts:
+              - name: echo
+                mountPath: /etc/nginx/templates
+        volumes:
+          - name: echo
+            configMap:
+              name: echo
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    selector:
+      app: storefront
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: larkspur
+    namespace: gateways
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: storefront
+    namespace: gateways
+  spec:
+    parentRefs:
+      - name: larkspur
+    hostnames: ["shop.larkspur.example"]
+    rules:
+      - backendRefs:
+          - name: storefront
+            namespace: shop
+            port: 80
+
+setup: |
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout /tmp/shop.key -out /tmp/shop.crt \
+    -subj "/CN=shop.larkspur.example/O=Larkspur Outfitters" -addext "subjectAltName=DNS:shop.larkspur.example" 2>/dev/null
+  kubectl -n certs create secret tls shop-tls --cert=/tmp/shop.crt --key=/tmp/shop.key
+  rm -f /tmp/shop.key /tmp/shop.crt
+  kubectl -n shop rollout status deployment/storefront --timeout=150s
+  kubectl -n gateways wait --for=condition=Programmed gateway/larkspur --timeout=120s
+
+tasks:
+  - id: route
+    title: Let the route reach the shop
+    weight: 40
+    goal: |
+      Requests for `shop.larkspur.example` on plain HTTP must reach the Service `storefront` in `shop` through the
+      existing route `storefront` in `gateways`. The Service stays in `shop` and the route stays in `gateways`.
+
+      Test from your terminal: `curl -H 'Host: shop.larkspur.example' http://k8s/`.
+    hints:
+      - "Read the route's status: `kubectl -n gateways describe httproute storefront`. Which condition is False, and with what reason?"
+      - "A route may send traffic to another namespace only when that namespace agrees, with a ReferenceGrant. The Gateway API lesson's table of resources says who owns a ReferenceGrant and in which namespace it lives."
+      - "Create a ReferenceGrant in `shop` that allows HTTPRoutes from `gateways` to refer to Services."
+    checks:
+      - id: http-reaches-storefront
+        description: shop.larkspur.example reaches the storefront over HTTP
+        failMessage: A plain HTTP request for shop.larkspur.example does not reach the storefront. Read the route's status.
+        wait: 30s
+        script: |
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://k8s/boots/7 | grep -qx 'app=storefront path=/boots/7'
+      - id: refs-resolved
+        description: The route storefront in gateways has its references resolved
+        failMessage: The route storefront in gateways still reports that its backend reference is not resolved.
+        wait: 20s
+        script: |
+          kubectl -n gateways get httproute storefront -o jsonpath='{range .status.parents[*]}{.conditions[?(@.type=="ResolvedRefs")].status}{"\n"}{end}' | grep -qx True
+      - id: pieces-stay
+        guard: true
+        description: The Service stays in shop and the route stays in gateways
+        failMessage: The storefront Service or the route moved. Each team keeps its piece in its own namespace.
+        script: |
+          kubectl -n shop get service storefront >/dev/null
+          kubectl -n gateways get httproute storefront >/dev/null
+          [ -z "$(kubectl -n gateways get service -o name)" ]
+          [ -z "$(kubectl -n shop get httproute -o name)" ]
+
+  - id: https
+    title: Serve the storefront over HTTPS
+    weight: 60
+    goal: |
+      The Gateway `larkspur` must also accept **HTTPS on port 443** for `shop.larkspur.example`, ending TLS with the
+      certificate in the Secret `shop-tls` in `certs`, and the route `storefront` must answer there as well as on
+      HTTP. The certificate must stay where it is: no copy of it in any other namespace.
+
+      Test from your terminal (the certificate is self-signed, hence `-k`):
+      `curl -k --connect-to shop.larkspur.example:443:k8s:443 https://shop.larkspur.example/`.
+    hints:
+      - "An HTTPS listener names a hostname, a TLS mode and a certificate reference. Then read the Gateway's listener status: does it accept the reference?"
+      - "A Gateway in `gateways` may use a Secret from `certs` only when `certs` allows it, with a ReferenceGrant there. A route attaches to every listener of its Gateway unless its parent reference names one section."
+      - "Add a listener `https` (protocol HTTPS, port 443, hostname shop.larkspur.example, `tls.mode: Terminate`, `certificateRefs` with the Secret's name and namespace) and create a ReferenceGrant in `certs` that allows Gateways from `gateways` to refer to Secrets."
+    checks:
+      - id: https-reaches-storefront
+        description: shop.larkspur.example reaches the storefront over HTTPS with the shop's certificate
+        failMessage: An HTTPS request for shop.larkspur.example on port 443 does not reach the storefront with the certificate for shop.larkspur.example.
+        wait: 30s
+        script: |
+          curl -sk -m 5 --connect-to shop.larkspur.example:443:k8s:443 https://shop.larkspur.example/tents/2 | grep -qx 'app=storefront path=/tents/2'
+          curl -vsk -m 5 --connect-to shop.larkspur.example:443:k8s:443 -o /dev/null https://shop.larkspur.example/ 2>&1 \
+            | grep -i 'subject:' | grep -q 'CN=shop.larkspur.example'
+      - id: https-listener
+        description: The Gateway larkspur has a programmed HTTPS listener on port 443
+        failMessage: The Gateway larkspur has no HTTPS listener on port 443 whose references are resolved.
+        wait: 20s
+        script: |
+          name="$(kubectl -n gateways get gateway larkspur -o jsonpath='{range .spec.listeners[*]}{.protocol}:{.port}:{.name}{"\n"}{end}' | awk -F: '$1 == "HTTPS" && $2 == 443 {print $3}' | head -n 1)"
+          [ -n "$name" ]
+          kubectl -n gateways get gateway larkspur -o json \
+            | jq -e --arg n "$name" '.status.listeners[] | select(.name == $n) | .conditions[] | select(.type == "ResolvedRefs") | .status == "True"' >/dev/null
+      - id: certificate-stays
+        guard: true
+        description: The certificate exists only in certs
+        failMessage: There is a TLS Secret outside the namespace certs. The security team does not hand out copies of the certificate.
+        script: |
+          kubectl -n certs get secret shop-tls >/dev/null
+          [ "$(kubectl get secrets --all-namespaces --field-selector=type=kubernetes.io/tls -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' | grep -v -e '^certs$' -e '^kube-system$' | wc -l)" = 0 ]
+      - id: http-still-works
+        guard: true
+        description: Plain HTTP keeps working
+        failMessage: Plain HTTP for shop.larkspur.example no longer reaches the storefront. Add HTTPS; keep HTTP.
+        script: |
+          [ "$(kubectl -n gateways get httproute storefront -o jsonpath='{range .status.parents[*]}{.conditions[?(@.type=="ResolvedRefs")].status}{end}')" != True ] && exit 0
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://k8s/ | grep -q 'app=storefront'
+
+solutions:
+  - title: Two ReferenceGrants and a second listener, patched in
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1beta1
+      kind: ReferenceGrant
+      metadata:
+        name: routes-from-gateways
+        namespace: shop
+      spec:
+        from:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+            namespace: gateways
+        to:
+          - group: ""
+            kind: Service
+      ---
+      apiVersion: gateway.networking.k8s.io/v1beta1
+      kind: ReferenceGrant
+      metadata:
+        name: gateways-use-shop-tls
+        namespace: certs
+      spec:
+        from:
+          - group: gateway.networking.k8s.io
+            kind: Gateway
+            namespace: gateways
+        to:
+          - group: ""
+            kind: Secret
+            name: shop-tls
+      YAML
+      kubectl -n gateways patch gateway larkspur --type=json -p '[{"op":"add","path":"/spec/listeners/-","value":{
+        "name":"https","protocol":"HTTPS","port":443,"hostname":"shop.larkspur.example",
+        "tls":{"mode":"Terminate","certificateRefs":[{"kind":"Secret","name":"shop-tls","namespace":"certs"}]}}}]'
+      kubectl -n gateways wait --for=condition=Programmed gateway/larkspur --timeout=60s
+  - title: The whole Gateway applied, the route bound to both listeners by name
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1beta1
+      kind: ReferenceGrant
+      metadata:
+        name: allow-gateways
+        namespace: shop
+      spec:
+        from:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+            namespace: gateways
+        to:
+          - group: ""
+            kind: Service
+            name: storefront
+      ---
+      apiVersion: gateway.networking.k8s.io/v1beta1
+      kind: ReferenceGrant
+      metadata:
+        name: allow-gateways
+        namespace: certs
+      spec:
+        from:
+          - group: gateway.networking.k8s.io
+            kind: Gateway
+            namespace: gateways
+        to:
+          - group: ""
+            kind: Secret
+      ---
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      metadata:
+        name: larkspur
+        namespace: gateways
+      spec:
+        gatewayClassName: traefik
+        listeners:
+          - name: http
+            protocol: HTTP
+            port: 80
+          - name: shop-https
+            protocol: HTTPS
+            port: 443
+            hostname: shop.larkspur.example
+            tls:
+              mode: Terminate
+              certificateRefs:
+                - name: shop-tls
+                  namespace: certs
+      ---
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: storefront
+        namespace: gateways
+      spec:
+        parentRefs:
+          - name: larkspur
+            sectionName: http
+          - name: larkspur
+            sectionName: shop-https
+        hostnames: ["shop.larkspur.example"]
+        rules:
+          - backendRefs:
+              - name: storefront
+                namespace: shop
+                port: 80
+      YAML
+      kubectl -n gateways wait --for=condition=Programmed gateway/larkspur --timeout=60s
+
+wrong:
+  - title: The Service's grant written in the route's namespace
+    fails: http-reaches-storefront
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1beta1
+      kind: ReferenceGrant
+      metadata:
+        name: routes-to-shop
+        namespace: gateways
+      spec:
+        from:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+            namespace: gateways
+        to:
+          - group: ""
+            kind: Service
+      YAML
+  - title: A copy of the certificate next to the Gateway
+    fails: certificate-stays
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1beta1
+      kind: ReferenceGrant
+      metadata:
+        name: routes-from-gateways
+        namespace: shop
+      spec:
+        from:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+            namespace: gateways
+        to:
+          - group: ""
+            kind: Service
+      YAML
+      kubectl -n certs get secret shop-tls -o json \
+        | jq '.metadata = {name: "shop-tls", namespace: "gateways"}' | kubectl create -f -
+      kubectl -n gateways patch gateway larkspur --type=json -p '[{"op":"add","path":"/spec/listeners/-","value":{
+        "name":"https","protocol":"HTTPS","port":443,"hostname":"shop.larkspur.example",
+        "tls":{"mode":"Terminate","certificateRefs":[{"kind":"Secret","name":"shop-tls"}]}}}]'
+  - title: An HTTPS listener that points at the Secret in certs without its consent
+    fails: https-listener
+    script: |
+      kubectl -n gateways patch gateway larkspur --type=json -p '[{"op":"add","path":"/spec/listeners/-","value":{
+        "name":"https","protocol":"HTTPS","port":443,"hostname":"shop.larkspur.example",
+        "tls":{"mode":"Terminate","certificateRefs":[{"kind":"Secret","name":"shop-tls","namespace":"certs"}]}}}]'
