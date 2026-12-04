@@ -1,0 +1,336 @@
+id: cka-troubleshooting-four-tickets-before-lunch
+title: "Four tickets before lunch"
+summary: "Four workloads in one namespace are stuck, each in a different way. Read each one's state, find the cause with get, describe, events and logs, and fix it without throwing away what it needs."
+lessons: [cka-troubleshooting-introduction, cka-application-failure]
+competencies:
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+  - cka/troubleshooting/manage-evaluate-container-output-streams
+  - cka/troubleshooting/monitor-cluster-application-resource-usage
+type: fix
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Debug Pods"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-pods/
+  - title: "Kubernetes docs: Pod Lifecycle"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/
+  - title: "Kubernetes docs: Resource Management for Pods and Containers"
+    url: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+
+scenario: |
+  Monday at Larkspur Outfitters. Four tickets landed in the shop team's queue over the weekend, all about the
+  namespace `shop`, all saying the same thing: "it doesn't work". Nobody wrote down what changed. Work through
+  them one at a time: look at the state first, then the evidence, then change one thing and check again.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: invoices-settings
+    namespace: shop
+  data:
+    prefix: LK-2026-
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    replicas: 2
+    minReadySeconds: 10
+    selector:
+      matchLabels:
+        app: catalog
+    template:
+      metadata:
+        labels:
+          app: catalog
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpne
+            ports:
+              - containerPort: 80
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    selector:
+      app: catalog
+    ports:
+      - port: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: invoices
+    namespace: shop
+  spec:
+    replicas: 1
+    minReadySeconds: 10
+    selector:
+      matchLabels:
+        app: invoices
+    template:
+      metadata:
+        labels:
+          app: invoices
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: worker
+            image: busybox:1.37
+            command: ["sh", "-c", "echo \"numbering invoices from ${INVOICE_PREFIX}0001\"; sleep infinity"]
+            env:
+              - name: INVOICE_PREFIX
+                valueFrom:
+                  configMapKeyRef:
+                    name: invoice-settings
+                    key: prefix
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: nightly-report
+    namespace: shop
+  spec:
+    replicas: 1
+    minReadySeconds: 10
+    selector:
+      matchLabels:
+        app: nightly-report
+    template:
+      metadata:
+        labels:
+          app: nightly-report
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: report
+            image: busybox:1.37
+            command: ["sleep", "infinity"]
+            resources:
+              requests:
+                memory: 40Gi
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: label-printer
+    namespace: shop
+  spec:
+    replicas: 1
+    minReadySeconds: 20
+    selector:
+      matchLabels:
+        app: label-printer
+    template:
+      metadata:
+        labels:
+          app: label-printer
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: printer
+            image: busybox:1.37
+            # Loads a 40 MiB batch of label templates into memory, prints, waits, repeats.
+            command: ["sh", "-c", "while true; do batch=$(head -c 40m /dev/zero | tr '\\0' L); echo \"printed a batch of ${#batch} bytes\"; batch=; sleep 5; done"]
+            resources:
+              requests:
+                memory: 32Mi
+              limits:
+                memory: 48Mi
+
+# Wait until each workload shows its symptom, so the learner meets the broken state.
+setup: |
+  timeout 150 sh -c 'until kubectl -n shop get pods -l app=catalog -o jsonpath="{.items[*].status.containerStatuses[*].state.waiting.reason}" | grep -Eq "ErrImagePull|ImagePullBackOff|InvalidImageName"; do sleep 2; done'
+  timeout 150 sh -c 'until kubectl -n shop get pods -l app=invoices -o jsonpath="{.items[*].status.containerStatuses[*].state.waiting.reason}" | grep -q CreateContainerConfigError; do sleep 2; done'
+  timeout 150 sh -c 'until kubectl -n shop get pods -l app=label-printer -o jsonpath="{.items[*].status.containerStatuses[*].restartCount}" | grep -Eq "[1-9]"; do sleep 2; done'
+
+tasks:
+  - id: catalog
+    title: The catalog never starts
+    weight: 25
+    goal: |
+      Both copies of `catalog` must be ready, and `http://catalog.shop` must answer with the shop's nginx
+      welcome page, as it did on Friday. Keep the catalog on nginx 1.29 (Alpine).
+    hints:
+      - "`kubectl -n shop get pods` gives each pod's state in the STATUS column. Start there."
+      - "The events at the bottom of `kubectl describe pod` say what the kubelet tried and what the registry answered. See 'Pod failure states' in the lesson."
+      - "The image name has a typo. `kubectl set image` corrects it on the Deployment, and the Deployment replaces the pods."
+    checks:
+      - id: catalog-ready
+        description: Both catalog pods are ready and have stayed up
+        failMessage: The catalog Deployment does not have 2 available pods.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deployment catalog -o jsonpath='{.status.availableReplicas}')" = 2 ]
+      - id: catalog-answers
+        description: http://catalog.shop answers with the nginx welcome page
+        failMessage: A pod inside the cluster gets no nginx welcome page from http://catalog.shop.
+        wait: 30s
+        script: |
+          kubectl -n default run "probe-catalog-$$" --rm -i --quiet --restart=Never --image=busybox:1.37 -- wget -qO- -T 3 http://catalog.shop.svc.cluster.local | grep -qi 'welcome to nginx'
+      - id: catalog-image
+        guard: true
+        description: The catalog stays on nginx 1.29
+        failMessage: The catalog Deployment no longer uses an nginx 1.29 image.
+        script: |
+          kubectl -n shop get deployment catalog -o jsonpath='{.spec.template.spec.containers[0].image}' | grep -Eq '(^|/)nginx:1\.29'
+
+  - id: invoices
+    title: Invoices never get a container
+    weight: 25
+    goal: |
+      `invoices` must be running and ready, and its container must read its numbering prefix from the
+      ConfigMap `invoices-settings` that the finance team maintains: the environment variable `INVOICE_PREFIX`
+      in the running container must hold the value that ConfigMap holds.
+    hints:
+      - "This pod never gets as far as starting a container. The STATUS column names the stage that fails."
+      - "`kubectl describe pod` names the object the kubelet could not find. Compare it with `kubectl -n shop get configmaps`."
+      - "The Deployment refers to the ConfigMap by a slightly wrong name. Point `configMapKeyRef.name` at `invoices-settings`."
+    checks:
+      - id: invoices-ready
+        description: The invoices pod is running and ready
+        failMessage: The invoices Deployment has no available pod.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deployment invoices -o jsonpath='{.status.availableReplicas}')" = 1 ]
+      - id: invoices-prefix
+        description: INVOICE_PREFIX in the running container holds the value of invoices-settings
+        failMessage: The running invoices container does not have INVOICE_PREFIX set to the prefix in the ConfigMap invoices-settings.
+        wait: 20s
+        script: |
+          want=$(kubectl -n shop get configmap invoices-settings -o jsonpath='{.data.prefix}')
+          [ -n "$want" ]
+          pod=$(kubectl -n shop get pods -l app=invoices --field-selector=status.phase=Running --sort-by=.metadata.creationTimestamp -o name | tail -n 1)
+          [ -n "$pod" ]
+          [ "$(kubectl -n shop exec "$pod" -- printenv INVOICE_PREFIX)" = "$want" ]
+
+  - id: report
+    title: The nightly report waits forever
+    weight: 25
+    goal: |
+      `nightly-report` must be running and ready. It needs 256 MiB of memory to render: keep a memory request
+      of at least `256Mi` on its container, so the scheduler still places it where that memory is free.
+    hints:
+      - "A pod that never gets a node shows no container at all. `kubectl describe pod` ends with the scheduler's reason."
+      - "Compare what the pod asks for with what the node can give: `kubectl describe node` shows Allocatable and what is already requested."
+      - "The memory request is far bigger than any node. Set it to something that fits, such as `256Mi`, with `kubectl set resources` or `kubectl edit`."
+    checks:
+      - id: report-ready
+        description: The nightly-report pod is running and ready
+        failMessage: The nightly-report Deployment has no available pod.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deployment nightly-report -o jsonpath='{.status.availableReplicas}')" = 1 ]
+      - id: report-request
+        guard: true
+        description: nightly-report still requests at least 256Mi of memory
+        failMessage: The nightly-report container no longer requests at least 256Mi of memory.
+        script: |
+          req=$(kubectl -n shop get deployment nightly-report -o jsonpath='{.spec.template.spec.containers[0].resources.requests.memory}')
+          [ -n "$req" ]
+          bytes=$(echo "$req" | awk '
+            /Ki$/ {print substr($0,1,length($0)-2)*1024; next}
+            /Mi$/ {print substr($0,1,length($0)-2)*1048576; next}
+            /Gi$/ {print substr($0,1,length($0)-2)*1073741824; next}
+            /K$/ {print substr($0,1,length($0)-1)*1000; next}
+            /M$/ {print substr($0,1,length($0)-1)*1000000; next}
+            /G$/ {print substr($0,1,length($0)-1)*1000000000; next}
+            {print $0+0}')
+          awk -v b="$bytes" 'BEGIN { exit !(b >= 268435456) }'
+
+  - id: printer
+    title: The label printer keeps restarting
+    weight: 25
+    goal: |
+      `label-printer` must stay up: ready, with no new restarts. Keep a memory limit on its container, and keep
+      that limit at `512Mi` or less, so a bad batch cannot take the whole node.
+    hints:
+      - "The pod starts, then dies, then starts again. The RESTARTS column counts it. What killed it the last time?"
+      - "`kubectl describe pod` shows the last state of the container with a reason and an exit code; 137 means the process was killed. See 'Exit codes and states worth memorising' in the introduction lesson."
+      - "The container was OOMKilled: it holds a 40 MiB batch, and the shell needs more than that. Raise the memory limit, for example to `256Mi`."
+    checks:
+      - id: printer-stays-up
+        description: The label printer is available and has not restarted for 30 seconds
+        failMessage: The label-printer pod is not available, or it restarted again in the last 30 seconds.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n shop get deployment label-printer -o jsonpath='{.status.availableReplicas}')" = 1 ]
+          pod=$(kubectl -n shop get pods -l app=label-printer --field-selector=status.phase=Running --sort-by=.metadata.creationTimestamp -o name | tail -n 1)
+          [ -n "$pod" ]
+          before=$(kubectl -n shop get "$pod" -o jsonpath='{.status.containerStatuses[0].restartCount}')
+          sleep 30
+          [ "$(kubectl -n shop get "$pod" -o jsonpath='{.status.containerStatuses[0].restartCount}')" = "$before" ]
+          [ "$(kubectl -n shop get "$pod" -o jsonpath='{.status.containerStatuses[0].ready}')" = true ]
+      - id: printer-limit
+        guard: true
+        description: label-printer keeps a memory limit of 512Mi or less
+        failMessage: The label-printer container has no memory limit, or one above 512Mi.
+        script: |
+          lim=$(kubectl -n shop get deployment label-printer -o jsonpath='{.spec.template.spec.containers[0].resources.limits.memory}')
+          [ -n "$lim" ]
+          bytes=$(echo "$lim" | awk '
+            /Ki$/ {print substr($0,1,length($0)-2)*1024; next}
+            /Mi$/ {print substr($0,1,length($0)-2)*1048576; next}
+            /Gi$/ {print substr($0,1,length($0)-2)*1073741824; next}
+            /K$/ {print substr($0,1,length($0)-1)*1000; next}
+            /M$/ {print substr($0,1,length($0)-1)*1000000; next}
+            /G$/ {print substr($0,1,length($0)-1)*1000000000; next}
+            {print $0+0}')
+          awk -v b="$bytes" 'BEGIN { exit !(b <= 536870912) }'
+
+solutions:
+  - title: One imperative command per ticket
+    script: |
+      kubectl -n shop set image deployment/catalog web=nginx:1.29-alpine
+      kubectl -n shop patch deployment invoices --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/env/0/valueFrom/configMapKeyRef/name","value":"invoices-settings"}]'
+      kubectl -n shop set resources deployment/nightly-report --requests=memory=256Mi
+      kubectl -n shop set resources deployment/label-printer --limits=memory=256Mi
+      kubectl -n shop rollout status deployment/catalog --timeout=120s
+      kubectl -n shop rollout status deployment/label-printer --timeout=120s
+  - title: Read the evidence, then fix by editing the exported manifests
+    script: |
+      kubectl -n shop get pods
+      kubectl -n shop get events --sort-by=.lastTimestamp | tail -n 20
+      kubectl -n shop get deployment catalog invoices nightly-report label-printer -o yaml > /tmp/shop.yaml
+      sed -i -e 's#nginx:1.29-alpne#nginx:1.29-alpine#' \
+        -e 's#name: invoice-settings#name: invoices-settings#' \
+        -e 's#memory: 40Gi#memory: 300Mi#' \
+        -e 's#memory: 48Mi#memory: 512Mi#' /tmp/shop.yaml
+      kubectl apply -f /tmp/shop.yaml
+
+wrong:
+  - title: Swapping the catalog to an image that does pull, but is not nginx
+    fails: catalog-answers
+    script: |
+      kubectl -n shop set image deployment/catalog web=busybox:1.37
+      kubectl -n shop patch deployment catalog --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/command","value":["sleep","infinity"]}]'
+  - title: Dropping the variable so the pod starts
+    fails: invoices-prefix
+    script: |
+      kubectl -n shop set env deployment/invoices INVOICE_PREFIX-
+  - title: Removing the request so the scheduler places the report anywhere
+    fails: report-request
+    script: |
+      kubectl -n shop patch deployment nightly-report --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/resources"}]'
+  - title: Removing the memory limit from the label printer
+    fails: printer-limit
+    script: |
+      kubectl -n shop patch deployment label-printer --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/resources/limits"}]'
+  - title: Deleting the label printer's pod and hoping
+    fails: printer-stays-up
+    script: |
+      kubectl -n shop delete pods -l app=label-printer --wait=false

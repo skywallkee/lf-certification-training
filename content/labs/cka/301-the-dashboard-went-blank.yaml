@@ -1,0 +1,240 @@
+id: cka-troubleshooting-the-dashboard-went-blank
+title: "The dashboard went blank"
+summary: "kubectl top answers with an error. Trace the Metrics API from the APIService to the Service and pods behind it, repair it, then use live node and pod numbers to answer two capacity questions."
+lessons: [cka-application-failure, cka-monitor-cluster-components]
+competencies:
+  - cka/troubleshooting/monitor-cluster-application-resource-usage
+  - cka/troubleshooting/troubleshoot-cluster-components
+type: fix
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: k3s
+    workers: 2
+# The metrics-server image switches metrics-server on for this lab's cluster.
+images: [busybox:1.37, nginx:1.29-alpine, rancher/mirrored-metrics-server:v0.9.0]
+docs:
+  - title: "Kubernetes docs: Resource metrics pipeline"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/resource-metrics-pipeline/
+  - title: "kubectl reference: kubectl top"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_top/
+  - title: "Kubernetes docs: Configure the Aggregation Layer"
+    url: https://kubernetes.io/docs/tasks/extend-kubernetes/configure-aggregation-layer/
+
+scenario: |
+  Larkspur Outfitters plans this week's capacity from `kubectl top`, and since a "small cleanup" in
+  `kube-system` last night every `kubectl top` ends in an error. The metrics-server pod is running, which is
+  why nobody noticed. The capacity meeting starts soon, and two questions are on the agenda.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: ml
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        nodeSelector:
+          kubernetes.io/hostname: node01
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: trainer
+    namespace: ml
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: trainer
+    template:
+      metadata:
+        labels:
+          app: trainer
+      spec:
+        terminationGracePeriodSeconds: 1
+        nodeSelector:
+          kubernetes.io/hostname: node02
+        containers:
+          - name: train
+            image: busybox:1.37
+            command: ["sh", "-c", "dd if=/dev/zero of=/cache/weights bs=1M count=80 2>/dev/null; while true; do :; done"]
+            resources:
+              limits:
+                cpu: 700m
+            volumeMounts:
+              - name: cache
+                mountPath: /cache
+        volumes:
+          - name: cache
+            emptyDir:
+              medium: Memory
+  ---
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata:
+    name: monthly
+    namespace: reports
+  spec:
+    serviceName: monthly
+    replicas: 1
+    selector:
+      matchLabels:
+        app: monthly
+    template:
+      metadata:
+        labels:
+          app: monthly
+      spec:
+        terminationGracePeriodSeconds: 1
+        nodeSelector:
+          kubernetes.io/hostname: node01
+        containers:
+          - name: render
+            image: busybox:1.37
+            command: ["sh", "-c", "dd if=/dev/zero of=/cache/pages bs=1M count=110 2>/dev/null; sleep infinity"]
+            volumeMounts:
+              - name: cache
+                mountPath: /cache
+        volumes:
+          - name: cache
+            emptyDir:
+              medium: Memory
+
+# Metrics work first (so the numbers exist), then the Service behind the APIService gets the wrong target port.
+setup: |
+  kubectl -n ml rollout status deployment/trainer --timeout=150s
+  kubectl -n reports rollout status statefulset/monthly --timeout=150s
+  kubectl -n shop rollout status deployment/storefront --timeout=150s
+  timeout 170 sh -c 'until kubectl top node node02 >/dev/null 2>&1 && kubectl -n ml top pod --no-headers 2>/dev/null | grep -q trainer && kubectl -n reports top pod --no-headers 2>/dev/null | grep -q monthly; do sleep 3; done'
+  kubectl -n kube-system patch service metrics-server --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":4443}]'
+  timeout 120 sh -c 'until [ "$(kubectl get apiservice v1beta1.metrics.k8s.io -o jsonpath="{.status.conditions[?(@.type==\"Available\")].status}")" = False ]; do sleep 2; done'
+
+tasks:
+  - id: metrics
+    title: Bring kubectl top back
+    weight: 40
+    goal: |
+      `kubectl top nodes` and `kubectl top pods` must answer again. Repair what serves the Metrics API where
+      it is; do not install a second metrics server.
+    hints:
+      - "`kubectl top` does not talk to metrics-server directly. It asks the API server for the group `metrics.k8s.io`, and an APIService says who serves it: `kubectl get apiservices | grep metrics`."
+      - "`kubectl describe apiservice v1beta1.metrics.k8s.io` names the Service it forwards to and why the last call failed. Follow that Service to its endpoints and the port the pod really listens on."
+      - "The Service's `targetPort` does not match the container's port. Compare `kubectl -n kube-system get service metrics-server -o yaml` with the pod's `ports`, and point the Service at the container's port."
+    checks:
+      - id: top-works
+        description: The Metrics API is available and kubectl top answers
+        failMessage: The APIService v1beta1.metrics.k8s.io is not Available, or kubectl top nodes still fails.
+        wait: 120s
+        script: |
+          [ "$(kubectl get apiservice v1beta1.metrics.k8s.io -o jsonpath='{.status.conditions[?(@.type=="Available")].status}')" = True ]
+          kubectl top nodes --no-headers | grep -q node02
+          kubectl -n ml top pods --no-headers | grep -q trainer
+      - id: one-metrics-server
+        guard: true
+        description: The Metrics API is still served by metrics-server in kube-system
+        failMessage: The APIService no longer points at the Service metrics-server in kube-system, or a second metrics server was installed.
+        script: |
+          [ "$(kubectl get apiservice v1beta1.metrics.k8s.io -o jsonpath='{.spec.service.namespace}/{.spec.service.name}')" = kube-system/metrics-server ]
+          [ "$(kubectl get deployments -A -o json | jq '[.items[] | select(.spec.template.spec.containers[].image | test("metrics-server"))] | length')" = 1 ]
+
+  - id: node
+    title: The busiest node
+    weight: 30
+    goal: |
+      Which node is busiest on CPU right now? Save its name to `/opt/answers/busiest-node.txt`.
+    hints:
+      - "`kubectl top` has a subcommand for nodes as well as pods."
+      - "Sort the node list by CPU, or read the CPU% column."
+      - "`kubectl top nodes --sort-by=cpu`, then write the first name to the file."
+    checks:
+      - id: node-answer
+        description: busiest-node.txt names the busiest node
+        failMessage: The file is missing, or it does not name the node that uses the most CPU.
+        runIn: workstation
+        script: |
+          [ "$(tr -d '[:space:]' < /opt/answers/busiest-node.txt)" = node02 ]
+
+  - id: namespace
+    title: The hungriest team
+    weight: 30
+    goal: |
+      Finance charges each team for the memory its namespace uses. Of `shop`, `reports` and `ml`, which
+      namespace uses the most memory in total, summed over all its pods? Save the namespace's name to
+      `/opt/answers/hungriest-namespace.txt`.
+    hints:
+      - "The biggest single pod does not decide this one: a namespace can have many medium pods."
+      - "`kubectl top pods -n <namespace>` lists every pod's memory, and `kubectl top pods -A` all of them at once."
+      - "Add up the MEMORY column per namespace, for example with `kubectl top pods -A --no-headers | awk '{sum[$1]+=$4} END {for (n in sum) print n, sum[n]}'`."
+    checks:
+      - id: namespace-answer
+        description: hungriest-namespace.txt names the namespace with the most memory in total
+        failMessage: The file is missing, or it does not name the namespace whose pods use the most memory together.
+        runIn: workstation
+        script: |
+          [ "$(tr -d '[:space:]' < /opt/answers/hungriest-namespace.txt)" = ml ]
+
+solutions:
+  - title: Follow the APIService to the Service, fix the port by name
+    script: |
+      mkdir -p /opt/answers
+      kubectl describe apiservice v1beta1.metrics.k8s.io | tail -n 5
+      port=$(kubectl -n kube-system get pods -l k8s-app=metrics-server -o jsonpath='{.items[0].spec.containers[0].ports[0].name}')
+      kubectl -n kube-system patch service metrics-server --type=json -p "[{\"op\":\"replace\",\"path\":\"/spec/ports/0/targetPort\",\"value\":\"$port\"}]"
+      timeout 120 sh -c 'until kubectl top nodes >/dev/null 2>&1; do sleep 3; done'
+      kubectl top nodes --sort-by=cpu --no-headers | head -n 1 | awk '{print $1}' > /opt/answers/busiest-node.txt
+      kubectl top pods -A --no-headers | awk '$1=="shop"||$1=="reports"||$1=="ml" {sub("Mi","",$4); sum[$1]+=$4} END {for (n in sum) print sum[n], n}' | sort -rn | head -n 1 | awk '{print $2}' > /opt/answers/hungriest-namespace.txt
+  - title: Fix the port by number, read the numbers per namespace
+    script: |
+      mkdir -p /opt/answers
+      port=$(kubectl -n kube-system get pods -l k8s-app=metrics-server -o jsonpath='{.items[0].spec.containers[0].ports[0].containerPort}')
+      kubectl -n kube-system get service metrics-server -o yaml | sed "s/targetPort: 4443/targetPort: $port/" | kubectl apply -f -
+      timeout 120 sh -c 'until kubectl top pods -A >/dev/null 2>&1; do sleep 3; done'
+      kubectl top nodes --no-headers | sort -k2 -rn | head -n 1 | cut -d' ' -f1 > /opt/answers/busiest-node.txt
+      best=; max=0
+      for ns in shop reports ml; do
+        total=$(kubectl top pods -n "$ns" --no-headers | awk '{sub("Mi","",$3); s+=$3} END {print s+0}')
+        if [ "$total" -gt "$max" ]; then max=$total; best=$ns; fi
+      done
+      echo "$best" > /opt/answers/hungriest-namespace.txt
+
+wrong:
+  - title: Naming the namespace of the biggest single pod
+    fails: namespace-answer
+    script: |
+      mkdir -p /opt/answers
+      kubectl -n kube-system patch service metrics-server --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":"https"}]'
+      timeout 120 sh -c 'until kubectl top pods -A >/dev/null 2>&1; do sleep 3; done'
+      kubectl top pods -A --no-headers --sort-by=memory | head -n 1 | awk '{print $1}' > /opt/answers/hungriest-namespace.txt
+  - title: Restarting metrics-server and hoping
+    fails: top-works
+    script: |
+      kubectl -n kube-system rollout restart deployment metrics-server
+      kubectl -n kube-system rollout status deployment metrics-server --timeout=120s

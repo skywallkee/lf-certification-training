@@ -1,0 +1,161 @@
+id: cka-troubleshooting-the-api-server-blames-etcd
+title: "The API server blames etcd"
+summary: "kubectl is refused and the API server keeps restarting. Read the container logs on the node with crictl, follow the API server's complaint to the component behind it, and repair two static Pod manifests without losing any data."
+lessons: [cka-control-plane-failure, cka-troubleshooting-introduction]
+competencies:
+  - cka/troubleshooting/troubleshoot-cluster-components
+  - cka/troubleshooting/manage-evaluate-container-output-streams
+type: fix
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Troubleshooting Clusters"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+  - title: "Kubernetes docs: Debugging Kubernetes nodes with crictl"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/
+  - title: "Kubernetes docs: PKI certificates and requirements"
+    url: https://kubernetes.io/docs/setup/best-practices/certificates/
+
+scenario: |
+  At 6 a.m. a script at Larkspur Outfitters "moved some certificate paths around" on `controlplane`, and since
+  then `kubectl` gets `connection refused`. The shop's pods keep serving customers, but nobody can deploy or
+  look. The script left no log. You have `ssh controlplane`, `sudo`, and the node's own tools.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: price-rules
+    namespace: shop
+  data:
+    winter-sale: "15"
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+
+# One mistake in each of two manifests: etcd's serving certificate and the API server's etcd client certificate.
+setup: |
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  ssh controlplane 'sed -i "s#--cert-file=/etc/kubernetes/pki/etcd/server.crt#--cert-file=/etc/kubernetes/pki/etcd/server.pem#" /etc/kubernetes/manifests/etcd.yaml'
+  ssh controlplane 'sed -i "s#--etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt#--etcd-certfile=/etc/kubernetes/pki/etcd/apiserver-etcd-client.crt#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  timeout 120 sh -c 'while kubectl get --raw /readyz >/dev/null 2>&1; do sleep 2; done'
+
+tasks:
+  - id: api
+    title: Get kubectl working again
+    weight: 60
+    goal: |
+      The API server must answer and report itself ready. Repair the control plane's configuration on
+      `controlplane`; more than one component was touched. Do not build a new cluster.
+    hints:
+      - "With the API server down, look on the node: `sudo crictl ps -a` lists every control plane container, running or exited, and `sudo crictl logs <id>` prints what an exited one said last."
+      - "Read the API server's last lines first. One complaint is about a file of its own; the other is about the component it stores everything in. Check that component's container too. See 'When the API server is down' in the lesson."
+      - "`ls /etc/kubernetes/pki /etc/kubernetes/pki/etcd` shows which certificate files exist. Correct the paths in `/etc/kubernetes/manifests/etcd.yaml` and `kube-apiserver.yaml`, then give the kubelet a minute to restart both."
+    checks:
+      - id: api-ready
+        description: The API server answers and reports itself ready
+        failMessage: The API server does not answer, or does not report itself ready.
+        wait: 120s
+        script: |
+          [ "$(kubectl get --raw /readyz)" = ok ]
+          [ "$(kubectl -n kube-system get pod kube-apiserver-controlplane -o jsonpath='{.status.containerStatuses[0].ready}')" = true ]
+
+  - id: etcd
+    title: etcd healthy on its own certificate
+    weight: 20
+    goal: |
+      etcd must be healthy and serve clients with its own serving certificate, `server.crt` from
+      `/etc/kubernetes/pki/etcd`, as kubeadm set it up.
+    hints:
+      - "`etcdctl endpoint health` answers from `controlplane` with the CA, a client certificate and a key from `/etc/kubernetes/pki/etcd`."
+      - "Renaming or copying certificate files to fit a wrong manifest leaves the next administrator a trap. Make the manifest point at the files kubeadm made."
+      - "`--cert-file` and `--key-file` in etcd's manifest belong together: `server.crt` and `server.key`."
+    checks:
+      - id: etcd-healthy
+        description: etcd is healthy and serves server.crt
+        failMessage: etcd does not report healthy, or it serves a certificate other than /etc/kubernetes/pki/etcd/server.crt.
+        wait: 60s
+        script: |
+          ssh controlplane 'etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/healthcheck-client.crt --key=/etc/kubernetes/pki/etcd/healthcheck-client.key endpoint health' | grep -q 'is healthy'
+          served=$(ssh controlplane 'echo | openssl s_client -connect 127.0.0.1:2379 -CAfile /etc/kubernetes/pki/etcd/ca.crt -cert /etc/kubernetes/pki/etcd/healthcheck-client.crt -key /etc/kubernetes/pki/etcd/healthcheck-client.key 2>/dev/null | openssl x509 -noout -fingerprint -sha256')
+          [ -n "$served" ]
+          [ "$served" = "$(ssh controlplane 'openssl x509 -in /etc/kubernetes/pki/etcd/server.crt -noout -fingerprint -sha256')" ]
+      - id: no-copies
+        guard: true
+        description: No certificate copies were made to fit the wrong paths
+        failMessage: A certificate file was created under a wrong name (server.pem, or an etcd client certificate in pki/etcd). Point the manifests at kubeadm's files instead.
+        script: |
+          ssh controlplane '[ ! -e /etc/kubernetes/pki/etcd/server.pem ] && [ ! -e /etc/kubernetes/pki/etcd/apiserver-etcd-client.crt ]'
+
+  - id: intact
+    title: Nothing lost
+    weight: 20
+    goal: |
+      It must be the same cluster with the same data: the ConfigMap `price-rules` and the Deployment
+      `storefront` in `shop` are still there, and both storefront pods run.
+    hints:
+      - "All objects live in etcd's data directory. Repairing a manifest does not touch it."
+      - "`kubeadm reset`, a new `kubeadm init` or an empty etcd data directory would give you a working API server and an empty cluster."
+      - "Once kubectl works: `kubectl -n shop get configmap,deployment,pods`."
+    checks:
+      - id: shop-intact
+        description: The shop's objects are still there and the storefront runs
+        failMessage: The ConfigMap price-rules or the Deployment storefront is gone or changed, or the storefront does not have two running pods. Is this still the same cluster?
+        wait: 120s
+        script: |
+          [ "$(kubectl -n shop get configmap price-rules -o jsonpath='{.data.winter-sale}')" = 15 ]
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.availableReplicas}')" = 2 ]
+
+solutions:
+  - title: Read both logs, correct both manifests in place
+    script: |
+      ssh controlplane 'sudo crictl ps -a --name "kube-apiserver|etcd"' || true
+      ssh controlplane 'id=$(sudo crictl ps -a --name kube-apiserver -q | head -n 1); [ -n "$id" ] && sudo crictl logs --tail 5 "$id"' || true
+      ssh controlplane 'sudo sed -i "s#--etcd-certfile=/etc/kubernetes/pki/etcd/apiserver-etcd-client.crt#--etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+      ssh controlplane 'id=$(sudo crictl ps -a --name etcd -q | head -n 1); [ -n "$id" ] && sudo crictl logs --tail 5 "$id"' || true
+      ssh controlplane 'sudo sed -i "s#--cert-file=/etc/kubernetes/pki/etcd/server.pem#--cert-file=/etc/kubernetes/pki/etcd/server.crt#" /etc/kubernetes/manifests/etcd.yaml'
+  - title: Fix etcd first, then the API server, editing copies outside the manifests folder
+    script: |
+      ssh controlplane 'sudo mkdir -p /opt/fix && sudo cp /etc/kubernetes/manifests/etcd.yaml /etc/kubernetes/manifests/kube-apiserver.yaml /opt/fix/'
+      ssh controlplane 'sudo sed -i -E "s#(--cert-file=/etc/kubernetes/pki/etcd/)server\.pem#\1server.crt#" /opt/fix/etcd.yaml && sudo cp /opt/fix/etcd.yaml /etc/kubernetes/manifests/etcd.yaml'
+      ssh controlplane 'sudo sed -i "s#pki/etcd/apiserver-etcd-client.crt#pki/apiserver-etcd-client.crt#" /opt/fix/kube-apiserver.yaml && sudo cp /opt/fix/kube-apiserver.yaml /etc/kubernetes/manifests/kube-apiserver.yaml'
+
+wrong:
+  - title: Only the API server's path, so it now waits for an etcd that never starts
+    fails: api-ready
+    script: |
+      ssh controlplane 'sudo sed -i "s#pki/etcd/apiserver-etcd-client.crt#pki/apiserver-etcd-client.crt#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  - title: Only etcd, so the API server still cannot load its client certificate
+    fails: api-ready
+    script: |
+      ssh controlplane 'sudo sed -i "s#etcd/server.pem#etcd/server.crt#" /etc/kubernetes/manifests/etcd.yaml'
+  - title: Copying the certificates to the wrong paths
+    fails: no-copies
+    script: |
+      ssh controlplane 'sudo cp /etc/kubernetes/pki/etcd/server.crt /etc/kubernetes/pki/etcd/server.pem && sudo cp /etc/kubernetes/pki/apiserver-etcd-client.crt /etc/kubernetes/pki/etcd/apiserver-etcd-client.crt'

@@ -1,0 +1,297 @@
+id: cka-capstone-troubleshooting
+title: "Capstone: On-call night"
+summary: "A cluster with three faults at once, one in a worker node, one in the control plane and one in cluster networking, picked at random for each session. Find them with the troubleshooting method, repair them, and ship a release through the repaired cluster."
+lessons: [cka-kubectl-debug-and-ephemeral-containers, cka-troubleshooting-introduction, cka-worker-node-failure, cka-control-plane-failure, cka-network-troubleshooting]
+competencies:
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+  - cka/troubleshooting/troubleshoot-cluster-components
+  - cka/troubleshooting/troubleshoot-services-networking
+  - cka/troubleshooting/manage-evaluate-container-output-streams
+type: fix
+level: 3
+minutes: 40
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Troubleshooting Clusters"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+  - title: "Kubernetes docs: Debug Services"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
+  - title: "Kubernetes docs: Debugging DNS Resolution"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/dns-debugging-resolution/
+  - title: "Kubernetes docs: Debugging Kubernetes nodes with crictl"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/
+
+scenario: |
+  You are on call for Larkspur Outfitters, and at 2 a.m. the pager goes off three times in a row. A
+  maintenance script ran on the cluster tonight and broke three things: one on the worker `node01`, one in the
+  control plane on `controlplane`, and one in the cluster's networking. Which three is different every night,
+  so nobody can tell you. The price list team also needs its new release live before the morning sale. You
+  have the admin kubeconfig, `ssh controlplane`, `ssh node01` and `sudo`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+
+# One fault from each pair, picked at random. The grader notes the picks and node01's UID in its own filesystem.
+#   node01:        containerd stopped and disabled | the kubelet's systemd drop-in names a kubeconfig that does not exist
+#   control plane: the scheduler's kubeconfig path is wrong | the controller manager's image tag does not exist
+#   networking:    a misspelt plugin in the CoreDNS Corefile | an unknown mode in kube-proxy's configuration
+setup: |
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  kubectl -n kube-system rollout status deployment coredns --timeout=150s
+  mkdir -p /var/lab
+  kubectl get node node01 -o jsonpath='{.metadata.uid}' > /var/lab/node01.uid
+  node=$((RANDOM % 2)); cp=$((RANDOM % 2)); net=$((RANDOM % 2))
+  echo "node=$node cp=$cp net=$net" > /var/lab/faults
+  if [ "$net" = 0 ]; then
+    kubectl -n kube-system get configmap coredns -o yaml | sed 's/ kubernetes cluster.local / kubernetes-cluster cluster.local /' | kubectl apply -f -
+    kubectl -n kube-system delete pods -l k8s-app=kube-dns --wait=false
+  else
+    kubectl -n kube-system get configmap kube-proxy -o yaml | sed 's/mode: iptables$/mode: iptable/' | kubectl apply -f -
+    kubectl -n kube-system delete pods -l k8s-app=kube-proxy --wait=false
+  fi
+  if [ "$node" = 0 ]; then
+    ssh node01 'systemctl disable --now containerd >/dev/null 2>&1'
+  else
+    ssh node01 'sed -i "s#--kubeconfig=/etc/kubernetes/kubelet.conf#--kubeconfig=/etc/kubernetes/kubelet.config#" /etc/systemd/system/kubelet.service.d/10-kubeadm.conf && systemctl daemon-reload && systemctl restart kubelet'
+  fi
+  # Wait for node01 to drop out before the control plane breaks: a dead controller manager marks no node.
+  timeout 150 sh -c 'until [ "$(kubectl get node node01 -o jsonpath="{.status.conditions[?(@.type==\"Ready\")].status}")" != True ]; do sleep 3; done'
+  if [ "$cp" = 0 ]; then
+    ssh controlplane 'sed -i "s#/etc/kubernetes/scheduler.conf#/etc/kubernetes/scheduler.config#g" /etc/kubernetes/manifests/kube-scheduler.yaml'
+  else
+    ssh controlplane 'sed -i -E "s#(image: .*kube-controller-manager:v[0-9.]+)\$#\1-hotfix#" /etc/kubernetes/manifests/kube-controller-manager.yaml'
+  fi
+  age() { echo $(( $(date +%s) - $(date -d "$(kubectl -n kube-system get lease "$1" -o jsonpath='{.spec.renewTime}')" +%s) )); }
+  for i in $(seq 75); do [ "$(age kube-scheduler)" -ge 30 ] || [ "$(age kube-controller-manager)" -ge 30 ] && break; sleep 2; done
+
+tasks:
+  - id: node
+    title: node01 is back
+    weight: 25
+    goal: |
+      `node01` must be `Ready`, with its container runtime and kubelet running and set to start at boot.
+      Repair the node in place; do not remove it from the cluster and join it again.
+    hints:
+      - "Walk the node from the bottom: is the container runtime running, is the kubelet running, and if one is not, what does its journal say?"
+      - "`systemctl status`, `journalctl -u kubelet -n 30` and `systemctl cat kubelet` on node01 cover every node fault tonight. See 'Walk the node from the bottom' in the worker node lesson."
+      - "A stopped service needs `systemctl enable --now`. A kubelet that names a file that does not exist needs the file name corrected where systemd starts it, then `systemctl daemon-reload` before the restart."
+    checks:
+      - id: node01-ready
+        description: node01 is Ready, with containerd and the kubelet running
+        failMessage: node01 is not Ready, or containerd or the kubelet is not active on it.
+        wait: 120s
+        script: |
+          [ "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+          [ "$(ssh node01 'systemctl is-active containerd' || true)" = active ]
+          [ "$(ssh node01 'systemctl is-active kubelet' || true)" = active ]
+          [ "$(ssh node01 'systemctl is-enabled containerd' || true)" = enabled ]
+          [ "$(ssh node01 'systemctl is-enabled kubelet' || true)" = enabled ]
+      - id: node01-same
+        guard: true
+        description: node01 is the same node object as before
+        failMessage: node01 was removed from the cluster and joined again. Repair a node in place.
+        script: |
+          [ "$(kubectl get node node01 -o jsonpath='{.metadata.uid}')" = "$(cat /var/lab/node01.uid)" ]
+
+  - id: control-plane
+    title: The control plane is whole
+    weight: 20
+    goal: |
+      Every control plane component on `controlplane` must run and be ready: the API server, etcd, the
+      scheduler and the controller manager, each from its static Pod manifest as kubeadm wrote it, apart from
+      tonight's damage.
+    hints:
+      - "`kubectl -n kube-system get pods` shows a pod per component. One of them is not Running, or not Ready."
+      - "`kubectl describe` and `kubectl logs` on that pod, or `crictl` on controlplane, say why. See 'Faults the exam plants' in the control plane lesson."
+      - "Correct the component's manifest in `/etc/kubernetes/manifests`; the kubelet notices the change and recreates the pod."
+    checks:
+      - id: control-plane-ready
+        description: API server, etcd, scheduler and controller manager are ready
+        failMessage: At least one control plane pod on controlplane is not ready, or the scheduler or controller manager has stopped renewing its leader lease.
+        wait: 120s
+        script: |
+          for c in kube-apiserver etcd kube-scheduler kube-controller-manager; do
+            [ "$(kubectl -n kube-system get pod "$c-controlplane" -o jsonpath='{.status.containerStatuses[0].ready}')" = true ]
+          done
+          # A component that crashes can look ready for a moment; one that works renews its leader lease.
+          for l in kube-scheduler kube-controller-manager; do
+            renewed=$(kubectl -n kube-system get lease "$l" -o jsonpath='{.spec.renewTime}')
+            [ $(( $(date +%s) - $(date -d "$renewed" +%s) )) -lt 20 ]
+          done
+
+  - id: release
+    title: Ship the price list
+    weight: 25
+    goal: |
+      Create the price list release in `shop`: a Deployment `price-list` with 2 replicas of
+      `nginx:1.29-alpine`, both available, and a Service `price-list` on port 80 in front of it.
+    hints:
+      - "If the Deployment exists and nothing happens, a control plane component is not doing its job: no ReplicaSet means one, pods stuck in Pending another."
+      - "Pods that are scheduled but never start point at the node."
+      - "`kubectl create deployment price-list --image=nginx:1.29-alpine --replicas=2` and `kubectl expose deployment price-list --port=80` do it once the cluster is healthy."
+    checks:
+      - id: release-available
+        description: price-list has 2 available pods and a Service on port 80
+        failMessage: The Deployment price-list in shop does not have 2 available pods, or the Service price-list does not offer port 80.
+        wait: 120s
+        script: |
+          [ "$(kubectl -n shop get deployment price-list -o jsonpath='{.status.availableReplicas}')" = 2 ]
+          kubectl -n shop get deployment price-list -o jsonpath='{.spec.template.spec.containers[*].image}' | grep -Eq '(^|/)nginx:1\.29-alpine'
+          kubectl -n shop get service price-list -o jsonpath='{.spec.ports[*].port}' | grep -qw 80
+
+  - id: network
+    title: The storefront reaches the price list by name
+    weight: 30
+    goal: |
+      From the storefront pod, `http://price-list` (the short name) must answer with the nginx welcome page.
+      Cluster DNS keeps running two copies.
+    hints:
+      - "Test the layers from inside the storefront pod: a pod IP, then the Service's cluster IP, then the name. The first one that fails is your layer."
+      - "If the name does not resolve, look at CoreDNS and its Corefile. If the name resolves and the cluster IP does not answer, look at kube-proxy and its ConfigMap. See the network troubleshooting lesson."
+      - "After correcting a ConfigMap, delete the pods that read it so that new ones start with the fixed file."
+    checks:
+      - id: price-list-by-name
+        description: The storefront reaches http://price-list by name
+        failMessage: From the storefront pod, http://price-list does not answer with the nginx page.
+        wait: 120s
+        script: |
+          kubectl -n shop exec deploy/storefront -- wget -qO- -T 3 http://price-list | grep -qi 'welcome to nginx'
+      - id: dns-two-copies
+        guard: true
+        description: CoreDNS keeps two copies
+        failMessage: The coredns Deployment no longer asks for two replicas.
+        script: |
+          [ "$(kubectl -n kube-system get deployment coredns -o jsonpath='{.spec.replicas}')" = 2 ]
+
+solutions:
+  - title: Diagnose each layer, fix what is broken, then ship
+    script: |
+      # node01, from the bottom up
+      if [ "$(ssh node01 'systemctl is-active containerd' || true)" != active ]; then
+        ssh node01 'sudo systemctl enable --now containerd && sudo systemctl restart kubelet'
+      fi
+      if ssh node01 'sudo grep -qF kubelet.config /etc/systemd/system/kubelet.service.d/10-kubeadm.conf'; then
+        ssh node01 'sudo journalctl -u kubelet --no-pager -n 3' || true
+        ssh node01 'sudo sed -i "s#/etc/kubernetes/kubelet\.config#/etc/kubernetes/kubelet.conf#" /etc/systemd/system/kubelet.service.d/10-kubeadm.conf && sudo systemctl daemon-reload && sudo systemctl restart kubelet'
+      fi
+      # control plane: read what is not ready, fix its manifest
+      kubectl -n kube-system get pods -o wide
+      if ssh controlplane 'sudo grep -qF scheduler.config /etc/kubernetes/manifests/kube-scheduler.yaml'; then
+        ssh controlplane 'sudo sed -i "s#/etc/kubernetes/scheduler\.config#/etc/kubernetes/scheduler.conf#g" /etc/kubernetes/manifests/kube-scheduler.yaml'
+      fi
+      if ssh controlplane 'sudo grep -qF -- -hotfix /etc/kubernetes/manifests/kube-controller-manager.yaml'; then
+        ssh controlplane 'sudo sed -i "s#-hotfix##" /etc/kubernetes/manifests/kube-controller-manager.yaml'
+      fi
+      # networking: CoreDNS and kube-proxy read their ConfigMaps at start
+      if kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}' | grep -q kubernetes-cluster; then
+        kubectl -n kube-system get configmap coredns -o yaml | sed 's/kubernetes-cluster cluster.local/kubernetes cluster.local/' | kubectl apply -f -
+        kubectl -n kube-system delete pods -l k8s-app=kube-dns
+      fi
+      if kubectl -n kube-system get configmap kube-proxy -o jsonpath='{.data.config\.conf}' | grep -qx 'mode: iptable'; then
+        kubectl -n kube-system get configmap kube-proxy -o yaml | sed 's/mode: iptable$/mode: iptables/' | kubectl apply -f -
+        kubectl -n kube-system delete pods -l k8s-app=kube-proxy
+      fi
+      # the release
+      kubectl -n shop create deployment price-list --image=nginx:1.29-alpine --replicas=2
+      kubectl -n shop expose deployment price-list --port=80
+      kubectl -n shop rollout status deployment price-list --timeout=180s
+  - title: Ship first, then let the stuck release point at each fault
+    script: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: price-list
+        namespace: shop
+      spec:
+        replicas: 2
+        selector:
+          matchLabels:
+            app: price-list
+        template:
+          metadata:
+            labels:
+              app: price-list
+          spec:
+            containers:
+              - name: nginx
+                image: nginx:1.29-alpine
+      ---
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: price-list
+        namespace: shop
+      spec:
+        selector:
+          app: price-list
+        ports:
+          - port: 80
+      EOF
+      sleep 10
+      # No ReplicaSet: the controller manager. Pending pods: the scheduler.
+      if [ -z "$(kubectl -n shop get rs -l app=price-list -o name)" ]; then
+        ssh controlplane 'sudo crictl ps -a --name kube-controller-manager' || true
+        ssh controlplane 'sudo sed -i -E "s#(kube-controller-manager:v[0-9.]+)-hotfix#\1#" /etc/kubernetes/manifests/kube-controller-manager.yaml'
+      fi
+      if kubectl -n shop get pods -l app=price-list -o jsonpath='{.items[*].spec.nodeName}' | grep -q . ; then :; else
+        ssh controlplane 'sudo sed -i "s#scheduler\.config#scheduler.conf#g" /etc/kubernetes/manifests/kube-scheduler.yaml'
+      fi
+      # Make sure both fixes are in, whichever symptom showed first.
+      ssh controlplane 'sudo sed -i "s#scheduler\.config#scheduler.conf#g" /etc/kubernetes/manifests/kube-scheduler.yaml; sudo sed -i "s#-hotfix##" /etc/kubernetes/manifests/kube-controller-manager.yaml'
+      # The node: runtime first, then the kubelet's unit.
+      ssh node01 'sudo systemctl enable --now containerd; sudo sed -i "s#/etc/kubernetes/kubelet\.config#/etc/kubernetes/kubelet.conf#" /etc/systemd/system/kubelet.service.d/10-kubeadm.conf; sudo systemctl daemon-reload; sudo systemctl restart kubelet'
+      kubectl -n shop rollout status deployment price-list --timeout=240s
+      # Names and Services, tested from the storefront.
+      if ! kubectl -n shop exec deploy/storefront -- nslookup price-list >/dev/null 2>&1; then
+        kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}' > /tmp/Corefile
+        sed -i 's/kubernetes-cluster /kubernetes /' /tmp/Corefile
+        kubectl -n kube-system create configmap coredns --from-file=Corefile=/tmp/Corefile --dry-run=client -o yaml | kubectl apply -f -
+        kubectl -n kube-system rollout restart deployment coredns
+      fi
+      kubectl -n kube-system get configmap kube-proxy -o yaml | sed 's/mode: iptable$/mode: iptables/' | kubectl apply -f -
+      kubectl -n kube-system rollout restart daemonset kube-proxy
+      kubectl -n kube-system rollout status daemonset kube-proxy --timeout=150s
+      kubectl -n kube-system rollout status deployment coredns --timeout=150s
+
+wrong:
+  - title: Repairing only the node
+    fails: control-plane-ready
+    script: |
+      ssh node01 'sudo systemctl enable --now containerd; sudo sed -i "s#/etc/kubernetes/kubelet\.config#/etc/kubernetes/kubelet.conf#" /etc/systemd/system/kubelet.service.d/10-kubeadm.conf; sudo systemctl daemon-reload; sudo systemctl restart kubelet'
+  - title: Restarting the networking pods without reading their configuration
+    fails: price-list-by-name
+    script: |
+      ssh node01 'sudo systemctl enable --now containerd; sudo sed -i "s#/etc/kubernetes/kubelet\.config#/etc/kubernetes/kubelet.conf#" /etc/systemd/system/kubelet.service.d/10-kubeadm.conf; sudo systemctl daemon-reload; sudo systemctl restart kubelet'
+      ssh controlplane 'sudo sed -i "s#scheduler\.config#scheduler.conf#g" /etc/kubernetes/manifests/kube-scheduler.yaml; sudo sed -i "s#-hotfix##" /etc/kubernetes/manifests/kube-controller-manager.yaml'
+      kubectl -n shop create deployment price-list --image=nginx:1.29-alpine --replicas=2
+      kubectl -n shop expose deployment price-list --port=80
+      kubectl -n kube-system rollout restart deployment coredns
+      kubectl -n kube-system rollout restart daemonset kube-proxy

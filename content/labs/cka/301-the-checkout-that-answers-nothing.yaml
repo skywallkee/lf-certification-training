@@ -1,0 +1,277 @@
+id: cka-troubleshooting-the-checkout-that-answers-nothing
+title: "The checkout that answers nothing"
+summary: "A two-tier checkout fails end to end. Follow the request from the Service to the web pods, through their proxy to the API Service, its endpoints and its readiness probe, and fix each broken link on the way."
+lessons: [cka-application-failure, cka-troubleshooting-introduction]
+competencies:
+  - cka/troubleshooting/troubleshoot-services-networking
+  - cka/troubleshooting/manage-evaluate-container-output-streams
+type: fix
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Debug Services"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
+  - title: "Kubernetes docs: Configure Liveness, Readiness and Startup Probes"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/
+  - title: "Kubernetes docs: Service (defining a Service, named ports)"
+    url: https://kubernetes.io/docs/concepts/services-networking/service/
+
+scenario: |
+  The new checkout of Larkspur Outfitters went live on Friday night, and on Saturday morning the support inbox
+  was full: the checkout page does not load. The checkout is two tiers in the namespace `shop`: web pods behind
+  the Service `checkout`, which pass every request under `/api/` on to the Service `checkout-api` on port 8080.
+  The developer who wrote it is on holiday. Follow a request from the front door to the end.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: checkout-web
+    namespace: shop
+  data:
+    default.conf: |
+      server {
+        listen 80;
+        location / {
+          default_type text/html;
+          return 200 "<h1>Larkspur checkout</h1>\n";
+        }
+        location /api/ {
+          proxy_pass http://checkout-api.payments.svc.cluster.local:8080/;
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: checkout-web
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: checkout-web
+    template:
+      metadata:
+        labels:
+          app: checkout-web
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            ports:
+              - containerPort: 80
+            volumeMounts:
+              - name: conf
+                mountPath: /etc/nginx/conf.d
+        volumes:
+          - name: conf
+            configMap:
+              name: checkout-web
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: checkout
+    namespace: shop
+  spec:
+    selector:
+      app: checkout-web
+    ports:
+      - port: 80
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: checkout-api
+    namespace: shop
+  data:
+    default.conf: |
+      server {
+        listen 80;
+        location = /status {
+          default_type application/json;
+          return 200 '{"service":"checkout-api","cart":"ok"}\n';
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: checkout-api
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: checkout-api
+    template:
+      metadata:
+        labels:
+          app: checkout-api
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: api
+            image: nginx:1.29-alpine
+            ports:
+              - name: web
+                containerPort: 80
+            readinessProbe:
+              httpGet:
+                path: /healthz
+                port: 80
+              periodSeconds: 3
+            volumeMounts:
+              - name: conf
+                mountPath: /etc/nginx/conf.d
+        volumes:
+          - name: conf
+            configMap:
+              name: checkout-api
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: checkout-api
+    namespace: shop
+  spec:
+    selector:
+      app: checkout-api
+    ports:
+      - port: 8080
+        targetPort: http
+
+setup: |
+  timeout 150 sh -c 'until kubectl -n shop get pods -l app=checkout-web -o jsonpath="{.items[*].status.containerStatuses[*].restartCount}" | grep -Eq "[1-9]"; do sleep 2; done'
+  timeout 150 sh -c 'until [ "$(kubectl -n shop get pods -l app=checkout-api --field-selector=status.phase=Running -o name | wc -l)" = 2 ]; do sleep 2; done'
+
+tasks:
+  - id: front
+    title: The checkout page loads
+    weight: 40
+    goal: |
+      `http://checkout.shop/` must answer from inside the cluster with the page "Larkspur checkout", served by
+      both web pods, which must be ready. Keep the web tier's `/api/` path pointed at the Service
+      `checkout-api` in `shop`.
+    hints:
+      - "Start at the front: does the Service `checkout` have endpoints, and if not, are its pods ready? `kubectl -n shop get pods` shows the state."
+      - "A pod that keeps restarting tells you why in `kubectl logs --previous`. nginx checks every upstream name when it starts. See 'Pod failure states' in the lesson."
+      - "The web config sends `/api/` to a name in the wrong namespace, and that name does not exist. Correct it in the ConfigMap `checkout-web`, then restart the Deployment so nginx reads the new file."
+    checks:
+      - id: web-ready
+        description: Both web pods are ready
+        failMessage: The checkout-web Deployment does not have 2 ready pods.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deployment checkout-web -o jsonpath='{.status.readyReplicas}')" = 2 ]
+      - id: page-loads
+        description: http://checkout.shop/ answers with the checkout page
+        failMessage: A pod inside the cluster does not get the "Larkspur checkout" page from http://checkout.shop/.
+        wait: 30s
+        script: |
+          kubectl -n default run "probe-front-$$" --rm -i --quiet --restart=Never --image=busybox:1.37 -- wget -qO- -T 3 http://checkout.shop.svc.cluster.local/ | grep -q 'Larkspur checkout'
+      - id: proxy-target
+        guard: true
+        description: The web tier still sends /api/ to checkout-api
+        failMessage: The web configuration no longer passes /api/ to the Service checkout-api.
+        script: |
+          kubectl -n shop get configmap checkout-web -o jsonpath='{.data.default\.conf}' | grep -Eq 'proxy_pass +http://checkout-api[.:/]'
+
+  - id: api
+    title: The cart API answers through the checkout
+    weight: 60
+    goal: |
+      `http://checkout.shop/api/status` must return the cart status from the API pods (`"service":"checkout-api"`),
+      and both API pods must be ready. The API keeps a readiness probe that checks it over HTTP, so a pod that
+      stops answering leaves the Service again.
+    hints:
+      - "Go one hop further: `kubectl -n shop get endpointslices -l kubernetes.io/service-name=checkout-api`. An address that is not ready is not used."
+      - "Two things stand between the Service and the pods. Compare the Service's `targetPort` with the container's port names, and read the readiness probe's failures in `kubectl describe pod`."
+      - "Point the Service at the container port's real name (or number), and make the probe check a path the API serves, such as `/status`."
+    checks:
+      - id: api-ready
+        description: Both API pods are ready
+        failMessage: The checkout-api Deployment does not have 2 ready pods.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deployment checkout-api -o jsonpath='{.status.readyReplicas}')" = 2 ]
+      - id: api-through-checkout
+        description: http://checkout.shop/api/status returns the cart status from the API
+        failMessage: A pod inside the cluster does not get the API's cart status from http://checkout.shop/api/status.
+        wait: 60s
+        script: |
+          kubectl -n default run "probe-api-$$" --rm -i --quiet --restart=Never --image=busybox:1.37 -- wget -qO- -T 3 http://checkout.shop.svc.cluster.local/api/status | grep -q '"service":"checkout-api"'
+      - id: api-probe-kept
+        guard: true
+        description: The API keeps an HTTP readiness probe
+        failMessage: The checkout-api container has no HTTP readiness probe any more.
+        script: |
+          [ -n "$(kubectl -n shop get deployment checkout-api -o jsonpath='{.spec.template.spec.containers[0].readinessProbe.httpGet.port}')" ]
+
+solutions:
+  - title: Fix each hop in place
+    script: |
+      kubectl -n shop get configmap checkout-web -o yaml | sed 's#checkout-api.payments.svc#checkout-api.shop.svc#' | kubectl apply -f -
+      kubectl -n shop rollout restart deployment checkout-web
+      kubectl -n shop patch service checkout-api --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":"web"}]'
+      kubectl -n shop patch deployment checkout-api --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/path","value":"/status"}]'
+      kubectl -n shop rollout status deployment checkout-web --timeout=120s
+      kubectl -n shop rollout status deployment checkout-api --timeout=120s
+  - title: Short name in the proxy, numeric port, and a health page the probe can find
+    script: |
+      kubectl -n shop get configmap checkout-web -o yaml | sed 's#http://checkout-api.payments.svc.cluster.local:8080/#http://checkout-api:8080/#' | kubectl apply -f -
+      kubectl -n shop delete pods -l app=checkout-web
+      kubectl -n shop patch service checkout-api --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":80}]'
+      cat > /tmp/api.conf <<'EOF'
+      server {
+        listen 80;
+        location = /healthz {
+          return 200 "ok\n";
+        }
+        location = /status {
+          default_type application/json;
+          return 200 '{"service":"checkout-api","cart":"ok"}\n';
+        }
+      }
+      EOF
+      kubectl -n shop create configmap checkout-api --from-file=default.conf=/tmp/api.conf --dry-run=client -o yaml | kubectl apply -f -
+      kubectl -n shop rollout restart deployment checkout-api
+      kubectl -n shop rollout status deployment checkout-web --timeout=120s
+      kubectl -n shop rollout status deployment checkout-api --timeout=120s
+
+wrong:
+  - title: Removing the proxy so nginx starts
+    fails: proxy-target
+    script: |
+      cat > /tmp/web.conf <<'EOF'
+      server {
+        listen 80;
+        location / {
+          default_type text/html;
+          return 200 "<h1>Larkspur checkout</h1>\n";
+        }
+      }
+      EOF
+      kubectl -n shop create configmap checkout-web --from-file=default.conf=/tmp/web.conf --dry-run=client -o yaml | kubectl apply -f -
+      kubectl -n shop rollout restart deployment checkout-web
+  - title: Deleting the readiness probe instead of fixing it
+    fails: api-probe-kept
+    script: |
+      kubectl -n shop get configmap checkout-web -o yaml | sed 's#checkout-api.payments.svc#checkout-api.shop.svc#' | kubectl apply -f -
+      kubectl -n shop rollout restart deployment checkout-web
+      kubectl -n shop patch service checkout-api --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":80}]'
+      kubectl -n shop patch deployment checkout-api --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/readinessProbe"}]'
+  - title: Fixing the probe but not the Service's target port
+    fails: api-through-checkout
+    script: |
+      kubectl -n shop get configmap checkout-web -o yaml | sed 's#checkout-api.payments.svc#checkout-api.shop.svc#' | kubectl apply -f -
+      kubectl -n shop rollout restart deployment checkout-web
+      kubectl -n shop patch deployment checkout-api --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/path","value":"/status"}]'

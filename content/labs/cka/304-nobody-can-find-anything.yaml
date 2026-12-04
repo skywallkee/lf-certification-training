@@ -1,0 +1,262 @@
+id: cka-troubleshooting-nobody-can-find-anything
+title: "Nobody can find anything"
+summary: "Service names stopped resolving across the cluster, and in one namespace they still fail after that is fixed. Test layer by layer, repair cluster DNS, then open exactly the traffic a locked-down namespace needs for names."
+lessons: [cka-network-troubleshooting, cka-troubleshooting-introduction]
+competencies:
+  - cka/troubleshooting/troubleshoot-services-networking
+  - cka/troubleshooting/troubleshoot-cluster-components
+type: fix
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Debugging DNS Resolution"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/dns-debugging-resolution/
+  - title: "Kubernetes docs: Customizing DNS Service"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/
+  - title: "Kubernetes docs: Network Policies"
+    url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+
+scenario: |
+  Since this morning, every service at Larkspur Outfitters that calls another by name fails: "could not
+  resolve host" is all over the logs. Calls by IP address still work, so the pod network is fine. Two people
+  touched the cluster yesterday: one "tuned the DNS settings", the other "locked down the shop namespace".
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: catalog
+    template:
+      metadata:
+        labels:
+          app: catalog
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: catalog
+    namespace: shop
+  spec:
+    selector:
+      app: catalog
+    ports:
+      - port: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: ledger
+    template:
+      metadata:
+        labels:
+          app: ledger
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    selector:
+      app: ledger
+    ports:
+      - port: 80
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: egress-lockdown
+    namespace: shop
+  spec:
+    podSelector: {}
+    policyTypes: [Egress]
+    egress:
+      - to:
+          - podSelector: {}
+
+# CoreDNS gets a Corefile with a misspelt plugin and is restarted, so no copy keeps the old configuration.
+setup: |
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  kubectl -n shop rollout status deployment catalog --timeout=150s
+  kubectl -n payments rollout status deployment ledger --timeout=150s
+  kubectl -n kube-system rollout status deployment coredns --timeout=150s
+  kubectl -n kube-system get configmap coredns -o yaml | sed 's/ kubernetes cluster.local / kubernetes-cluster cluster.local /' | kubectl apply -f -
+  kubectl -n kube-system delete pods -l k8s-app=kube-dns --wait=false
+  timeout 150 sh -c 'until [ "$(kubectl -n kube-system get deployment coredns -o jsonpath="{.status.readyReplicas}")" = "" ] && kubectl -n kube-system get pods -l k8s-app=kube-dns -o jsonpath="{.items[*].status.containerStatuses[*].restartCount}" | grep -Eq "[1-9]"; do sleep 2; done'
+  timeout 60 sh -c 'while kubectl -n default run "lab-dns-$$" --rm -i --quiet --restart=Never --image=busybox:1.37 -- nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1; do sleep 2; done'
+
+tasks:
+  - id: dns
+    title: Names resolve again
+    weight: 50
+    goal: |
+      Pods everywhere in the cluster must resolve Service names again, for example
+      `kubernetes.default.svc.cluster.local` from a pod in `default`. Cluster DNS keeps the rest of its
+      configuration as it was.
+    hints:
+      - "Test the layers in order: a pod's own IP works, so look at the next layer. Is anything answering on the cluster DNS Service? `kubectl -n kube-system get pods -l k8s-app=kube-dns`."
+      - "`kubectl -n kube-system logs` of a crashing CoreDNS pod names the line it does not understand. CoreDNS reads its Corefile from a ConfigMap. See 'Layer 3: names (CoreDNS)' in the lesson."
+      - "A plugin name in the Corefile was changed. Put back `kubernetes` in the ConfigMap `coredns`, then delete the crashing pods so new ones read the fixed file."
+    checks:
+      - id: dns-ready
+        description: Every CoreDNS pod is ready
+        failMessage: The coredns Deployment in kube-system has no ready pod, or fewer ready pods than it asks for.
+        wait: 90s
+        script: |
+          want=$(kubectl -n kube-system get deployment coredns -o jsonpath='{.spec.replicas}')
+          [ "$want" -ge 1 ]
+          [ "$(kubectl -n kube-system get deployment coredns -o jsonpath='{.status.readyReplicas}')" = "$want" ]
+      - id: names-resolve
+        description: A pod in default resolves Service names
+        failMessage: A pod in the namespace default cannot resolve kubernetes.default.svc.cluster.local or ledger.payments.svc.cluster.local.
+        wait: 60s
+        script: |
+          kubectl -n default run "probe-dns-$$" --rm -i --quiet --restart=Never --image=busybox:1.37 -- sh -c 'nslookup kubernetes.default.svc.cluster.local >/dev/null && nslookup ledger.payments.svc.cluster.local >/dev/null && echo both-resolved' | grep -q both-resolved
+      - id: corefile-kept
+        guard: true
+        description: The Corefile keeps its forwarding and caching
+        failMessage: The CoreDNS configuration lost its forward or cache plugin. Repair the mistake, keep the rest.
+        script: |
+          kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}' | grep -Eq '^\s*forward \. '
+          kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}' | grep -Eq '^\s*cache'
+
+  - id: shop
+    title: The storefront finds the catalog by name
+    weight: 50
+    goal: |
+      From the storefront pod in `shop`, `http://catalog` (the short name) must answer with the catalog's nginx
+      page. The shop's lockdown stays in place: the storefront must still not be able to reach anything in
+      `payments`, not even by IP address.
+    hints:
+      - "DNS works from `default` now. Run the same lookup from inside the storefront pod: `kubectl -n shop exec deploy/storefront -- nslookup catalog`."
+      - "A NetworkPolicy that limits egress also limits the DNS queries a pod sends to CoreDNS in `kube-system`. See 'Layer 4: is the traffic allowed?' in the lesson."
+      - "Allow egress from `shop` to the CoreDNS pods (`k8s-app: kube-dns` in `kube-system`) on port 53, UDP and TCP, with a second policy or a new rule. Do not allow egress to everything."
+    checks:
+      - id: storefront-reaches-catalog
+        description: The storefront reaches http://catalog by name
+        failMessage: From the storefront pod, http://catalog does not answer with the nginx page.
+        wait: 60s
+        script: |
+          kubectl -n shop exec deploy/storefront -- wget -qO- -T 3 http://catalog | grep -qi 'welcome to nginx'
+      - id: payments-closed
+        guard: true
+        description: The storefront still cannot reach payments
+        failMessage: The storefront pod can now reach the ledger in payments. The lockdown must stay.
+        script: |
+          ip=$(kubectl -n payments get pods -l app=ledger -o jsonpath='{.items[0].status.podIP}')
+          [ -n "$ip" ]
+          for i in 1 2; do
+            if kubectl -n shop exec deploy/storefront -- wget -qO- -T 2 "http://$ip" >/dev/null 2>&1; then exit 1; fi
+          done
+
+solutions:
+  - title: Fix the Corefile in place, add a DNS policy for shop
+    script: |
+      kubectl -n kube-system logs -l k8s-app=kube-dns --tail=3 || true
+      kubectl -n kube-system get configmap coredns -o yaml | sed 's/kubernetes-cluster cluster.local/kubernetes cluster.local/' | kubectl apply -f -
+      kubectl -n kube-system delete pods -l k8s-app=kube-dns
+      kubectl -n kube-system rollout status deployment coredns --timeout=120s
+      kubectl apply -f - <<'EOF'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: allow-dns
+        namespace: shop
+      spec:
+        podSelector: {}
+        policyTypes: [Egress]
+        egress:
+          - to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: kube-system
+                podSelector:
+                  matchLabels:
+                    k8s-app: kube-dns
+            ports:
+              - protocol: UDP
+                port: 53
+              - protocol: TCP
+                port: 53
+      EOF
+  - title: Restart CoreDNS with rollout restart, add a DNS rule to the existing policy
+    script: |
+      kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}' > /tmp/Corefile
+      sed -i 's/kubernetes-cluster /kubernetes /' /tmp/Corefile
+      kubectl -n kube-system create configmap coredns --from-file=Corefile=/tmp/Corefile --dry-run=client -o yaml > /tmp/coredns-patch.yaml
+      kubectl -n kube-system patch configmap coredns --patch-file /tmp/coredns-patch.yaml
+      kubectl -n kube-system rollout restart deployment coredns
+      kubectl -n kube-system rollout status deployment coredns --timeout=150s
+      kubectl -n shop patch networkpolicy egress-lockdown --type=json -p '[{"op":"add","path":"/spec/egress/-","value":{"ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}],"to":[{"namespaceSelector":{}}]}}]'
+
+wrong:
+  - title: Restarting CoreDNS without fixing its configuration
+    fails: dns-ready
+    script: |
+      kubectl -n kube-system rollout restart deployment coredns
+  - title: Deleting the shop's lockdown
+    fails: payments-closed
+    script: |
+      kubectl -n kube-system get configmap coredns -o yaml | sed 's/kubernetes-cluster cluster.local/kubernetes cluster.local/' | kubectl apply -f -
+      kubectl -n kube-system delete pods -l k8s-app=kube-dns
+      kubectl -n kube-system rollout status deployment coredns --timeout=120s
+      kubectl -n shop delete networkpolicy egress-lockdown
+  - title: Fixing DNS but leaving the storefront without a way to reach it
+    fails: storefront-reaches-catalog
+    script: |
+      kubectl -n kube-system get configmap coredns -o yaml | sed 's/kubernetes-cluster cluster.local/kubernetes cluster.local/' | kubectl apply -f -
+      kubectl -n kube-system delete pods -l k8s-app=kube-dns
+      kubectl -n kube-system rollout status deployment coredns --timeout=120s

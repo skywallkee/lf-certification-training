@@ -234,6 +234,12 @@ field. These conventions make it sit at the end of its section and easy to spot:
 (`labs/cka/60-capstone-release-day-for-the-checkout.yaml`), the id is `<cert>-capstone-<section key>`, the title
 starts with "Capstone: ", and `lessons` names the section's last lesson first, then the lessons it draws on most.
 
+A troubleshooting lab can break something different in each session: `setup` picks the faults with bash's
+`$RANDOM` and notes the picks in the grader's own `/var/lab`, which the learner cannot read
+([`labs/cka/305-capstone-on-call-night.yaml`](labs/cka/305-capstone-on-call-night.yaml)). Checks then test only the
+outcome, and every solution and wrong answer must work for any pick, because the self-test meets one random pick per
+run.
+
 ```yaml
 id: cka-rbac-ci-bot-rollouts       # unique, lowercase
 title: "Let the CI bot roll out the shop"

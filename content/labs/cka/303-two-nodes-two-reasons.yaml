@@ -1,0 +1,148 @@
+id: cka-troubleshooting-two-nodes-two-reasons
+title: "Two nodes, two reasons"
+summary: "Both workers of a kubeadm cluster went NotReady overnight, for different reasons. Walk each node from the bottom up with systemctl, journalctl and crictl, fix what you find, and make sure it survives a reboot."
+lessons: [cka-worker-node-failure, cka-troubleshooting-introduction]
+competencies:
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+  - cka/troubleshooting/troubleshoot-cluster-components
+type: fix
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 2
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Troubleshooting Clusters"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+  - title: "Kubernetes docs: Nodes (node status and heartbeats)"
+    url: https://kubernetes.io/docs/concepts/architecture/nodes/
+  - title: "Kubernetes docs: Debugging Kubernetes nodes with crictl"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/
+
+scenario: |
+  The night shift at Larkspur Outfitters patched both worker machines, `node01` and `node02`, and went home.
+  This morning both show `NotReady`, and the storefront runs on the control plane's goodwill alone. The two
+  machines got different patches, so do not assume the same fix works twice. You have `ssh node01`,
+  `ssh node02` and `sudo` on both.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+
+# node01: the container runtime is stopped and disabled. node02: its kubelet's kubeconfig points at a port where
+# no API server listens. The grader keeps the nodes' UIDs to spot a node that was removed and joined again.
+setup: |
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  mkdir -p /var/lab
+  kubectl get node node01 -o jsonpath='{.metadata.uid}' > /var/lab/node01.uid
+  kubectl get node node02 -o jsonpath='{.metadata.uid}' > /var/lab/node02.uid
+  ssh node01 'systemctl disable --now containerd >/dev/null 2>&1'
+  ssh node02 'sed -i -E "s#(server: https://[^:]+):6443#\1:6553#" /etc/kubernetes/kubelet.conf && systemctl restart kubelet'
+  timeout 150 sh -c 'until [ "$(kubectl get node node01 -o jsonpath="{.status.conditions[?(@.type==\"Ready\")].status}")" != True ] && [ "$(kubectl get node node02 -o jsonpath="{.status.conditions[?(@.type==\"Ready\")].status}")" != True ]; do sleep 3; done'
+
+tasks:
+  - id: node01
+    title: Bring node01 back
+    weight: 50
+    goal: |
+      `node01` must be `Ready`, and it must come back by itself after the reboot the technician has planned for
+      tonight. Repair the node; do not remove it from the cluster and join it again.
+    hints:
+      - "Start at the bottom of the node: is every service the kubelet depends on running? `systemctl status kubelet` is only the first question."
+      - "The kubelet's journal (`journalctl -u kubelet`) says which part it cannot reach. `crictl ps` gives the same answer from the other side. See 'Walk the node from the bottom' in the lesson."
+      - "The container runtime is stopped, and it would stay stopped after a reboot. `systemctl enable --now containerd`, then check the kubelet again."
+    checks:
+      - id: node01-ready
+        description: node01 is Ready, with containerd and the kubelet running
+        failMessage: node01 is not Ready, or containerd or the kubelet is not active on it.
+        wait: 120s
+        script: |
+          [ "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+          [ "$(ssh node01 'systemctl is-active containerd' || true)" = active ]
+          [ "$(ssh node01 'systemctl is-active kubelet' || true)" = active ]
+      - id: node01-boot
+        description: containerd and the kubelet on node01 start at boot
+        failMessage: containerd or the kubelet on node01 would not start at the next boot.
+        script: |
+          [ "$(ssh node01 'systemctl is-enabled containerd' || true)" = enabled ]
+          [ "$(ssh node01 'systemctl is-enabled kubelet' || true)" = enabled ]
+      - id: node01-same
+        guard: true
+        description: node01 is the same node object as before
+        failMessage: node01 was removed from the cluster and joined again. Repair a node in place.
+        script: |
+          [ "$(kubectl get node node01 -o jsonpath='{.metadata.uid}')" = "$(cat /var/lab/node01.uid)" ]
+
+  - id: node02
+    title: Bring node02 back
+    weight: 50
+    goal: |
+      `node02` must be `Ready` with the kubelet it has, talking to this cluster's API server. Repair the node;
+      do not remove it from the cluster and join it again.
+    hints:
+      - "Here the kubelet runs, so `systemctl status` looks fine. Read what it says in `journalctl -u kubelet -n 30`."
+      - "The kubelet finds the API server through its own kubeconfig. `systemctl cat kubelet` and the kubeadm drop-in name the file. Compare the server address there with the one in `/etc/kubernetes/admin.conf` on `controlplane`."
+      - "The port in `/etc/kubernetes/kubelet.conf` on node02 is wrong. Change it back to 6443 and restart the kubelet."
+    checks:
+      - id: node02-ready
+        description: node02 is Ready and its kubelet runs
+        failMessage: node02 is not Ready, or the kubelet is not active on it.
+        wait: 120s
+        script: |
+          [ "$(kubectl get node node02 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+          [ "$(ssh node02 'systemctl is-active kubelet' || true)" = active ]
+      - id: node02-same
+        guard: true
+        description: node02 is the same node object as before
+        failMessage: node02 was removed from the cluster and joined again. Repair a node in place.
+        script: |
+          [ "$(kubectl get node node02 -o jsonpath='{.metadata.uid}')" = "$(cat /var/lab/node02.uid)" ]
+
+solutions:
+  - title: Walk each node from the bottom and fix in place
+    script: |
+      ssh node01 'sudo systemctl status kubelet --no-pager | head -n 5; sudo journalctl -u kubelet --no-pager -n 5' || true
+      ssh node01 'sudo systemctl enable --now containerd && sudo systemctl restart kubelet'
+      ssh node02 'sudo journalctl -u kubelet --no-pager -n 5' || true
+      ssh node02 'sudo sed -i "s#:6553#:6443#" /etc/kubernetes/kubelet.conf && sudo systemctl restart kubelet'
+  - title: Copy the API server address from a working kubeconfig
+    script: |
+      ssh node01 'sudo systemctl start containerd; sudo systemctl enable containerd; sudo crictl ps | head -n 3' || true
+      server=$(ssh controlplane "sudo awk '/server:/ {print \$2; exit}' /etc/kubernetes/admin.conf")
+      ssh node02 "sudo sed -i -E 's#^( *server: ).*#\1$server#' /etc/kubernetes/kubelet.conf && sudo systemctl restart kubelet"
+
+wrong:
+  - title: containerd started, but not enabled
+    fails: node01-boot
+    script: |
+      ssh node01 'sudo systemctl start containerd && sudo systemctl restart kubelet'
+      ssh node02 'sudo sed -i "s#:6553#:6443#" /etc/kubernetes/kubelet.conf && sudo systemctl restart kubelet'
+  - title: The same fix on both nodes
+    fails: node02-ready
+    script: |
+      ssh node01 'sudo systemctl enable --now containerd && sudo systemctl restart kubelet'
+      ssh node02 'sudo systemctl enable --now containerd && sudo systemctl restart kubelet'
