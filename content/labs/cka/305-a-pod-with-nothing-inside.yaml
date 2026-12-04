@@ -1,0 +1,179 @@
+id: cka-troubleshooting-a-pod-with-nothing-inside
+title: "A pod with nothing inside"
+summary: "Read a file from a running container that has no shell and no programs at all, and read a file that exists only on the node without leaving a debugging pod behind: kubectl debug with --target, node debugging and cleanup."
+lessons: [cka-kubectl-debug-and-ephemeral-containers]
+competencies:
+  - cka/troubleshooting/manage-evaluate-container-output-streams
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+type: investigate
+level: 2
+minutes: 15
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Debug Running Pods"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/
+  - title: "Kubernetes docs: Ephemeral Containers"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/ephemeral-containers/
+  - title: "Kubernetes docs: Debugging Kubernetes Nodes With Kubectl"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/kubectl-node-debug/
+
+scenario: |
+  The payments team at Larkspur Outfitters hardened its token agent so well that nobody can look inside it any
+  more: once it has started, its container holds no shell and no programs, so `kubectl exec` and `kubectl cp`
+  fail. Today the auditors want two facts: the session token the running agent wrote, and the asset tag that
+  the hardware team left on the cluster's node. There is no SSH to the node.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: token-agent
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: token-agent
+    template:
+      metadata:
+        labels:
+          app: token-agent
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: agent
+            image: busybox:1.37
+            # Writes a fresh token, logs only its hash, then deletes every program in the container.
+            command:
+              - sh
+              - -c
+              - |
+                tok=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+                echo "$tok" > /tmp/session-token
+                echo "token-sha256 $(echo "$tok" | sha256sum | cut -d' ' -f1)"
+                cp /bin/busybox /tmp/busybox-agent
+                rm -rf /bin /sbin /usr/bin /usr/sbin
+                (/tmp/busybox-agent sleep 2; /tmp/busybox-agent rm -f /tmp/busybox-agent) &
+                exec /tmp/busybox-agent sleep 100000000
+
+# The asset tag lives only on the node's disk. The grader keeps a copy in its own filesystem.
+setup: |
+  kubectl -n payments rollout status deployment/token-agent --timeout=120s
+  timeout 60 sh -c 'until kubectl -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  mkdir -p /var/lab
+  tag="LK-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n' | tr a-f A-F)"
+  echo "$tag" > /var/lab/asset-tag
+  node=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+  kubectl -n default run lab-asset-writer --restart=Never --image=busybox:1.37 --overrides="{\"spec\":{\"nodeName\":\"$node\",\"containers\":[{\"name\":\"w\",\"image\":\"busybox:1.37\",\"command\":[\"sh\",\"-c\",\"mkdir -p /host/etc/larkspur && echo $tag > /host/etc/larkspur/asset-tag\"],\"volumeMounts\":[{\"name\":\"host\",\"mountPath\":\"/host\"}]}],\"volumes\":[{\"name\":\"host\",\"hostPath\":{\"path\":\"/\"}}]}}"
+  timeout 90 sh -c 'until [ "$(kubectl -n default get pod lab-asset-writer -o jsonpath="{.status.phase}")" = Succeeded ]; do sleep 1; done'
+  kubectl -n default delete pod lab-asset-writer --wait=true
+  timeout 60 sh -c 'until kubectl -n payments logs deployment/token-agent | grep -q token-sha256; do sleep 1; done'
+  sleep 3
+
+tasks:
+  - id: token
+    title: The token inside the agent
+    weight: 55
+    goal: |
+      The running `token-agent` pod in `payments` wrote its session token to `/tmp/session-token` inside its
+      container. Save that token to `/opt/answers/token.txt`. It must be the token of the agent running now:
+      a restarted pod or a copy of the pod writes a different one.
+    hints:
+      - "Try `kubectl exec` first and read the error: there is nothing in the container to run. What can you add to a pod that is already running?"
+      - "An ephemeral container joins the pod with an image of your choice. With `--target` it shares the agent's process namespace, and every process's files are visible under `/proc/<pid>/root`. See 'Ephemeral containers' in the lesson."
+      - "`kubectl debug` the pod with a busybox image and `--target agent`, then read `/proc/1/root/tmp/session-token`. If the process does not show up as PID 1, `ps` finds it."
+    checks:
+      - id: token-file
+        description: /opt/answers/token.txt holds the running agent's token
+        failMessage: The file is missing, or it does not hold the token that the token-agent pod running now wrote.
+        runIn: workstation
+        script: |
+          pod=$(kubectl --kubeconfig /home/candidate/.kube/config -n payments get pods -l app=token-agent --sort-by=.metadata.creationTimestamp -o name | tail -n 1)
+          [ -n "$pod" ]
+          want=$(kubectl --kubeconfig /home/candidate/.kube/config -n payments logs "$pod" -c agent | grep -Eo 'token-sha256 [0-9a-f]{64}' | cut -d' ' -f2)
+          [ -n "$want" ]
+          got=$(tr -d '[:space:]' < /opt/answers/token.txt)
+          [ -n "$got" ]
+          [ "$(echo "$got" | sha256sum | cut -d' ' -f1)" = "$want" ]
+
+  - id: asset
+    title: The asset tag on the node
+    weight: 45
+    goal: |
+      The hardware team left the node's asset tag in the file `/etc/larkspur/asset-tag` on the node itself.
+      Record it in a ConfigMap named `node-inventory` in the namespace `default`, under the key `asset-tag`.
+      A pod that can read the whole node is a risk: when you are done, no pod made by `kubectl debug` may be
+      left in the cluster, and the agent must keep running.
+    hints:
+      - "Without SSH you can still start a pod on a node that sees the node's files."
+      - "`kubectl debug node/<name>` starts a pod on that node with the node's root filesystem mounted at `/host`. See 'A shell on a node' in the lesson."
+      - "Read `/host/etc/larkspur/asset-tag` from that pod, then `kubectl create configmap node-inventory --from-literal=asset-tag=<value>`. The debugging pod stays after you leave its shell: delete it (`node-debugger-...`)."
+    checks:
+      - id: asset-recorded
+        description: node-inventory records the node's asset tag
+        failMessage: The ConfigMap node-inventory in default is missing, or its key asset-tag does not hold the tag from the node.
+        script: |
+          [ "$(kubectl -n default get configmap node-inventory -o jsonpath='{.data.asset-tag}' | tr -d '[:space:]')" = "$(cat /var/lab/asset-tag)" ]
+      - id: no-debug-pods
+        guard: true
+        description: No debugging pods are left behind, and the agent still runs
+        failMessage: A pod made by kubectl debug (a node-debugger pod or a pod copy) is still in the cluster, or the token agent is not running. A node debugging pod can read the whole node, so delete it when you are done.
+        wait: 30s
+        script: |
+          [ "$(kubectl get pods -A -o json | jq '[.items[] | select((.metadata.name | startswith("node-debugger-")) or ((.metadata.ownerReferences // []) | length == 0 and .metadata.namespace == "payments"))] | length')" = 0 ]
+          [ "$(kubectl -n payments get deployment token-agent -o jsonpath='{.status.readyReplicas}')" = 1 ]
+
+
+solutions:
+  - title: An ephemeral container that prints the file, a node debugging pod that prints the tag
+    script: |
+      mkdir -p /opt/answers
+      pod=$(kubectl -n payments get pods -l app=token-agent -o jsonpath='{.items[0].metadata.name}')
+      kubectl -n payments debug "$pod" --image=busybox:1.37 --target=agent --container=peek -- sh -c 'cat /proc/1/root/tmp/session-token; sleep 300'
+      timeout 60 sh -c "until kubectl -n payments logs $pod -c peek 2>/dev/null | grep -q .; do sleep 1; done"
+      kubectl -n payments logs "$pod" -c peek | head -n 1 > /opt/answers/token.txt
+      node=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+      kubectl -n default debug "node/$node" --image=busybox:1.37 -- sleep 300
+      dbg=$(kubectl -n default get pods -o name | grep node-debugger- | head -n 1)
+      kubectl -n default wait "$dbg" --for=condition=Ready --timeout=60s
+      tag=$(kubectl -n default exec "$dbg" -- cat /host/etc/larkspur/asset-tag)
+      kubectl -n default create configmap node-inventory --from-literal=asset-tag="$tag"
+      kubectl -n default delete "$dbg" --wait=false
+  - title: Find the process with ps, and attach to the debugging pods
+    script: |
+      mkdir -p /opt/answers
+      pod=$(kubectl -n payments get pods -l app=token-agent -o jsonpath='{.items[0].metadata.name}')
+      kubectl -n payments debug "$pod" --profile=general --image=busybox:1.37 --target=agent --container=look -- sh -c 'pid=$(ps -o pid,args | awk "/sleep 100000000/ && !/awk/ {print \$1; exit}"); cat /proc/$pid/root/tmp/session-token; sleep 300'
+      timeout 60 sh -c "until kubectl -n payments logs $pod -c look 2>/dev/null | grep -q .; do sleep 1; done"
+      kubectl -n payments logs "$pod" -c look | tr -d '[:space:]' > /opt/answers/token.txt
+      node=$(kubectl get nodes -o name | head -n 1 | cut -d/ -f2)
+      kubectl debug "node/$node" -n default --profile=general --image=busybox:1.37 -- cat /host/etc/larkspur/asset-tag
+      dbg=$(kubectl -n default get pods -o name | grep node-debugger- | head -n 1)
+      timeout 60 sh -c "until kubectl -n default logs $dbg 2>/dev/null | grep -q LK-; do sleep 1; done"
+      kubectl -n default create configmap node-inventory --from-literal=asset-tag="$(kubectl -n default logs "$dbg")"
+      kubectl -n default delete "$dbg" --ignore-not-found --wait=false
+
+wrong:
+  - title: A copy of the pod, which writes a token of its own
+    fails: token-file
+    script: |
+      mkdir -p /opt/answers
+      pod=$(kubectl -n payments get pods -l app=token-agent -o jsonpath='{.items[0].metadata.name}')
+      kubectl -n payments debug "$pod" --copy-to=agent-copy --container=agent -- sh -c 'tok=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d " \n"); echo $tok; sleep 300'
+      timeout 60 sh -c 'until kubectl -n payments logs agent-copy 2>/dev/null | grep -q .; do sleep 1; done'
+      kubectl -n payments logs agent-copy | head -n 1 > /opt/answers/token.txt
+      kubectl -n payments delete pod agent-copy --wait=false
+  - title: The node debugging pod left running
+    fails: no-debug-pods
+    script: |
+      node=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+      kubectl -n default debug "node/$node" --image=busybox:1.37 -- sleep 3000
+      dbg=$(kubectl -n default get pods -o name | grep node-debugger- | head -n 1)
+      kubectl -n default wait "$dbg" --for=condition=Ready --timeout=60s
+      tag=$(kubectl -n default exec "$dbg" -- cat /host/etc/larkspur/asset-tag)
+      kubectl -n default create configmap node-inventory --from-literal=asset-tag="$tag"
