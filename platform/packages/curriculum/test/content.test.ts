@@ -54,10 +54,14 @@ describe("content in the repository", () => {
     const ordered = cka.flatMap((s) => s.lessonIds).map((id) => files.get(id)!);
     expect(ordered).toEqual(lessons.map((l) => l.file).sort(compareFileOrder));
     // Lesson N is the file numbered NN for sections 1 and 2. Later files keep increasing numbers across sections,
-    // with gaps allowed while a section is still being written.
-    const numbers = ordered.map((file) => Number(/^lessons\/cka\/(\d+)-/.exec(file)?.[1]));
-    expect(numbers.slice(0, 25)).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
-    numbers.forEach((n, i) => expect(n, ordered[i]).toBeGreaterThan(i === 0 ? 0 : numbers[i - 1]!));
+    // with gaps allowed while a section is still being written. A letter after the number ("60a-") inserts a lesson
+    // after an existing one without renumbering the files that follow it.
+    const keys = ordered.map((file) => {
+      const m = /^lessons\/cka\/(\d+)([a-z]?)-/.exec(file);
+      return m ? Number(m[1]) + (m[2] ? (m[2].charCodeAt(0) - 96) / 100 : 0) : NaN;
+    });
+    expect(keys.slice(0, 25)).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
+    keys.forEach((n, i) => expect(n, ordered[i]).toBeGreaterThan(i === 0 ? 0 : keys[i - 1]!));
   });
 
   it("gives every CKA lesson a quiz of at least three questions, banked one file per lesson", async () => {

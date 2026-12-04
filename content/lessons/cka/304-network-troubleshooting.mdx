@@ -1,0 +1,480 @@
+---
+id: cka-network-troubleshooting
+section: troubleshooting
+title: "Network troubleshooting: Pod network, Services, DNS and policies"
+summary: "A layered way to find why traffic does not flow in a cluster: test Pod to Pod first (the CNI plugin), then Pod to Service (kube-proxy and endpoints), then names (CoreDNS), then NetworkPolicies, with one test command and one usual fault for each layer."
+minutes: 24
+competencies:
+  - cka/troubleshooting/troubleshoot-services-networking
+  - cka/troubleshooting/troubleshoot-cluster-components
+docs:
+  - title: "Kubernetes docs: Debug Services"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
+  - title: "Kubernetes docs: Debugging DNS Resolution"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/dns-debugging-resolution/
+  - title: "Kubernetes docs: Cluster Networking"
+    url: https://kubernetes.io/docs/concepts/cluster-administration/networking/
+  - title: "Kubernetes docs: Virtual IPs and Service Proxies"
+    url: https://kubernetes.io/docs/reference/networking/virtual-ips/
+  - title: "Kubernetes docs: Network Policies"
+    url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+mock: false
+diagrams:
+  layers:
+    title: "Test the network in four layers, bottom first"
+    caption: "Each layer depends on the ones below it. If Pod IPs cannot reach each other, Services and DNS cannot work either, so test Pod to Pod first."
+    nodes:
+      - { id: pod, label: "Pod to Pod IP", sub: "CNI plugin", icon: pod, col: 0, row: 0, tone: primary }
+      - { id: svc, label: "Pod to Service IP", sub: "kube-proxy, endpoints", icon: service, col: 1, row: 0 }
+      - { id: dns, label: "Pod to name", sub: "CoreDNS", icon: dns, col: 2, row: 0 }
+      - { id: pol, label: "Allowed?", sub: "NetworkPolicy", icon: policy, col: 3, row: 0, tone: warning }
+    edges:
+      - { from: pod, to: svc, label: "then" }
+      - { from: svc, to: dns, label: "then" }
+      - { from: dns, to: pol, label: "then" }
+  service-path:
+    title: "What turns a Service IP into a Pod IP"
+    caption: "No process listens on a ClusterIP. kube-proxy on every node writes rules (iptables, IPVS or nftables) that rewrite the Service IP to one of the endpoint Pod IPs. If kube-proxy is down, new Services and endpoint changes never reach the rules."
+    nodes:
+      - { id: client, label: "Client Pod", sub: "10.244.1.5", icon: pod, col: 0, row: 0 }
+      - { id: rules, label: "Node rules", sub: "KUBE-SERVICES", icon: proxy, col: 1, row: 0, tone: primary }
+      - { id: backend, label: "Backend Pod", sub: "10.244.2.9:8080", icon: pod, col: 2, row: 0, tone: success }
+      - { id: kp, label: "kube-proxy", sub: "DaemonSet", icon: process, col: 1, row: 1, tone: warning }
+      - { id: api, label: "API server", sub: "Services, slices", icon: control-plane, col: 2, row: 1 }
+    edges:
+      - { from: client, to: rules, label: "to svc IP" }
+      - { from: rules, to: backend, label: "DNAT" }
+      - { from: kp, to: rules, label: "writes" }
+      - { from: kp, to: api, label: "watches" }
+  dns-path:
+    title: "The path of one DNS lookup"
+    caption: "The Pod's resolv.conf names the kube-dns Service. That Service must have CoreDNS endpoints, and CoreDNS must be able to read Services from the API server and forward outside names upstream."
+    nodes:
+      - { id: pod, label: "Pod", sub: "/etc/resolv.conf", icon: pod, col: 0, row: 0 }
+      - { id: kubedns, label: "Service kube-dns", sub: "10.96.0.10:53", icon: service, col: 1, row: 0, tone: primary }
+      - { id: coredns, label: "CoreDNS Pods", sub: "Corefile", icon: dns, col: 2, row: 0 }
+      - { id: api, label: "API server", sub: "Services, slices", icon: control-plane, col: 2, row: 1 }
+      - { id: up, label: "Upstream DNS", sub: "/etc/resolv.conf", icon: internet, col: 1, row: 1, tone: muted }
+    edges:
+      - { from: pod, to: kubedns, label: "port 53" }
+      - { from: kubedns, to: coredns, label: "endpoints" }
+      - { from: coredns, to: api, label: "watches" }
+      - { from: coredns, to: up, label: "forward" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Network troubleshooting"
+      narration: >-
+        Network faults are the hardest to see, because the only symptom is silence: a request that times out. In this
+        lesson you will test the network in four layers, from the bottom up, so the first layer that fails tells you
+        which component to fix.
+      visual:
+        kind: title
+        heading: "Network troubleshooting"
+        subheading: "Pod network, Services, DNS and policies"
+    - id: layers
+      title: "Four layers"
+      narration: >-
+        Start at the bottom. Can one Pod reach another Pod's IP address? That is the job of the CNI plugin. Next, can it
+        reach a Service IP? That needs kube-proxy and endpoints. Then, does the Service name resolve? That is CoreDNS. And
+        last, is the traffic allowed at all? That is NetworkPolicy.
+      visual:
+        kind: diagram
+        diagram: layers
+        steps:
+          - [pod]
+          - [pod]
+          - [svc, pod-svc]
+          - [svc]
+          - [dns, svc-dns]
+          - [dns]
+          - [pol, dns-pol]
+          - [pol]
+    - id: test-pod
+      title: "One test Pod, four tests"
+      narration: >-
+        A single busybox Pod runs every test. First, a Pod IP directly. Then the Service IP. Then the Service name. If the
+        first works and the second does not, look at kube-proxy and endpoints. If only the name fails, look at DNS.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- sh"
+            out: "If you don't see a command prompt, try pressing enter.\n/ #"
+          - cmd: "wget -qO- -T 2 http://10.244.2.9:8080"
+            out: "<h1>web ok</h1>"
+          - cmd: "wget -qO- -T 2 http://10.96.80.11"
+            out: "wget: download timed out"
+          - cmd: "nslookup web-svc.shop"
+            out: "Server:    10.96.0.10\nName:      web-svc.shop.svc.cluster.local\nAddress:   10.96.80.11"
+    - id: service
+      title: "What makes a Service IP work"
+      narration: >-
+        Nothing listens on a Service IP. Instead, kube-proxy runs on every node. It watches Services and their
+        endpoints in the API server. It writes rules into the node's packet filter. Those rules rewrite the Service
+        address to one of the backend Pods. If kube-proxy is down, the rules go stale.
+      visual:
+        kind: diagram
+        diagram: service-path
+        steps:
+          - [kp]
+          - [api, kp-api]
+          - [rules, kp-rules]
+          - [client, backend, client-rules, rules-backend]
+          - [kp, rules]
+    - id: kube-proxy
+      title: "Checking kube-proxy"
+      narration: >-
+        Check the kube-proxy Pods in kube-system. A crash loop shows in the status. Its logs name the cause, here a config
+        file path that does not match the key in its ConfigMap. Fix the path in the DaemonSet, and the change rolls out
+        to every node.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n kube-system get pods -l k8s-app=kube-proxy"
+            out: "NAME               READY   STATUS             RESTARTS\nkube-proxy-4xk2p   0/1     CrashLoopBackOff   6\nkube-proxy-9vt7q   0/1     CrashLoopBackOff   6"
+          - cmd: "kubectl -n kube-system logs kube-proxy-4xk2p"
+            out: "E1204 10:02:11 run.go:72] \"command failed\" err=\"failed complete: open /var/lib/kube-proxy/configuration.conf: no such file or directory\""
+          - cmd: "kubectl -n kube-system edit daemonset kube-proxy"
+            out: "# --config=/var/lib/kube-proxy/config.conf\ndaemonset.apps/kube-proxy edited"
+          - cmd: "kubectl -n kube-system rollout status daemonset kube-proxy"
+            out: "daemon set \"kube-proxy\" successfully rolled out"
+    - id: dns
+      title: "The path of one lookup"
+      narration: >-
+        Now DNS. The Pod's resolv file names the kube-dns Service. That Service needs CoreDNS Pods as endpoints. CoreDNS
+        answers cluster names from what it reads through the API server. Outside names it forwards upstream.
+      visual:
+        kind: diagram
+        diagram: dns-path
+        steps:
+          - [pod]
+          - [kubedns, pod-kubedns]
+          - [coredns, kubedns-coredns, api, coredns-api]
+          - [up, coredns-up]
+    - id: dns-checks
+      title: "Checking DNS"
+      narration: >-
+        Check that the CoreDNS Pods are running and ready. Check that the kube-dns Service has their addresses as
+        endpoints. Read the CoreDNS logs for errors. And look at the Corefile for a typo or a broken forward line.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n kube-system get pods -l k8s-app=kube-dns"
+            out: "NAME                       READY   STATUS    RESTARTS\ncoredns-6f6b679f8f-7lq2m   1/1     Running   0\ncoredns-6f6b679f8f-x8b4w   1/1     Running   0"
+          - cmd: "kubectl -n kube-system get endpoints kube-dns"
+            out: "NAME       ENDPOINTS   AGE\nkube-dns   <none>      20d"
+          - cmd: "kubectl -n kube-system get svc kube-dns -o jsonpath='{.spec.selector}'"
+            out: "{\"k8s-app\":\"core-dns\"}"
+          - cmd: "kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}'"
+            out: ".:53 {\n    errors\n    health\n    kubernetes cluster.local in-addr.arpa ip6.arpa\n    forward . /etc/resolv.conf\n    cache 30\n}"
+    - id: policy
+      title: "Is the traffic allowed?"
+      narration: >-
+        If every layer works but one client still times out, look for a NetworkPolicy. Once any policy selects a Pod,
+        only traffic that some policy allows can reach it. Remember that an egress policy can block DNS too, so allow
+        port fifty three.
+      visual:
+        kind: points
+        heading: "NetworkPolicy checks"
+        items:
+          - "kubectl get netpol -A"
+          - "Does a policy select the target Pod?"
+          - "Do the labels of the client match?"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Use IP addresses before names, so you know whether DNS is involved. Use a two second timeout so a dead path
+        fails fast. Compare the Service selector with real Pod labels. And check the CNI Pods on the node when only one
+        node's Pods are cut off.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "IP first, then name"
+          - "wget -T 2, nc -zv -w 2"
+          - "get endpoints, always"
+          - "One node cut off: CNI Pod there"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Test from the bottom: Pod to Pod, Pod to Service, name lookups, then policies. Pod to Pod is the CNI plugin.
+        Service IPs are kube-proxy and endpoints. Names are CoreDNS and the kube-dns Service. Timeouts with everything
+        healthy are NetworkPolicies. Now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Pod IP: the CNI plugin"
+          - "Service IP: kube-proxy and endpoints"
+          - "Names: CoreDNS, kube-dns endpoints"
+          - "Allowed? NetworkPolicy"
+---
+
+## Why network faults need layers
+
+Most failures announce themselves: a Pod in `CrashLoopBackOff`, an event, an error line in a log. Network faults
+usually do not. A request simply **times out**, and every component involved may still look `Running`. If you start
+by reading CoreDNS logs when the real fault is a missing CNI plugin, you can spend a long time finding nothing.
+
+Cluster networking is built in layers, and each layer depends on the ones below. Testing them **bottom up**, with one
+command per layer, turns "the network is broken" into "this component is broken".
+
+<KeyIdea>
+Test from the bottom up with one throwaway Pod: **Pod IP** (the CNI plugin), then **Service IP** (kube-proxy and
+endpoints), then **Service name** (CoreDNS and the kube-dns Service), then **policy** (NetworkPolicies). The first
+test that fails names the component to fix.
+</KeyIdea>
+
+## Four layers
+
+<Diagram id="layers" />
+
+| Layer | Test (from a busybox Pod) | Built by | Usual faults |
+|-------|---------------------------|----------|--------------|
+| Pod to Pod | `wget -qO- -T 2 http://<pod-ip>:<port>`, `ping <pod-ip>` | The CNI plugin (Calico, Cilium, Flannel...) and its DaemonSet | No CNI installed (nodes `NotReady`, Pods stuck `ContainerCreating`), CNI Pod crash looping on one node, Pod CIDR mismatch |
+| Pod to Service IP | `wget -qO- -T 2 http://<cluster-ip>:<port>` | kube-proxy (DaemonSet), the Service and its endpoints | No endpoints (selector, readiness), wrong `targetPort`, kube-proxy crash looping |
+| Pod to name | `nslookup <svc>.<ns>`, `nslookup kubernetes.default` | CoreDNS (Deployment), the `kube-dns` Service, the kubelet's `clusterDNS` | CoreDNS down, `kube-dns` with no endpoints, broken Corefile, wrong `clusterDNS` in the kubelet config |
+| Allowed? | The same test from a Pod with different labels | NetworkPolicies, enforced by the CNI plugin | A default deny, a selector that misses the client, egress that blocks DNS |
+
+Run all tests from a single throwaway Pod. Put it in the **same namespace** as the client in the task, so namespace
+policies apply to it in the same way:
+
+```bash
+kubectl -n shop run tmp --rm -it --restart=Never --image=busybox:1.36 -- sh
+# then, inside:
+wget -qO- -T 2 http://10.244.2.9:8080        # a backend Pod IP (kubectl get pods -o wide)
+wget -qO- -T 2 http://10.96.80.11:80         # the Service ClusterIP
+wget -qO- -T 2 http://web-svc.shop:80        # the Service name
+nc -zv -w 2 mysql-svc.shop 3306              # a TCP port, for non-HTTP services
+```
+
+<Callout kind="warning" title="ping a Service IP proves nothing">
+A ClusterIP is not a real interface. kube-proxy only forwards the Service's TCP, UDP or SCTP ports, so `ping
+10.96.80.11` fails even on a healthy cluster. Test Services with a real port.
+</Callout>
+
+## Layer 1: Pod to Pod (the CNI plugin)
+
+Kubernetes requires that every Pod can reach every other Pod by IP, without NAT, on any node. Kubernetes itself does
+not implement that: the **CNI plugin** does. The kubelet calls it to give each new Pod an interface and an IP.
+
+| Symptom | Likely cause | Check |
+|---------|-------------|-------|
+| All nodes `NotReady`, message `NetworkPluginNotReady` / `cni plugin not initialized` | No CNI plugin installed | `ls /etc/cni/net.d/` on a node is empty; no CNI Pods in `kube-system` (or its own namespace) |
+| New Pods stuck `ContainerCreating`, event `FailedCreatePodSandBox` | The CNI plugin cannot set up the Pod on that node | `kubectl describe pod`; the CNI Pod on that node; `journalctl -u kubelet` |
+| Pods on one node cannot reach Pods on other nodes | The CNI agent on that node is broken, or a firewall between nodes | `kubectl -n kube-system get pods -o wide` filtered to that node; compare with a working node |
+| Pods get IPs from the wrong range | The CNI's Pod CIDR does not match the cluster's `--cluster-cidr` / `podSubnet` | The CNI config vs `kubectl cluster-info dump \| grep -m1 cluster-cidr` |
+
+```bash
+kubectl get pods -A -o wide | grep -E 'calico|cilium|flannel|weave'
+ls /etc/cni/net.d/ /opt/cni/bin/          # on the node
+```
+
+Installing or fixing the CNI is usually a single `kubectl apply` of the plugin's manifest, with the Pod CIDR the
+cluster was built with.
+
+## Layer 2: Pod to Service (kube-proxy and endpoints)
+
+<Diagram id="service-path" />
+
+No process listens on a ClusterIP. **kube-proxy**, a DaemonSet on every node, watches Services and EndpointSlices and
+writes packet-filter rules (iptables by default, or IPVS, or nftables) that rewrite the Service address to one
+of the endpoint Pod IPs.
+
+Check in this order:
+
+```bash
+kubectl -n shop get svc web-svc                                   # ClusterIP and port
+kubectl -n shop get endpoints web-svc                             # any addresses?
+kubectl -n kube-system get pods -l k8s-app=kube-proxy -o wide     # running on every node?
+kubectl -n kube-system logs -l k8s-app=kube-proxy --tail=5 --prefix
+```
+
+If there are no endpoints, the fault is the selector or Pod readiness (see the application failure lesson). If there
+are endpoints and the Pod IP test worked, but the Service IP test fails, look at kube-proxy.
+
+<DeepDive title="Looking at the rules kube-proxy writes">
+In iptables mode, every Service gets a chain. On a node you can see whether your Service made it into the rules:
+
+```bash
+iptables-save | grep 'shop/web-svc'
+```
+
+```text
+-A KUBE-SERVICES -d 10.96.80.11/32 -p tcp -m comment --comment "shop/web-svc cluster IP" -m tcp --dport 80 -j KUBE-SVC-X7Q3...
+-A KUBE-SVC-X7Q3... -m comment --comment "shop/web-svc -> 10.244.2.9:8080" -j KUBE-SEP-...
+```
+
+No lines at all for a Service that exists means kube-proxy on that node is not running or not syncing. Lines that
+point at old Pod IPs mean it stopped syncing some time ago. The mode kube-proxy uses is in its ConfigMap
+(`kubectl -n kube-system get cm kube-proxy -o yaml | grep mode`); with IPVS, use `ipvsadm -Ln` instead. Some CNI
+plugins (Cilium, for example) replace kube-proxy entirely, in which case there is no kube-proxy DaemonSet at all and
+that is normal.
+</DeepDive>
+
+<Example title="kube-proxy crash loops after a change">
+```bash
+kubectl -n kube-system get pods -l k8s-app=kube-proxy
+kubectl -n kube-system logs kube-proxy-4xk2p
+```
+
+```text
+kube-proxy-4xk2p   0/1   CrashLoopBackOff   6
+"command failed" err="failed complete: open /var/lib/kube-proxy/configuration.conf: no such file or directory"
+```
+
+The kube-proxy Pods mount the `kube-proxy` ConfigMap at `/var/lib/kube-proxy/`, and the DaemonSet passes
+`--config=/var/lib/kube-proxy/config.conf`. Compare the flag with the key in the ConfigMap:
+
+```bash
+kubectl -n kube-system get ds kube-proxy -o yaml | grep -A3 -- '- command'
+kubectl -n kube-system get cm kube-proxy -o jsonpath='{.data}' | head -c 200; echo
+```
+
+Fix whichever side is wrong (here the DaemonSet's `--config` path), then roll it out to every node:
+
+```bash
+kubectl -n kube-system edit ds kube-proxy        # --config=/var/lib/kube-proxy/config.conf
+kubectl -n kube-system rollout status ds kube-proxy
+```
+</Example>
+
+## Layer 3: names (CoreDNS)
+
+<Diagram id="dns-path" />
+
+```bash
+kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide       # CoreDNS Pods keep this old label
+kubectl -n kube-system get svc kube-dns                           # usually 10.96.0.10
+kubectl -n kube-system get endpoints kube-dns                     # CoreDNS Pod IPs, port 53
+kubectl -n kube-system logs -l k8s-app=kube-dns --tail=20 --prefix
+kubectl -n kube-system get cm coredns -o jsonpath='{.data.Corefile}'
+```
+
+From a test Pod:
+
+```bash
+cat /etc/resolv.conf                       # nameserver 10.96.0.10, search shop.svc.cluster.local svc.cluster.local ...
+nslookup kubernetes.default                # the most basic in-cluster name
+nslookup web-svc.shop
+nslookup kubernetes.io                     # an outside name: tests the forward plugin
+```
+
+| What you see | Where to look |
+|--------------|---------------|
+| `nslookup` times out, `connection timed out; no servers could be reached` | CoreDNS Pods down or not ready; `kube-dns` has no endpoints (selector); a NetworkPolicy blocks port 53 |
+| `nameserver` in the Pod's `resolv.conf` is not the `kube-dns` ClusterIP | The kubelet's `clusterDNS` in `/var/lib/kubelet/config.yaml` on that node |
+| Cluster names work, outside names fail | The `forward` line of the Corefile, or the node's own `/etc/resolv.conf` |
+| CoreDNS crash loops, `plugin/loop: Loop ... detected` | The node's `resolv.conf` points at a local resolver (127.0.0.53): forward to a real upstream |
+| CoreDNS crash loops after an edit | A typo in the Corefile; the logs give the line |
+| `NXDOMAIN` for a Service that exists | Wrong namespace in the name, or a typo; short names only work in the same namespace |
+
+<Example title="The kube-dns Service lost its endpoints">
+Every name lookup times out, yet both CoreDNS Pods are `1/1 Running`.
+
+```bash
+kubectl -n kube-system get endpoints kube-dns
+kubectl -n kube-system get svc kube-dns -o jsonpath='{.spec.selector}'; echo
+kubectl -n kube-system get pods -l k8s-app=kube-dns --show-labels | head -n 2
+```
+
+```text
+kube-dns   <none>
+{"k8s-app":"core-dns"}
+coredns-6f6b679f8f-7lq2m   1/1   Running   k8s-app=kube-dns,pod-template-hash=6f6b679f8f
+```
+
+The selector was changed to `core-dns`; the Pods carry `kube-dns`. Restore it and test:
+
+```bash
+kubectl -n kube-system patch svc kube-dns -p '{"spec":{"selector":{"k8s-app":"kube-dns"}}}'
+kubectl -n kube-system get endpoints kube-dns
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- nslookup kubernetes.default
+```
+</Example>
+
+## Layer 4: is the traffic allowed?
+
+If the Pod IP, the Service IP and the name all work from your test Pod but the real client still times out, look for
+a **NetworkPolicy**. Once any policy selects a Pod for a direction (ingress or egress), only traffic that some policy
+allows in that direction gets through.
+
+```bash
+kubectl get netpol -A
+kubectl -n shop describe netpol
+kubectl -n shop get pods --show-labels                 # does the client match the from: selector?
+kubectl get ns --show-labels                           # namespaceSelector matches namespace labels
+```
+
+<Example title="An egress policy that also blocks DNS">
+After a policy restricting egress from `web` was added, `web` cannot reach `mysql-svc` by name, although the policy
+allows port 3306 to the database:
+
+```yaml
+spec:
+  podSelector: { matchLabels: { app: web } }
+  policyTypes: [Egress]
+  egress:
+    - to: [ { podSelector: { matchLabels: { app: mysql } } } ]
+      ports: [ { port: 3306 } ]
+```
+
+The name lookup goes to CoreDNS on port 53, and nothing allows that. Add a rule for DNS:
+
+```yaml
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } } } ]
+      ports: [ { port: 53, protocol: UDP }, { port: 53, protocol: TCP } ]
+```
+
+Policies only work if the CNI plugin enforces them. Flannel alone does not: with it, a policy is accepted and
+silently ignored.
+</Example>
+
+## Tricks
+
+<Trick title="IP first, name second">
+Test a Pod IP and the ClusterIP before the name. If the IPs work and the name fails, it is DNS; if the ClusterIP fails
+but the Pod IP works, it is endpoints or kube-proxy. One minute, and half the cluster is ruled out.
+</Trick>
+
+<Trick title="Fail fast">
+A default `wget` or `curl` can wait for minutes on a dead path. Always set a timeout: `wget -T 2`, `curl -m 2`,
+`nc -w 2`. A test Pod that hangs costs you more time than the fault.
+</Trick>
+
+<Trick title="A debugging image with every tool">
+busybox has `wget`, `nc` and `nslookup`. For `dig`, `curl`, `tcpdump` and `ss`, use a network tools image:
+
+```bash
+kubectl run net --rm -it --restart=Never --image=nicolaka/netshoot -- bash
+```
+</Trick>
+
+<Trick title="Find the Pod IPs and their nodes in one line">
+```bash
+kubectl -n shop get pods -o wide -l app=web
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=web-svc -o wide
+```
+</Trick>
+
+## Common mistakes
+
+- **Pinging a Service.** ClusterIPs only answer on their ports.
+- **Testing from the wrong namespace.** Short names resolve only in the same namespace, and namespace-scoped
+  policies treat your test Pod differently.
+- **Restarting CoreDNS for a selector problem.** Healthy CoreDNS Pods behind a Service with no endpoints are
+  unreachable. `get endpoints kube-dns` first.
+- **Forgetting DNS in egress policies.** Restricting egress without allowing port 53 breaks every name.
+- **Editing a kube-proxy Pod.** It belongs to a DaemonSet. Edit the DaemonSet or the ConfigMap, then
+  `rollout restart`.
+- **Assuming the CNI enforces policies.** Without enforcement, a policy you write "works" in YAML and does nothing.
+
+## Recap
+
+- Test bottom up from one busybox Pod: Pod IP, Service IP, Service name, then from a client with other labels.
+- Pod to Pod is the CNI plugin: nodes `NotReady` with `NetworkPluginNotReady`, sandboxes that fail.
+- Service IPs are endpoints plus kube-proxy: `get endpoints`, kube-proxy Pods and their logs, `iptables-save`.
+- Names are CoreDNS: its Pods, the `kube-dns` endpoints, the Corefile, the Pod's `resolv.conf`.
+- Timeouts with every component healthy are usually NetworkPolicies, including egress that blocks DNS.

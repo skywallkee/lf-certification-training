@@ -1,0 +1,470 @@
+---
+id: cka-worker-node-failure
+section: troubleshooting
+title: "Worker node failure: bringing a NotReady node back"
+summary: "What NotReady and Unknown really mean, how the kubelet reports a node's health, and how to find and fix the usual causes on the node itself: a stopped kubelet or container runtime, a broken kubelet config or kubeconfig, expired certificates, and resource pressure."
+minutes: 22
+competencies:
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+  - cka/troubleshooting/troubleshoot-cluster-components
+  - cka/troubleshooting/monitor-cluster-application-resource-usage
+docs:
+  - title: "Kubernetes docs: Troubleshooting Clusters"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+  - title: "Kubernetes docs: Nodes (heartbeats and conditions)"
+    url: https://kubernetes.io/docs/concepts/architecture/nodes/
+  - title: "Kubernetes docs: Node-pressure Eviction"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/
+  - title: "Kubernetes docs: Certificate Management with kubeadm"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/
+  - title: "Kubernetes docs: Taints and Tolerations (taint based evictions)"
+    url: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
+mock: false
+diagrams:
+  heartbeat:
+    title: "How the cluster knows a node is alive"
+    caption: "The kubelet renews a Lease every 10 seconds and updates the node's status. If the renewals stop for about 50 seconds, the node controller marks the node Unknown, which kubectl shows as NotReady."
+    nodes:
+      - { id: kubelet, label: "kubelet", sub: "on node01", icon: node, col: 0, row: 0, tone: primary }
+      - { id: api, label: "API server", sub: "6443", icon: control-plane, col: 1, row: 0 }
+      - { id: lease, label: "Lease node01", sub: "kube-node-lease", icon: config, col: 2, row: 0 }
+      - { id: nc, label: "Node controller", sub: "in controller-mgr", icon: process, col: 2, row: 1, tone: warning }
+      - { id: node, label: "Node node01", sub: "Ready condition", icon: node, col: 1, row: 1 }
+    edges:
+      - { from: kubelet, to: api, label: "every 10s" }
+      - { from: api, to: lease, label: "renews" }
+      - { from: nc, to: lease, label: "checks" }
+      - { from: nc, to: node, label: "Unknown" }
+  node-stack:
+    title: "What has to work on a node, bottom to top"
+    caption: "Check the stack from the bottom. A node is Ready only when the kubelet runs, can reach the API server with valid credentials, can talk to the container runtime, and the network plugin is ready."
+    nodes:
+      - { id: os, label: "OS and disk", sub: "space, memory, swap", icon: node, col: 0, row: 2, tone: muted }
+      - { id: runtime, label: "containerd", sub: "systemctl status", icon: container, col: 0, row: 1 }
+      - { id: kubelet, label: "kubelet", sub: "systemctl status", icon: process, col: 0, row: 0, tone: primary }
+      - { id: config, label: "config.yaml", sub: "/var/lib/kubelet", icon: file, col: 1, row: 0 }
+      - { id: kubeconfig, label: "kubelet.conf", sub: "server, certs", icon: secret, col: 2, row: 0, tone: warning }
+      - { id: cni, label: "CNI plugin", sub: "/etc/cni/net.d", icon: proxy, col: 1, row: 1 }
+    edges:
+      - { from: os, to: runtime, label: "hosts" }
+      - { from: runtime, to: kubelet, label: "CRI socket" }
+      - { from: kubelet, to: config, label: "reads" }
+      - { from: config, to: kubeconfig, label: "auth" }
+      - { from: kubelet, to: cni, label: "network ready?" }
+  eviction-timeline:
+    title: "What happens to the Pods of a dead node"
+    caption: "Nothing happens to running Pods for the first five minutes. After that, Pods owned by a controller are recreated elsewhere; bare Pods are simply lost."
+    nodes:
+      - { id: stop, label: "kubelet stops", sub: "t = 0", icon: node, col: 0, row: 0, tone: warning }
+      - { id: unknown, label: "Node Unknown", sub: "t = 50s", icon: node, col: 1, row: 0 }
+      - { id: taint, label: "Taint added", sub: "unreachable", icon: policy, col: 2, row: 0 }
+      - { id: evict, label: "Pods evicted", sub: "t = 5m", icon: pod, col: 2, row: 1, tone: primary }
+      - { id: replace, label: "Recreated", sub: "on other nodes", icon: replicaset, col: 1, row: 1, tone: success }
+    edges:
+      - { from: stop, to: unknown, label: "no lease" }
+      - { from: unknown, to: taint, label: "NoExecute" }
+      - { from: taint, to: evict, label: "300s" }
+      - { from: evict, to: replace, label: "controllers" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Worker node failure"
+      narration: >-
+        A node that says NotReady is one of the most common exam tasks. The fix is almost always on the node itself,
+        and almost always in the same few places. In this lesson you will learn how a node reports its health, and how
+        to walk the node from the bottom up until you find what stopped.
+      visual:
+        kind: title
+        heading: "Worker node failure"
+        subheading: "Bringing a NotReady node back"
+    - id: heartbeat
+      title: "How the cluster knows a node is alive"
+      narration: >-
+        Every node runs a kubelet. Every ten seconds it renews a small Lease object through the API server. The node
+        controller, inside the controller manager, keeps checking those leases. When renewals stop for about fifty seconds,
+        it marks the node's Ready condition as Unknown, and kubectl shows NotReady.
+      visual:
+        kind: diagram
+        diagram: heartbeat
+        steps:
+          - [kubelet]
+          - [api, lease, kubelet-api, api-lease]
+          - [nc, nc-lease]
+          - [node, nc-node]
+    - id: conditions
+      title: "Read the conditions first"
+      narration: >-
+        Describe the node and read its conditions. Unknown, with the message that the kubelet stopped posting status,
+        means the kubelet is dead or cannot reach the API server. False means the kubelet is alive and tells you what
+        is wrong, for example that the network plugin is not ready. Memory, disk and process pressure set to true mean
+        the node is running out of something.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get nodes"
+            out: "NAME           STATUS     ROLES           AGE   VERSION\ncontrolplane   Ready      control-plane   20d   v1.37.0\nnode01         NotReady   <none>          20d   v1.37.0"
+          - cmd: "kubectl describe node node01 | sed -n '/Conditions:/,/Addresses:/p'"
+            out: "  Type             Status    Reason              Message\n  MemoryPressure   Unknown   NodeStatusUnknown   Kubelet stopped posting node status.\n  DiskPressure     Unknown   NodeStatusUnknown   Kubelet stopped posting node status.\n  Ready            Unknown   NodeStatusUnknown   Kubelet stopped posting node status."
+          - cmd: "kubectl describe node node01 | grep -i 'not ready'"
+            out: "  Ready   False   KubeletNotReady   container runtime network not ready: NetworkReady=false reason:NetworkPluginNotReady"
+          - cmd: "kubectl describe node node01 | grep -i pressure"
+            out: "  DiskPressure   True   KubeletHasDiskPressure   kubelet has disk pressure"
+    - id: stack
+      title: "Walk the node from the bottom"
+      narration: >-
+        Then go to the node and walk the stack from the bottom. The operating system needs disk and memory. The
+        container runtime must be running. The kubelet must be running, and talk to the runtime over its socket. It
+        reads its config file, and a kubeconfig with the API server address and its certificates. Finally, the network
+        plugin must be installed, or the node never becomes ready.
+      visual:
+        kind: diagram
+        diagram: node-stack
+        steps:
+          - [os]
+          - [runtime, os-runtime]
+          - [kubelet, runtime-kubelet]
+          - [config, kubelet-config]
+          - [kubeconfig, config-kubeconfig]
+          - [cni, kubelet-cni]
+    - id: kubelet
+      title: "Is the kubelet running?"
+      narration: >-
+        On the node, systemctl status answers the first question. Inactive means someone stopped it, so start it and
+        enable it. A service that keeps restarting with an exit code means it fails at startup. The journal then
+        tells you exactly why, in its last lines.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "systemctl status kubelet"
+            out: "kubelet.service - kubelet: The Kubernetes Node Agent\n     Loaded: loaded (/usr/lib/systemd/system/kubelet.service; disabled)\n     Active: inactive (dead) since Thu 2026-12-04 09:02:13 UTC"
+          - cmd: "systemctl enable --now kubelet"
+            out: "Created symlink /etc/systemd/system/multi-user.target.wants/kubelet.service"
+          - cmd: "systemctl status kubelet | grep Active"
+            out: "     Active: activating (auto-restart) (Result: exit-code) since Thu 2026-12-04 09:05:40 UTC"
+          - cmd: "journalctl -u kubelet --no-pager | tail -n 1"
+            out: "\"command failed\" err=\"failed to construct kubelet dependencies: unable to load client CA file /etc/kubernetes/pki/ca.crtx: open /etc/kubernetes/pki/ca.crtx: no such file or directory\""
+    - id: faults
+      title: "The usual causes"
+      narration: >-
+        Most node faults are one of these. The kubelet or containerd is stopped or disabled. The kubelet config points
+        to a file that does not exist. The kubelet kubeconfig has the wrong API server address or port. The kubelet
+        certificate has expired. Or the node is out of disk, memory or process IDs.
+      visual:
+        kind: points
+        heading: "Usual causes"
+        items:
+          - "kubelet or containerd stopped"
+          - "Bad path in config.yaml"
+          - "Wrong server in kubelet.conf"
+          - "Expired certificate"
+          - "Disk, memory or PID pressure"
+    - id: eviction
+      title: "What happens to the Pods"
+      narration: >-
+        When the kubelet stops, nothing happens to the running Pods at first. After about fifty seconds the node is Unknown. Then it gets an unreachable taint with the NoExecute effect. Pods tolerate that taint for five minutes by
+        default, and are then evicted. Pods owned by a Deployment or another controller are recreated on healthy
+        nodes, while bare Pods are simply gone.
+      visual:
+        kind: diagram
+        diagram: eviction-timeline
+        steps:
+          - [stop]
+          - [unknown, stop-unknown]
+          - [taint, unknown-taint]
+          - [evict, taint-evict]
+          - [replace, evict-replace]
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Always enable as well as start, because the grader may reboot nothing but checks the unit state. Read the
+        journal from the end. Compare the broken node's kubelet files with a healthy node's. And after a fix, give the
+        node half a minute to become ready before you change anything else.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "systemctl enable --now"
+          - "journalctl -u kubelet | tail"
+          - "diff with a healthy node"
+          - "Wait 30 seconds for Ready"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A node is Ready while its kubelet renews its lease and reports no problem. Read the conditions to learn whether
+        the kubelet is dead or complaining. On the node, check the runtime, the kubelet service, its journal, its config
+        and its kubeconfig, then pressure and the network plugin. Now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Unknown: kubelet silent. False: kubelet complains"
+          - "systemctl status, then journalctl -u kubelet"
+          - "config.yaml and kubelet.conf"
+          - "Pods are evicted after 5 minutes"
+---
+
+## Why nodes fail
+
+A worker node is an ordinary Linux machine running two Kubernetes programs as system services: the **container
+runtime** (containerd) and the **kubelet**. Neither of them is a Pod, so neither can be fixed with `kubectl`. When a
+node goes wrong, the cluster can only tell you *that* something is wrong; finding *what* means logging in to the node
+and looking at those services, their configuration files and the machine itself.
+
+In the exam the faults are planted, so they are deliberate and findable: a stopped service, a path with a typo, a
+kubeconfig that points at the wrong port. The same few places, checked in the same order, find nearly all of them.
+
+<KeyIdea>
+`NotReady` means the node's **Ready condition** is not `True`. Read the condition first: **Unknown** means the kubelet
+has gone silent (stopped, crashing, or cannot reach the API server); **False** means the kubelet is alive and its
+message says what is wrong. Then, on the node, walk up from the bottom: disk and memory, containerd, the kubelet
+service and its journal, its config, its kubeconfig, the network plugin.
+</KeyIdea>
+
+## How a node reports its health
+
+<Diagram id="heartbeat" />
+
+The kubelet sends two kinds of heartbeat:
+
+- It renews a **Lease** object named after the node in the `kube-node-lease` namespace, every 10 seconds. This is
+  cheap and is the real "I am alive" signal.
+- It updates the Node's **status** (conditions, capacity, images) when something changes, and at least every five
+  minutes.
+
+The **node controller** inside kube-controller-manager watches the leases. If a node's lease is not renewed for 50
+seconds (the `--node-monitor-grace-period`; older material says 40 seconds, the earlier default), it sets every condition to `Unknown` with the message *Kubelet stopped
+posting node status*, and `kubectl get nodes` shows `NotReady`.
+
+| Condition | Healthy | Not healthy means |
+|-----------|---------|-------------------|
+| `Ready` | `True` | `False`: the kubelet reports a problem (runtime down, network plugin not ready). `Unknown`: no heartbeat |
+| `MemoryPressure` | `False` | Memory is below the eviction threshold; Pods are being evicted |
+| `DiskPressure` | `False` | Disk or image filesystem is nearly full; images and Pods are being removed |
+| `PIDPressure` | `False` | Too many processes on the node |
+| `NetworkUnavailable` | `False` | Set by some network plugins when the node's network is not configured |
+
+```bash
+kubectl get nodes
+kubectl describe node node01 | sed -n '/Conditions:/,/Addresses:/p'
+kubectl -n kube-node-lease get lease node01 -o jsonpath='{.spec.renewTime}' ; echo
+```
+
+<Callout kind="note" title="SchedulingDisabled is not a failure">
+`Ready,SchedulingDisabled` means the node was **cordoned** (`kubectl cordon` or `kubectl drain`). It is healthy, it
+just accepts no new Pods. `kubectl uncordon node01` ends it. Check for it when a task says "Pods never land on
+node01".
+</Callout>
+
+## Walk the node from the bottom
+
+<Diagram id="node-stack" />
+
+Log in (`ssh node01`, then `sudo -i` if needed) and check each layer:
+
+```bash
+df -h / /var/lib/containerd /var/lib/kubelet      # disk
+free -m                                           # memory, and swap
+systemctl status containerd                       # runtime
+systemctl status kubelet                          # kubelet
+journalctl -u kubelet --no-pager | tail -n 30     # why it fails
+crictl ps                                         # can the runtime run containers?
+```
+
+| Layer | File or command | What breaks there |
+|-------|-----------------|-------------------|
+| Container runtime | `systemctl status containerd`, `/etc/containerd/config.toml` | Service stopped; a config error; `SystemdCgroup` not matching the kubelet's `cgroupDriver` |
+| kubelet service | `systemctl status kubelet`, `/usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf` | Stopped or disabled; a bad flag in the drop-in or in `/var/lib/kubelet/kubeadm-flags.env` |
+| kubelet config | `/var/lib/kubelet/config.yaml` | `clientCAFile` pointing to a missing file, wrong `cgroupDriver`, wrong `staticPodPath`, a YAML error |
+| kubelet kubeconfig | `/etc/kubernetes/kubelet.conf` | Wrong `server:` address or port, a missing or expired client certificate |
+| Network plugin | `/etc/cni/net.d/`, the CNI DaemonSet Pod on this node | No config file: `NetworkPluginNotReady`; the CNI Pod crash looping |
+| Machine | `df`, `free`, `swapon --show` | Full disk, memory pressure, swap turned on where the kubelet is not configured for it |
+
+<DeepDive title="Where the kubelet's settings come from on a kubeadm node">
+The kubelet is started by systemd with flags assembled from several files:
+
+```text
+/usr/lib/systemd/system/kubelet.service                  the unit: ExecStart=/usr/bin/kubelet
+/usr/lib/systemd/system/kubelet.service.d/10-kubeadm.conf  adds --kubeconfig, --config, $KUBELET_KUBEADM_ARGS
+/var/lib/kubelet/kubeadm-flags.env                       KUBELET_KUBEADM_ARGS (for example the runtime endpoint)
+/var/lib/kubelet/config.yaml                             the KubeletConfiguration: most settings live here
+/etc/kubernetes/kubelet.conf                             kubeconfig: API server address and client certificate
+/etc/kubernetes/bootstrap-kubelet.conf                   used only while joining
+```
+
+The path of the drop-in folder differs by distribution (`/etc/systemd/system/kubelet.service.d/` on some).
+`systemctl cat kubelet` prints the unit and every drop-in, with their paths, so you never have to remember. After
+editing a unit or drop-in, run `systemctl daemon-reload` before `systemctl restart kubelet`; after editing
+`config.yaml` or `kubelet.conf`, a restart is enough.
+</DeepDive>
+
+## Using it
+
+<Example title="The kubelet is stopped">
+```bash
+ssh node01
+systemctl status kubelet
+```
+
+```text
+     Loaded: loaded (/usr/lib/systemd/system/kubelet.service; disabled; preset: enabled)
+     Active: inactive (dead) since Thu 2026-12-04 09:02:13 UTC; 6min ago
+```
+
+Stopped **and** disabled: it would not come back after a reboot either. Fix both:
+
+```bash
+systemctl enable --now kubelet
+systemctl is-active kubelet && systemctl is-enabled kubelet
+exit
+kubectl get nodes -w            # node01 becomes Ready within about 30 seconds
+```
+</Example>
+
+<Example title="The kubelet keeps restarting">
+`Active: activating (auto-restart) (Result: exit-code)` means the kubelet starts and dies at once. The journal holds the
+reason, near the end:
+
+```bash
+journalctl -u kubelet --no-pager | grep -iE 'error|failed' | tail -n 3
+```
+
+```text
+"command failed" err="failed to construct kubelet dependencies: unable to load client CA file
+/etc/kubernetes/pki/ca.crtx: open /etc/kubernetes/pki/ca.crtx: no such file or directory"
+```
+
+Find which file sets that path, and fix it:
+
+```bash
+grep -rn 'ca.crtx' /var/lib/kubelet/ /etc/kubernetes/kubelet.conf /usr/lib/systemd/system/kubelet.service.d/
+sed -i 's#ca.crtx#ca.crt#' /var/lib/kubelet/config.yaml
+systemctl restart kubelet
+systemctl status kubelet | grep Active        # active (running)
+```
+</Example>
+
+<Example title="The kubelet runs, but the node stays NotReady">
+The service is `active (running)`, yet the node is `NotReady` with `Unknown` conditions. The kubelet is alive but
+cannot report. The journal says why:
+
+```text
+"Unable to register node with API server" err="Post \"https://192.168.56.10:6444/api/v1/nodes\": dial tcp
+192.168.56.10:6444: connect: connection refused"
+```
+
+The API server listens on `6443`. The address comes from the kubelet's kubeconfig:
+
+```bash
+grep server /etc/kubernetes/kubelet.conf
+grep server /etc/kubernetes/admin.conf 2>/dev/null || ssh controlplane grep server /etc/kubernetes/admin.conf
+sed -i 's#:6444#:6443#' /etc/kubernetes/kubelet.conf
+systemctl restart kubelet
+```
+</Example>
+
+<Example title="An expired certificate">
+The journal shows `x509: certificate has expired or is not yet valid` or `Unauthorized`. Check the certificate the
+kubelet uses as a client:
+
+```bash
+grep client-certificate /etc/kubernetes/kubelet.conf
+openssl x509 -noout -enddate -in /var/lib/kubelet/pki/kubelet-client-current.pem
+date
+```
+
+The kubelet normally rotates its own client certificate. If it expired anyway (the node was off for a long time, or
+the clock is wrong), first check the clock (`timedatectl`). On a kubeadm control plane node, `kubeadm certs
+check-expiration` lists the control plane certificates and `kubeadm certs renew` renews them. A worker whose kubelet
+credentials are beyond repair is usually rejoined: `kubeadm reset` on the node, then `kubeadm token create
+--print-join-command` on the control plane and the printed `kubeadm join` on the node.
+</Example>
+
+<Example title="Disk pressure">
+```bash
+kubectl describe node node01 | grep -E 'DiskPressure|Taints'
+```
+
+```text
+Taints:             node.kubernetes.io/disk-pressure:NoSchedule
+  DiskPressure      True    KubeletHasDiskPressure   kubelet has disk pressure
+```
+
+On the node, find what fills the disk, free it, and let the kubelet clear the condition by itself:
+
+```bash
+df -h /
+du -xh --max-depth=2 /var | sort -h | tail -n 5
+crictl rmi --prune                      # remove unused images
+journalctl --vacuum-size=200M           # shrink the system journal
+```
+
+The condition and the taint go away once free space is back above the kubelet's eviction threshold (by default
+`nodefs.available<10%`, `imagefs.available<15%`).
+</Example>
+
+## What happens to the Pods of a failed node
+
+<Diagram id="eviction-timeline" />
+
+When a node goes `Unknown`, the node controller adds the taint `node.kubernetes.io/unreachable:NoExecute` (or
+`not-ready:NoExecute` when the condition is `False`). Every Pod gets a default toleration of **300 seconds** for those
+taints, added by an admission plugin. So:
+
+- For five minutes, nothing moves. The Pods are still listed on the node, as `Running` or later `Terminating`.
+- After five minutes they are evicted. Pods owned by a ReplicaSet, StatefulSet or Job are recreated on other nodes.
+  **Bare Pods are not recreated.** DaemonSet Pods tolerate the taint forever and stay.
+- When the node returns, the kubelet cleans up the old containers.
+
+## Tricks
+
+<Trick title="systemctl cat shows every file the kubelet uses">
+```bash
+systemctl cat kubelet          # the unit and drop-ins, with their paths
+ps -ef | grep [k]ubelet        # the final command line, if it is running
+```
+</Trick>
+
+<Trick title="Read only the errors from the journal">
+```bash
+journalctl -u kubelet --no-pager --since "10 min ago" | grep -iE 'err|fail' | tail -n 5
+journalctl -u kubelet -f       # follow live while you restart it in another pane
+```
+</Trick>
+
+<Trick title="Compare with a healthy node">
+If another worker is fine, its files are the answer key:
+
+```bash
+diff <(ssh node02 cat /var/lib/kubelet/config.yaml) /var/lib/kubelet/config.yaml
+diff <(ssh node02 cat /etc/kubernetes/kubelet.conf | grep server) <(grep server /etc/kubernetes/kubelet.conf)
+```
+</Trick>
+
+<Trick title="Which Pods live on the broken node?">
+```bash
+kubectl get pods -A -o wide --field-selector spec.nodeName=node01
+```
+</Trick>
+
+## Common mistakes
+
+- **Starting without enabling.** `systemctl start kubelet` fixes it until the next reboot. Use `enable --now`.
+- **Forgetting `daemon-reload`.** After changing a unit or drop-in file, systemd keeps the old version until you
+  reload it.
+- **Looking for the kubelet with kubectl.** The kubelet is not a Pod. There is nothing about it in `kube-system`.
+- **Restarting the kubelet before reading the journal.** The restart pushes the useful error further up the log, and
+  sometimes hides a fault that appears only at startup. Read first.
+- **Fixing the control plane for a worker problem.** If one node is `NotReady` and the others are fine, the control
+  plane works. Stay on that node.
+- **Expecting Pods to move at once.** Evictions start after five minutes. A node fixed quickly keeps its Pods.
+
+## Recap
+
+- `NotReady` is the Ready condition: **Unknown** means the kubelet is silent, **False** means it is complaining.
+- The kubelet renews a Lease every 10 seconds; 50 seconds without one makes the node Unknown.
+- On the node: disk and memory, `systemctl status containerd`, `systemctl status kubelet`, `journalctl -u kubelet`,
+  `/var/lib/kubelet/config.yaml`, `/etc/kubernetes/kubelet.conf`, the CNI config.
+- `systemctl enable --now kubelet`; `daemon-reload` after unit changes.
+- Pods of a dead node are evicted after five minutes; only controller-owned Pods are recreated.

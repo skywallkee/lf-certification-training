@@ -1,0 +1,607 @@
+---
+id: cka-jobs
+section: application-lifecycle
+title: "Jobs: run a task to completion"
+summary: "How a Job runs Pods until enough succeed, what completions, parallelism, backoffLimit, activeDeadlineSeconds and ttlSecondsAfterFinished do, Indexed Jobs, Pod failure policies, and how to create and debug a Job fast in the exam."
+minutes: 19
+competencies:
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+  - cka/troubleshooting/manage-evaluate-container-output-streams
+docs:
+  - title: "Kubernetes docs: Jobs"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/job/
+  - title: "Kubernetes docs: Automatic Cleanup for Finished Jobs"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/ttlafterfinished/
+  - title: "Kubernetes docs: Handling retriable and non-retriable pod failures with Pod failure policy"
+    url: https://kubernetes.io/docs/tasks/job/pod-failure-policy/
+  - title: "Kubernetes docs: Indexed Job for Parallel Processing with Static Work Assignment"
+    url: https://kubernetes.io/docs/tasks/job/indexed-parallel-processing-static/
+  - title: "Kubernetes API reference: Job"
+    url: https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/job-v1/
+mock: false
+diagrams:
+  lifecycle:
+    title: "A Job retries until it has its successes"
+    caption: "The Job creates a Pod. When the Pod fails, the Job creates a new one after a back-off delay. When enough Pods have succeeded, the Job is marked Complete and creates no more Pods. The Pods stay behind so you can read their logs."
+    nodes:
+      - { id: job, label: "Job db-migrate", sub: "completions: 1", icon: process, col: 0, row: 1, tone: primary }
+      - { id: pod-1, label: "Pod db-migrate-4xk2p", sub: "Error, exit 1", icon: pod, col: 1, row: 0, tone: warning }
+      - { id: pod-2, label: "Pod db-migrate-9tmzq", sub: "Completed, exit 0", icon: pod, col: 1, row: 2, tone: success }
+      - { id: done, label: "Job condition", sub: "Complete", icon: generic, col: 2, row: 1, tone: success }
+    edges:
+      - { from: job, to: pod-1, label: "try 1" }
+      - { from: job, to: pod-2, label: "try 2" }
+      - { from: pod-2, to: done, label: "1 of 1" }
+  parallel:
+    title: "completions and parallelism"
+    caption: "completions is how many Pods must succeed in total; parallelism is how many may run at the same time. With 5 and 2, the Job runs two Pods, starts a new one each time one finishes, and is done after the fifth success."
+    nodes:
+      - { id: job, label: "Job thumbnails", sub: "completions 5, parallel 2", icon: process, col: 0, row: 2, tone: primary }
+      - { id: p1, label: "Pod 1", sub: "Completed", icon: pod, col: 1, row: 0, tone: success }
+      - { id: p2, label: "Pod 2", sub: "Completed", icon: pod, col: 1, row: 1, tone: success }
+      - { id: p3, label: "Pod 3", sub: "Completed", icon: pod, col: 1, row: 2, tone: success }
+      - { id: p4, label: "Pod 4", sub: "Running", icon: pod, col: 1, row: 3, tone: primary }
+      - { id: p5, label: "Pod 5", sub: "Running", icon: pod, col: 1, row: 4, tone: primary }
+      - { id: status, label: "COMPLETIONS", sub: "3/5", icon: generic, col: 2, row: 2, tone: muted }
+    edges:
+      - { from: job, to: p1 }
+      - { from: job, to: p2 }
+      - { from: job, to: p3 }
+      - { from: job, to: p4, dashed: true }
+      - { from: job, to: p5, dashed: true }
+      - { from: p3, to: status, label: "counts" }
+  failure:
+    title: "Three ways a Job gives up"
+    caption: "A Job fails when it has used up its retries (backoffLimit), when it has run longer than activeDeadlineSeconds, or when a Pod failure policy rule says FailJob. In every case running Pods are stopped and the Job gets the condition Failed with a reason."
+    nodes:
+      - { id: job, label: "Job report", sub: "running", icon: process, col: 0, row: 1, tone: primary }
+      - { id: backoff, label: "Retries used up", sub: "BackoffLimitExceeded", icon: generic, col: 1, row: 0, tone: warning }
+      - { id: deadline, label: "Too slow", sub: "DeadlineExceeded", icon: generic, col: 1, row: 1, tone: warning }
+      - { id: policy, label: "Rule matched", sub: "PodFailurePolicy", icon: policy, col: 1, row: 2, tone: warning }
+      - { id: failed, label: "Job condition", sub: "Failed", icon: generic, col: 2, row: 1, tone: warning }
+    edges:
+      - { from: job, to: backoff }
+      - { from: job, to: deadline }
+      - { from: job, to: policy }
+      - { from: backoff, to: failed }
+      - { from: deadline, to: failed }
+      - { from: policy, to: failed }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Jobs"
+      narration: >-
+        Not every workload should run forever. A database migration, a backup or a batch import should run, finish
+        and stop. A Job is the Kubernetes object for that kind of work. In this lesson you will see how a Job counts
+        successes and failures, how to run work in parallel, and how to create and debug a Job quickly in the exam.
+      visual:
+        kind: title
+        heading: "Jobs"
+        subheading: "Run a task to completion"
+    - id: problem
+      title: "Why not a Deployment?"
+      narration: >-
+        A Deployment keeps its Pods running. If a container exits, even with success, it is restarted, so a task
+        that ends would run again and again. A bare Pod is no better, because nobody recreates it when its node
+        dies. A Job sits in between: it retries a task that fails, and it stops once the task has succeeded.
+      visual:
+        kind: points
+        heading: "Work that should end"
+        items:
+          - "Deployment: restarts containers that exit, forever"
+          - "Bare Pod: lost when its node fails"
+          - "Job: retries failures, stops after success"
+    - id: lifecycle
+      title: "A Job retries until it succeeds"
+      narration: >-
+        Here is a Job called d b migrate. It creates its first Pod. That Pod exits with code one, so the try counts
+        as a failure. The Job waits a little and creates a second Pod, which exits with code zero. One success is
+        all this Job needs, so it gets the condition Complete and creates no more Pods.
+      visual:
+        kind: diagram
+        diagram: lifecycle
+        steps:
+          - [job]
+          - [pod-1, job-pod-1]
+          - [pod-2, job-pod-2]
+          - [done, pod-2-done]
+    - id: manifest
+      title: "Reading a Job manifest"
+      narration: >-
+        A Job lives in the batch API group. Its spec holds a Pod template, like a Deployment. The restart policy
+        must be Never or On Failure, because Always would never let the task end. Back off limit is how many
+        failures the Job accepts before it gives up, six by default. Time to live seconds after finished deletes
+        the Job and its Pods some time after it ends.
+      visual:
+        kind: code
+        lang: yaml
+        code: |
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: db-migrate
+          spec:
+            backoffLimit: 3
+            ttlSecondsAfterFinished: 600
+            template:
+              spec:
+                restartPolicy: Never
+                containers:
+                  - name: migrate
+                    image: busybox:1.36
+                    command: ["sh", "-c", "echo migrating; sleep 5; echo done"]
+        steps: ["1-4", "8-14", "10", "6", "7"]
+    - id: parallel
+      title: "completions and parallelism"
+      narration: >-
+        Some work comes in pieces. This Job needs five successful Pods and may run two at a time. The first two
+        Pods have finished, and so has the third. The fourth and fifth are running now. The Job status shows three
+        of five, and the Job completes after the fifth success.
+      visual:
+        kind: diagram
+        diagram: parallel
+        steps:
+          - [job]
+          - [p1, p2, job-p1, job-p2]
+          - [p3, job-p3]
+          - [p4, p5, job-p4, job-p5]
+          - [status, p3-status]
+    - id: failure
+      title: "When a Job gives up"
+      narration: >-
+        A Job does not retry forever. It fails when the failures exceed the back off limit. It fails when it runs
+        longer than active deadline seconds. And it fails at once when a Pod failure policy rule says so, for
+        example for an exit code that means the input is wrong. In each case it stops its Pods and records the
+        reason in the Failed condition.
+      visual:
+        kind: diagram
+        diagram: failure
+        steps:
+          - [job, backoff, job-backoff, backoff-failed, failed]
+          - [deadline, job-deadline, deadline-failed]
+          - [policy, job-policy, policy-failed]
+    - id: example
+      title: "Create a Job and read it"
+      narration: >-
+        In the exam, let kubectl write the Job for you with kubectl create job. Get jobs shows the status and how
+        many completions are done. The Pods carry a job name label, so you can list them by label. And logs of job
+        slash name prints the output without looking up a Pod name.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl create job db-migrate --image=busybox:1.36 -- sh -c 'echo migrating; sleep 5; echo done'"
+            out: "job.batch/db-migrate created"
+          - cmd: "kubectl get jobs"
+            out: "NAME         STATUS     COMPLETIONS   DURATION   AGE\ndb-migrate   Complete   1/1           9s         20s"
+          - cmd: "kubectl get pods -l job-name=db-migrate"
+            out: "NAME               READY   STATUS      RESTARTS   AGE\ndb-migrate-9tmzq   0/1     Completed   0          25s"
+          - cmd: "kubectl logs job/db-migrate"
+            out: "migrating\ndone"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Generate the manifest with create job, dry run client and output yaml, then add the fields the task asks
+        for. Put Job fields like completions and back off limit under spec, not under the Pod template. A Job's
+        Pod template cannot be changed, so delete and recreate the Job instead. To run a CronJob's work now, create
+        a Job from it with the from flag.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "kubectl create job NAME --image=IMG --dry-run=client -o yaml"
+          - "completions, parallelism, backoffLimit go in spec, not the template"
+          - "Template is immutable: delete and recreate"
+          - "kubectl create job NAME --from=cronjob/CJ"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A Job runs Pods until enough of them succeed, then stops. Completions sets how many successes, and
+        parallelism how many at once. Back off limit and active deadline seconds decide when it gives up. Time to
+        live seconds after finished cleans it up. Now try it yourself in the quiz below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Runs to completion, restartPolicy Never or OnFailure"
+          - "completions and parallelism"
+          - "backoffLimit 6, activeDeadlineSeconds"
+          - "ttlSecondsAfterFinished cleans up"
+---
+
+## Why Jobs exist
+
+Most of what you have run so far is meant to run forever. A web server in a Deployment should be up all day, and if
+its process exits, Kubernetes starts it again. Plenty of real work is different: it has an **end**.
+
+| Kind of task | Examples |
+|--------------|----------|
+| One-off maintenance | A database schema migration, re-indexing a search engine, rotating a key |
+| Batch processing | Resizing a folder of images, importing a CSV file, rendering a report |
+| Scheduled work (with a CronJob, next lesson) | A nightly backup, a weekly clean-up, an hourly export |
+
+A Deployment cannot run such a task. Its Pods have `restartPolicy: Always`, so a container that finishes with
+success is started again, and the task runs in a loop. A **bare Pod** with `restartPolicy: Never` runs once, but
+nothing creates it again if it fails or if its node disappears.
+
+A **Job** fills that gap. It creates Pods, watches how they end, retries the ones that fail, and **stops** once enough
+of them have succeeded.
+
+<KeyIdea>
+A Job runs Pods until a given number of them have succeeded, then stops. A failed Pod is replaced, up to a limit; a
+successful Pod is never run again. The Job and its finished Pods stay behind until you or a TTL delete them.
+</KeyIdea>
+
+<Diagram id="lifecycle" />
+
+## What a Job is made of
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-migrate
+spec:
+  backoffLimit: 3                  # failures accepted before the Job fails (default 6)
+  activeDeadlineSeconds: 300       # the whole Job may run at most 5 minutes
+  ttlSecondsAfterFinished: 600     # delete the Job and its Pods 10 minutes after it ends
+  template:
+    spec:
+      restartPolicy: Never         # Never or OnFailure, never Always
+      containers:
+        - name: migrate
+          image: busybox:1.36
+          command: ["sh", "-c", "echo migrating; sleep 5; echo done"]
+```
+
+The Pod template is the same as in a Deployment, with one rule: **`restartPolicy` must be `Never` or `OnFailure`**.
+The API server rejects `Always`, and since the Pod default is `Always`, you always write this line (`kubectl create
+job` writes it for you).
+
+Two things are **not** needed, unlike a Deployment: a `selector` and template labels. The Job controller adds a
+unique label to its Pods (`batch.kubernetes.io/controller-uid`) and a readable one (`job-name` and
+`batch.kubernetes.io/job-name`), and builds the selector itself. Writing your own selector is possible
+(`manualSelector: true`) but almost never wanted.
+
+The fields that make a Job a Job all live in `spec`, next to the template:
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `completions` | `1` | How many Pods must **succeed** for the Job to be complete |
+| `parallelism` | `1` | How many Pods may run **at the same time** |
+| `backoffLimit` | `6` | How many failed Pods (or container restarts with `OnFailure`) before the Job fails |
+| `activeDeadlineSeconds` | none | The longest the Job may run, counted from its start; then it fails |
+| `ttlSecondsAfterFinished` | none | Seconds after the Job finishes (Complete or Failed) before it is deleted with its Pods |
+| `completionMode` | `NonIndexed` | `Indexed` gives each Pod a number from 0 to `completions - 1` |
+| `suspend` | `false` | `true` stops creating Pods and deletes running ones; `false` resumes |
+| `podFailurePolicy` | none | Rules that decide, per exit code or Pod condition, whether a failure counts, is ignored or fails the Job at once |
+
+`kubectl get jobs` shows the state in a few columns:
+
+| Column | Meaning |
+|--------|---------|
+| `STATUS` | `Running`, `Complete`, `Failed` or `Suspended` |
+| `COMPLETIONS` | Successful Pods out of `completions`, for example `3/5` |
+| `DURATION` | From start to finish, or until now |
+
+## How it works: the Job controller counts
+
+Like every workload, a Job is only a record. The **Job controller** inside `kube-controller-manager` does the work.
+It watches Jobs and the Pods they own, and on every change it compares what it has with what it wants:
+
+<Flow label="One pass of the Job controller" steps={["Count Pods: active, succeeded, failed", "Succeeded = completions? Mark Complete, stop", "Failed > backoffLimit or deadline passed? Mark Failed, stop Pods", "Active < parallelism and successes still missing? Create Pods", "Write the counts to status"]} />
+
+A Pod **succeeds** when all its containers exit with code 0. It **fails** when a container exits with any other code
+(with `restartPolicy: Never`), or when the Pod is lost: evicted, its node gone, deleted by hand.
+
+### Retries and the back-off delay
+
+After a failure the controller does not create the next Pod at once. It waits **10 seconds, then 20, then 40**, doubling
+up to a cap of **6 minutes**. That keeps a broken task from hammering a database every second. With the default
+`backoffLimit: 6` a Job that always fails takes several minutes before it gives up, which is worth knowing when you
+are waiting for it in the exam.
+
+### Never or OnFailure: who does the retrying
+
+The two allowed restart policies split the retrying between two components:
+
+| `restartPolicy` | When the container fails | What you see | Counted against `backoffLimit` |
+|-----------------|--------------------------|--------------|-------------------------------|
+| `Never` | The Pod fails; the **Job controller** creates a **new Pod** | Several Pods, `Error` on the failed ones | Each failed Pod |
+| `OnFailure` | The **kubelet** restarts the container **in the same Pod** | One Pod with a growing `RESTARTS` count, `CrashLoopBackOff` | Each restart |
+
+`Never` is easier to debug, because every failed attempt keeps its own Pod and its logs. With `OnFailure` the logs of
+earlier attempts are gone except for the previous one (`kubectl logs --previous`). When a task says nothing, use
+`Never`.
+
+<Callout kind="warning" title="When the Job gives up, its Pods stop">
+Once a Job fails, the controller deletes its running Pods. With `restartPolicy: OnFailure`, that can delete the only
+Pod and its logs with it. If you need to know **why** a Job failed, read `kubectl describe job` first: the events and
+the `Failed` condition name the reason (`BackoffLimitExceeded`, `DeadlineExceeded` or `PodFailurePolicy`).
+</Callout>
+
+<Diagram id="failure" />
+
+`activeDeadlineSeconds` wins over `backoffLimit`: a Job with a deadline of 60 seconds fails after 60 seconds even if
+it has retries left. Note that it sits in two places with two meanings. In the **Job** `spec` it limits the whole Job.
+In the **Pod** template `spec` it limits each Pod. Tasks almost always mean the Job one.
+
+<DeepDive title="How the controller knows a Pod was counted: finalizers">
+A Job may delete its finished Pods (a TTL, or you running `kubectl delete pod`). If the controller only counted the
+Pods that exist, a deleted successful Pod would be forgotten and run again. To avoid that, the controller puts the
+finalizer `batch.kubernetes.io/job-tracking` on every Pod it creates. It removes the finalizer only after it has
+added that Pod to the Job's `status.succeeded` or `status.failed`. Only then can the Pod really go away.
+
+So the counts in `status` are the truth, not the list of Pods. If you see a finished Job Pod stuck in `Terminating`,
+the controller has not counted it yet, usually because `kube-controller-manager` is not running.
+</DeepDive>
+
+## Parallel Jobs
+
+<Diagram id="parallel" />
+
+`completions` and `parallelism` together give three common shapes:
+
+| Shape | `completions` | `parallelism` | Behaviour |
+|-------|---------------|---------------|-----------|
+| One task | 1 (default) | 1 (default) | One Pod at a time until one succeeds |
+| Fixed number of tasks | N | 1 to N | Runs up to `parallelism` Pods; complete after N successes |
+| Work queue | unset | N | Runs N Pods that take work from a queue; complete when **one** succeeds and all have stopped |
+
+The work queue shape needs the application's help: each Pod pulls items from a queue (Redis, RabbitMQ) and exits with
+success when the queue is empty. The Job then stops creating Pods after the first success and waits for the others to
+finish.
+
+`parallelism` can be changed on a running Job (`kubectl scale` does not work on Jobs, but `kubectl patch` or
+`kubectl edit` does), and setting it to `0` pauses the Job without deleting it. `completions` cannot be changed,
+except on an Indexed Job.
+
+### Indexed Jobs: each Pod gets a number
+
+With a plain fixed-count Job, all Pods are interchangeable: the fifth success could come from any Pod. Often each Pod
+should do a **different** part of the work: file 0, file 1, file 2. That is `completionMode: Indexed`:
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: render
+spec:
+  completions: 3
+  parallelism: 3
+  completionMode: Indexed
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: render
+          image: busybox:1.36
+          command: ["sh", "-c", "echo rendering chapter $JOB_COMPLETION_INDEX"]
+```
+
+Each Pod gets its index in the environment variable `JOB_COMPLETION_INDEX`, in the annotation
+`batch.kubernetes.io/job-completion-index` and in its name (`render-0-x7k2p`, `render-1-...`). The Job is complete
+when **every index** has one successful Pod. A failed index is retried with the same number. Pods of an Indexed Job
+also get a stable hostname (`render-0`), so with a headless Service they can find each other, which is how some
+distributed training jobs start.
+
+Two related fields refine the failure rules for Indexed Jobs: `backoffLimitPerIndex` gives each index its own retry
+budget, and `maxFailedIndexes` fails the whole Job once too many indexes have failed.
+
+## Choosing which failures count: Pod failure policy
+
+By default every failure costs one retry. That is wasteful when the exit code already says that retrying cannot help
+(bad input, a bug), and unfair when the Pod was only evicted because its node was drained. `podFailurePolicy` sorts
+failures by rules, checked in order:
+
+```yaml
+spec:
+  backoffLimit: 6
+  podFailurePolicy:
+    rules:
+      - action: FailJob                # exit code 42 means "bad input": stop at once
+        onExitCodes:
+          containerName: import
+          operator: In
+          values: [42]
+      - action: Ignore                 # evicted by a drain or preemption: retry for free
+        onPodConditions:
+          - type: DisruptionTarget
+  template:
+    spec:
+      restartPolicy: Never             # required with podFailurePolicy
+      containers:
+        - name: import
+          image: busybox:1.36
+          command: ["sh", "-c", "exit 42"]
+```
+
+| Action | Effect |
+|--------|--------|
+| `FailJob` | The Job fails at once with reason `PodFailurePolicy`; running Pods are stopped |
+| `Ignore` | The failure is not counted against `backoffLimit`; a replacement Pod is created |
+| `Count` | The default behaviour: counts as one failure |
+| `FailIndex` | Indexed Jobs with `backoffLimitPerIndex` only: fail just this index |
+
+A Pod failure policy needs `restartPolicy: Never`, because with `OnFailure` the kubelet restarts containers before
+the controller ever sees a failed Pod.
+
+## Cleaning up
+
+A finished Job is not deleted. It stays, with its Pods, so you can read the logs. That is useful for a while and
+clutter after that. Three ways to clean up:
+
+| Way | How |
+|-----|-----|
+| Automatic, per Job | `ttlSecondsAfterFinished: 600` in the Job spec. The **TTL-after-finished controller** deletes the Job and its Pods 10 minutes after it is Complete or Failed. `0` deletes right away. |
+| Automatic, for scheduled Jobs | A CronJob keeps only its last few Jobs (next lesson) |
+| By hand | `kubectl delete job db-migrate` deletes the Job and, through the owner references, its Pods |
+
+<Callout kind="tip" title="Deleting a Job deletes its Pods">
+The Job's Pods have an owner reference to it, so deleting the Job removes them by garbage collection. To keep the
+Pods (for their logs), delete with `--cascade=orphan`. To stop a Job without losing it, set `suspend: true`
+instead.
+</Callout>
+
+## Changing a Job
+
+Most of a Job is fixed once it is created. The Pod template is **immutable**: `kubectl edit` on the image or the
+command is rejected with `field is immutable`. That is on purpose, because a Job with half its Pods made from one
+template and half from another would have no clear meaning. The way to change a Job is to delete it and create it
+again:
+
+```bash
+kubectl get job db-migrate -o yaml > job.yaml     # or use the file you created it from
+kubectl delete job db-migrate
+# edit job.yaml: change the template, remove status, uid, resourceVersion and the generated labels and selector
+kubectl apply -f job.yaml
+```
+
+`kubectl replace --force -f job.yaml` does the delete and create in one step. When you start from `kubectl get -o
+yaml`, remove the `selector` and the `controller-uid` labels the controller added, or the new Job is rejected for
+using a selector of its own.
+
+What **can** change on an existing Job: `parallelism`, `suspend`, `ttlSecondsAfterFinished`, labels and annotations
+(and, on an Indexed Job whose `completions` equals its `parallelism`, both of them together).
+
+## Job or something else?
+
+| You want | Use |
+|----------|-----|
+| A task that runs once until it succeeds | **Job** |
+| The same task on a schedule | CronJob (next lesson), which creates Jobs |
+| A process that runs all the time | Deployment |
+| A task once on every node | A DaemonSet, removed afterwards; a Job cannot target "each node" |
+| Setup before the main container starts, inside one Pod | An init container (lesson on init containers) |
+
+## Using it
+
+<Example title="Run a one-off task and read its output">
+The task: "create a Job `pi` that computes pi to 200 digits with the image `perl:5.40`, and save the output to
+`/opt/pi.txt`".
+
+```bash
+kubectl create job pi --image=perl:5.40 -- perl -Mbignum=bpi -wle 'print bpi(200)'
+kubectl get job pi -w                       # wait until COMPLETIONS shows 1/1, then Ctrl+C
+kubectl logs job/pi > /opt/pi.txt
+```
+
+`kubectl wait --for=condition=complete job/pi --timeout=120s` waits without watching by eye, and returns an
+error if the Job does not finish in time.
+</Example>
+
+<Example title="A Job with completions, parallelism and a retry limit">
+The task: "create a Job `thumbnails` in namespace `media` that runs the image `busybox:1.36` with the command
+`sleep 3`. It must succeed 5 times, run at most 2 Pods at once, and give up after 2 failures".
+
+```bash
+kubectl -n media create job thumbnails --image=busybox:1.36 \
+  --dry-run=client -o yaml -- sleep 3 > thumbnails.yaml
+```
+
+Add three lines under `spec`, at the same level as `template`:
+
+```yaml
+spec:
+  completions: 5
+  parallelism: 2
+  backoffLimit: 2
+  template:
+    ...
+```
+
+```bash
+kubectl apply -f thumbnails.yaml
+kubectl -n media get pods -l job-name=thumbnails -w   # never more than two Running at a time
+kubectl -n media get job thumbnails                   # COMPLETIONS 5/5
+```
+</Example>
+
+<Example title="Find out why a Job failed">
+`kubectl get jobs` shows `report` as `Failed` with `COMPLETIONS 0/1`.
+
+```bash
+kubectl describe job report | sed -n '/Conditions/,$p'
+# Type    Status  Reason
+# Failed  True    BackoffLimitExceeded
+# Events:
+#   Normal   SuccessfulCreate      pod: report-8bq2d ... report-x4wlm
+#   Warning  BackoffLimitExceeded  Job has reached the specified backoff limit
+
+kubectl get pods -l job-name=report                  # several Pods in Error
+kubectl logs report-x4wlm                            # the application's own error message
+```
+
+The reason tells you where to look. `BackoffLimitExceeded`: the Pods ran and failed, so read their logs and exit
+codes. `DeadlineExceeded`: the Job was too slow, or its Pods never started (check `Pending` Pods and their events). A
+Pod stuck in `ImagePullBackOff` never fails, so it does not use up retries; it only runs into the deadline.
+</Example>
+
+<Example title="Clean up automatically">
+Add the TTL to an existing Job, which is allowed even after it finished:
+
+```bash
+kubectl patch job db-migrate --type merge -p '{"spec":{"ttlSecondsAfterFinished":60}}'
+kubectl get job db-migrate        # gone about a minute after it finished
+```
+</Example>
+
+## Tricks
+
+<Trick title="Let kubectl write the Job">
+`kubectl create job NAME --image=IMAGE -- COMMAND ARGS` writes a complete Job with `restartPolicy: Never`. Everything
+after `--` becomes the container's `command`. Add `--dry-run=client -o yaml > job.yaml` when you need fields the
+command has no flags for (`completions`, `parallelism`, `backoffLimit`, `activeDeadlineSeconds`,
+`ttlSecondsAfterFinished`). The old `kubectl run --restart=OnFailure` way of making a Job no longer exists; `kubectl
+run` only makes Pods.
+</Trick>
+
+<Trick title="Spec, not template">
+`completions`, `parallelism`, `backoffLimit`, `activeDeadlineSeconds` and `ttlSecondsAfterFinished` go in the
+**Job's** `spec`, at the same indentation as `template:`. Under `template.spec` they are either unknown fields
+(rejected) or, for `activeDeadlineSeconds`, a different setting for each Pod. `kubectl explain job.spec` lists them.
+</Trick>
+
+<Trick title="Logs without a Pod name">
+`kubectl logs job/NAME` picks one of the Job's Pods. To see all of them, use the label the controller adds:
+`kubectl logs -l job-name=NAME --prefix`. The label also makes cleanup easy: `kubectl get pods -l job-name=NAME`.
+</Trick>
+
+<Trick title="Wait for a Job instead of watching it">
+`kubectl wait --for=condition=complete job/NAME --timeout=2m` blocks until the Job is done and returns an error after
+the timeout. If the Job may fail, its conditions tell you which way it ended:
+`kubectl get job NAME -o jsonpath='{.status.conditions[*].type}{"\n"}'` prints `Complete` or `Failed` (newer
+versions also show `SuccessCriteriaMet` or `FailureTarget` just before).
+</Trick>
+
+<Trick title="Run a CronJob's Job now">
+`kubectl create job manual-backup --from=cronjob/nightly-backup` creates a Job from the CronJob's template right away.
+It is the fastest way to test a CronJob without waiting for its schedule.
+</Trick>
+
+## Common mistakes
+
+- **Leaving `restartPolicy` out of a hand-written Job.** The Pod default is `Always`, which a Job rejects.
+- **Putting `completions` or `backoffLimit` under `template.spec`.** They belong to the Job's own `spec`.
+- **Trying to edit the image of a Job.** The template is immutable. Delete and recreate, or `kubectl replace --force`.
+- **Re-applying a Job manifest to run the task again.** An unchanged, finished Job is not run again. Delete it first,
+  or give the new one another name.
+- **Expecting a Job to be deleted when it finishes.** It stays until `ttlSecondsAfterFinished` or a manual delete.
+- **Reading only `kubectl get pods`.** With `OnFailure`, the failed attempts are restarts of one Pod, and after the
+  Job fails that Pod may be gone. `kubectl describe job` keeps the reason.
+- **Confusing the two `activeDeadlineSeconds`.** In the Job spec it limits the whole Job; in the Pod template it
+  limits each Pod.
+
+## Recap
+
+- A **Job** runs Pods until `completions` of them have succeeded (default 1), at most `parallelism` at a time, and
+  then stops. Its template needs `restartPolicy: Never` or `OnFailure`.
+- Failed Pods are retried with a growing delay (10 s, 20 s, 40 s, up to 6 min). The Job **fails** after
+  `backoffLimit` failures (default 6), after `activeDeadlineSeconds`, or on a `FailJob` rule of a `podFailurePolicy`.
+- `completionMode: Indexed` gives every Pod a number in `JOB_COMPLETION_INDEX`; the Job completes when every index has
+  succeeded.
+- Finished Jobs stay until `ttlSecondsAfterFinished` or `kubectl delete job`, which also deletes their Pods. The Pod
+  template is immutable.
+- In the exam: `kubectl create job NAME --image=IMG -- CMD`, add fields to `spec` from a dry run, read `kubectl
+  describe job` for the reason, and `kubectl logs job/NAME` for the output.
