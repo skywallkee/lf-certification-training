@@ -1,0 +1,468 @@
+---
+id: cka-prepare-nodes-for-kubeadm
+section: cluster-installation
+title: "Prepare nodes for kubeadm: from a bare Linux machine to a ready node"
+summary: "Everything a machine needs before kubeadm can use it: the hardware and network checks, swap, IP forwarding, containerd with the systemd cgroup driver, and the kubelet, kubeadm and kubectl packages from pkgs.k8s.io, plus how to read the preflight errors when a step is missing."
+minutes: 20
+competencies:
+  - cka/cluster-architecture-installation-configuration/prepare-underlying-infrastructure-installing
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+  - cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+docs:
+  - title: "Kubernetes docs: Installing kubeadm"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/
+  - title: "Kubernetes docs: Container Runtimes"
+    url: https://kubernetes.io/docs/setup/production-environment/container-runtimes/
+  - title: "Kubernetes docs: Configuring a cgroup driver"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/configure-cgroup-driver/
+  - title: "Kubernetes docs: Ports and Protocols"
+    url: https://kubernetes.io/docs/reference/networking/ports-and-protocols/
+  - title: "containerd docs: Getting started"
+    url: https://github.com/containerd/containerd/blob/main/docs/getting-started.md
+mock: false
+diagrams:
+  layers:
+    title: "What a node needs, bottom to top"
+    caption: "Each layer depends on the one below it. kubeadm sits on top and checks every layer in its preflight before it changes anything."
+    nodes:
+      - { id: os, label: "Linux machine", sub: "2 CPU, 2 GB, network", icon: node, col: 0, row: 3 }
+      - { id: kernel, label: "Kernel settings", sub: "no swap, ip_forward=1", icon: config, col: 0, row: 2 }
+      - { id: runtime, label: "containerd", sub: "systemd cgroups", icon: container, col: 0, row: 1, tone: warning }
+      - { id: pkgs, label: "kubelet, kubeadm", sub: "kubectl, held", icon: process, col: 0, row: 0, tone: primary }
+      - { id: preflight, label: "kubeadm preflight", sub: "checks all of it", icon: policy, col: 1, row: 0, tone: success }
+    edges:
+      - { from: os, to: kernel, label: "then" }
+      - { from: kernel, to: runtime, label: "then" }
+      - { from: runtime, to: pkgs, label: "then" }
+      - { from: pkgs, to: preflight, label: "runs" }
+  cgroups:
+    title: "One cgroup driver, used by both"
+    caption: "systemd already manages the machine's cgroups. The kubelet and containerd must both use the systemd driver too, or two managers disagree about the same resources."
+    nodes:
+      - { id: systemd, label: "systemd", sub: "init system", icon: process, col: 1, row: 0, tone: primary }
+      - { id: kubelet, label: "kubelet", sub: "cgroupDriver", icon: node, col: 0, row: 1 }
+      - { id: containerd, label: "containerd", sub: "SystemdCgroup", icon: container, col: 2, row: 1 }
+      - { id: cg, label: "cgroup tree", sub: "/sys/fs/cgroup", icon: file, col: 1, row: 2, tone: success }
+    edges:
+      - { from: kubelet, to: systemd, label: "systemd" }
+      - { from: containerd, to: systemd, label: "systemd" }
+      - { from: systemd, to: cg, label: "manages" }
+  packages:
+    title: "Where the packages come from"
+    caption: "pkgs.k8s.io has one repository per minor version. You add its signing key, then the repository line, then install and hold the three packages."
+    nodes:
+      - { id: key, label: "Signing key", sub: "/etc/apt/keyrings", icon: secret, col: 0, row: 0 }
+      - { id: repo, label: "Repository line", sub: "core:/stable:/v1.37", icon: file, col: 1, row: 0 }
+      - { id: install, label: "apt-get install", sub: "kubelet kubeadm kubectl", icon: process, col: 2, row: 0, tone: primary }
+      - { id: hold, label: "apt-mark hold", sub: "no surprise upgrades", icon: policy, col: 2, row: 1, tone: warning }
+      - { id: kubelet, label: "kubelet enabled", sub: "restarts until init", icon: node, col: 1, row: 1, tone: muted }
+    edges:
+      - { from: key, to: repo, label: "trusts" }
+      - { from: repo, to: install, label: "serves" }
+      - { from: install, to: hold, label: "then" }
+      - { from: hold, to: kubelet, label: "then" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Prepare nodes for kubeadm"
+      narration: >-
+        Kubeadm builds a cluster, but only on machines that are ready for it. In this lesson we take a fresh Linux
+        machine and prepare it, step by step, so that kubeadm init or kubeadm join works the first time.
+      visual:
+        kind: title
+        heading: "Prepare nodes for kubeadm"
+        subheading: "From a bare Linux machine to a ready node"
+    - id: layers
+      title: "Four layers"
+      narration: >-
+        Think of a node in layers. At the bottom is the machine, with at least two CPUs and two gigabytes of memory.
+        On top come two kernel settings: swap off and IP forwarding on. Then a container runtime, containerd. Then
+        the three Kubernetes packages. Kubeadm's preflight checks every one of these layers before it changes
+        anything.
+      visual:
+        kind: diagram
+        diagram: layers
+        steps:
+          - [os]
+          - [kernel, os-kernel]
+          - [runtime, kernel-runtime]
+          - [pkgs, runtime-pkgs]
+          - [preflight, pkgs-preflight]
+    - id: kernel
+      title: "Swap and IP forwarding"
+      narration: >-
+        By default the kubelet refuses to start while swap is on, so we turn swap off, now and after every reboot.
+        Then we let the kernel forward packets between interfaces, because Pod traffic is routed through the node.
+        Kubeadm checks this value and stops if it is not one.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "sudo swapoff -a && sudo sed -i '/ swap / s/^/#/' /etc/fstab"
+            out: ""
+          - cmd: "echo 'net.ipv4.ip_forward = 1' | sudo tee /etc/sysctl.d/k8s.conf && sudo sysctl --system"
+            out: "net.ipv4.ip_forward = 1"
+    - id: cgroups
+      title: "One cgroup driver"
+      narration: >-
+        Systemd already manages the machine's control groups. The kubelet uses the systemd driver by default. So
+        containerd must use it too. If the two disagree, Pods restart for no clear reason.
+      visual:
+        kind: diagram
+        diagram: cgroups
+        steps:
+          - [systemd, cg, systemd-cg]
+          - [kubelet, kubelet-systemd]
+          - [containerd, containerd-systemd]
+    - id: containerd
+      title: "Install containerd"
+      narration: >-
+        We install containerd from the package repository. We write its default configuration to a file. One line in that file matters:
+        SystemdCgroup must be true. Then we restart containerd and check that the socket answers.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "sudo apt-get install -y containerd"
+            out: ""
+          - cmd: "sudo mkdir -p /etc/containerd && containerd config default | sudo tee /etc/containerd/config.toml >/dev/null"
+            out: ""
+          - cmd: "sudo sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml && sudo systemctl restart containerd"
+            out: ""
+          - cmd: "grep SystemdCgroup /etc/containerd/config.toml"
+            out: "            SystemdCgroup = true"
+    - id: packages
+      title: "The Kubernetes packages"
+      narration: >-
+        The packages come from pkgs.k8s.io. First we add its signing key. Then the repository line, which names one
+        minor version. We install kubelet, kubeadm and kubectl. Then we hold them, so a routine upgrade never moves
+        Kubernetes by accident. The kubelet now restarts every few seconds, and that is normal until kubeadm gives
+        it a configuration.
+      visual:
+        kind: diagram
+        diagram: packages
+        steps:
+          - [key]
+          - [repo, key-repo]
+          - [install, repo-install]
+          - [hold, install-hold]
+          - [kubelet, hold-kubelet]
+    - id: preflight
+      title: "Let preflight check your work"
+      narration: >-
+        Before init, you can run only the preflight phase. Each error names the check that failed, such as the CPU
+        count, IP forwarding or the container runtime. Fix it, and run the check again.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "sudo kubeadm init phase preflight"
+            out: "[preflight] Running pre-flight checks\nerror execution phase preflight: [preflight] Some fatal errors occurred:\n\t[ERROR FileContent--proc-sys-net-ipv4-ip_forward]: /proc/sys/net/ipv4/ip_forward contents are not set to 1"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Copy every command from the Installing kubeadm page and the Container Runtimes page. Check the runtime with
+        crictl before you blame kubeadm. Remember that a restarting kubelet before init is expected, not a
+        fault. And run the preflight phase on its own to check a node without changing it.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "Docs pages: Installing kubeadm, Container Runtimes"
+          - "sudo crictl info: is the runtime answering?"
+          - "kubelet restarting before init is normal"
+          - "kubeadm init phase preflight: check without changing"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A ready node has swap off and IP forwarding on. It runs containerd with the systemd cgroup driver. It has
+        kubelet, kubeadm and kubectl installed from one minor version's repository, and held. Now try the practice
+        questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "2 CPUs, 2 GB, unique hostname, ports open"
+          - "Swap off; net.ipv4.ip_forward = 1"
+          - "containerd with SystemdCgroup = true"
+          - "kubelet kubeadm kubectl from pkgs.k8s.io, held"
+---
+
+## Why it exists
+
+`kubeadm init` and `kubeadm join` take a minute when the machine is ready, and fail in confusing ways when it is
+not. kubeadm does not install a container runtime, does not change kernel settings, and does not install itself.
+Every node, control plane or worker, goes through the same preparation first.
+
+<KeyIdea>
+A node is ready for kubeadm when it has **swap off, IP forwarding on, a CRI runtime (containerd) using the
+systemd cgroup driver, and the `kubelet`, `kubeadm` and `kubectl` packages installed and held**. kubeadm's
+preflight checks all of it, so its error messages tell you which step you missed.
+</KeyIdea>
+
+<Diagram id="layers" />
+
+The commands in this lesson are for Ubuntu or Debian with `apt`, the system used in the exam. On RHEL-like systems
+the steps are the same, with `dnf` and a `.repo` file instead.
+
+## What it is: the checklist
+
+| Requirement | Why | How to check |
+|-------------|-----|--------------|
+| 2 CPUs, 2 GB RAM (control plane) | The control plane Pods need it; preflight stops below this | `nproc`, `free -h` |
+| Full network between all machines | Nodes, API server and etcd talk to each other | `ping`, `nc -zv <ip> 6443` |
+| Unique hostname, MAC address and `product_uuid` | Node names and some CNI plugins rely on them; cloned VMs often share them | `hostname`, `ip link`, `sudo cat /sys/class/dmi/id/product_uuid` |
+| Required ports open | 6443, 2379-2380, 10250, 10257, 10259 on control planes; 10250 and NodePorts on workers | `nc -zv`, firewall rules |
+| Swap off (or the kubelet configured for it) | The kubelet refuses to start with swap on, by default | `swapon --show` prints nothing |
+| `net.ipv4.ip_forward = 1` | Pod traffic is routed through the node | `sysctl net.ipv4.ip_forward` |
+| A CRI runtime, running | The kubelet starts every container through it | `sudo crictl info` |
+| Same cgroup driver in kubelet and runtime | Two cgroup managers make nodes unstable | `grep SystemdCgroup /etc/containerd/config.toml` |
+| `kubelet`, `kubeadm`, `kubectl` packages | kubeadm builds the cluster; the kubelet runs it | `kubeadm version`, `kubelet --version` |
+
+## How it works
+
+### Swap
+
+The kubelet's scheduling decisions assume that memory requests are real memory. Swap breaks that assumption, so
+the kubelet's default `failSwapOn: true` makes it refuse to start when swap is enabled. You can configure the
+kubelet to tolerate swap (`failSwapOn: false`, and a `memorySwap.swapBehavior`), but the simple and usual answer is
+to turn swap off:
+
+```bash
+sudo swapoff -a                                  # now
+sudo sed -i '/ swap / s/^/#/' /etc/fstab         # after a reboot too
+```
+
+If you miss this, `kubeadm init` does not fail at once: the kubelet keeps crashing and kubeadm eventually gives up
+waiting for the control plane, which is a much harder message to read.
+
+### IP forwarding
+
+A Pod's packets leave through a virtual interface and are routed by the node's kernel onto the real network.
+Linux does not forward packets between interfaces by default:
+
+```bash
+cat <<EOF | sudo tee /etc/sysctl.d/k8s.conf
+net.ipv4.ip_forward = 1
+EOF
+sudo sysctl --system
+```
+
+The file makes it permanent; `sysctl --system` applies it now. kubeadm's preflight reads
+`/proc/sys/net/ipv4/ip_forward` and stops if it is not `1`.
+
+<Callout kind="note" title="What about br_netfilter and overlay?">
+Older guides also load the `overlay` and `br_netfilter` kernel modules and set `net.bridge.bridge-nf-call-iptables`.
+Current Kubernetes documentation only requires IP forwarding; most CNI plugins and container runtimes load what
+they need themselves. If a plugin's guide asks for the modules, add them; they do no harm.
+</Callout>
+
+### The container runtime and its cgroup driver
+
+<Diagram id="cgroups" />
+
+Linux control groups (cgroups) limit and count each container's CPU and memory. On a machine started by systemd,
+systemd already owns the cgroup tree. The kubelet defaults to the **systemd** cgroup driver (kubeadm writes
+`cgroupDriver: systemd` into its configuration), so the runtime must use the same driver. If containerd uses
+`cgroupfs` while the kubelet uses `systemd`, the node can look fine and then become unstable under memory
+pressure, with Pods restarting for no visible reason.
+
+In containerd the setting lives under the runc runtime's options in `/etc/containerd/config.toml`. The section
+name differs between containerd versions, which is why the reliable recipe is to generate the default file and
+flip the one value:
+
+```toml
+# containerd 2.x
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
+  SystemdCgroup = true
+
+# containerd 1.x
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+  SystemdCgroup = true
+```
+
+CRI-O uses the systemd driver by default, so it needs no change.
+
+<DeepDive title="Why a socket, and what crictl is for">
+The kubelet does not link to containerd; it speaks the CRI gRPC API over a Unix socket, by default
+`/var/run/containerd/containerd.sock` for containerd and `/var/run/crio/crio.sock` for CRI-O. kubeadm finds the
+socket by looking for the known paths; when a machine has more than one runtime, you choose with
+`--cri-socket unix:///var/run/containerd/containerd.sock`.
+
+`crictl` is the CRI client for humans. It talks to the same socket the kubelet uses, so `sudo crictl info` and
+`sudo crictl ps` prove that the runtime works the way the kubelet will see it. The `cri-tools` package that provides
+it is installed as a dependency of `kubeadm`. If it complains about the endpoint, set it once:
+
+```bash
+sudo crictl config --set runtime-endpoint=unix:///var/run/containerd/containerd.sock
+```
+</DeepDive>
+
+### The packages
+
+<Diagram id="packages" />
+
+The Kubernetes community packages live at `pkgs.k8s.io`, with **one repository per minor version**: a machine set up
+for v1.37 sees only v1.37.x packages. That is a feature, because it stops an `apt-get upgrade` from jumping minor
+versions. On top of it, the packages are **held** so that even patch upgrades happen only when you choose.
+
+After the install the kubelet is enabled and starts, but it has no configuration yet. It exits, systemd restarts it,
+and this repeats every few seconds **until `kubeadm init` or `kubeadm join` writes `/var/lib/kubelet/config.yaml`**.
+That loop is expected.
+
+## Using it
+
+<Example title="1. Kernel settings">
+On every node:
+
+```bash
+sudo swapoff -a
+sudo sed -i '/ swap / s/^/#/' /etc/fstab
+
+cat <<EOF | sudo tee /etc/sysctl.d/k8s.conf
+net.ipv4.ip_forward = 1
+EOF
+sudo sysctl --system
+
+swapon --show                 # prints nothing
+sysctl net.ipv4.ip_forward    # net.ipv4.ip_forward = 1
+```
+</Example>
+
+<Example title="2. containerd with the systemd cgroup driver">
+Ubuntu's own `containerd` package is enough for a lab; Docker's `containerd.io` package works the same way.
+
+```bash
+sudo apt-get update
+sudo apt-get install -y containerd
+
+sudo mkdir -p /etc/containerd
+containerd config default | sudo tee /etc/containerd/config.toml > /dev/null
+sudo sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+sudo systemctl restart containerd
+sudo systemctl enable containerd
+
+grep SystemdCgroup /etc/containerd/config.toml
+```
+
+```text
+            SystemdCgroup = true
+```
+
+If `grep` prints nothing, your containerd version left the option out of its default file: add
+`SystemdCgroup = true` under the runc `options` section shown above, then restart containerd.
+</Example>
+
+<Example title="3. kubelet, kubeadm and kubectl from pkgs.k8s.io">
+These lines are on the docs page "Installing kubeadm"; only the version in the URL changes.
+
+```bash
+sudo apt-get install -y apt-transport-https ca-certificates curl gpg
+
+sudo mkdir -p -m 755 /etc/apt/keyrings
+curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.37/deb/Release.key \
+  | sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.37/deb/ /' \
+  | sudo tee /etc/apt/sources.list.d/kubernetes.list
+
+sudo apt-get update
+sudo apt-get install -y kubelet kubeadm kubectl
+sudo apt-mark hold kubelet kubeadm kubectl
+sudo systemctl enable --now kubelet
+```
+
+To install an exact patch version, for example to match an existing cluster, list and pin it:
+
+```bash
+apt-cache madison kubeadm | head -n 3
+sudo apt-get install -y kubelet='1.37.0-*' kubeadm='1.37.0-*' kubectl='1.37.0-*'
+```
+
+Check:
+
+```bash
+kubeadm version -o short       # v1.37.0
+kubelet --version              # Kubernetes v1.37.0
+systemctl status kubelet       # activating (auto-restart): expected before kubeadm init
+```
+</Example>
+
+<Example title="4. Let preflight check everything">
+`kubeadm init phase preflight` runs only the checks, changes nothing, and lists every problem at once:
+
+```bash
+sudo kubeadm init phase preflight
+```
+
+```text
+[preflight] Running pre-flight checks
+error execution phase preflight: [preflight] Some fatal errors occurred:
+	[ERROR NumCPU]: the number of available CPUs 1 is less than the required 2
+	[ERROR FileContent--proc-sys-net-ipv4-ip_forward]: /proc/sys/net/ipv4/ip_forward contents are not set to 1
+```
+
+Fix each line and run it again until it is quiet. You can also pull the control plane images in advance, which
+makes `kubeadm init` itself faster:
+
+```bash
+sudo kubeadm config images pull
+```
+
+On a worker, `sudo kubeadm join phase preflight` does the same; it needs the join arguments, so in practice you
+just run the join.
+</Example>
+
+## When preflight complains
+
+| Error | Cause | Fix |
+|-------|-------|-----|
+| `[ERROR NumCPU]: the number of available CPUs 1 is less than the required 2` | Small VM | Give it 2 CPUs (or, in a throwaway lab only, `--ignore-preflight-errors=NumCPU`) |
+| `[ERROR Mem]: the system RAM (...) is less than the minimum 1700 MB` | Small VM | More memory |
+| `[ERROR FileContent--proc-sys-net-ipv4-ip_forward]` | IP forwarding off | The sysctl file, then `sysctl --system` |
+| `[ERROR CRI]: container runtime is not running` | containerd stopped, or a wrong socket | `systemctl status containerd`, `sudo crictl info` |
+| `[ERROR Port-6443]: Port 6443 is in use` | A previous attempt is still running | `sudo kubeadm reset`, then try again |
+| `[ERROR FileAvailable--etc-kubernetes-manifests-kube-apiserver.yaml]` | Leftovers from an earlier `init` | `sudo kubeadm reset` |
+| `kubeadm init` hangs at `[wait-control-plane]` and times out | kubelet not running: swap on, or a cgroup driver mismatch | `journalctl -u kubelet -n 50`, then fix swap or `SystemdCgroup` |
+
+## Tricks
+
+<Trick title="Two docs pages hold every command">
+"Installing kubeadm" has the package lines and "Container Runtimes" has the sysctl and containerd settings. Both are
+in the allowed documentation. Copy, paste, change the version in the URL, and you cannot mistype the long `gpg` and
+`deb` lines.
+</Trick>
+
+<Trick title="Prove the runtime before you blame kubeadm">
+`sudo crictl info | head` answers in a second. If it errors, the problem is containerd or its socket, not
+Kubernetes. `sudo crictl ps -a` later shows the control plane containers even when `kubectl` cannot reach the API.
+</Trick>
+
+<Trick title="A restarting kubelet is fine, until init">
+Before `kubeadm init` or `join`, `systemctl status kubelet` shows `activating (auto-restart)`. Do not try to fix it.
+After `init`, the same status means something real: read `journalctl -u kubelet`.
+</Trick>
+
+<Trick title="Cloned VMs: check the product_uuid">
+Machines cloned from one image often share a hostname or `product_uuid`. Two nodes with the same name collide
+silently. `sudo hostnamectl set-hostname node02` before `kubeadm join` saves a confusing hour.
+</Trick>
+
+## Common mistakes
+
+- **Turning swap off with `swapoff -a` only.** It comes back at the next reboot, and the kubelet stops. Comment out
+  the swap line in `/etc/fstab` too.
+- **Leaving containerd on the cgroupfs driver.** Nothing fails at first; nodes become unstable later.
+- **Editing `config.toml` but not restarting containerd.** The setting is read at start.
+- **Mixing minor versions between nodes.** Install the same `kubeadm` and `kubelet` version on every node; pin it with
+  `='1.37.0-*'` when joining an existing cluster.
+- **Forgetting `apt-mark hold`.** An unattended upgrade then replaces the kubelet in the middle of the week.
+- **Running preflight-skipping flags by habit.** `--ignore-preflight-errors=all` turns a clear error into a broken
+  cluster. Skip only a check you understand.
+
+## Recap
+
+- Every node: 2 CPUs and 2 GB (control plane), unique names, open ports.
+- Swap off, permanently; `net.ipv4.ip_forward = 1` in `/etc/sysctl.d/`.
+- containerd with `SystemdCgroup = true`, restarted; check with `crictl info`.
+- `kubelet`, `kubeadm`, `kubectl` from the `pkgs.k8s.io` repository of one minor version, then `apt-mark hold`.
+- The kubelet restarts in a loop until `kubeadm init` or `join`; `kubeadm init phase preflight` checks it all.

@@ -1,0 +1,557 @@
+---
+id: cka-build-an-ha-cluster-with-kubeadm
+section: cluster-installation
+title: "Build an HA cluster with kubeadm: three control planes behind a load balancer"
+summary: "A walkthrough of a highly available kubeadm cluster with stacked etcd: the load balancer, init with --control-plane-endpoint and --upload-certs, control plane joins with --certificate-key, an expired key, failover, removing a node, and external etcd."
+minutes: 22
+competencies:
+  - cka/cluster-architecture-installation-configuration/implement-configure-highly-available-control
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+  - cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+docs:
+  - title: "Kubernetes docs: Creating Highly Available Clusters with kubeadm"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/high-availability/
+  - title: "Kubernetes docs: Options for Highly Available Topology"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/ha-topology/
+  - title: "Kubernetes docs: Set up a High Availability etcd cluster with kubeadm"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/setup-ha-etcd-with-kubeadm/
+  - title: "Kubernetes docs: kubeadm init (uploading control plane certificates)"
+    url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-init/
+  - title: "Kubernetes docs: kubeadm certs"
+    url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-certs/
+  - title: "kubeadm docs: High availability considerations (load balancer options)"
+    url: https://github.com/kubernetes/kubeadm/blob/main/docs/ha-considerations.md
+mock: false
+diagrams:
+  lab:
+    title: "The cluster we build"
+    caption: "One load balancer address, k8s-api.lab.internal, in front of three control plane nodes with stacked etcd. The two workers and kubectl only ever use that address."
+    nodes:
+      - { id: lb, label: "HAProxy", sub: "k8s-api:6443 (.10)", icon: proxy, col: 1, row: 1, tone: primary }
+      - { id: cp1, label: "controlplane1", sub: "192.168.56.11", icon: control-plane, col: 2, row: 0 }
+      - { id: cp2, label: "controlplane2", sub: "192.168.56.12", icon: control-plane, col: 2, row: 1 }
+      - { id: cp3, label: "controlplane3", sub: "192.168.56.13", icon: control-plane, col: 2, row: 2 }
+      - { id: w1, label: "node01", sub: "192.168.56.21", icon: node, col: 0, row: 0 }
+      - { id: w2, label: "node02", sub: "192.168.56.22", icon: node, col: 0, row: 2 }
+    edges:
+      - { from: w1, to: lb }
+      - { from: w2, to: lb }
+      - { from: lb, to: cp1 }
+      - { from: lb, to: cp2 }
+      - { from: lb, to: cp3 }
+  steps:
+    title: "Build order"
+    caption: "Read it as a loop: top row left to right, bottom row right to left. Only the first control plane runs kubeadm init; every other node joins."
+    nodes:
+      - { id: prep, label: "1. Prepare nodes", sub: "all 5 machines", icon: node, col: 0, row: 0 }
+      - { id: lb, label: "2. Load balancer", sub: "points at all 3", icon: proxy, col: 1, row: 0 }
+      - { id: init, label: "3. kubeadm init", sub: "endpoint + certs", icon: process, col: 2, row: 0, tone: primary }
+      - { id: cni, label: "4. CNI plugin", sub: "kubectl apply", icon: config, col: 2, row: 1 }
+      - { id: cpjoin, label: "5. Join CPs", sub: "--control-plane", icon: control-plane, col: 1, row: 1, tone: warning }
+      - { id: wjoin, label: "6. Join workers", sub: "plain join", icon: node, col: 0, row: 1, tone: success }
+    edges:
+      - { from: prep, to: lb, label: "then" }
+      - { from: lb, to: init, label: "then" }
+      - { from: init, to: cni, label: "then" }
+      - { from: cni, to: cpjoin, label: "then" }
+      - { from: cpjoin, to: wjoin, label: "then" }
+  certs:
+    title: "How the second control plane gets the certificates"
+    caption: "Control plane nodes must share the same CAs and keys. --upload-certs encrypts them into a Secret for two hours; the joining node downloads and decrypts them with the certificate key."
+    nodes:
+      - { id: cp1, label: "controlplane1", sub: "kubeadm init", icon: control-plane, col: 0, row: 0, tone: primary }
+      - { id: secret, label: "kubeadm-certs", sub: "Secret, 2 hours", icon: secret, col: 1, row: 0, tone: warning }
+      - { id: cp2, label: "controlplane2", sub: "kubeadm join", icon: control-plane, col: 2, row: 0, tone: primary }
+      - { id: key, label: "Certificate key", sub: "32 bytes, hex", icon: config, col: 1, row: 1 }
+      - { id: pki, label: "Same CAs on cp2", sub: "/etc/kubernetes/pki", icon: file, col: 2, row: 1, tone: success }
+    edges:
+      - { from: cp1, to: secret, label: "encrypts" }
+      - { from: secret, to: cp2, label: "download" }
+      - { from: key, to: cp2, label: "decrypts" }
+      - { from: cp2, to: pki, label: "writes" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Build an HA cluster with kubeadm"
+      narration: >-
+        In this demo we build a highly available cluster with kubeadm. Three control plane nodes, stacked etcd, one
+        load balancer in front, and two workers. You will see that it is the same init and join as before, with three
+        extra flags.
+      visual:
+        kind: title
+        heading: "Build an HA cluster with kubeadm"
+        subheading: "Three control planes behind a load balancer"
+    - id: lab
+      title: "The cluster we build"
+      narration: >-
+        Here is the plan. A load balancer answers on one address, port 6443. Behind it are three control plane nodes.
+        The workers talk only to the load balancer.
+      visual:
+        kind: diagram
+        diagram: lab
+        steps:
+          - [lb]
+          - [cp1, cp2, cp3, lb-cp1, lb-cp2, lb-cp3]
+          - [w1, w2, w1-lb, w2-lb]
+    - id: steps
+      title: "Build order"
+      narration: >-
+        First, prepare all five machines, exactly as in the earlier lesson. Second, set up the load balancer. Third,
+        run kubeadm init on the first control plane only. Fourth, install the network plugin. Fifth, join the other
+        two control planes. And sixth, join the workers.
+      visual:
+        kind: diagram
+        diagram: steps
+        steps:
+          - [prep]
+          - [lb, prep-lb]
+          - [init, lb-init]
+          - [cni, init-cni]
+          - [cpjoin, cni-cpjoin]
+          - [wjoin, cpjoin-wjoin]
+    - id: init
+      title: "Init with an endpoint"
+      narration: >-
+        On the first control plane, two flags make the difference. Control plane endpoint is the load balancer's
+        address, which goes into every certificate and kubeconfig. Upload certs stores the shared certificates in the
+        cluster, encrypted, so the other control planes can fetch them. The output now has two join commands, one for
+        control planes and one for workers.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "sudo kubeadm init --control-plane-endpoint k8s-api.lab.internal:6443 --upload-certs --pod-network-cidr 10.244.0.0/16"
+            out: "Your Kubernetes control-plane has initialized successfully!\n...\nYou can now join any number of control-plane nodes running the following command on each as root:\n\n  kubeadm join k8s-api.lab.internal:6443 --token 9vr73a.a8uxyaju799qwdjv \\\n\t--discovery-token-ca-cert-hash sha256:7c2e6913...ec866 \\\n\t--control-plane --certificate-key f8902e11...e0c07"
+    - id: certs
+      title: "How the certificates travel"
+      narration: >-
+        All control planes must share the same certificate authorities. The first node encrypts them into a Secret
+        called kubeadm certs. The joining node downloads that Secret. The certificate key decrypts it. And the node
+        writes the same CAs to its own disk. The Secret is deleted after two hours.
+      visual:
+        kind: diagram
+        diagram: certs
+        steps:
+          - [cp1]
+          - [secret, cp1-secret]
+          - [cp2, secret-cp2]
+          - [key, key-cp2]
+          - [pki, cp2-pki]
+    - id: join
+      title: "Join the other control planes"
+      narration: >-
+        On the second and third control plane nodes, we run the control plane join command. The control plane flag
+        makes the node a control plane, with its own etcd member. If more than two hours have passed, we upload the
+        certificates again and print a fresh command.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "sudo kubeadm join k8s-api.lab.internal:6443 --token 9vr73a.a8uxyaju799qwdjv --discovery-token-ca-cert-hash sha256:7c2e6913...ec866 --control-plane --certificate-key f8902e11...e0c07"
+            out: "This node has joined the cluster and a new control plane instance was created"
+          - cmd: "sudo kubeadm init phase upload-certs --upload-certs    # on controlplane1, after 2 hours"
+            out: "[upload-certs] Using certificate key:\n3c1b8a52...9f4d"
+          - cmd: "kubeadm token create --print-join-command --certificate-key 3c1b8a52...9f4d"
+            out: "kubeadm join k8s-api.lab.internal:6443 --token ... --control-plane --certificate-key 3c1b8a52...9f4d"
+    - id: verify
+      title: "Check it"
+      narration: >-
+        Now we check. Three control plane nodes, all Ready. And etcd has three members, one on each node.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get nodes"
+            out: "NAME            STATUS   ROLES           AGE   VERSION\ncontrolplane1   Ready    control-plane   12m   v1.37.0\ncontrolplane2   Ready    control-plane   6m    v1.37.0\ncontrolplane3   Ready    control-plane   4m    v1.37.0\nnode01          Ready    <none>          2m    v1.37.0\nnode02          Ready    <none>          1m    v1.37.0"
+          - cmd: "kubectl -n kube-system exec etcd-controlplane1 -- etcdctl ... member list -w table"
+            out: "|  ID  | STATUS  |     NAME      |        PEER ADDRS          |\n| 8e9e | started | controlplane1 | https://192.168.56.11:2380 |\n| 2b3c | started | controlplane2 | https://192.168.56.12:2380 |\n| 5f7a | started | controlplane3 | https://192.168.56.13:2380 |"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Copy the HA commands from the docs page Creating Highly Available Clusters with kubeadm. The control plane
+        endpoint must be set at init. The certificate key lasts two hours, and upload certs makes a new one. And join
+        additional control planes one at a time.
+      visual:
+        kind: points
+        heading: "Keep the marks"
+        items:
+          - "Docs: Creating Highly Available Clusters with kubeadm"
+          - "--control-plane-endpoint at init, never later"
+          - "Key expired? kubeadm init phase upload-certs --upload-certs"
+          - "Join control planes one at a time"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        An HA cluster is init with a control plane endpoint and upload certs. Other control planes join with control
+        plane and the certificate key. Workers join as usual, through the load balancer. Now try the practice
+        questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Load balancer first, pointing at all control planes"
+          - "init --control-plane-endpoint LB:6443 --upload-certs"
+          - "join ... --control-plane --certificate-key KEY"
+          - "Certificate key: 2 hours; tokens: 24 hours"
+---
+
+## What this demo builds
+
+The previous lessons covered the theory of a highly available control plane and a single control plane install.
+This one puts them together: a **stacked etcd** HA cluster, the kubeadm default, built from five prepared machines
+and one load balancer.
+
+| Machine | IP | Role |
+|---------|----|------|
+| `lb` | 192.168.56.10 (`k8s-api.lab.internal`) | HAProxy, TCP 6443 |
+| `controlplane1` to `controlplane3` | 192.168.56.11 to .13 | Control plane with stacked etcd |
+| `node01`, `node02` | 192.168.56.21, .22 | Workers |
+
+<Diagram id="lab" />
+
+<KeyIdea>
+An HA kubeadm cluster is the ordinary install plus three flags. **`--control-plane-endpoint`** (the load
+balancer's address) and **`--upload-certs`** on `kubeadm init`, then **`--control-plane --certificate-key`** on
+`kubeadm join` for each extra control plane. Workers join exactly as before.
+</KeyIdea>
+
+<Diagram id="steps" />
+
+## How it works
+
+### The endpoint is in everything
+
+With `--control-plane-endpoint k8s-api.lab.internal:6443`, kubeadm:
+
+- adds `k8s-api.lab.internal` to the API server certificate's subject alternative names, so TLS is valid whichever
+  control plane answers;
+- writes `server: https://k8s-api.lab.internal:6443` into `admin.conf` and into every kubelet's kubeconfig;
+- stores it as `controlPlaneEndpoint` in the `kubeadm-config` ConfigMap, which every later `join` reads.
+
+A DNS name is better than the load balancer's IP: if the load balancer ever moves, you change one DNS record
+instead of every certificate.
+
+### Sharing the certificates
+
+<Diagram id="certs" />
+
+Every control plane node must use **the same** cluster CA, etcd CA, front-proxy CA and service account key pair;
+otherwise tokens signed by one API server would be rejected by another. There are two ways to get them there:
+
+| Way | How | When |
+|-----|-----|------|
+| **Automatic** (`--upload-certs`) | `init` encrypts the shared files into the Secret `kubeadm-certs` in kube-system; `join --control-plane --certificate-key <key>` downloads and decrypts them | Almost always |
+| Manual | Copy `ca.crt/key`, `sa.key/pub`, `front-proxy-ca.crt/key` and `etcd/ca.crt/key` from `/etc/kubernetes/pki` to each new control plane before `join --control-plane` | Locked-down setups that forbid secrets in the cluster |
+
+The Secret and the key are deleted after **two hours**. That is a safety measure, not a problem: on any existing
+control plane, `sudo kubeadm init phase upload-certs --upload-certs` uploads them again and prints a new key.
+
+<Callout kind="warning" title="Treat the certificate key like a password">
+With the token and the certificate key, anyone who can reach the API server can download the cluster CA's private
+key and become a control plane. Do not paste them into tickets or chats, and let them expire.
+</Callout>
+
+### What `join --control-plane` adds
+
+On a control plane join, kubeadm does everything a worker join does, and then:
+
+1. downloads the shared certificates and generates this node's own (API server, kubelet client, etcd peer);
+2. writes static Pod manifests for kube-apiserver, kube-controller-manager and kube-scheduler;
+3. **adds a new etcd member** to the existing cluster and writes this node's etcd manifest;
+4. labels and taints the node as a control plane.
+
+Step 3 is why control planes should join **one at a time**: etcd grows from one member to two (when the majority is
+two of two), and then to three. Joining two at once while the second member is still syncing risks losing the
+majority.
+
+<DeepDive title="The load balancer, in a few lines">
+The load balancer forwards TCP and checks that each API server answers. A minimal HAProxy configuration on `lb`:
+
+```text
+frontend k8s-api
+    bind *:6443
+    mode tcp
+    default_backend k8s-api
+
+backend k8s-api
+    mode tcp
+    option tcp-check
+    balance roundrobin
+    server controlplane1 192.168.56.11:6443 check fall 3 rise 2
+    server controlplane2 192.168.56.12:6443 check fall 3 rise 2
+    server controlplane3 192.168.56.13:6443 check fall 3 rise 2
+```
+
+Before `kubeadm init`, only `controlplane1` exists and the other two backends show as down; that is fine, the health
+checks bring them in as they join. If the load balancer runs on the control plane nodes themselves (kube-vip, or
+HAProxy plus keepalived), it must listen on a different port or a virtual IP, because 6443 on each node is taken by
+the API server. For production, run two load balancers with a floating virtual IP so that the load balancer is not a
+single point of failure.
+</DeepDive>
+
+## The walkthrough
+
+<Example title="1. Prepare, and check the load balancer">
+Prepare all five machines as in *Prepare nodes for kubeadm*: swap off, IP forwarding, containerd with
+`SystemdCgroup = true`, and the same `kubelet`, `kubeadm` and `kubectl` versions. Set up HAProxy as shown above,
+and make sure every node resolves the name (DNS, or a line in `/etc/hosts`):
+
+```bash
+echo '192.168.56.10 k8s-api.lab.internal' | sudo tee -a /etc/hosts     # on every node
+nc -zv k8s-api.lab.internal 6443
+```
+
+```text
+nc: connect to k8s-api.lab.internal port 6443 (tcp) failed: Connection refused
+```
+
+"Connection refused" is the right answer at this point: the load balancer is listening but has no healthy API
+server behind it yet. A timeout would mean the load balancer itself is not reachable.
+</Example>
+
+<Example title="2. Initialise the first control plane">
+On `controlplane1`:
+
+```bash
+sudo kubeadm init \
+  --control-plane-endpoint k8s-api.lab.internal:6443 \
+  --upload-certs \
+  --apiserver-advertise-address 192.168.56.11 \
+  --pod-network-cidr 10.244.0.0/16
+```
+
+```text
+...
+[upload-certs] Storing the certificates in Secret "kubeadm-certs" in the "kube-system" Namespace
+[upload-certs] Using certificate key:
+f8902e114ef118304e561c3ecd4d0b543adc226b7a07f675f56564185ffe0c07
+...
+Your Kubernetes control-plane has initialized successfully!
+...
+You can now join any number of control-plane nodes running the following command on each as root:
+
+  kubeadm join k8s-api.lab.internal:6443 --token 9vr73a.a8uxyaju799qwdjv \
+	--discovery-token-ca-cert-hash sha256:7c2e69131a36ae2a042a339b33381c6d0d43887e2de83720eff5359e26aec866 \
+	--control-plane --certificate-key f8902e114ef118304e561c3ecd4d0b543adc226b7a07f675f56564185ffe0c07
+
+Please note that the certificate-key gives access to cluster sensitive data, keep it secret!
+As a safeguard, uploaded-certs will be deleted in two hours; If necessary, you can use
+"kubeadm init phase upload-certs --upload-certs" to reload certs afterward.
+
+Then you can join any number of worker nodes by running the following on each as root:
+
+kubeadm join k8s-api.lab.internal:6443 --token 9vr73a.a8uxyaju799qwdjv \
+	--discovery-token-ca-cert-hash sha256:7c2e69131a36ae2a042a339b33381c6d0d43887e2de83720eff5359e26aec866
+```
+
+Save both join commands. Copy `admin.conf` to `~/.kube/config` as before and install the CNI plugin:
+
+```bash
+kubectl apply -f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
+kubectl get nodes
+```
+
+`--apiserver-advertise-address` is this node's own IP; the endpoint is the shared one. Both are needed when a VM
+has more than one network interface.
+</Example>
+
+<Example title="3. Join controlplane2, then controlplane3">
+On `controlplane2`, the control plane join command, with this node's own advertise address added:
+
+```bash
+sudo kubeadm join k8s-api.lab.internal:6443 --token 9vr73a.a8uxyaju799qwdjv \
+  --discovery-token-ca-cert-hash sha256:7c2e69131a36ae2a042a339b33381c6d0d43887e2de83720eff5359e26aec866 \
+  --control-plane --certificate-key f8902e114ef118304e561c3ecd4d0b543adc226b7a07f675f56564185ffe0c07 \
+  --apiserver-advertise-address 192.168.56.12
+```
+
+```text
+[download-certs] Downloading the certificates in Secret "kubeadm-certs" in the "kube-system" Namespace
+...
+[etcd] Announced new etcd member joining to the existing etcd cluster
+...
+This node has joined the cluster and a new control plane instance was created:
+
+* Certificate signing request was sent to apiserver and approval was received.
+* The Kubelet was informed of the new secure connection details.
+* Control plane label and taint were applied to the new node.
+* The Kubernetes control plane instances scaled up.
+* A new etcd member was added to the local/stacked etcd cluster.
+```
+
+Wait until `kubectl get nodes` shows `controlplane2` as `Ready`, then repeat on `controlplane3` with
+`--apiserver-advertise-address 192.168.56.13`.
+</Example>
+
+<Example title="4. When the certificate key has expired">
+Two hours passed and the join fails with an error that the `kubeadm-certs` Secret is not found. On
+`controlplane1` (any existing control plane works):
+
+```bash
+sudo kubeadm init phase upload-certs --upload-certs
+```
+
+```text
+[upload-certs] Storing the certificates in Secret "kubeadm-certs" in the "kube-system" Namespace
+[upload-certs] Using certificate key:
+3c1b8a52d7e04f6a9b2c1d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f4d
+```
+
+Then print a full control plane join line with the new key (and a new token):
+
+```bash
+kubeadm token create --print-join-command \
+  --certificate-key 3c1b8a52d7e04f6a9b2c1d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f4d
+```
+
+Leave out `--certificate-key` and the same command prints a worker join line.
+</Example>
+
+<Example title="5. Join the workers and check the cluster">
+On `node01` and `node02`, the worker join command, as in the previous lesson. Then, from any control plane:
+
+```bash
+kubectl get nodes
+```
+
+```text
+NAME            STATUS   ROLES           AGE   VERSION
+controlplane1   Ready    control-plane   20m   v1.37.0
+controlplane2   Ready    control-plane   12m   v1.37.0
+controlplane3   Ready    control-plane   9m    v1.37.0
+node01          Ready    <none>          3m    v1.37.0
+node02          Ready    <none>          2m    v1.37.0
+```
+
+List the etcd members:
+
+```bash
+kubectl -n kube-system exec etcd-controlplane1 -- etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  member list -w table
+```
+
+```text
++------------------+---------+---------------+----------------------------+----------------------------+
+|        ID        | STATUS  |     NAME      |         PEER ADDRS         |        CLIENT ADDRS        |
++------------------+---------+---------------+----------------------------+----------------------------+
+| 8e9e05c52164694d | started | controlplane1 | https://192.168.56.11:2380 | https://192.168.56.11:2379 |
+| 2b3c8f1a9d0e7c45 | started | controlplane2 | https://192.168.56.12:2380 | https://192.168.56.12:2379 |
+| 5f7a1c3e8b2d4096 | started | controlplane3 | https://192.168.56.13:2380 | https://192.168.56.13:2379 |
++------------------+---------+---------------+----------------------------+----------------------------+
+```
+
+And confirm that clients use the endpoint, not a node:
+
+```bash
+grep server: ~/.kube/config                       # https://k8s-api.lab.internal:6443
+ssh node01 sudo grep server: /etc/kubernetes/kubelet.conf
+```
+</Example>
+
+<Example title="6. Test a failover">
+Shut down `controlplane1` and keep working:
+
+```bash
+ssh controlplane1 sudo poweroff
+sleep 30
+kubectl get nodes
+kubectl create deployment failover-test --image=nginx --replicas=2
+kubectl get pods -l app=failover-test -o wide
+```
+
+`kubectl` still answers (through `controlplane2` or `controlplane3`), `controlplane1` turns `NotReady` after about
+40 seconds, and the new Deployment's Pods are scheduled, because another scheduler took the Lease. etcd runs on two
+of three members, which is still a majority. Power `controlplane1` back on and it rejoins by itself.
+</Example>
+
+<Example title="7. Remove a control plane node">
+To retire `controlplane3` cleanly, first take it out of service, then let `kubeadm reset` remove its etcd member:
+
+```bash
+kubectl drain controlplane3 --ignore-daemonsets            # from another node
+ssh controlplane3 sudo kubeadm reset -f                     # removes its etcd member, then cleans up
+kubectl delete node controlplane3
+```
+
+Remove it from the HAProxy backends too. If the node is already dead and cannot run `reset`, remove its etcd member
+by hand with `etcdctl member remove <ID>` from a healthy member; a dead member left in the list counts against the
+majority.
+</Example>
+
+## The external etcd variant
+
+With external etcd, the etcd cluster is set up first on its own three hosts (the docs page "Set up a High
+Availability etcd cluster with kubeadm" does this with kubeadm itself). Then you copy the etcd CA and the API
+server's etcd client certificate to the first control plane node and initialise it from a config file instead of
+flags:
+
+```yaml
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+kubernetesVersion: v1.37.0
+controlPlaneEndpoint: "k8s-api.lab.internal:6443"
+networking:
+  podSubnet: 10.244.0.0/16
+etcd:
+  external:
+    endpoints:
+      - https://192.168.56.31:2379
+      - https://192.168.56.32:2379
+      - https://192.168.56.33:2379
+    caFile: /etc/kubernetes/pki/etcd/ca.crt
+    certFile: /etc/kubernetes/pki/apiserver-etcd-client.crt
+    keyFile: /etc/kubernetes/pki/apiserver-etcd-client.key
+```
+
+```bash
+sudo kubeadm init --config kubeadm-config.yaml --upload-certs
+```
+
+Everything after that, CNI, control plane joins with `--certificate-key`, workers, is identical. The difference is
+that control plane joins add no etcd member, and that backups and upgrades of etcd are now a separate job.
+
+## Tricks
+
+<Trick title="One docs page has it all">
+"Creating Highly Available Clusters with kubeadm" holds the init and join commands, the certificate re-upload and
+the external etcd config. Search the docs for "kubeadm high availability" and copy from there.
+</Trick>
+
+<Trick title="Two addresses, two jobs">
+`--control-plane-endpoint` is the shared load balancer address, the same on every node. `--apiserver-advertise-address`
+is this node's own IP, different on every control plane. Mixing them up is the most common HA install mistake.
+</Trick>
+
+<Trick title="Expired key? Two commands">
+`sudo kubeadm init phase upload-certs --upload-certs` on an existing control plane prints a new key, then
+`kubeadm token create --print-join-command --certificate-key <new key>` prints the whole control plane join line.
+</Trick>
+
+<Trick title="Check the endpoint in a kubeconfig">
+`grep server: /etc/kubernetes/kubelet.conf` on a worker tells you in one line whether it talks to the load balancer
+or to a single node. On a non-HA cluster it shows a node IP.
+</Trick>
+
+## Common mistakes
+
+- **Running `kubeadm init` without `--control-plane-endpoint`** and trying to add control planes later. kubeadm does
+  not support converting that cluster; rebuild it with the endpoint.
+- **Forgetting `--upload-certs`** at `init`, then joining with `--control-plane` and no certificates. Upload them
+  with `kubeadm init phase upload-certs --upload-certs`, or copy them by hand.
+- **Joining a control plane with the worker command.** Without `--control-plane`, the node becomes a worker.
+- **Joining several control planes at the same time.** Join one, wait for `Ready`, then the next.
+- **Using a node IP as the endpoint.** Then that node is still a single point of failure.
+- **Leaving a dead control plane in the etcd member list.** It still counts towards the majority; remove it.
+
+## Recap
+
+- Load balancer first, on TCP 6443, pointing at every control plane; give it a DNS name.
+- First node: `kubeadm init --control-plane-endpoint <lb>:6443 --upload-certs` (plus the Pod range and its own
+  advertise address).
+- Other control planes, one at a time: the join command with `--control-plane --certificate-key <key>`.
+- The certificate key expires after two hours: `kubeadm init phase upload-certs --upload-certs` makes a new one.
+- Workers join as usual through the endpoint. Check with `kubectl get nodes` and `etcdctl member list`.
+- External etcd: set `etcd.external` in a `ClusterConfiguration` file; the rest is the same.
