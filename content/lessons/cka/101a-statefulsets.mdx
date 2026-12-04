@@ -1,0 +1,584 @@
+---
+id: cka-statefulsets
+section: storage
+title: "StatefulSets: stable names and storage for each Pod"
+summary: "Why databases need more than a Deployment, how a StatefulSet gives each Pod a fixed name, DNS record and PersistentVolumeClaim, how ordered start, scaling and rolling updates with partitions work, what happens to the volumes on delete, and how to build and debug one in the exam."
+minutes: 20
+competencies:
+  - cka/storage/manage-persistent-volumes-persistent-volume
+  - cka/storage/implement-storage-classes-dynamic-volume
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+  - cka/workloads-scheduling/application-deployments-perform-rolling-update
+docs:
+  - title: "Kubernetes docs: StatefulSets"
+    url: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/
+  - title: "Kubernetes docs: StatefulSet Basics (tutorial)"
+    url: https://kubernetes.io/docs/tutorials/stateful-application/basic-stateful-set/
+  - title: "Kubernetes docs: Scale a StatefulSet"
+    url: https://kubernetes.io/docs/tasks/run-application/scale-stateful-set/
+  - title: "Kubernetes docs: Force Delete StatefulSet Pods"
+    url: https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/
+  - title: "Kubernetes API reference: StatefulSet"
+    url: https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/stateful-set-v1/
+mock: false
+diagrams:
+  identity:
+    title: "Each Pod has its own name, address and volume"
+    caption: "The StatefulSet names its Pods db-0, db-1, db-2. The headless Service gives each one a DNS name, and each Pod gets its own PersistentVolumeClaim from the claim template. A replaced db-1 keeps the name, the DNS record and the volume."
+    nodes:
+      - { id: sts, label: "StatefulSet db", sub: "replicas: 3", icon: database, col: 0, row: 1, tone: primary }
+      - { id: svc, label: "Service db", sub: "clusterIP: None", icon: service, col: 0, row: 3, tone: muted }
+      - { id: pod-0, label: "Pod db-0", sub: "db-0.db", icon: pod, col: 1, row: 0, tone: success }
+      - { id: pod-1, label: "Pod db-1", sub: "db-1.db", icon: pod, col: 1, row: 1, tone: success }
+      - { id: pod-2, label: "Pod db-2", sub: "db-2.db", icon: pod, col: 1, row: 2, tone: success }
+      - { id: pvc-0, label: "PVC data-db-0", sub: "Bound", icon: volume, col: 2, row: 0 }
+      - { id: pvc-1, label: "PVC data-db-1", sub: "Bound", icon: volume, col: 2, row: 1 }
+      - { id: pvc-2, label: "PVC data-db-2", sub: "Bound", icon: volume, col: 2, row: 2 }
+    edges:
+      - { from: sts, to: pod-0 }
+      - { from: sts, to: pod-1, label: "creates" }
+      - { from: sts, to: pod-2 }
+      - { from: pod-0, to: pvc-0, label: "mounts" }
+      - { from: pod-1, to: pvc-1, label: "mounts" }
+      - { from: pod-2, to: pvc-2, label: "mounts" }
+      - { from: svc, to: pod-2, label: "DNS per Pod", dashed: true }
+  ordered:
+    title: "OrderedReady: one at a time, in order"
+    caption: "With the default policy, db-1 is created only when db-0 is Running and Ready, and db-2 only when db-1 is. Scaling down removes the highest number first. A Pod that never becomes Ready stops everything after it."
+    nodes:
+      - { id: pod-0, label: "db-0", sub: "Ready", icon: pod, col: 0, row: 0, tone: success }
+      - { id: pod-1, label: "db-1", sub: "starting", icon: pod, col: 1, row: 0, tone: primary }
+      - { id: pod-2, label: "db-2", sub: "waits", icon: pod, col: 2, row: 0, tone: muted }
+    edges:
+      - { from: pod-0, to: pod-1, label: "then" }
+      - { from: pod-1, to: pod-2, label: "then" }
+  update:
+    title: "A rolling update goes from the highest number down"
+    caption: "Pods are replaced one at a time, from db-2 down to db-0, each only after the one before is Ready again. With partition: 2, only Pods numbered 2 or higher are updated: a canary."
+    nodes:
+      - { id: sts, label: "StatefulSet db", sub: "partition: 2", icon: database, col: 0, row: 1, tone: primary }
+      - { id: pod-2, label: "db-2", sub: "new version", icon: pod, col: 1, row: 0, tone: success }
+      - { id: pod-1, label: "db-1", sub: "old, below partition", icon: pod, col: 1, row: 1, tone: muted }
+      - { id: pod-0, label: "db-0", sub: "old, below partition", icon: pod, col: 1, row: 2, tone: muted }
+    edges:
+      - { from: sts, to: pod-2, label: "updated" }
+      - { from: sts, to: pod-1, label: "kept", dashed: true }
+      - { from: sts, to: pod-0, label: "kept", dashed: true }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "StatefulSets"
+      narration: >-
+        A Deployment treats its Pods as interchangeable copies. A database cluster cannot work that way, because each
+        member has its own data and its own role. A StatefulSet gives every Pod a fixed name, a fixed address and a
+        volume of its own. In this lesson you will see how it does that, and how to work with one in the exam.
+      visual:
+        kind: title
+        heading: "StatefulSets"
+        subheading: "Stable names and storage for each Pod"
+    - id: problem
+      title: "Why not a Deployment?"
+      narration: >-
+        Deployment Pods get random names, so a replacement Pod is a stranger. They all share one volume claim, or
+        none. And they start and stop in any order. A database replica needs the opposite: the same name after a
+        restart, its own disk, and a predictable order, so the first member can start before the others join it.
+      visual:
+        kind: points
+        heading: "What stateful apps need"
+        items:
+          - "Deployment: random names, replacement is a stranger"
+          - "Deployment: one shared claim, or none"
+          - "Deployment: any order"
+          - "Stateful app: fixed name, own disk, known order"
+    - id: identity
+      title: "Name, address and volume per Pod"
+      narration: >-
+        Here is a StatefulSet called d b with three replicas. It creates Pods named d b zero, d b one and d b two. Each
+        Pod gets its own claim from the claim template, named data dash d b dash its number. A headless Service called
+        d b gives each Pod a DNS name, such as d b two dot d b. If d b one is deleted, the new d b one gets the same
+        name, the same DNS record and the same claim.
+      visual:
+        kind: diagram
+        diagram: identity
+        steps:
+          - [sts]
+          - [pod-0, pod-1, pod-2, sts-pod-0, sts-pod-1, sts-pod-2]
+          - [pvc-0, pvc-1, pvc-2, pod-0-pvc-0, pod-1-pvc-1, pod-2-pvc-2]
+          - [svc, svc-pod-2]
+          - [pod-1, pvc-1, pod-1-pvc-1]
+    - id: manifest
+      title: "Reading a StatefulSet manifest"
+      narration: >-
+        A StatefulSet looks like a Deployment with two additions. Service name names the headless Service that gives
+        the Pods their DNS names. The selector and template work as you know them. Volume claim templates is a list of
+        claims, and every Pod gets its own copy of each one.
+      visual:
+        kind: code
+        lang: yaml
+        code: |
+          apiVersion: apps/v1
+          kind: StatefulSet
+          metadata:
+            name: db
+          spec:
+            serviceName: db
+            replicas: 3
+            selector:
+              matchLabels: { app: db }
+            template:
+              metadata:
+                labels: { app: db }
+              spec:
+                containers:
+                  - name: db
+                    image: redis:7.4
+                    volumeMounts:
+                      - { name: data, mountPath: /data }
+            volumeClaimTemplates:
+              - metadata: { name: data }
+                spec:
+                  accessModes: [ReadWriteOnce]
+                  resources: { requests: { storage: 1Gi } }
+        steps: ["1-4", "6", "7-18", "19-23"]
+    - id: ordered
+      title: "Ordered start"
+      narration: >-
+        By default, Pods start one at a time, in order. D b zero must be running and ready first. Only then is d b one
+        created, and d b two waits for d b one. Scaling down goes the other way, from the highest number.
+      visual:
+        kind: diagram
+        diagram: ordered
+        steps:
+          - [pod-0]
+          - [pod-1, pod-0-pod-1]
+          - [pod-2, pod-1-pod-2]
+    - id: update
+      title: "Rolling updates and partitions"
+      narration: >-
+        When you change the Pod template, the StatefulSet replaces Pods one at a time, starting with the highest
+        number. With a partition of two, only Pods numbered two and above are updated. D b one and d b zero keep the
+        old version, so d b two works as a canary. Lower the partition to zero to finish the rollout.
+      visual:
+        kind: diagram
+        diagram: update
+        steps:
+          - [sts]
+          - [pod-2, sts-pod-2]
+          - [pod-1, pod-0, sts-pod-1, sts-pod-0]
+    - id: example
+      title: "Create it and look"
+      narration: >-
+        Apply the Service and the StatefulSet together. The Pods appear one after another, with numbered names. Each
+        has its own bound claim. And a lookup of d b zero dot d b from another Pod returns the address of exactly that
+        Pod.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl apply -f db.yaml"
+            out: "service/db created\nstatefulset.apps/db created"
+          - cmd: "kubectl get pods -l app=db"
+            out: "NAME   READY   STATUS    RESTARTS   AGE\ndb-0   1/1     Running   0          40s\ndb-1   1/1     Running   0          30s\ndb-2   1/1     Running   0          20s"
+          - cmd: "kubectl get pvc"
+            out: "NAME        STATUS   VOLUME          CAPACITY   ACCESS MODES   STORAGECLASS   AGE\ndata-db-0   Bound    pvc-5c1e...     1Gi        RWO            standard       40s\ndata-db-1   Bound    pvc-a83f...     1Gi        RWO            standard       30s\ndata-db-2   Bound    pvc-0d72...     1Gi        RWO            standard       20s"
+          - cmd: "kubectl run t --rm -it --image=busybox:1.36 --restart=Never -- nslookup db-0.db"
+            out: "Name:   db-0.db.default.svc.cluster.local\nAddress: 10.244.1.12"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        There is no create command for StatefulSets, so copy the example from the docs or convert a Deployment. Create
+        the headless Service, with cluster IP none, before or with the StatefulSet. Deleting a StatefulSet keeps its
+        claims, so delete them yourself if the task says so. And a Pending claim means a storage class problem, not a
+        StatefulSet problem.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "No kubectl create sts: docs example or converted Deployment"
+          - "Headless Service: clusterIP: None, name = serviceName"
+          - "Deleting the StatefulSet keeps the PVCs"
+          - "PVC Pending? Check the StorageClass"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A StatefulSet gives each Pod a number, a stable name and DNS record through a headless Service, and its own
+        claim from a template. Pods start in order and stop in reverse. Updates go from the highest number down, and a
+        partition holds back the lower ones. The claims outlive the Pods and, by default, the StatefulSet. Now try it
+        yourself in the quiz below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "db-0, db-1, db-2: stable names"
+          - "Headless Service: db-0.db DNS names"
+          - "volumeClaimTemplates: data-db-0, own PVC each"
+          - "Ordered start, reverse stop, partition for canaries"
+          - "PVCs are kept by default"
+---
+
+## Why StatefulSets exist
+
+A Deployment is built for **stateless** applications: every Pod is the same, any Pod can answer any request, and a Pod
+that dies is replaced by a new one with a new random name somewhere else. Nobody cares which Pod is which.
+
+Some applications care a lot. Think of a database with one primary and two replicas, a Kafka cluster, ZooKeeper, etcd
+or Elasticsearch. Each member:
+
+| Needs | Why | What a Deployment gives |
+|-------|-----|-------------------------|
+| **A stable name** | Other members are configured with its name; a primary is "member 0" | A random suffix that changes with every new Pod |
+| **A stable network address** | Replicas connect to the primary by name; clients connect to a chosen member | One Service IP that load-balances over all Pods |
+| **Its own storage, kept across restarts** | Each member holds its own copy or share of the data | One PersistentVolumeClaim shared by all Pods, or none |
+| **A predictable order** | The first member must start and form the cluster before the others join | All Pods at once, in any order |
+
+A **StatefulSet** provides all four. It is still a controller that keeps N Pods running from a template, so most of what
+you know from ReplicaSets and Deployments applies. What changes is that its Pods are **not interchangeable**: each has
+an identity that sticks to it.
+
+<KeyIdea>
+A StatefulSet gives each Pod a number from 0 to N-1, and the number is its identity: the Pod name, its DNS name and
+its own PersistentVolumeClaim all derive from it. A replacement Pod takes over the same number, so it gets the same name
+and the same data.
+</KeyIdea>
+
+<Diagram id="identity" />
+
+## What a StatefulSet is made of
+
+A StatefulSet comes with a **headless Service**. Write them in one file:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: db
+spec:
+  clusterIP: None              # headless: DNS returns the Pod IPs, no virtual IP
+  selector:
+    app: db
+  ports:
+    - port: 6379
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: db
+spec:
+  serviceName: db              # the headless Service above: gives the Pods their DNS names
+  replicas: 3
+  selector:
+    matchLabels:
+      app: db
+  template:
+    metadata:
+      labels:
+        app: db
+    spec:
+      containers:
+        - name: db
+          image: redis:7.4
+          ports:
+            - containerPort: 6379
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:        # one PVC per Pod, per entry
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: standard     # or leave out for the default class
+        resources:
+          requests:
+            storage: 1Gi
+```
+
+The fields that make it different from a Deployment:
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `serviceName` | none | Name of the headless Service that governs the Pods' DNS names. You create that Service yourself. |
+| `volumeClaimTemplates` | none | Claims to create **per Pod**. A Pod's volume with the same name as a template uses its own claim. |
+| `podManagementPolicy` | `OrderedReady` | `OrderedReady` creates and deletes Pods one at a time in order; `Parallel` does them all at once |
+| `updateStrategy` | `RollingUpdate` | `RollingUpdate` (with optional `partition` and `maxUnavailable`) or `OnDelete` |
+| `persistentVolumeClaimRetentionPolicy` | both `Retain` | Whether the claims are deleted when the StatefulSet is deleted (`whenDeleted`) or scaled down (`whenScaled`) |
+| `ordinals.start` | `0` | The first number, if the Pods should be numbered from something else |
+| `minReadySeconds`, `revisionHistoryLimit` | `0`, `10` | As in a Deployment |
+
+## How it works: identity from a number
+
+The **StatefulSet controller** in `kube-controller-manager` works like the ReplicaSet controller with one rule added:
+it manages Pods **by number**. For `replicas: 3` it wants exactly the Pods `db-0`, `db-1` and `db-2`, and it creates the
+missing ones and deletes the extra ones by name.
+
+Everything else hangs off the number:
+
+| Identity | Value for Pod 1 of StatefulSet `db` | Where it comes from |
+|----------|-------------------------------------|---------------------|
+| Pod name and hostname | `db-1` | `<statefulset name>-<number>` |
+| DNS name | `db-1.db.default.svc.cluster.local` | `<pod>.<serviceName>.<namespace>.svc.<cluster domain>` |
+| PVC name | `data-db-1` | `<template name>-<statefulset name>-<number>` |
+| Labels | `statefulset.kubernetes.io/pod-name: db-1`, `apps.kubernetes.io/pod-index: "1"` | Added by the controller |
+
+### Storage that follows the number
+
+When the controller creates `db-1`, it first checks for a PVC called `data-db-1`. If none exists, it creates one from
+the template, and the StorageClass's provisioner makes a PersistentVolume for it, exactly as you saw in the Storage
+Class lesson. If the claim **already exists**, it is reused. That is the whole trick: a replacement `db-1` finds
+`data-db-1` waiting and mounts the same data. The same holds when you scale down from 3 to 2 and back to 3: `db-2`
+comes back with its old volume.
+
+<Callout kind="warning" title="The claims outlive the Pods, and the StatefulSet">
+Deleting a Pod, scaling down or deleting the whole StatefulSet does **not** delete the PVCs by default. That protects
+data from a careless command, and it also means storage keeps costing money and a new StatefulSet with the same name
+picks up the old data. To have Kubernetes delete them, set:
+
+```yaml
+spec:
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Delete      # delete the PVCs when the StatefulSet is deleted
+    whenScaled: Retain       # keep them when scaling down (the default)
+```
+
+Otherwise delete them yourself. The controller copies the StatefulSet's selector labels onto the claims it creates,
+so `kubectl delete pvc -l app=db` finds them; by name works too: `kubectl delete pvc data-db-0 data-db-1 data-db-2`.
+</Callout>
+
+### Names on the network: the headless Service
+
+A normal Service has one virtual IP and spreads connections over its Pods. A database replica that must reach **the
+primary** cannot use that. A **headless** Service (`clusterIP: None`) has no virtual IP; its DNS name returns the Pod
+IPs. When it is the StatefulSet's `serviceName`, each Pod also gets a DNS record of its own:
+
+```text
+db.default.svc.cluster.local          -> all ready Pod IPs (10.244.1.12, 10.244.2.7, 10.244.1.13)
+db-0.db.default.svc.cluster.local     -> 10.244.1.12, only db-0
+db-1.db.default.svc.cluster.local     -> 10.244.2.7, only db-1
+```
+
+Inside the same namespace `db-0.db` is enough. The IP behind `db-0.db` changes when the Pod is recreated, but the name
+stays, so configuration that uses names keeps working. Clients that do not care which member they reach can still use
+a normal ClusterIP Service with the same selector, next to the headless one.
+
+<DeepDive title="Why the Service is not created for you">
+`serviceName` only tells the StatefulSet which Service's domain to put in the Pods' hostnames
+(`spec.subdomain` on each Pod). The DNS records exist only if a headless Service with that name and a matching selector
+exists in the namespace. Forget it, and the Pods run fine but `db-0.db` does not resolve.
+
+Also note that by default the per-Pod record appears only once the Pod is **Ready**. A database that needs to find its
+peers while it is still starting (before its readiness probe passes) sets `publishNotReadyAddresses: true` on the
+headless Service.
+</DeepDive>
+
+## Order: starting, scaling and stopping
+
+<Diagram id="ordered" />
+
+With the default `podManagementPolicy: OrderedReady`:
+
+| Operation | Order |
+|-----------|-------|
+| Create or scale up | `db-0`, then `db-1`, then `db-2`; each is created only when **all lower Pods are Running and Ready** |
+| Scale down | Highest number first: `db-2`, then `db-1`; each is removed only when the one before is fully gone |
+| A Pod fails | Only that Pod is recreated, with the same name |
+
+This order lets a cluster bootstrap safely: `db-0` initialises the cluster, and every later member can join an existing
+member. The price is that a Pod that **never becomes Ready blocks the rest**. If `db-1` fails its readiness probe, `db-2`
+is never created, and a scale-down waits as well.
+
+`podManagementPolicy: Parallel` drops the ordering for scaling: all Pods are created or deleted at once, without
+waiting for readiness. Use it when the members do not depend on each other and you only want stable names and
+storage. The field cannot be changed after creation.
+
+<Callout kind="tip" title="Deleting a StatefulSet is not an ordered stop">
+`kubectl delete statefulset db` removes the Pods in no particular order. If the application needs an orderly shutdown,
+scale to zero first (`kubectl scale sts db --replicas=0`), wait for the Pods to go, then delete the StatefulSet.
+</Callout>
+
+## Updates
+
+<Diagram id="update" />
+
+Changing the Pod template (a new image, an environment variable) starts an update. With `updateStrategy:
+RollingUpdate`, the default:
+
+- Pods are replaced **one at a time, from the highest number down**: `db-2`, then `db-1`, then `db-0`.
+- Each Pod is deleted first and recreated with the same name; it reattaches its own PVC.
+- The controller waits until the new Pod is Running and Ready before it moves to the next lower number.
+
+The lowest numbers usually hold the most important members (the primary is often `db-0`), so they are updated last,
+after the new version has proved itself on the others.
+
+### Partitions: canaries and staged rollouts
+
+`rollingUpdate.partition: N` updates only the Pods whose number is **N or higher**. The others keep the old template,
+even when they are deleted and recreated.
+
+```bash
+kubectl patch sts db -p '{"spec":{"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":2}}}}'
+kubectl set image sts/db db=redis:7.4.1          # only db-2 is updated
+kubectl get pods -l app=db -L controller-revision-hash
+kubectl patch sts db -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":0}}}}'   # now db-1 and db-0
+```
+
+The other strategy, `OnDelete`, never replaces a Pod by itself. A Pod gets the new template only when you delete it.
+That gives you full control, node by node or member by member, at the price of doing it all by hand.
+
+`kubectl rollout status`, `history` and `undo` work on StatefulSets; like DaemonSets, they keep their history in
+ControllerRevisions.
+
+<DeepDive title="A broken update can get stuck">
+With `OrderedReady` and the default rolling update, suppose the new image crashes. `db-2` is replaced, never becomes
+Ready, and the update stops there: good, the damage is limited to one member. Now you roll back with `kubectl rollout
+undo sts/db`. The template goes back to the old version, but the controller still waits for `db-2` to become Ready
+before it does anything, and `db-2` is still the broken Pod.
+
+The documented way out: after reverting the template, **delete the broken Pod** (`kubectl delete pod db-2`). It is
+recreated from the restored template and the StatefulSet carries on. This is called a forced rollback, and it is a
+classic exam trap: the rollback "does not work" until you delete the Pod.
+</DeepDive>
+
+## When a node fails
+
+A Deployment replaces the Pods of a lost node within minutes. A StatefulSet is deliberately more careful. Two Pods
+named `db-1` must never run at the same time, because both would write to the same volume or claim the same role. As
+long as the old `db-1` exists in the API (it shows `Terminating` or `Unknown` because its kubelet cannot confirm it
+stopped), the controller **does not create a new one**.
+
+The Pod is released when the node comes back, when the Node object is deleted, or when an administrator confirms that
+the node is really off: by adding the taint `node.kubernetes.io/out-of-service=nodeshutdown:NoExecute` to the node
+(non-graceful node shutdown), or as a last resort with `kubectl delete pod db-1 --force --grace-period=0`. Force
+deletion only removes the API object; if the old container is in fact still running on a partitioned node, two `db-1`
+may now run. Do it only when you are sure the node is down.
+
+## StatefulSet or something else?
+
+| You want | Use |
+|----------|-----|
+| Members with fixed names, own disks, ordered start (databases, queues, consensus systems) | **StatefulSet** |
+| Interchangeable copies, even if they share one volume | Deployment |
+| One Pod per node | DaemonSet |
+| A single database Pod that just needs its data to survive | A Deployment with `replicas: 1`, `strategy: Recreate` and one PVC works; a StatefulSet with 1 replica is the more common choice, because it also gives a stable name and never runs two copies |
+
+For real production databases, an **operator** (see the Operator Framework lesson) usually manages the StatefulSet for you and adds backups,
+failover and upgrades. Underneath, it is almost always a StatefulSet.
+
+## Using it
+
+<Example title="Create a StatefulSet with its headless Service">
+The task: "create a StatefulSet `web` with 2 replicas of `nginx:1.27` in namespace `shop`, with its own 500Mi volume
+mounted at `/usr/share/nginx/html` in each Pod, and a headless Service `web`".
+
+There is no `kubectl create statefulset`. The fastest route is to generate a Deployment and change it:
+
+```bash
+kubectl -n shop create deployment web --image=nginx:1.27 --replicas=2 \
+  --dry-run=client -o yaml > web.yaml
+kubectl -n shop create service clusterip web --clusterip=None --tcp=80:80 \
+  --dry-run=client -o yaml >> web.yaml
+```
+
+In `web.yaml`: add `---` between the two objects, change `kind: Deployment` to `kind: StatefulSet`, delete `strategy:
+{}`, add `serviceName: web` under `spec`, add a `volumeMounts` entry named `www` to the container, and add a
+`volumeClaimTemplates` entry named `www` (500Mi, `ReadWriteOnce`) at the level of `template`. The Service's selector from `create service` is `app: web`, which matches the labels from `create
+deployment`.
+
+```bash
+kubectl apply -f web.yaml
+kubectl -n shop get sts,pods,pvc
+# statefulset.apps/web   2/2
+# pod/web-0  pod/web-1
+# persistentvolumeclaim/www-web-0  www-web-1   Bound
+```
+</Example>
+
+<Example title="Prove that the data and name survive">
+```bash
+kubectl -n shop exec web-0 -- sh -c 'echo hello from web-0 > /usr/share/nginx/html/index.html'
+kubectl -n shop delete pod web-0
+kubectl -n shop get pods -w                       # web-0 comes back, same name
+kubectl -n shop exec web-0 -- cat /usr/share/nginx/html/index.html   # hello from web-0
+kubectl -n shop run t --rm -it --image=busybox:1.36 --restart=Never -- wget -qO- web-0.web
+```
+</Example>
+
+<Example title="A StatefulSet that stops at web-0">
+`kubectl get pods` shows `web-0 0/1 Pending` and no `web-1`.
+
+```bash
+kubectl -n shop describe pod web-0 | tail -n 5
+# Warning  FailedScheduling  0/3 nodes are available: pod has unbound immediate PersistentVolumeClaims.
+kubectl -n shop get pvc
+# www-web-0   Pending                                      fast    2m
+kubectl -n shop describe pvc www-web-0 | tail -n 3
+# Warning  ProvisioningFailed  storageclass.storage.k8s.io "fast" not found
+```
+
+The chain is: the claim template names a StorageClass that does not exist, so the claim stays `Pending`, so `web-0`
+cannot be scheduled, so `OrderedReady` never creates `web-1`. `volumeClaimTemplates` cannot be edited on an existing
+StatefulSet, so fix the file, delete the StatefulSet **and the Pending claim**, and apply again. Deleting only the
+StatefulSet would leave `www-web-0` behind with the wrong class, and the new `web-0` would reuse it.
+</Example>
+
+<Example title="Scale down and back up">
+```bash
+kubectl -n shop scale sts web --replicas=1        # web-1 is removed, www-web-1 stays
+kubectl -n shop get pvc                           # both claims still Bound
+kubectl -n shop scale sts web --replicas=2        # web-1 returns and mounts www-web-1 again
+```
+</Example>
+
+## Tricks
+
+<Trick title="sts is the short name, and scale works">
+`kubectl get sts`, `kubectl scale sts NAME --replicas=N`, `kubectl rollout status sts/NAME`, `kubectl rollout undo
+sts/NAME`. The `READY` column of `kubectl get sts` reads like a Deployment's: `2/3` means one Pod is missing or not
+ready, and with `OrderedReady` it is the one with the lowest missing number.
+</Trick>
+
+<Trick title="Read the identity straight from the Pod">
+`kubectl get pods -L apps.kubernetes.io/pod-index` shows each Pod's number. `kubectl exec db-1 -- hostname` prints
+`db-1`, which is what the application sees. Many images use the hostname's number to decide their role ("if I am 0, I
+am the primary").
+</Trick>
+
+<Trick title="Most of the spec is frozen">
+Only `replicas`, `template`, `updateStrategy`, `persistentVolumeClaimRetentionPolicy`, `minReadySeconds` and
+`ordinals` can change on an existing StatefulSet. A change to `volumeClaimTemplates`, `serviceName`, `selector` or
+`podManagementPolicy` is rejected with `updates to statefulset spec for fields other than ... are forbidden`. Delete
+and recreate it; add `--cascade=orphan` to keep the Pods running while you do (the new StatefulSet adopts them).
+</Trick>
+
+<Trick title="Bigger volumes without recreating">
+Since the claim template cannot change, grow storage on the claims themselves, if the StorageClass has
+`allowVolumeExpansion: true`: `kubectl patch pvc data-db-0 -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}'`,
+once per Pod. New Pods created later still get the old size from the template.
+</Trick>
+
+## Common mistakes
+
+- **Forgetting the headless Service.** The Pods run, but `db-0.db` does not resolve. Its name must equal
+  `serviceName` and it needs `clusterIP: None`.
+- **Expecting the PVCs to go away.** Deleting the StatefulSet or scaling down keeps them, unless the retention policy
+  says `Delete`.
+- **Adding a `volumes:` entry for the claim template.** The template already provides the volume named `data`; a
+  second `volumes` entry with that name conflicts. Only the `volumeMounts` refer to it.
+- **Using `ReadWriteOnce` and expecting all Pods to share one disk.** Each Pod gets its own claim. If you want one
+  shared volume, that is a normal `persistentVolumeClaim` volume in the Pod template, and probably a Deployment.
+- **Rolling back and waiting forever.** After `rollout undo` of a broken update, delete the Pod that is stuck.
+- **Force-deleting Pods on an unreachable node without thinking.** It can leave two copies writing to one volume.
+- **Deleting the StatefulSet to stop the app in order.** Scale to 0 first; delete does not keep the order.
+
+## Recap
+
+- A **StatefulSet** runs Pods numbered `0` to `N-1` with stable names (`db-0`), stable DNS names through a **headless
+  Service** named in `serviceName` (`db-0.db`), and one **PVC per Pod** from `volumeClaimTemplates` (`data-db-0`).
+- A replacement Pod keeps its number, so it gets the same name and **reuses its claim**. Claims are kept on scale-down
+  and delete unless `persistentVolumeClaimRetentionPolicy` says `Delete`.
+- `OrderedReady` (default) starts Pods one at a time in order, each after the lower ones are Ready, and removes them in
+  reverse. `Parallel` does it all at once.
+- Rolling updates go from the highest number down, one at a time; `partition: N` updates only numbers N and up.
+  `OnDelete` waits for you. A stuck rollback needs the broken Pod deleted.
+- In the exam: no `kubectl create sts`; convert a Deployment, add `serviceName` and `volumeClaimTemplates`, create the
+  headless Service, and check the PVCs and StorageClass when Pods are `Pending`.

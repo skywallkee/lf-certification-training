@@ -82,7 +82,9 @@ section: introduction          # a key from sections.yaml
 ```
 
 To add a lesson, name its section in the front matter and number the file after the lesson before it; never edit
-`sections.yaml` for a lesson. To add a section, append it to `sections.yaml` once (it stays hidden until a lesson
+`sections.yaml` for a lesson. To insert a lesson between two existing ones without renumbering every later file, add a
+letter to the number of the lesson before it: `60a-jobs.mdx` and `60b-cronjobs.mdx` follow `60-...` and come before
+`61-...`. Refer to other lessons by title, not by number, since an insert changes the numbers shown after it. To add a section, append it to `sections.yaml` once (it stays hidden until a lesson
 names it). `pnpm curriculum:validate` fails when a lesson of that cert names no section or an unknown one, when a
 section title starts with "Section", or when a lesson file sits in an earlier section than the file before it
 (lessons are numbered in file order). Lessons created in the admin editor that name no section appear under "More

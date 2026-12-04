@@ -1,0 +1,504 @@
+---
+id: cka-application-failure
+section: troubleshooting
+title: "Application failure: follow the request from the user to the broken part"
+summary: "Find why an application does not work: walk the path of a request (Service, selector, endpoints, readiness, target port, container, dependencies) and read each stuck Pod state to the line that fixes it."
+minutes: 24
+competencies:
+  - cka/troubleshooting/manage-evaluate-container-output-streams
+  - cka/troubleshooting/troubleshoot-services-networking
+  - cka/troubleshooting/monitor-cluster-application-resource-usage
+docs:
+  - title: "Kubernetes docs: Debug Pods"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-pods/
+  - title: "Kubernetes docs: Debug Services"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
+  - title: "Kubernetes docs: Determine the Reason for Pod Failure"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/determine-reason-pod-failure/
+  - title: "Kubernetes docs: Debug Running Pods"
+    url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/
+  - title: "Kubernetes docs: Pod Lifecycle"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/
+mock: false
+diagrams:
+  request-path:
+    title: "The path of one request, and where it breaks"
+    caption: "Check the links from left to right. The first link that is wrong is your fault; everything after it may look broken only because of it."
+    nodes:
+      - { id: client, label: "Client", sub: "curl web-svc:80", icon: user, col: 0, row: 0 }
+      - { id: dns, label: "DNS name", sub: "web-svc.shop", icon: dns, col: 1, row: 0 }
+      - { id: svc, label: "Service", sub: "port 80", icon: service, col: 2, row: 0, tone: primary }
+      - { id: ep, label: "Endpoints", sub: "selector matches", icon: config, col: 3, row: 0, tone: warning }
+      - { id: pod, label: "Pod", sub: "Ready 1/1", icon: pod, col: 3, row: 1 }
+      - { id: ctr, label: "Container", sub: "listens on 8080", icon: container, col: 2, row: 1 }
+      - { id: db, label: "Dependency", sub: "db-svc:5432", icon: database, col: 1, row: 1, tone: muted }
+    edges:
+      - { from: client, to: dns, label: "resolves" }
+      - { from: dns, to: svc, label: "to IP" }
+      - { from: svc, to: ep, label: "selector" }
+      - { from: ep, to: pod, label: "ready only" }
+      - { from: pod, to: ctr, label: "targetPort" }
+      - { from: ctr, to: db, label: "calls" }
+  pod-states:
+    title: "Where a Pod gets stuck tells you who to ask"
+    caption: "A Pod passes the scheduler, then the kubelet pulls the image and builds the container, then your program runs, then probes decide whether it gets traffic. The stage where it stops names the evidence to read."
+    nodes:
+      - { id: pending, label: "Pending", sub: "scheduler, PVC", icon: process, col: 0, row: 0, tone: warning }
+      - { id: pull, label: "ImagePullBackOff", sub: "image, registry", icon: container, col: 1, row: 0, tone: warning }
+      - { id: config, label: "ConfigError", sub: "ConfigMap, Secret", icon: config, col: 2, row: 0, tone: warning }
+      - { id: crash, label: "CrashLoopBackOff", sub: "logs --previous", icon: file, col: 2, row: 1, tone: warning }
+      - { id: notready, label: "Running 0/1", sub: "readiness probe", icon: pod, col: 1, row: 1, tone: warning }
+      - { id: ok, label: "Running 1/1", sub: "in the endpoints", icon: pod, col: 0, row: 1, tone: success }
+    edges:
+      - { from: pending, to: pull, label: "scheduled" }
+      - { from: pull, to: config, label: "pulled" }
+      - { from: config, to: crash, label: "started" }
+      - { from: crash, to: notready, label: "stays up" }
+      - { from: notready, to: ok, label: "probe ok" }
+  selector-mismatch:
+    title: "A Service finds Pods by labels, not by name"
+    caption: "The Service selects app=web, but the Pod template says app=webapp. Nothing is broken on either side, yet the Service has no endpoints and every request fails."
+    nodes:
+      - { id: svc, label: "Service web-svc", sub: "selector app=web", icon: service, col: 0, row: 0, tone: primary }
+      - { id: ep, label: "Endpoints", sub: "<none>", icon: config, col: 1, row: 0, tone: warning }
+      - { id: pod1, label: "Pod web-7d9-a", sub: "app=webapp", icon: pod, col: 2, row: 0 }
+      - { id: pod2, label: "Pod web-7d9-b", sub: "app=webapp", icon: pod, col: 2, row: 1 }
+    edges:
+      - { from: svc, to: ep, label: "finds" }
+      - { from: ep, to: pod1, label: "no match", dashed: true }
+      - { from: ep, to: pod2, label: "no match", dashed: true }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Application failure"
+      narration: >-
+        The most common troubleshooting task gives you an application that does not work, and nothing else. In this
+        lesson you will follow the path of one request from the user to the Pod, and learn to read every state a
+        Pod can get stuck in.
+      visual:
+        kind: title
+        heading: "Application failure"
+        subheading: "Follow the request to the broken part"
+    - id: path
+      title: "The path of one request"
+      narration: >-
+        Picture one request. The client looks up the Service name in DNS. The name gives it the Service IP and port.
+        The Service picks Pods by their labels, and only the ready ones become endpoints. The request reaches the
+        container on its target port. And the container may call a database through yet another Service. Check
+        these links in order, and the first wrong one is your fault.
+      visual:
+        kind: diagram
+        diagram: request-path
+        steps:
+          - [client]
+          - [dns, client-dns]
+          - [svc, dns-svc]
+          - [ep, pod, svc-ep, ep-pod]
+          - [ctr, pod-ctr]
+          - [db, ctr-db]
+          - [client, dns, svc, ep, pod, ctr, db]
+    - id: endpoints
+      title: "Endpoints first"
+      narration: >-
+        The single most useful command is get endpoints. If the Service lists Pod addresses, the Service side is
+        fine and the fault is in the Pods or the ports. If it lists none, either no Pod matches the selector, or none
+        of them is ready.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n shop get endpoints web-svc"
+            out: "NAME      ENDPOINTS   AGE\nweb-svc   <none>      14m"
+          - cmd: "kubectl -n shop get svc web-svc -o jsonpath='{.spec.selector}'"
+            out: "{\"app\":\"web\"}"
+          - cmd: "kubectl -n shop get pods --show-labels"
+            out: "NAME              READY   STATUS    LABELS\nweb-7d9c6-a8x2q   1/1     Running   app=webapp,pod-template-hash=7d9c6"
+    - id: selector
+      title: "A selector that matches nothing"
+      narration: >-
+        Here the Service selects app equals web. The Pods carry app equals webapp. Neither object is wrong on its own,
+        so nothing reports an error. The fix is to make the two agree, usually by correcting the Service selector.
+      visual:
+        kind: diagram
+        diagram: selector-mismatch
+        steps:
+          - [svc]
+          - [pod1, pod2]
+          - [ep, svc-ep, ep-pod1, ep-pod2]
+          - [svc, ep, pod1, pod2]
+    - id: ports
+      title: "Ports that do not line up"
+      narration: >-
+        Endpoints exist, but requests still fail? Compare three numbers. The port is what clients call on the
+        Service. The target port must be the port the container really listens on. And the container port in the Pod
+        spec is only documentation, so trust what the program logs at startup.
+      visual:
+        kind: points
+        heading: "Three numbers"
+        items:
+          - "port: what clients call"
+          - "targetPort: where the app listens"
+          - "containerPort: only a label"
+    - id: states
+      title: "Where a Pod gets stuck"
+      narration: >-
+        Now the Pod itself. Pending means no node was chosen, so ask the scheduler through the events. Image pull back
+        off means the kubelet cannot get the image. A config error means a ConfigMap or Secret it needs is missing. A
+        crash loop means your program starts and exits, so read the logs of the previous run. Running but not ready
+        means the readiness probe fails. Only a ready Pod gets traffic.
+      visual:
+        kind: diagram
+        diagram: pod-states
+        steps:
+          - [pending]
+          - [pull, pending-pull]
+          - [config, pull-config]
+          - [crash, config-crash]
+          - [notready, crash-notready]
+          - [ok, notready-ok]
+    - id: crash
+      title: "Reading a crash loop"
+      narration: >-
+        For a crash loop, describe gives you the last state and its exit code. Here the reason is OOM killed, exit
+        code one hundred thirty seven: the kernel killed the container for using too much memory. The previous flag
+        shows what the program did just before it died. The container spec shows a memory limit far too low for that,
+        so raise it on the Deployment.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n shop describe pod api-5f8b7-x9k2m | grep -A4 'Last State'"
+            out: "    Last State:     Terminated\n      Reason:       OOMKilled\n      Exit Code:    137"
+          - cmd: "kubectl -n shop logs api-5f8b7-x9k2m --previous | tail -n 2"
+            out: "loading product catalogue into memory\nallocated 64Mi cache"
+          - cmd: "kubectl -n shop get deploy api -o jsonpath='{.spec.template.spec.containers[0].resources}'"
+            out: "{\"limits\":{\"memory\":\"32Mi\"},\"requests\":{\"memory\":\"32Mi\"}}"
+          - cmd: "kubectl -n shop set resources deploy/api --limits=memory=256Mi --requests=memory=128Mi"
+            out: "deployment.apps/api resource requirements updated"
+    - id: deps
+      title: "Dependencies"
+      narration: >-
+        Sometimes every Pod is healthy, and the application still fails. Then follow its calls. Read the logs for
+        connection errors, check the name and port it uses for its database, and test that Service the same way. A
+        wrong environment variable is a classic exam fault.
+      visual:
+        kind: points
+        heading: "When the Pods look fine"
+        items:
+          - "Logs: connection refused, unknown host?"
+          - "Which name and port does it call?"
+          - "Does that Service have endpoints?"
+          - "Env vars, ConfigMaps, Secrets"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Test from inside the cluster with a throwaway busybox Pod. Fix the Deployment, never the Pod it owns. Use set
+        image, set env and set resources instead of opening an editor. And remember that get endpoints answers half
+        the questions before you read a single log.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "kubectl run tmp --rm -it --image=busybox"
+          - "Fix the owner, not the Pod"
+          - "kubectl set image, env, resources"
+          - "get endpoints first"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Walk the request: name, Service, selector, endpoints, readiness, target port, container, dependencies. Read
+        the stage where a Pod is stuck, and ask the matching source. Change the owner object and verify with a real
+        request. Now try the practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Walk the request path left to right"
+          - "No endpoints: selector or readiness"
+          - "The stuck stage names the evidence"
+          - "Verify with a real request"
+---
+
+## Why application failures need a path, not a guess
+
+"The application does not work" is the most common exam task, and the vaguest. The fault can be in a dozen places:
+a Service selector with a typo, a target port that points nowhere, an image tag that does not exist, a missing
+ConfigMap key, a memory limit that is too small, a readiness probe on the wrong path, or a database Service that the
+app cannot find. Each one produces the same symptom from the outside: **the request fails**.
+
+The way through is to stop thinking about the application as one thing, and follow the **path one request takes**
+through the cluster. Every hop on that path has one command that tells you whether it works.
+
+<KeyIdea>
+Follow the request: **DNS name → Service → selector → endpoints → ready Pod → target port → container → its
+dependencies**. The first link that is wrong is the fault. If a Pod is stuck, the stage it is stuck in (Pending,
+pulling, configuring, crashing, not ready) tells you which evidence to read.
+</KeyIdea>
+
+## The request path
+
+<Diagram id="request-path" />
+
+| Link | What must be true | How to check |
+|------|-------------------|--------------|
+| DNS name | The client uses the right name (`<svc>.<namespace>`) and DNS works | `nslookup web-svc.shop` from a test Pod |
+| Service | It exists in the right namespace, with the port the client calls | `kubectl -n shop get svc web-svc` |
+| Selector | Its selector matches the **labels on the Pods** (not the Deployment's name) | `get svc -o jsonpath='{.spec.selector}'` vs `get pods --show-labels` |
+| Endpoints | At least one address listed | `kubectl -n shop get endpoints web-svc` (or `get endpointslices -l kubernetes.io/service-name=web-svc`) |
+| Ready Pod | Only Pods that pass their readiness probe are endpoints | `READY 1/1`; `describe pod` for probe failures |
+| Target port | `targetPort` equals the port the program listens on | Logs at startup, `kubectl exec` + `netstat -tlnp` or `ss -tlnp` if present |
+| Container | The program runs and answers | `kubectl logs`, `kubectl exec ... -- wget -qO- localhost:8080` |
+| Dependencies | Names, ports and credentials it uses for its database and other services are right | Env vars, ConfigMaps, Secrets; test that Service the same way |
+
+Two shortcuts save most of the time:
+
+- **`kubectl get endpoints <svc>`** splits the path in half. Addresses listed: the Service side is fine, look at
+  ports and the containers. `<none>`: no Pod matches the selector, or none of them is ready.
+- **A request from inside the cluster** proves the whole path at once:
+
+```bash
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 2 http://web-svc.shop:80
+```
+
+<Callout kind="note" title="Endpoints and EndpointSlices">
+Since Kubernetes 1.33 the old `Endpoints` API is deprecated in favour of `EndpointSlice`, and `kubectl get
+endpoints` prints a warning. It still works and still answers the question. The modern equivalent is
+`kubectl get endpointslices -l kubernetes.io/service-name=web-svc`.
+</Callout>
+
+## Service faults
+
+<Diagram id="selector-mismatch" />
+
+A Service and its Pods are linked by **labels**. A typo on either side breaks the link without an error anywhere:
+both objects are valid, the Service simply selects nothing.
+
+```bash
+kubectl -n shop describe svc web-svc | grep -E 'Selector|TargetPort|Endpoints'
+kubectl -n shop get pods -l app=web          # does the selector find anything?
+kubectl -n shop get pods --show-labels
+```
+
+```text
+Selector:          app=web
+TargetPort:        8080/TCP
+Endpoints:         <none>
+
+No resources found in shop namespace.
+```
+
+Fix the side the task allows you to change, usually the Service:
+
+```bash
+kubectl -n shop patch svc web-svc -p '{"spec":{"selector":{"app":"webapp"}}}'
+kubectl -n shop get endpoints web-svc
+```
+
+The ports are the second classic. Three numbers are involved, and only two of them matter:
+
+| Field | Where | Meaning |
+|-------|-------|---------|
+| `port` | Service | What clients connect to on the Service IP |
+| `targetPort` | Service | Where traffic is sent on the Pod. Must match the port the **program** listens on. Can be a number or the **name** of a container port |
+| `containerPort` | Pod spec | Informational. The program listens wherever it listens, whatever this says. It matters only when `targetPort` refers to it by name |
+| `nodePort` | Service (NodePort) | The port opened on every node, 30000-32767 |
+
+<Callout kind="warning" title="Named target ports">
+If `targetPort: http` and the container defines no port named `http`, the Service has endpoints but every request is
+refused. `kubectl describe svc` still shows `TargetPort: http/TCP`, so look at the Pod's `ports` too.
+</Callout>
+
+## Pod failure states
+
+<Diagram id="pod-states" />
+
+A Pod passes through stages in order: the **scheduler** places it, the **kubelet** pulls the image, builds the
+container from its config (env, volumes, Secrets), your **program** runs, and **probes** decide whether it gets
+traffic. Where it stops tells you who to ask:
+
+| State | Stage | Typical causes | Read |
+|-------|-------|----------------|------|
+| `Pending` | Scheduling | Not enough CPU or memory requested on any node, a taint without a toleration, a nodeSelector or affinity no node matches, a PVC that is not bound | `describe pod` → `FailedScheduling` message; `get pvc` |
+| `ErrImagePull`, `ImagePullBackOff` | Image | Typo in the image name, a tag that does not exist, a private registry without `imagePullSecrets` | `describe pod` events: `not found`, `unauthorized` |
+| `CreateContainerConfigError` | Config | A ConfigMap, Secret or a key in them that does not exist | `describe pod`: `configmap "app-config" not found` |
+| `ContainerCreating` (long) | Volumes, sandbox | A volume that cannot mount, a missing Secret volume, a CNI problem on the node | `describe pod` events: `FailedMount`, `FailedCreatePodSandBox` |
+| `CrashLoopBackOff` | Program | Bad command or args, missing env var, wrong config, cannot reach a dependency, OOMKilled, a liveness probe killing it | `logs --previous`, `Last State` and exit code |
+| `Running`, `0/1` | Readiness | The readiness probe fails: wrong path, wrong port, or the app is really unhealthy | `describe pod`: `Readiness probe failed` |
+| `Completed`, restarting | Program | The command finishes (for example `echo`), and `restartPolicy: Always` starts it again | The command; a long-running process is needed |
+
+<DeepDive title="What the back-off in CrashLoopBackOff means">
+`CrashLoopBackOff` is not an error of its own. It is the kubelet **waiting** before the next restart: 10 seconds,
+then 20, 40, up to five minutes, doubling each time. During the wait the container is not running, so `kubectl logs`
+without `--previous` shows nothing or a half-started container. The `RESTARTS` column counts the attempts. After a
+fix, a Deployment rolls out new Pods with no back-off; a bare Pod keeps its back-off timer until it runs for ten
+minutes or you recreate it.
+</DeepDive>
+
+## Using it
+
+<Example title="ImagePullBackOff">
+```bash
+kubectl -n shop get pods
+kubectl -n shop describe pod web-6b8f9-2kzpq | grep -A6 Events:
+```
+
+```text
+NAME              READY   STATUS             RESTARTS
+web-6b8f9-2kzpq   0/1     ImagePullBackOff   0
+
+  Warning  Failed   12s   kubelet  Failed to pull image "nginx:1.277": ... nginx:1.277: not found
+  Warning  Failed   12s   kubelet  Error: ErrImagePull
+  Normal   BackOff  1s    kubelet  Back-off pulling image "nginx:1.277"
+```
+
+The tag does not exist. Fix it on the Deployment and watch the rollout:
+
+```bash
+kubectl -n shop set image deploy/web nginx=nginx:1.27
+kubectl -n shop rollout status deploy/web
+```
+
+If the message says `unauthorized` or `pull access denied` instead, the image is private: create a
+`docker-registry` Secret and add it as `imagePullSecrets` to the Pod template (or to the ServiceAccount).
+</Example>
+
+<Example title="CreateContainerConfigError">
+```bash
+kubectl -n shop describe pod api-7c5d8-q2w9e | grep -iE 'error|warning'
+```
+
+```text
+  Warning  Failed  4s  kubelet  Error: couldn't find key DB_PASSWORD in Secret shop/db-credentials
+```
+
+Either the key is misspelled in the Pod template, or the Secret lacks it. Compare the two:
+
+```bash
+kubectl -n shop get secret db-credentials -o jsonpath='{.data}' ; echo
+kubectl -n shop get deploy api -o yaml | grep -B2 -A4 secretKeyRef
+```
+
+Fix whichever side is wrong (here the Secret had `DB_PASS`), then the kubelet retries by itself.
+</Example>
+
+<Example title="Running, but never Ready">
+```bash
+kubectl -n shop get pods -l app=web
+kubectl -n shop describe pod -l app=web | grep -E 'Readiness|Unhealthy'
+```
+
+```text
+NAME              READY   STATUS    RESTARTS
+web-5c7d9-m3n8x   0/1     Running   0
+
+    Readiness:  http-get http://:80/healthz delay=0s timeout=1s period=10s
+  Warning  Unhealthy  3s (x9 over 83s)  kubelet  Readiness probe failed: Get "http://10.244.1.7:80/healthz": dial tcp 10.244.1.7:80: connect: connection refused
+```
+
+The probe calls port 80, but `connection refused` says nothing listens there. Check the port the app really uses
+(its logs say `listening on :8080`), then fix the probe's port in the Deployment:
+
+```bash
+kubectl -n shop edit deploy web      # readinessProbe.httpGet.port: 8080
+kubectl -n shop get endpoints web-svc
+```
+
+If the probe were a **liveness** probe, the same mistake would cause restarts and a crash loop instead.
+</Example>
+
+<Example title="Everything is green, the app still fails">
+All Pods are `1/1`, the Service has endpoints, yet the web page shows an error. Follow the next hop:
+
+```bash
+kubectl -n shop logs deploy/web | tail -n 5
+```
+
+```text
+connecting to database mysql:3306 ...
+error: dial tcp: lookup mysql on 10.96.0.10:53: no such host
+```
+
+The app calls `mysql`, but which name does the database Service really have?
+
+```bash
+kubectl -n shop get svc
+kubectl -n shop get deploy web -o jsonpath='{.spec.template.spec.containers[0].env}' ; echo
+```
+
+```text
+NAME          TYPE        CLUSTER-IP     PORT(S)
+mysql-svc     ClusterIP   10.96.144.20   3306/TCP
+web-svc       NodePort    10.96.80.11    80:30080/TCP
+
+[{"name":"DB_HOST","value":"mysql"}]
+```
+
+Point the app at the real name and verify end to end:
+
+```bash
+kubectl -n shop set env deploy/web DB_HOST=mysql-svc
+kubectl -n shop rollout status deploy/web
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- http://web-svc.shop
+```
+
+The task may instead want the Service renamed. Read it carefully: the grader checks what it asked for.
+</Example>
+
+## Tricks
+
+<Trick title="One throwaway Pod for every test">
+A busybox Pod gives you `wget`, `nslookup`, `nc` and `ping` inside the cluster, and disappears when you exit:
+
+```bash
+kubectl run tmp --rm -it --restart=Never --image=busybox:1.36 -- sh
+# inside: wget -qO- -T 2 web-svc.shop:80 ; nslookup web-svc.shop ; nc -zv mysql-svc.shop 3306
+```
+</Trick>
+
+<Trick title="Logs of every Pod of a Deployment">
+`kubectl logs deploy/web` picks one Pod. To see all of them, use the label, with the Pod name as prefix:
+
+```bash
+kubectl -n shop logs -l app=web --prefix --tail=20
+kubectl -n shop logs -l app=web --all-containers --prefix --previous
+```
+</Trick>
+
+<Trick title="Change the owner without an editor">
+These commands edit the Pod template of a Deployment and start a rollout, with no YAML to get wrong:
+
+```bash
+kubectl set image deploy/web web=nginx:1.27
+kubectl set env deploy/web DB_HOST=mysql-svc
+kubectl set resources deploy/web --limits=memory=256Mi
+kubectl set selector svc/web-svc app=webapp     # careful: replaces the whole selector
+```
+</Trick>
+
+<Trick title="Read the reason in one line">
+```bash
+kubectl -n shop get pods -o custom-columns='NAME:.metadata.name,STATE:.status.containerStatuses[0].state,LAST:.status.containerStatuses[0].lastState.terminated.reason'
+```
+</Trick>
+
+## Common mistakes
+
+- **Comparing the selector with the Deployment's name.** A Service selects **Pod labels**. The Deployment's own name
+  and labels do not matter.
+- **Trusting `containerPort`.** It does not open or move anything. The program listens where it listens.
+- **Reading `logs` without `--previous` during a crash loop.** You see the new attempt, not the one that failed.
+- **Editing the Pod.** Most Pod fields cannot be changed, and the ones you can are lost when the ReplicaSet replaces
+  it. Change the Deployment.
+- **Fixing the wrong namespace.** Services resolve by short name only inside their own namespace. From elsewhere it is
+  `<svc>.<namespace>`.
+- **Raising the memory limit blindly.** First confirm `OOMKilled` in `Last State`; exit code 137 can also be a
+  liveness probe that killed a healthy but slow app.
+- **Stopping at `1/1 Running`.** Finish with a real request through the Service, like a user would make.
+
+## Recap
+
+- Walk the request: name, Service, selector, endpoints, readiness, target port, container, dependencies.
+- `kubectl get endpoints` splits the path in two: no endpoints means selector or readiness.
+- The stage a Pod is stuck in names the evidence: events for Pending and pulls, `describe` for config errors,
+  `logs --previous` and the exit code for crash loops, probe events for 0/1.
+- Fix the owner (Deployment), preferably with `kubectl set`, and verify with a request from a test Pod.
