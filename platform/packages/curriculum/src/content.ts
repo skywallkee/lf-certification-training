@@ -298,6 +298,11 @@ export const LabSchema = z
      * context (`kubectl --context <name>`); the first one is the current context.
      */
     setup: z.string().trim().min(1).optional(),
+    /**
+     * Shell run once on the workstation as the learner ("candidate", in their home folder) after `setup`, before the
+     * clock starts: for the files a task starts from (a Kustomize folder, a values file, a broken manifest).
+     */
+    workstationSetup: z.string().trim().min(1).optional(),
     /** Reference solution, run in the workstation by the self-test, shown to the learner after the lab. */
     solution: LabScriptSchema.optional(),
     /**
@@ -407,6 +412,7 @@ export function labColumns(l: LabInput) {
     images: l.images,
     seed: l.seed ?? null,
     setup: l.setup ?? null,
+    workstationSetup: l.workstationSetup ?? null,
     solution: solutions[0]?.script ?? "",
     solutions: l.solutions ?? [],
     wrong: l.wrong,

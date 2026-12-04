@@ -97,6 +97,7 @@ export function labEditOf(row: LabRow): LabEdit {
     ...(row.scenario ? { scenario: row.scenario } : {}),
     ...(row.seed ? { seed: row.seed } : {}),
     ...(row.setup ? { setup: row.setup } : {}),
+    ...(row.workstationSetup ? { workstationSetup: row.workstationSetup } : {}),
     ...(row.solutions.length > 0 ? { solutions: row.solutions.map(({ title, script }) => ({ title, script })) } : { solution: row.solution }),
     wrong: row.wrong.map(({ title, script, fails }) => ({ title, script, fails: fails ?? "" })),
     // The ingest fills in the cluster of single-cluster labs and copies a goal into body; undo both so the file

@@ -273,6 +273,8 @@ export const lab = pgTable(
     /** Kubernetes manifests applied before `setup`: the lab's starting state. */
     seed: text("seed"),
     setup: text("setup"),
+    /** Shell run on the workstation as the learner after `setup`: the files the tasks start from. */
+    workstationSetup: text("workstation_setup"),
     /** The reference solution; with several, the first one (all of them are in `solutions`). */
     solution: text("solution").notNull(),
     /** Named reference solutions, when the lab has more than one way; empty for a single `solution`. */

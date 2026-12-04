@@ -257,6 +257,12 @@ seed: |                            # Kubernetes manifests: the starting state, a
 setup: |                           # optional shell, run in the grader with cluster-admin after the seed: for
                                    # what manifests cannot do (wait for a rollout, break something on purpose)
   kubectl -n shop rollout status deployment/storefront --timeout=90s
+workstationSetup: |                # optional shell, run once on the workstation as the learner (candidate), in
+                                   # their home folder, after setup: the files a task starts from (a Kustomize
+                                   # folder, a values file, a broken manifest). Write them with heredocs.
+  cat > orders-queue.yaml <<'EOF'
+  ...
+  EOF
 tasks:
   - id: rollouts
     title: Let the pipeline roll out the shop
@@ -358,6 +364,20 @@ Things to know when writing checks:
   `rewrite-target`) and `traefik`, and the GatewayClass `traefik` with no Gateway created. The node answers on ports
   80 and 443, so checks and learners reach it with `curl -H 'Host: shop.larkspur.example' http://k8s/`. The lab
   starts once the controller is ready; such a cluster takes about half a minute longer to boot.
+
+- `setup` runs in the grader and cannot reach the learner's files. Put the files a task starts from on the
+  workstation with `workstationSetup` ([ADR 0036](../docs/adr/0036-workstation-files-charts-and-operators-for-labs.md)).
+  It runs as `candidate` in `/home/candidate` once the terminal is up, so the learner owns what it writes.
+- **Helm labs** have no internet either. `lab-chart-repo` in `setup` publishes the charts baked into the lab tools
+  image (`/opt/charts`) as a chart repository on NodePort 30080 of the cluster: the learner runs
+  `helm repo add larkspur http://k8s:30080`. List `nginx:1.29-alpine` in `images`, it serves the repository. The
+  mirror holds Larkspur's own chart `storefront` (versions 1.0.0, 1.1.0 and 1.2.0, whose image does not exist, in
+  [`platform/lab-image/charts`](../platform/lab-image/charts)) and the upstream `metrics-server` chart 3.14.0. Add a
+  chart there, and its images to the lab's `images`. The grader and the workstation both have Helm 4.
+- **Operator labs** install from release manifests baked into the image under `/opt/operators` (today the RabbitMQ
+  Cluster Operator 2.19.2, the last release with its image on Docker Hub). The operator and the images it starts go
+  in the lab's `images`, like any other; so does `rancher/mirrored-library-busybox:1.37.0` when it claims a
+  volume (the local-path provisioner's helper pod runs it).
 
 Before opening a pull request, prove the lab with a real cluster:
 `pnpm --filter @lfct/lab-controller selftest <lab-id>`. On a pull request, CI runs the self-test only for the lab

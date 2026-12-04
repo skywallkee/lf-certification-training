@@ -1,0 +1,158 @@
+id: cka-helm-metrics-from-the-chart-mirror
+title: "Metrics for the cluster, from the chart mirror"
+summary: "Add a Helm repository, install metrics-server from its chart with the values the cluster needs, and look up chart versions."
+lessons: [cka-helm-charts-and-values, cka-helm-basics]
+competencies:
+  - cka/cluster-architecture-installation-configuration/helm-kustomize-install-cluster-components
+type: build
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine, rancher/mirrored-metrics-server:v0.9.1]
+docs:
+  - title: "Helm docs: Using Helm"
+    url: https://helm.sh/docs/intro/using_helm/
+  - title: "metrics-server: Helm chart values"
+    url: https://github.com/kubernetes-sigs/metrics-server/tree/master/charts/metrics-server
+
+scenario: |
+  Larkspur's new cluster cannot answer `kubectl top` yet, so nobody can see which pods eat the nodes. The platform
+  team wants the upstream metrics-server, installed with Helm so that later upgrades are one command.
+
+  The cluster has no internet access. Larkspur mirrors the charts it uses at `http://k8s:30080`, and the images
+  it is allowed to run come from Docker Hub's `rancher/` mirrors, never from `registry.k8s.io`.
+
+# The chart mirror: the charts baked into the lab tools image, served on NodePort 30080 (see lab-chart-repo).
+setup: |
+  lab-chart-repo
+
+tasks:
+  - id: repository
+    title: Add the chart mirror
+    weight: 15
+    goal: |
+      Add the mirror at `http://k8s:30080` to your Helm as a repository named `larkspur`, so that
+      `helm search repo larkspur` lists its charts.
+    hints:
+      - "Helm keeps a list of repositories per user. Which `helm repo` subcommand adds one?"
+      - "After adding a repository, Helm needs its index before searching works. See 'Repositories' in the Helm basics lesson."
+      - "Add it under the name `larkspur`, then refresh the index and search."
+    checks:
+      - id: repo-added
+        description: Your Helm has the repository larkspur at http://k8s:30080
+        failMessage: Your Helm has no repository named larkspur that points at http://k8s:30080.
+        runIn: workstation
+        script: |
+          HOME=/home/candidate helm repo list -o json | jq -e '.[] | select(.name == "larkspur" and (.url | test("^http://k8s:30080/?$")))' >/dev/null
+
+  - id: install
+    title: Install metrics-server from its chart
+    weight: 70
+    goal: |
+      Install the chart `metrics-server`, version `3.14.0`, from the mirror as the release `metrics-server` in the
+      namespace `kube-system`, with these values:
+
+      - the image `rancher/mirrored-metrics-server`, tag `v0.9.1` (the chart's default image is on
+        `registry.k8s.io`, which this cluster cannot reach);
+      - two replicas, so that `kubectl top` and the autoscalers keep working while one of them restarts.
+
+      When it is done, `kubectl top nodes` and `kubectl top pods -A` show numbers.
+    hints:
+      - "`helm show values larkspur/metrics-server --version 3.14.0` prints every value the chart takes, with comments."
+      - "Values can be set one by one with `--set` or all at once from a file with `-f`. See 'Values' in the charts and values lesson."
+      - "The image is `image.repository` and `image.tag`, the copies are `replicas`. Install with `-n kube-system --version 3.14.0`."
+    checks:
+      - id: release
+        description: The release metrics-server in kube-system is deployed from chart metrics-server 3.14.0
+        failMessage: There is no deployed Helm release metrics-server of chart version 3.14.0 in kube-system.
+        wait: 30s
+        script: |
+          helm -n kube-system list -o json | jq -e '.[] | select(.name == "metrics-server" and .chart == "metrics-server-3.14.0" and .status == "deployed")' >/dev/null
+      - id: image-from-mirror
+        description: metrics-server runs the image rancher/mirrored-metrics-server:v0.9.1
+        failMessage: The metrics-server Deployment does not run rancher/mirrored-metrics-server:v0.9.1.
+        script: |
+          images=$(kubectl -n kube-system get deployment -l app.kubernetes.io/instance=metrics-server -o jsonpath='{.items[*].spec.template.spec.containers[*].image}')
+          [ -n "$images" ]
+          for image in $images; do
+            case "$image" in rancher/mirrored-metrics-server:v0.9.1|docker.io/rancher/mirrored-metrics-server:v0.9.1) ;; *) exit 1 ;; esac
+          done
+      - id: two-replicas
+        description: metrics-server runs two ready replicas
+        failMessage: metrics-server does not run two ready replicas.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n kube-system get deployment -l app.kubernetes.io/instance=metrics-server -o jsonpath='{.items[*].spec.replicas} {.items[*].status.readyReplicas}')" = "2 2" ]
+      - id: metrics
+        description: kubectl top shows node and pod metrics
+        failMessage: kubectl top nodes does not show metrics yet. Check that the metrics-server pod is ready and what its log says.
+        wait: 120s
+        script: |
+          kubectl top nodes --no-headers | grep -q .
+          kubectl top pods -n kube-system --no-headers | grep -q .
+
+  - id: versions
+    title: Find the newest storefront chart
+    weight: 15
+    goal: |
+      The shop team asks which versions of their chart `storefront` the mirror holds. Write the **newest**
+      chart version (only the version, such as `0.1.0`) to `/opt/answers/storefront-latest.txt`.
+    hints:
+      - "`helm search repo` shows only the newest version of each chart by default."
+      - "Add `--versions` to see all of them, and mind the difference between the chart version and the app version."
+      - "Search for `larkspur/storefront`, take the CHART VERSION column of the first line."
+    checks:
+      - id: latest-version
+        description: The answer file names chart version 1.2.0
+        failMessage: /opt/answers/storefront-latest.txt does not hold the newest chart version of storefront.
+        runIn: workstation
+        script: |
+          [ "$(tr -d ' \r\n' < /opt/answers/storefront-latest.txt)" = 1.2.0 ]
+
+solutions:
+  - title: Values on the command line
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm repo update
+      helm install metrics-server larkspur/metrics-server --version 3.14.0 -n kube-system \
+        --set image.repository=rancher/mirrored-metrics-server --set image.tag=v0.9.1 \
+        --set replicas=2
+      helm search repo larkspur/storefront -o json | jq -r '.[0].version' > /opt/answers/storefront-latest.txt
+  - title: A values file, and upgrade --install
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm search repo larkspur/storefront --versions
+      echo 1.2.0 > /opt/answers/storefront-latest.txt
+      cat > metrics-values.yaml <<'EOF'
+      image:
+        repository: rancher/mirrored-metrics-server
+        tag: v0.9.1
+      replicas: 2
+      EOF
+      helm upgrade --install metrics-server larkspur/metrics-server --version 3.14.0 \
+        --namespace kube-system -f metrics-values.yaml --wait
+
+wrong:
+  - title: The chart's default image, from a registry the cluster cannot reach
+    fails: image-from-mirror
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm install metrics-server larkspur/metrics-server --version 3.14.0 -n kube-system \
+        --set replicas=2
+  - title: Installed into the default namespace
+    fails: release
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm install metrics-server larkspur/metrics-server --version 3.14.0 \
+        --set image.repository=rancher/mirrored-metrics-server --set image.tag=v0.9.1 \
+        --set replicas=2
+  - title: The app version instead of the chart version
+    fails: latest-version
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm search repo larkspur/storefront -o json | jq -r '.[0].app_version' > /opt/answers/storefront-latest.txt
+  - title: The chart's default of one replica
+    fails: two-replicas
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm install metrics-server larkspur/metrics-server --version 3.14.0 -n kube-system \
+        --set image.repository=rancher/mirrored-metrics-server --set image.tag=v0.9.1

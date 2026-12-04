@@ -38,3 +38,4 @@ in the code. To change a decision, add a new record that supersedes the old one.
 | [0033](0033-multi-node-and-kubeadm-lab-clusters.md) | Lab clusters with worker nodes, and a kubeadm cluster type on kind's node image: static pods, etcd, ssh to nodes, offline upgrade | Accepted |
 | [0034](0034-grading-runs-in-the-background.md) | Grading runs in the background with live progress, and a lab's tasks wait for their outcomes side by side | Accepted |
 | [0035](0035-public-access-with-tailscale-funnel.md) | Public access with Tailscale Funnel: the terminal under the app's port, docs on 8443 and 10000, and invite-only sign-ups | Accepted |
+| [0036](0036-workstation-files-charts-and-operators-for-labs.md) | Labs can put starting files on the workstation (`workstationSetup`), and Helm 4, a chart mirror and operator manifests are baked into the lab tools image | Accepted |
