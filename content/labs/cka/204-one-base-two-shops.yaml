@@ -1,0 +1,413 @@
+id: cka-kustomize-one-base-two-shops
+title: "One base, two shops"
+summary: "Repair a Kustomize overlay that no longer builds, then write the production overlay from the same base."
+lessons: [cka-kustomize-patches-and-overlays, cka-kustomize-basics]
+competencies:
+  - cka/cluster-architecture-installation-configuration/helm-kustomize-install-cluster-components
+type: build
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Declarative management of Kubernetes objects using Kustomize"
+    url: https://kubernetes.io/docs/tasks/manage-kubernetes-objects/kustomization/
+  - title: "Kustomize docs: patches"
+    url: https://kubectl.docs.kubernetes.io/references/kustomize/kustomization/patches/
+
+scenario: |
+  The shop team keeps the storefront's manifests in `~/storefront`: one base in `base/`, and one overlay per
+  environment in `overlays/`. Someone renamed things in the dev overlay last week and it has not built since.
+  Production is next: the team wants it on the cluster from the same base, never from a copy of it.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop-dev
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop-prod
+
+# The team's folder: the base, and a dev overlay whose patch names a Deployment that does not exist.
+workstationSetup: |
+  mkdir -p storefront/base storefront/overlays/dev
+  cat > storefront/base/kustomization.yaml <<'EOF'
+  apiVersion: kustomize.config.k8s.io/v1beta1
+  kind: Kustomization
+  resources:
+    - deployment.yaml
+    - service.yaml
+  configMapGenerator:
+    - name: storefront-config
+      literals:
+        - APP_ENV=base
+        - CURRENCY=EUR
+  EOF
+  cat > storefront/base/deployment.yaml <<'EOF'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    labels:
+      app: storefront
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: storefront
+    template:
+      metadata:
+        labels:
+          app: storefront
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            ports:
+              - containerPort: 80
+            envFrom:
+              - configMapRef:
+                  name: storefront-config
+            resources:
+              requests:
+                cpu: 50m
+                memory: 64Mi
+  EOF
+  cat > storefront/base/service.yaml <<'EOF'
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: storefront
+  spec:
+    selector:
+      app: storefront
+    ports:
+      - port: 80
+        targetPort: 80
+  EOF
+  cat > storefront/overlays/dev/kustomization.yaml <<'EOF'
+  apiVersion: kustomize.config.k8s.io/v1beta1
+  kind: Kustomization
+  namespace: shop-dev
+  resources:
+    - ../../base
+  labels:
+    - pairs:
+        env: dev
+  patches:
+    - path: one-copy.yaml
+  configMapGenerator:
+    - name: storefront-config
+      behavior: merge
+      literals:
+        - APP_ENV=dev
+  EOF
+  cat > storefront/overlays/dev/one-copy.yaml <<'EOF'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: store-front
+  spec:
+    replicas: 1
+  EOF
+
+tasks:
+  - id: dev
+    title: Repair the dev overlay
+    weight: 40
+    goal: |
+      Make `~/storefront/overlays/dev` build again, without changing what it asks for (one copy, the label
+      `env: dev`, `APP_ENV=dev`), and apply it, so that the storefront runs in `shop-dev` exactly as the overlay
+      describes it.
+    hints:
+      - "`kubectl kustomize ~/storefront/overlays/dev` builds the overlay without applying it, and says why it fails."
+      - "A patch finds its target by kind and name. Compare the name in the patch with the name in the base."
+      - "Fix the name in `one-copy.yaml`, check the output of `kubectl kustomize`, then `kubectl apply -k` the overlay."
+    checks:
+      - id: dev-matches
+        description: shop-dev runs what the dev overlay describes
+        failMessage: The dev overlay does not build yet, or shop-dev does not match it (kubectl diff -k shows differences).
+        runIn: workstation
+        wait: 30s
+        script: |
+          kubectl --kubeconfig /home/candidate/.kube/config diff -k /home/candidate/storefront/overlays/dev >/dev/null
+      - id: dev-running
+        description: One copy of the storefront is ready in shop-dev, with env=dev and APP_ENV=dev
+        failMessage: shop-dev does not run one ready storefront copy labelled env=dev with APP_ENV=dev.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop-dev get deployment storefront -o jsonpath='{.spec.replicas} {.status.readyReplicas} {.metadata.labels.env}')" = "1 1 dev" ]
+          kubectl -n shop-dev rollout status deployment/storefront --timeout=5s >/dev/null
+          [ "$(kubectl -n shop-dev exec deployment/storefront -- printenv APP_ENV)" = dev ]
+
+  - id: prod
+    title: Write the production overlay
+    weight: 60
+    goal: |
+      Create the overlay `~/storefront/overlays/prod` from the same base, so that `kubectl apply -k` of that
+      folder alone puts the storefront in `shop-prod` with:
+
+      - three copies;
+      - the label `env: prod` on everything it creates;
+      - `APP_ENV=prod` (and still `CURRENCY=EUR`) in the container's environment;
+      - a memory limit of `256Mi` on the container `web`.
+
+      Apply it. The base stays as it is: dev keeps using it.
+    hints:
+      - "Start from a copy of the dev overlay's kustomization.yaml: the same base, another namespace and label."
+      - "Copies can be set with `replicas:` or a patch; a limit needs a patch on the container. See 'Patches' in the lesson."
+      - "Merge the generated ConfigMap with `behavior: merge`, so that only APP_ENV changes. Then check with `kubectl kustomize` before you apply."
+    checks:
+      - id: base-unchanged
+        guard: true
+        description: The base is unchanged
+        failMessage: The files in ~/storefront/base were changed. Make production's differences in its overlay.
+        runIn: workstation
+        script: |
+          cd /home/candidate/storefront/base
+          sha256sum -c --quiet <<'EOF'
+          016b8a822780354b3eda641dc9d0c50c18129ab2da90f5ef12341390ae4c0f82  kustomization.yaml
+          5ed7fefea797886da56a09cf36112e40b581a36bfc2f50aa66df8754b3f9d333  deployment.yaml
+          7793d1d82e8f85befd2af2acded540fdfc48bb5d801381ae0f9b8de024094b5a  service.yaml
+          EOF
+      - id: prod-matches
+        description: shop-prod runs what the prod overlay describes
+        failMessage: ~/storefront/overlays/prod does not build, or shop-prod does not match it (kubectl diff -k shows differences).
+        runIn: workstation
+        wait: 30s
+        script: |
+          out=$(kubectl kustomize /home/candidate/storefront/overlays/prod)
+          echo "$out" | grep -q 'namespace: shop-prod'
+          kubectl --kubeconfig /home/candidate/.kube/config diff -k /home/candidate/storefront/overlays/prod >/dev/null
+      - id: prod-shape
+        description: Three ready copies in shop-prod, labelled env=prod, with a 256Mi memory limit on web
+        failMessage: shop-prod does not run three ready copies labelled env=prod with a 256Mi memory limit on web.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop-prod get deployment storefront -o jsonpath='{.spec.replicas} {.status.readyReplicas} {.metadata.labels.env}')" = "3 3 prod" ]
+          [ "$(kubectl -n shop-prod get deployment storefront -o jsonpath='{.spec.template.spec.containers[?(@.name=="web")].resources.limits.memory}')" = 256Mi ]
+          [ "$(kubectl -n shop-prod get service storefront -o jsonpath='{.metadata.labels.env}')" = prod ]
+      - id: prod-env
+        description: The production copies run with APP_ENV=prod and CURRENCY=EUR
+        failMessage: The storefront in shop-prod does not run with APP_ENV=prod and CURRENCY=EUR.
+        wait: 30s
+        script: |
+          kubectl -n shop-prod rollout status deployment/storefront --timeout=5s >/dev/null
+          [ "$(kubectl -n shop-prod exec deployment/storefront -- printenv APP_ENV)" = prod ]
+          [ "$(kubectl -n shop-prod exec deployment/storefront -- printenv CURRENCY)" = EUR ]
+
+solutions:
+  - title: Fix the patch name; prod with replicas and a strategic merge patch
+    script: |
+      cd ~/storefront
+      sed -i 's/name: store-front/name: storefront/' overlays/dev/one-copy.yaml
+      kubectl kustomize overlays/dev
+      kubectl apply -k overlays/dev
+      mkdir -p overlays/prod
+      cat > overlays/prod/kustomization.yaml <<'EOF'
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      namespace: shop-prod
+      resources:
+        - ../../base
+      labels:
+        - pairs:
+            env: prod
+      replicas:
+        - name: storefront
+          count: 3
+      patches:
+        - path: memory-limit.yaml
+      configMapGenerator:
+        - name: storefront-config
+          behavior: merge
+          literals:
+            - APP_ENV=prod
+      EOF
+      cat > overlays/prod/memory-limit.yaml <<'EOF'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: storefront
+      spec:
+        template:
+          spec:
+            containers:
+              - name: web
+                resources:
+                  limits:
+                    memory: 256Mi
+      EOF
+      kubectl apply -k overlays/prod
+      kubectl -n shop-prod rollout status deployment/storefront --timeout=120s
+  - title: Fix the patch with a target; prod with inline JSON 6902 patches
+    script: |
+      cd ~/storefront/overlays/dev
+      cat > kustomization.yaml <<'EOF'
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      namespace: shop-dev
+      resources:
+        - ../../base
+      labels:
+        - pairs:
+            env: dev
+      patches:
+        - path: one-copy.yaml
+          target:
+            kind: Deployment
+            name: storefront
+      configMapGenerator:
+        - name: storefront-config
+          behavior: merge
+          literals:
+            - APP_ENV=dev
+      EOF
+      kubectl kustomize . | kubectl apply -f -
+      mkdir -p ../prod && cd ../prod
+      cat > kustomization.yaml <<'EOF'
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      namespace: shop-prod
+      resources:
+        - ../../base
+      labels:
+        - pairs:
+            env: prod
+      patches:
+        - target:
+            kind: Deployment
+            name: storefront
+          patch: |-
+            - op: replace
+              path: /spec/replicas
+              value: 3
+            - op: add
+              path: /spec/template/spec/containers/0/resources/limits
+              value:
+                memory: 256Mi
+      configMapGenerator:
+        - name: storefront-config
+          behavior: merge
+          literals:
+            - APP_ENV=prod
+      EOF
+      kubectl apply -k .
+      kubectl -n shop-prod rollout status deployment/storefront --timeout=120s
+
+wrong:
+  - title: Production's values written into the base
+    fails: base-unchanged
+    script: |
+      cd ~/storefront
+      sed -i 's/name: store-front/name: storefront/' overlays/dev/one-copy.yaml
+      kubectl apply -k overlays/dev
+      sed -i 's/replicas: 2/replicas: 3/' base/deployment.yaml
+      mkdir -p overlays/prod
+      cat > overlays/prod/kustomization.yaml <<'EOF'
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      namespace: shop-prod
+      resources:
+        - ../../base
+      labels:
+        - pairs:
+            env: prod
+      patches:
+        - patch: |-
+            apiVersion: apps/v1
+            kind: Deployment
+            metadata:
+              name: storefront
+            spec:
+              template:
+                spec:
+                  containers:
+                    - name: web
+                      resources:
+                        limits:
+                          memory: 256Mi
+      configMapGenerator:
+        - name: storefront-config
+          behavior: merge
+          literals:
+            - APP_ENV=prod
+      EOF
+      kubectl apply -k overlays/prod
+  - title: A prod overlay without a namespace, applied with -n
+    fails: prod-matches
+    script: |
+      cd ~/storefront
+      mkdir -p overlays/prod
+      cat > overlays/prod/kustomization.yaml <<'EOF'
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      resources:
+        - ../../base
+      labels:
+        - pairs:
+            env: prod
+      replicas:
+        - name: storefront
+          count: 3
+      patches:
+        - patch: |-
+            apiVersion: apps/v1
+            kind: Deployment
+            metadata:
+              name: storefront
+            spec:
+              template:
+                spec:
+                  containers:
+                    - name: web
+                      resources:
+                        limits:
+                          memory: 256Mi
+      configMapGenerator:
+        - name: storefront-config
+          behavior: merge
+          literals:
+            - APP_ENV=prod
+      EOF
+      kubectl apply -k overlays/prod -n shop-prod
+  - title: A new ConfigMap that replaces the base's, which drops CURRENCY
+    fails: prod-env
+    script: |
+      cd ~/storefront
+      mkdir -p overlays/prod
+      cat > overlays/prod/kustomization.yaml <<'EOF'
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      namespace: shop-prod
+      resources:
+        - ../../base
+      labels:
+        - pairs:
+            env: prod
+      replicas:
+        - name: storefront
+          count: 3
+      patches:
+        - patch: |-
+            apiVersion: apps/v1
+            kind: Deployment
+            metadata:
+              name: storefront
+            spec:
+              template:
+                spec:
+                  containers:
+                    - name: web
+                      resources:
+                        limits:
+                          memory: 256Mi
+      configMapGenerator:
+        - name: storefront-config
+          behavior: replace
+          literals:
+            - APP_ENV=prod
+      EOF
+      kubectl apply -k overlays/prod

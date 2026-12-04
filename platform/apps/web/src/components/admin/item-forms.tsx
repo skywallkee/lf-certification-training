@@ -362,6 +362,7 @@ export function LabForm({ value, onChange, certs, isNew, isMock }: FormProps & {
       <StringListField label="Container images" hint="Preloaded into every cluster before the learner starts." mono value={strs(value.images)} addLabel="Add image" onChange={(images) => set({ images })} />
       <DocLinksField label="Docs" value={docs(value.docs)} onChange={(d) => set({ docs: d })} />
       <TextAreaField label="Setup script (optional)" hint="Runs once in the grader with cluster-admin before the terminal opens. Use kubectl --context <cluster>." mono rows={5} value={str(value.setup)} onChange={(setup) => set({ setup: setup || undefined })} />
+      <TextAreaField label="Workstation files script (optional)" hint="Runs once in the learner's terminal as candidate, in their home folder, after the setup script: for the files the tasks start from." mono rows={4} value={str(value.workstationSetup)} onChange={(workstationSetup) => set({ workstationSetup: workstationSetup || undefined })} />
       {isMock ? null : (
         <>
           <div className="grid gap-5 sm:grid-cols-2">

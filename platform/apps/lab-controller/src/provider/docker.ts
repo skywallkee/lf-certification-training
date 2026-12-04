@@ -446,6 +446,12 @@ export class DockerProvider implements LabProvider {
       "the terminal did not start",
       "workstation",
     );
+    // The terminal is up, so the learner's home and kubeconfig are in place: now the files the tasks start from.
+    if (lab.workstationSetup) {
+      await ctx.onStep("terminal", "Putting your starting files in place");
+      const result = await this.exec(sessionId, resources, "workstation", `set -e\ncd "$HOME"\n${lab.workstationSetup}`, { asCandidate: true, timeoutMs: 60_000 });
+      if (result.exitCode !== 0) throw new Error(`the workstation files could not be made: ${result.output.slice(-500)}`);
+    }
     return resources;
   }
 

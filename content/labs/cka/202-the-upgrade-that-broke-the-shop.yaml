@@ -1,0 +1,154 @@
+id: cka-helm-the-upgrade-that-broke-the-shop
+title: "The upgrade that broke the shop"
+summary: "Roll a Helm release back to the revision that worked, then upgrade it again without losing its values."
+lessons: [cka-helm-upgrades-and-rollbacks, cka-helm-charts-and-values]
+competencies:
+  - cka/cluster-architecture-installation-configuration/helm-kustomize-install-cluster-components
+  - cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+type: fix
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Helm docs: helm upgrade"
+    url: https://helm.sh/docs/helm/helm_upgrade/
+  - title: "Helm docs: helm rollback"
+    url: https://helm.sh/docs/helm/helm_rollback/
+
+scenario: |
+  The shop's front page runs as the Helm release `storefront` in the namespace `shop`, from Larkspur's chart
+  mirror at `http://k8s:30080` (add it to your Helm first if you want to search it). Last night someone upgraded
+  the release to chart `1.2.0`, and the new pods have not started since. The old ones still serve, but nobody
+  can ship a change until the release is healthy again.
+
+# The mirror, then the release as it stood before last night (revision 1: chart 1.0.0 with the shop's values),
+# then last night's upgrade (revision 2: chart 1.2.0, whose image comes from a registry that does not exist).
+setup: |
+  lab-chart-repo
+  helm repo add larkspur http://k8s:30080 >/dev/null
+  cat > /tmp/storefront-values.yaml <<'EOF'
+  replicaCount: 3
+  banner: "Winter sale: 20% off tents"
+  EOF
+  helm install storefront larkspur/storefront --version 1.0.0 -n shop --create-namespace \
+    -f /tmp/storefront-values.yaml --wait --timeout 120s >/dev/null
+  helm upgrade storefront larkspur/storefront --version 1.2.0 -n shop >/dev/null
+  timeout 60 sh -c 'until kubectl -n shop get pods -o jsonpath="{.items[*].status.containerStatuses[*].state.waiting.reason}" | grep -qE "ErrImagePull|ImagePullBackOff|ErrImageNeverPull"; do sleep 2; done'
+
+tasks:
+  - id: rollback
+    title: Back to the revision that worked
+    weight: 45
+    goal: |
+      Bring `storefront` back to the revision it ran before last night's upgrade, with Helm, so that all of its
+      copies run and are ready. The release keeps its history: the team wants to see later what went wrong in
+      revision 2.
+    hints:
+      - "`helm history storefront -n shop` lists every revision with its chart version and status."
+      - "Helm can return a release to an earlier revision; it adds a new revision that copies the old one. See 'Rolling back' in the lesson."
+      - "Roll back to revision 1, then watch the Deployment's rollout until every copy is ready."
+    checks:
+      - id: history-kept
+        guard: true
+        description: The release still has its history, including last night's revision 2
+        failMessage: The release lost its history (revision 1 or 2 is gone). Removing and reinstalling a release erases it.
+        script: |
+          history=$(helm -n shop history storefront -o json)
+          echo "$history" | jq -e 'any(.[]; .revision == 1 and .chart == "storefront-1.0.0")' >/dev/null
+          echo "$history" | jq -e 'any(.[]; .revision == 2 and .chart == "storefront-1.2.0")' >/dev/null
+      - id: rolled-back
+        description: A revision after last night's brings back chart 1.0.0
+        failMessage: No revision after revision 2 returns the release to chart 1.0.0 yet.
+        wait: 30s
+        script: |
+          helm -n shop history storefront -o json | jq -e 'any(.[]; .revision > 2 and .chart == "storefront-1.0.0")' >/dev/null
+      - id: shop-ready
+        description: All copies of the storefront run a working image and are ready
+        failMessage: Not every storefront pod is ready yet, or some still try to pull the 1.2.0 image.
+        wait: 90s
+        script: |
+          want=$(kubectl -n shop get deployment storefront -o jsonpath='{.spec.replicas}')
+          [ "$want" -ge 1 ]
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.readyReplicas}')" = "$want" ]
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.updatedReplicas}')" = "$want" ]
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.replicas}')" = "$want" ]
+          if kubectl -n shop get pods -l app.kubernetes.io/instance=storefront -o jsonpath='{.items[*].spec.containers[*].image}' | grep -q registry.larkspur.example; then exit 1; fi
+
+  - id: upgrade
+    title: Upgrade to 1.1.0 for the spring sale
+    weight: 55
+    goal: |
+      Once the shop is healthy, move `storefront` to chart version `1.1.0` (it adds the readiness checks the shop
+      asked for) and change the banner to `Spring sale: 15% off boots`. Every other setting the release runs
+      with now, such as its three copies, stays as it is.
+
+      The front page then reads `storefront 1.1.0: Spring sale: 15% off boots`.
+    hints:
+      - "`helm get values storefront -n shop` shows the values the release runs with now."
+      - "An upgrade that passes any `--set` or `-f` starts again from the chart's defaults. See 'Values that disappear' in the lesson."
+      - "Upgrade with `--version 1.1.0`, the new banner, and `--reuse-values` (or a values file with every value)."
+    checks:
+      - id: on-1-1-0
+        description: The release is deployed from chart storefront 1.1.0
+        failMessage: The release does not run chart version 1.1.0 yet.
+        wait: 30s
+        script: |
+          helm -n shop list -o json | jq -e '.[] | select(.name == "storefront" and .chart == "storefront-1.1.0" and .status == "deployed")' >/dev/null
+      - id: three-copies
+        description: The storefront still runs three ready copies
+        failMessage: The storefront no longer runs three ready copies. Did the upgrade reset its values?
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.spec.replicas}')" = 3 ]
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.readyReplicas}')" = 3 ]
+      - id: spring-banner
+        description: Every copy serves the 1.1.0 page with the spring banner
+        failMessage: The front page does not read "storefront 1.1.0, Spring sale, 15% off boots" from every copy yet.
+        wait: 60s
+        script: |
+          kubectl -n shop rollout status deployment/storefront --timeout=5s >/dev/null
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.updatedReplicas}')" = "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.replicas}')" ]
+          for ip in $(kubectl -n shop get pods -l app.kubernetes.io/instance=storefront --field-selector=status.phase=Running -o jsonpath='{.items[*].status.podIP}'); do
+            page=$(kubectl -n default run "probe-$RANDOM-$$" --rm -i --quiet --restart=Never --image=busybox:1.37 -- wget -qO- -T 3 "http://$ip/")
+            [ "$page" = "storefront 1.1.0: Spring sale: 15% off boots" ]
+          done
+
+solutions:
+  - title: helm rollback, then upgrade with --reuse-values
+    script: |
+      helm history storefront -n shop
+      helm rollback storefront 1 -n shop --wait --timeout 120s
+      helm repo add larkspur http://k8s:30080
+      helm upgrade storefront larkspur/storefront -n shop --version 1.1.0 \
+        --reuse-values --set banner='Spring sale: 15% off boots' --wait --timeout 120s
+  - title: Rollback to the previous revision, then a complete values file
+    script: |
+      helm rollback storefront -n shop
+      kubectl -n shop rollout status deployment/storefront --timeout=120s
+      helm get values storefront -n shop -o yaml > spring.yaml
+      sed -i 's/^banner: .*/banner: "Spring sale: 15% off boots"/' spring.yaml
+      helm repo add larkspur http://k8s:30080
+      helm repo update
+      helm upgrade storefront larkspur/storefront -n shop --version 1.1.0 -f spring.yaml
+      kubectl -n shop rollout status deployment/storefront --timeout=120s
+
+wrong:
+  - title: Uninstall and install again, which erases the history
+    fails: history-kept
+    script: |
+      helm uninstall storefront -n shop --wait
+      helm repo add larkspur http://k8s:30080
+      helm install storefront larkspur/storefront -n shop --version 1.0.0 \
+        --set replicaCount=3 --set banner='Winter sale: 20% off tents' --wait
+  - title: Undo the Deployment's rollout with kubectl, behind Helm's back
+    fails: rolled-back
+    script: |
+      kubectl -n shop rollout undo deployment/storefront
+      kubectl -n shop rollout status deployment/storefront --timeout=120s
+  - title: Upgrade with only the new banner, which resets the copies to the chart default
+    fails: three-copies
+    script: |
+      helm rollback storefront 1 -n shop --wait --timeout 120s
+      helm repo add larkspur http://k8s:30080
+      helm upgrade storefront larkspur/storefront -n shop --version 1.1.0 \
+        --set banner='Spring sale: 15% off boots' --wait --timeout 120s

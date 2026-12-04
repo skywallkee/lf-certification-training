@@ -138,7 +138,7 @@ describe.skipIf(!url)("content ingest", () => {
       removedLabs: SAMPLE.labs,
       removedQuizMocks: SAMPLE.quizMocks,
     });
-  });
+  }, 30_000); // loads the whole course, like the test above
 
   it("never overwrites or deletes items created or edited in the admin editor", async () => {
     const db = drizzle(pool, { schema });
@@ -176,7 +176,7 @@ describe.skipIf(!url)("content ingest", () => {
     const left = await pool.query("SELECT id FROM lesson UNION ALL SELECT id FROM question");
     const real = [...withoutSample.lessons, ...withoutSample.questions].map((i) => i.id);
     expect(left.rows.map((r) => r.id).sort()).toEqual(["app-only-question", ...real].sort());
-  });
+  }, 30_000); // loads the whole course
 
   it("deletes app-edited copies of the retired sample labs and mock exams when the fixtures are left out", async () => {
     const db = drizzle(pool, { schema });
@@ -192,7 +192,7 @@ describe.skipIf(!url)("content ingest", () => {
     const result = await ingestContent(db, await loadContent(curriculum));
     expect(result).toMatchObject({ removedLabs: SAMPLE.labs, removedQuizMocks: SAMPLE.quizMocks });
     expect((await pool.query("SELECT id FROM lab WHERE mock UNION ALL SELECT id FROM quiz_mock WHERE mock")).rows).toEqual([]);
-  });
+  }, 30_000); // loads the whole course
 
   it("deletes the retired sample lessons from an older database, even copies edited in the app", async () => {
     const db = drizzle(pool, { schema });

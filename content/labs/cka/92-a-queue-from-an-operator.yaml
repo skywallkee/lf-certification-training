@@ -1,0 +1,195 @@
+id: cka-operators-a-queue-from-an-operator
+title: "A message queue from an operator"
+summary: "Install the RabbitMQ Cluster Operator, repair the custom resource that asks it for a queue, and read what the operator created."
+lessons: [cka-operator-framework, cka-custom-resource-definition, cka-custom-controllers]
+competencies:
+  - cka/cluster-architecture-installation-configuration/crds-install-configure-operators
+type: fix
+level: 2
+minutes: 20
+images: [rabbitmqoperator/cluster-operator:2.19.2, rabbitmq:4.2.9-management-alpine, busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+docs:
+  - title: "Kubernetes docs: Operator pattern"
+    url: https://kubernetes.io/docs/concepts/extend-kubernetes/operator/
+  - title: "RabbitMQ docs: Installing the Cluster Operator"
+    url: https://www.rabbitmq.com/kubernetes/operator/install-operator
+  - title: "RabbitMQ docs: Using the Cluster Operator"
+    url: https://www.rabbitmq.com/kubernetes/operator/using-operator
+
+scenario: |
+  Checkout wants to hand orders to a message queue instead of calling the warehouse directly. The platform team
+  picked RabbitMQ, run by its operator, so that nobody has to hand-craft a StatefulSet for it. The operator's
+  release manifest is on your workstation at `/opt/operators/rabbitmq-cluster-operator-2.19.2.yaml`. A colleague
+  copied the queue's custom resource from their staging cluster into `~/orders-queue.yaml`; it has never been
+  applied here.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+
+# The colleague's manifest: the API version is not one the CRD serves, and the storage class only exists on
+# their staging cluster.
+workstationSetup: |
+  cat > orders-queue.yaml <<'EOF'
+  apiVersion: rabbitmq.com/v1
+  kind: RabbitmqCluster
+  metadata:
+    name: orders-queue
+    namespace: shop
+  spec:
+    replicas: 1
+    image: rabbitmq:4.2.9-management-alpine
+    resources:
+      requests:
+        cpu: 200m
+        memory: 512Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
+    persistence:
+      storageClassName: fast-ssd
+      storage: 1Gi
+  EOF
+
+tasks:
+  - id: operator
+    title: Install the operator
+    weight: 30
+    goal: |
+      Install the RabbitMQ Cluster Operator from its release manifest, so that the API server knows the kind
+      `RabbitmqCluster` and the operator runs, ready to act on it in every namespace.
+    hints:
+      - "A release manifest is plain YAML: look at what it creates (`grep '^kind:'`) before you apply it."
+      - "It brings the CRD, the operator's namespace, its RBAC and its Deployment in one file. See 'Installing an operator' in the lesson."
+      - "Apply the file, then wait for the Deployment in `rabbitmq-system` to become available."
+    checks:
+      - id: crd
+        description: The API server serves the kind RabbitmqCluster
+        failMessage: The RabbitmqCluster CRD is not installed or not established yet.
+        wait: 30s
+        script: |
+          [ "$(kubectl get crd rabbitmqclusters.rabbitmq.com -o jsonpath='{.status.conditions[?(@.type=="Established")].status}')" = True ]
+      - id: operator-ready
+        description: The operator is running in rabbitmq-system
+        failMessage: The operator's Deployment in rabbitmq-system is not available.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n rabbitmq-system get deployment rabbitmq-cluster-operator -o jsonpath='{.status.availableReplicas}')" -ge 1 ]
+
+  - id: queue
+    title: Get the orders queue running
+    weight: 50
+    goal: |
+      Fix `~/orders-queue.yaml` and apply it, so that the operator runs the RabbitmqCluster `orders-queue` in
+      `shop`: one replica, ready, keeping its messages on a persistent volume of this cluster, and accepting AMQP
+      connections at `orders-queue.shop.svc.cluster.local:5672`. Keep the resources the manifest asks for.
+    hints:
+      - "Apply the file and read the error. `kubectl api-resources --api-group=rabbitmq.com` shows the version the API serves."
+      - "When the resource exists but nothing becomes ready, follow the chain: `kubectl describe rabbitmqcluster`, then its StatefulSet, pod and PersistentVolumeClaim."
+      - "`kubectl get storageclass` lists the classes this cluster has. Use one of them, or leave the field out to get the default."
+    checks:
+      - id: managed-by-operator
+        guard: true
+        description: Anything named orders-queue in shop is made by the operator
+        failMessage: A StatefulSet for orders-queue exists that the RabbitmqCluster does not own. Let the operator create it.
+        script: |
+          for owner in $(kubectl -n shop get statefulsets -o jsonpath='{range .items[?(@.metadata.name=="orders-queue-server")]}{.metadata.ownerReferences[0].kind}{"\n"}{end}'); do
+            [ "$owner" = RabbitmqCluster ]
+          done
+      - id: queue-ready
+        description: orders-queue has one replica and the operator reports it ready
+        failMessage: The RabbitmqCluster orders-queue in shop does not exist with one replica, or the operator does not report all replicas ready.
+        wait: 120s
+        script: |
+          [ "$(kubectl -n shop get rabbitmqcluster orders-queue -o jsonpath='{.spec.replicas}')" = 1 ]
+          [ "$(kubectl -n shop get rabbitmqcluster orders-queue -o jsonpath='{.status.conditions[?(@.type=="AllReplicasReady")].status}')" = True ]
+          [ "$(kubectl -n shop get rabbitmqcluster orders-queue -o jsonpath='{.status.conditions[?(@.type=="ClusterAvailable")].status}')" = True ]
+      - id: resources-kept
+        description: The queue keeps the requests and limits from the manifest
+        failMessage: The RabbitmqCluster no longer asks for the manifest's resources (512Mi and 200m requested, 1Gi and 1 CPU limit).
+        script: |
+          [ "$(kubectl -n shop get rabbitmqcluster orders-queue -o jsonpath='{.spec.resources.requests.memory} {.spec.resources.limits.memory}')" = "512Mi 1Gi" ]
+      - id: persistent
+        description: The queue's data is on a bound PersistentVolumeClaim
+        failMessage: The queue's pod has no bound PersistentVolumeClaim.
+        wait: 30s
+        script: |
+          claim=$(kubectl -n shop get pod orders-queue-server-0 -o jsonpath='{.spec.volumes[*].persistentVolumeClaim.claimName}')
+          [ -n "$claim" ]
+          [ "$(kubectl -n shop get pvc "$claim" -o jsonpath='{.status.phase}')" = Bound ]
+      - id: amqp
+        description: The queue accepts connections on orders-queue.shop.svc.cluster.local:5672
+        failMessage: Nothing answers on orders-queue.shop.svc.cluster.local:5672 yet.
+        wait: 60s
+        script: |
+          kubectl -n default run "probe-amqp-$$" --rm -i --quiet --restart=Never --image=busybox:1.37 -- \
+            nc -z -w 3 orders-queue.shop.svc.cluster.local 5672
+
+  - id: credentials
+    title: Hand checkout its login
+    weight: 20
+    goal: |
+      The operator made a login for the queue. Write its **username** (only the username) to
+      `/opt/answers/orders-queue-user.txt`, so that the checkout team can configure their client.
+    hints:
+      - "An operator records what it made in the status of the resource. Try `kubectl -n shop get rabbitmqcluster orders-queue -o yaml`."
+      - "The login is in a Secret the operator created next to the cluster; its values are base64-encoded."
+      - "`kubectl get secret ... -o jsonpath='{.data.username}' | base64 -d` prints it."
+    checks:
+      - id: user-answer
+        description: The answer file holds the queue's username
+        failMessage: /opt/answers/orders-queue-user.txt does not hold the username the operator made for orders-queue.
+        runIn: workstation
+        script: |
+          want=$(kubectl -n shop get secret orders-queue-default-user -o jsonpath='{.data.username}' | base64 -d)
+          [ -n "$want" ]
+          [ "$(tr -d ' \r\n' < /opt/answers/orders-queue-user.txt)" = "$want" ]
+
+solutions:
+  - title: Fix both fields in the file, then apply
+    script: |
+      kubectl apply -f /opt/operators/rabbitmq-cluster-operator-2.19.2.yaml
+      kubectl -n rabbitmq-system rollout status deployment/rabbitmq-cluster-operator --timeout=120s
+      kubectl api-resources --api-group=rabbitmq.com
+      kubectl get storageclass
+      sed -i 's#^apiVersion: rabbitmq.com/v1$#apiVersion: rabbitmq.com/v1beta1#; s#storageClassName: fast-ssd#storageClassName: local-path#' ~/orders-queue.yaml
+      kubectl apply -f ~/orders-queue.yaml
+      kubectl -n shop wait rabbitmqcluster/orders-queue --for=condition=AllReplicasReady --timeout=180s
+      kubectl -n shop get secret orders-queue-default-user -o jsonpath='{.data.username}' | base64 -d > /opt/answers/orders-queue-user.txt
+  - title: Server-side apply, the default storage class, and the secret named in the status
+    script: |
+      kubectl apply --server-side -f /opt/operators/rabbitmq-cluster-operator-2.19.2.yaml
+      kubectl wait --for=condition=Established crd/rabbitmqclusters.rabbitmq.com --timeout=60s
+      kubectl -n rabbitmq-system wait deployment/rabbitmq-cluster-operator --for=condition=Available --timeout=120s
+      sed -i 's#^apiVersion: rabbitmq.com/v1$#apiVersion: rabbitmq.com/v1beta1#; /storageClassName: fast-ssd/d' ~/orders-queue.yaml
+      kubectl apply -f ~/orders-queue.yaml
+      timeout 180 sh -c 'until kubectl -n shop get rabbitmqcluster orders-queue -o jsonpath="{.status.defaultUser.secretReference.name}" | grep -q .; do sleep 2; done'
+      secret=$(kubectl -n shop get rabbitmqcluster orders-queue -o jsonpath='{.status.defaultUser.secretReference.name}')
+      kubectl -n shop get secret "$secret" -o jsonpath='{.data.username}' | base64 -d > /opt/answers/orders-queue-user.txt
+      kubectl -n shop wait rabbitmqcluster/orders-queue --for=condition=AllReplicasReady --timeout=180s
+
+wrong:
+  - title: Only the CRD, without the operator that acts on it
+    fails: operator-ready
+    script: |
+      mkdir -p ~/parts && cd ~/parts
+      awk '/^---$/ { n++; next } { print > ("part-" n ".yaml") }' /opt/operators/rabbitmq-cluster-operator-2.19.2.yaml
+      kubectl create -f "$(grep -l '^kind: CustomResourceDefinition' part-*.yaml)"
+  - title: The resource applied with the staging storage class still in it
+    fails: persistent
+    script: |
+      kubectl apply -f /opt/operators/rabbitmq-cluster-operator-2.19.2.yaml
+      kubectl -n rabbitmq-system rollout status deployment/rabbitmq-cluster-operator --timeout=120s
+      sed -i 's#^apiVersion: rabbitmq.com/v1$#apiVersion: rabbitmq.com/v1beta1#' ~/orders-queue.yaml
+      kubectl apply -f ~/orders-queue.yaml
+  - title: The password written instead of the username
+    fails: user-answer
+    script: |
+      kubectl apply -f /opt/operators/rabbitmq-cluster-operator-2.19.2.yaml
+      kubectl -n rabbitmq-system rollout status deployment/rabbitmq-cluster-operator --timeout=120s
+      sed -i 's#^apiVersion: rabbitmq.com/v1$#apiVersion: rabbitmq.com/v1beta1#; s#storageClassName: fast-ssd#storageClassName: local-path#' ~/orders-queue.yaml
+      kubectl apply -f ~/orders-queue.yaml
+      timeout 120 sh -c 'until kubectl -n shop get secret orders-queue-default-user >/dev/null 2>&1; do sleep 2; done'
+      kubectl -n shop get secret orders-queue-default-user -o jsonpath='{.data.password}' | base64 -d > /opt/answers/orders-queue-user.txt
