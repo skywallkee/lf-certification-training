@@ -1,0 +1,495 @@
+---
+id: cka-control-plane-failure
+section: troubleshooting
+title: "Control plane failure: when the API server, scheduler, controller manager or etcd breaks"
+summary: "How to tell which control plane component failed from the symptom alone, how to read its status and logs with kubectl, or with crictl and the kubelet journal when the API server is down, and how to fix the usual faults in static Pod manifests."
+minutes: 24
+competencies:
+  - cka/troubleshooting/troubleshoot-cluster-components
+  - cka/troubleshooting/manage-evaluate-container-output-streams
+docs:
+  - title: "Kubernetes docs: Troubleshooting Clusters"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+  - title: "Kubernetes docs: Debugging Kubernetes nodes with crictl"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/
+  - title: "Kubernetes docs: Create static Pods"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/static-pod/
+  - title: "Kubernetes docs: Kubernetes API health endpoints"
+    url: https://kubernetes.io/docs/reference/using-api/health-checks/
+  - title: "Kubernetes docs: Troubleshooting kubeadm"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/troubleshooting-kubeadm/
+mock: false
+diagrams:
+  who-does-what:
+    title: "Which component is broken? Read it from the symptom"
+    caption: "Each control plane component has one job, so each failure has its own signature. kubectl that hangs is the API server or etcd; Pods that stay Pending with no events is the scheduler; Deployments that create nothing is the controller manager."
+    nodes:
+      - { id: kubectl, label: "kubectl", sub: "refused or hangs", icon: user, col: 0, row: 0 }
+      - { id: api, label: "kube-apiserver", sub: "port 6443", icon: control-plane, col: 1, row: 0, tone: primary }
+      - { id: etcd, label: "etcd", sub: "port 2379", icon: database, col: 2, row: 0 }
+      - { id: sched, label: "kube-scheduler", sub: "Pods stay Pending", icon: process, col: 1, row: 1, tone: warning }
+      - { id: cm, label: "controller-manager", sub: "no Pods created", icon: process, col: 2, row: 1, tone: warning }
+      - { id: kubelet, label: "kubelet", sub: "runs them all", icon: node, col: 0, row: 1, tone: muted }
+    edges:
+      - { from: kubectl, to: api, label: "6443" }
+      - { from: api, to: etcd, label: "2379" }
+      - { from: sched, to: api, label: "watches" }
+      - { from: cm, to: api, label: "watches" }
+      - { from: kubelet, to: api, label: "static Pods", dashed: true }
+  static-pod-loop:
+    title: "How a static Pod manifest becomes a running component"
+    caption: "The kubelet watches /etc/kubernetes/manifests and starts a container for every file. Save a broken file and the component disappears or crash loops; save the fix and the kubelet restarts it within seconds."
+    nodes:
+      - { id: file, label: "kube-apiserver.yaml", sub: "/etc/kubernetes/manifests", icon: file, col: 0, row: 0, tone: primary }
+      - { id: kubelet, label: "kubelet", sub: "staticPodPath", icon: node, col: 1, row: 0 }
+      - { id: runtime, label: "containerd", sub: "crictl ps -a", icon: container, col: 2, row: 0 }
+      - { id: mirror, label: "Mirror Pod", sub: "kubectl get pods", icon: pod, col: 2, row: 1, tone: muted }
+      - { id: logs, label: "Container logs", sub: "/var/log/pods", icon: file, col: 1, row: 1, tone: warning }
+    edges:
+      - { from: file, to: kubelet, label: "watched" }
+      - { from: kubelet, to: runtime, label: "starts" }
+      - { from: kubelet, to: mirror, label: "reports", dashed: true }
+      - { from: runtime, to: logs, label: "writes" }
+  api-down:
+    title: "When kubectl cannot talk to the API server, go to the node"
+    caption: "With the API server down, kubectl is blind. The kubelet and containerd keep working, so their tools still show what is running, what died and why."
+    nodes:
+      - { id: you, label: "You", sub: "ssh controlplane", icon: user, col: 0, row: 0 }
+      - { id: journal, label: "journalctl -u kubelet", sub: "kubelet's view", icon: file, col: 1, row: 0 }
+      - { id: crictl, label: "crictl ps -a", sub: "Exited containers", icon: container, col: 2, row: 0, tone: primary }
+      - { id: clogs, label: "crictl logs", sub: "the error line", icon: file, col: 2, row: 1, tone: warning }
+      - { id: manifest, label: "Manifest", sub: "fix the flag", icon: config, col: 1, row: 1, tone: success }
+    edges:
+      - { from: you, to: journal, label: "reads" }
+      - { from: journal, to: crictl, label: "then" }
+      - { from: crictl, to: clogs, label: "container id" }
+      - { from: clogs, to: manifest, label: "fix" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Control plane failure"
+      narration: >-
+        When a control plane component fails, the whole cluster misbehaves in a very particular way. In this lesson
+        you will learn to name the broken component from the symptom alone, read its logs even when kubectl does not
+        work, and fix the faults the exam likes to plant in static Pod manifests.
+      visual:
+        kind: title
+        heading: "Control plane failure"
+        subheading: "API server, scheduler, controller manager, etcd"
+    - id: signatures
+      title: "Read the component from the symptom"
+      narration: >-
+        Each component has one job, so each failure has a signature. If kubectl is refused or hangs, the API server
+        is down, or etcd behind it. If new Pods stay Pending with no node and no events, the scheduler is gone. If a
+        Deployment exists but creates no Pods, or scaling does nothing, the controller manager has stopped. And all of
+        them are run by the kubelet as static Pods.
+      visual:
+        kind: diagram
+        diagram: who-does-what
+        steps:
+          - [api, etcd, kubectl, kubectl-api, api-etcd]
+          - [sched, sched-api]
+          - [cm, cm-api]
+          - [kubelet, kubelet-api]
+    - id: api-up
+      title: "When the API server answers"
+      narration: >-
+        If kubectl still works, start in the kube-system namespace. A component that is crash looping shows it in the
+        status and the restart count. Describe tells you why it last stopped. Its logs give you the exact error line.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n kube-system get pods"
+            out: "NAME                                   READY   STATUS             RESTARTS\netcd-controlplane                      1/1     Running            0\nkube-apiserver-controlplane            1/1     Running            0\nkube-controller-manager-controlplane   1/1     Running            0\nkube-scheduler-controlplane            0/1     CrashLoopBackOff   5"
+          - cmd: "kubectl -n kube-system describe pod kube-scheduler-controlplane | grep -A3 'Last State'"
+            out: "    Last State:     Terminated\n      Reason:       Error\n      Exit Code:    1"
+          - cmd: "kubectl -n kube-system logs kube-scheduler-controlplane"
+            out: "E1204 09:12:01 run.go:72] \"command failed\" err=\"stat /etc/kubernetes/scheduler.config: no such file or directory\""
+    - id: static
+      title: "Static Pods"
+      narration: >-
+        On a kubeadm cluster, every control plane component is a file in the manifests folder. The kubelet watches that
+        folder and starts a container for each file. It also creates a mirror Pod, so you can see the component with
+        kubectl. The container writes its logs to the node's disk, whether the API server is up or not.
+      visual:
+        kind: diagram
+        diagram: static-pod-loop
+        steps:
+          - [file]
+          - [kubelet, file-kubelet, runtime, kubelet-runtime]
+          - [mirror, kubelet-mirror]
+          - [logs, runtime-logs]
+    - id: api-down
+      title: "When the API server is down"
+      narration: >-
+        If the API server itself is broken, kubectl cannot help you. So log in to the control plane node. The kubelet
+        journal says whether it is trying to start the component. The crictl tool lists containers, including the ones
+        that exited. Its logs command shows the error that killed the API server. Fix the manifest, and the kubelet
+        starts it again.
+      visual:
+        kind: diagram
+        diagram: api-down
+        steps:
+          - [you]
+          - [journal, you-journal]
+          - [crictl, journal-crictl]
+          - [clogs, crictl-clogs]
+          - [manifest, clogs-manifest]
+    - id: api-down-terminal
+      title: "Finding the error line"
+      narration: >-
+        Here kubectl is refused on port six four four three. On the node, crictl shows the API server container
+        exiting again and again. Its logs name the problem: the etcd address points at the wrong port. Fix the flag in
+        the manifest, wait for the kubelet to restart it, and kubectl works again.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get nodes"
+            out: "The connection to the server 192.168.56.10:6443 was refused - did you specify the right host or port?"
+          - cmd: "crictl ps -a --name kube-apiserver"
+            out: "CONTAINER      IMAGE          CREATED          STATE     NAME             ATTEMPT\n4f1c2a9e7d3b   c2e4f1a9b0d7   20 seconds ago   Exited    kube-apiserver   6"
+          - cmd: "crictl logs 4f1c2a9e7d3b 2>&1 | tail -n 2"
+            out: "W1204 09:20:11 logging.go:59] [core] grpc: addrConn.createTransport failed to connect to {Addr: \"127.0.0.1:2380\"}\nF1204 09:20:31 instance.go:232] Error creating leases: error creating storage factory: context deadline exceeded"
+          - cmd: "vi /etc/kubernetes/manifests/kube-apiserver.yaml"
+            out: "    - --etcd-servers=https://127.0.0.1:2379    # was 2380"
+    - id: faults
+      title: "Faults the exam plants"
+      narration: >-
+        Most planted faults are one wrong line in a manifest. A misspelled flag, or a flag that does not exist. A
+        certificate or kubeconfig path that points to a missing file. A wrong etcd address or port. An image tag that
+        does not exist. Or a volume mount that hides the file the component needs.
+      visual:
+        kind: points
+        heading: "One wrong line"
+        items:
+          - "Misspelled or unknown flag"
+          - "Path to a file that does not exist"
+          - "Wrong etcd address or port"
+          - "Image tag that does not exist"
+          - "hostPath or mountPath mismatch"
+    - id: tricks
+      title: "Tricks for the exam"
+      narration: >-
+        Copy the manifest before you edit it, and keep the copy outside the manifests folder. Compare a broken manifest
+        with a healthy one, flag by flag. Watch crictl while the kubelet restarts the component. And remember that the
+        mirror Pod in kubectl can show an old state for a minute.
+      visual:
+        kind: points
+        heading: "Save minutes"
+        items:
+          - "Back up outside manifests/"
+          - "diff against a healthy manifest"
+          - "watch crictl ps -a"
+          - "Mirror Pods can lag"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Read the component from the symptom: refused means the API server, Pending means the scheduler, nothing created
+        means the controller manager. With the API server up, use describe and logs in kube-system. With it down, use
+        crictl and the kubelet journal on the node. Fix the one wrong line in the static Pod manifest. Now try the
+        practice questions below.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Symptom names the component"
+          - "API up: kubectl -n kube-system logs"
+          - "API down: crictl ps -a, crictl logs"
+          - "Fix the manifest; the kubelet restarts it"
+---
+
+## Why control plane failures look so strange
+
+When an application breaks, its own users notice. When a control plane component breaks, **the whole cluster**
+changes behaviour, often in ways that seem unrelated: a new Deployment shows `0/3` and never moves, Pods sit in
+`Pending` with no explanation, `kubectl` hangs for half a minute and then gives up. Existing applications usually
+keep running, because the kubelets and kube-proxy carry on with what they already know, which makes the failure even
+harder to spot.
+
+The good news is that every component has exactly one job. If you know the jobs, the symptom tells you which
+component to look at before you run a single command.
+
+<KeyIdea>
+Name the component from the symptom (kubectl refused: **API server or etcd**; Pods Pending with no events:
+**scheduler**; Deployments that create nothing: **controller manager**), read its logs with `kubectl -n kube-system
+logs` or, when the API server is down, with **`crictl`** on the node, and fix the one wrong line in its **static Pod
+manifest**.
+</KeyIdea>
+
+## Read the component from the symptom
+
+<Diagram id="who-does-what" />
+
+| Component | Its job | When it fails you see |
+|-----------|---------|------------------------|
+| kube-apiserver | The front door: every read and write in the cluster goes through it | `kubectl`: `connection refused` on 6443, `TLS handshake timeout`, or a hang; nothing else can change |
+| etcd | Stores the whole cluster state | The API server fails to start or answers with `etcdserver: request timed out`, `context deadline exceeded` |
+| kube-scheduler | Chooses a node for each new Pod | New Pods stay `Pending`, `NODE` is `<none>`, and there are **no** `FailedScheduling` events (nobody is trying) |
+| kube-controller-manager | Runs the controllers: ReplicaSets create Pods, Deployments create ReplicaSets, nodes are marked `NotReady`, tokens are made | A new Deployment has no ReplicaSet or no Pods; scaling does nothing; deleted Pods are not replaced |
+| kubelet (on the control plane node) | Runs the four above as static Pods | All of them disappear at once |
+
+<Callout kind="note" title="Pending with events versus Pending without">
+A Pod that is `Pending` **with** a `FailedScheduling` event has a scheduler that tried and could not place it
+(resources, taints, affinity): an application or node problem. A Pod that is `Pending` with **no events at all** has
+no scheduler looking at it. That difference takes five seconds to check and saves you from hunting in the wrong
+place.
+</Callout>
+
+## Static Pods and where their logs go
+
+<Diagram id="static-pod-loop" />
+
+kubeadm runs the control plane as **static Pods**: YAML files in `/etc/kubernetes/manifests/` that the kubelet starts
+directly, with no scheduler and no API server involved. The kubelet finds the folder through `staticPodPath` in its
+configuration (`/var/lib/kubelet/config.yaml`).
+
+```text
+/etc/kubernetes/manifests/
+├── etcd.yaml
+├── kube-apiserver.yaml
+├── kube-controller-manager.yaml
+└── kube-scheduler.yaml
+```
+
+Three things follow from this design:
+
+- **Editing a file is the fix.** The kubelet notices the change, stops the old container and starts a new one, usually
+  within 20 seconds. `kubectl edit` on the mirror Pod does nothing lasting.
+- **The logs live on the node.** Every container writes to `/var/log/pods/<namespace>_<pod>_<uid>/<container>/` (with
+  symlinks in `/var/log/containers/`). `kubectl logs` reads them through the kubelet; `crictl logs` reads them
+  directly.
+- **A broken file can make the Pod vanish.** If the YAML does not parse, the kubelet cannot create the Pod at all, so
+  there is no container to inspect. Then the kubelet's own journal is the only place that says why.
+
+<DeepDive title="Clusters that run the control plane as services">
+Some clusters (built "the hard way", or by other installers) run the components as **systemd services** instead of
+static Pods. The method is the same, only the tools change:
+
+```bash
+systemctl status kube-apiserver kube-controller-manager kube-scheduler etcd
+journalctl -u kube-apiserver --no-pager | tail -n 30
+cat /etc/systemd/system/kube-apiserver.service      # the flags live here
+systemctl daemon-reload && systemctl restart kube-apiserver
+```
+
+Check `ls /etc/kubernetes/manifests` first: if the files are there, it is a kubeadm-style cluster.
+</DeepDive>
+
+## When the API server answers
+
+Use kubectl as you would for any application, in the `kube-system` namespace:
+
+```bash
+kubectl -n kube-system get pods
+kubectl -n kube-system describe pod kube-controller-manager-controlplane
+kubectl -n kube-system logs kube-controller-manager-controlplane
+kubectl get --raw='/readyz?verbose' | grep -v '+'      # only the failing checks
+kubectl -n kube-system get lease                      # is there an active scheduler and controller manager?
+```
+
+<Example title="A Deployment that never gets Pods">
+Task: *the Deployment `api` in namespace `shop` was created ten minutes ago but has no Pods.*
+
+```bash
+kubectl -n shop get deploy,rs,pods
+```
+
+```text
+NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/api   0/2     0            0           10m
+
+No resources found in shop namespace.   # no ReplicaSet, no Pods
+```
+
+No ReplicaSet at all: the Deployment controller never ran. That is the controller manager.
+
+```bash
+kubectl -n kube-system get pods | grep controller-manager
+kubectl -n kube-system logs kube-controller-manager-controlplane | tail -n 3
+```
+
+```text
+kube-controller-manager-controlplane   0/1   CrashLoopBackOff   7    12m
+Error: unknown flag: --cluster-signing-cert-fil
+```
+
+A misspelled flag. Fix it in the manifest on the control plane node, then watch it come back:
+
+```bash
+cp /etc/kubernetes/manifests/kube-controller-manager.yaml /root/kcm.yaml.bak
+vi /etc/kubernetes/manifests/kube-controller-manager.yaml   # --cluster-signing-cert-file=...
+watch crictl ps --name kube-controller-manager
+kubectl -n shop get rs,pods                                  # the ReplicaSet and its Pods appear
+```
+</Example>
+
+## When the API server is down
+
+<Diagram id="api-down" />
+
+Without the API server, `kubectl` is blind, but the node is not. The kubelet and containerd keep running, and
+**crictl** talks to containerd directly:
+
+| Command | What it shows |
+|---------|---------------|
+| `crictl ps -a` | All containers, including `Exited` ones, with an `ATTEMPT` counter |
+| `crictl ps -a --name kube-apiserver` | Only that component |
+| `crictl logs <container-id>` | The container's output; add `2>&1` because most components log to stderr |
+| `crictl pods` | The Pod sandboxes; a missing one means the kubelet never created the Pod |
+| `crictl inspect <container-id>` | The full container config, including the command line it was started with |
+| `journalctl -u kubelet -f` | The kubelet's view: manifest parse errors, image pull failures, sandbox errors |
+| `ls /var/log/pods/` | The log files themselves, still there when the container is gone |
+
+<Example title="kubectl is refused">
+```bash
+kubectl get nodes
+```
+
+```text
+The connection to the server 192.168.56.10:6443 was refused - did you specify the right host or port?
+```
+
+Log in to the control plane node and look for the API server container:
+
+```bash
+ssh controlplane
+crictl ps -a --name kube-apiserver
+crictl logs $(crictl ps -a --name kube-apiserver -q | head -n 1) 2>&1 | tail -n 5
+```
+
+```text
+CONTAINER      IMAGE          CREATED          STATE     NAME             ATTEMPT
+4f1c2a9e7d3b   c2e4f1a9b0d7   20 seconds ago   Exited    kube-apiserver   6
+
+E1204 09:20:30 run.go:72] "command failed" err="open /etc/kubernetes/pki/apiserver.crtt: no such file or directory"
+```
+
+The certificate path has a typo. Fix the flag and wait:
+
+```bash
+cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak
+sed -i 's#apiserver.crtt#apiserver.crt#' /etc/kubernetes/manifests/kube-apiserver.yaml
+watch crictl ps --name kube-apiserver        # Running, ATTEMPT stops growing
+kubectl get nodes
+```
+</Example>
+
+<Example title="No container at all">
+`crictl ps -a --name kube-apiserver` returns **nothing**, not even an exited container. The kubelet never got as far
+as creating it. Ask the kubelet:
+
+```bash
+journalctl -u kubelet --no-pager | grep -i apiserver | tail -n 5
+```
+
+```text
+"Could not process manifest file" err="/etc/kubernetes/manifests/kube-apiserver.yaml: couldn't parse as pod(yaml: line 41: mapping values are not allowed in this context)"
+```
+
+The YAML itself is broken, here an indentation error on line 41. Open the file at that line, compare with your
+backup or with another manifest, and fix the indentation.
+</Example>
+
+<Example title="The API server cannot reach etcd">
+The API server starts, then exits after about 20 seconds. Its logs show connection attempts to etcd:
+
+```text
+grpc: addrConn.createTransport failed to connect to {Addr: "127.0.0.1:2380"} ... connection refused
+Error creating leases: error creating storage factory: context deadline exceeded
+```
+
+Port `2380` is etcd's **peer** port, used between etcd members. Clients such as the API server use `2379`. Compare
+the API server's etcd flags with what etcd really serves:
+
+```bash
+grep etcd /etc/kubernetes/manifests/kube-apiserver.yaml
+grep -E 'listen-client-urls|advertise-client-urls|cert-file|key-file|trusted-ca' /etc/kubernetes/manifests/etcd.yaml
+```
+
+| API server flag | Must match |
+|-----------------|-----------|
+| `--etcd-servers=https://127.0.0.1:2379` | etcd's `--listen-client-urls` |
+| `--etcd-cafile=/etc/kubernetes/pki/etcd/ca.crt` | The CA that signed etcd's server certificate |
+| `--etcd-certfile`, `--etcd-keyfile` | A client certificate etcd trusts (`apiserver-etcd-client.crt`) |
+
+If etcd itself is the one exiting, read its logs the same way (`crictl logs`), and check its data directory
+(`--data-dir`, and the `hostPath` of the `etcd-data` volume) after a restore.
+</Example>
+
+## Faults the exam plants
+
+| Fault | Where it shows | Fix |
+|-------|----------------|-----|
+| Misspelled or unknown flag | `Error: unknown flag: --...` in the logs | Correct the flag; `kube-apiserver -h` inside the image lists them |
+| Path to a file that does not exist | `no such file or directory` in the logs | Correct the path in the flag, or the `hostPath`/`mountPath` that should make it visible |
+| Wrong etcd address or port | `connection refused` to `:2380`, `context deadline exceeded` | `--etcd-servers=https://127.0.0.1:2379` |
+| Wrong image or tag | `ErrImagePull` in `journalctl -u kubelet` or `crictl` events | Use the image tag of the other components (same version) |
+| Wrong kubeconfig in scheduler or controller manager | `Unauthorized`, `connection refused`, or `no such file` for `--kubeconfig` | `/etc/kubernetes/scheduler.conf`, `/etc/kubernetes/controller-manager.conf` |
+| Broken YAML | No container at all; `couldn't parse as pod` in the kubelet journal | Fix indentation |
+| Wrong `staticPodPath` in the kubelet config | All four components gone | `staticPodPath: /etc/kubernetes/manifests` in `/var/lib/kubelet/config.yaml`, then `systemctl restart kubelet` |
+| Your own kubeconfig is wrong | Only **your** kubectl fails; components are `Running` in `crictl` | `server:` and certificates in `~/.kube/config` |
+
+## Tricks
+
+<Trick title="Diff against a healthy manifest">
+All four manifests are written by kubeadm in the same style. If one component fails, a quick comparison with your
+backup, or with the same file on another control plane node, shows the planted change:
+
+```bash
+diff /root/kube-apiserver.yaml.bak /etc/kubernetes/manifests/kube-apiserver.yaml
+grep -n -- '--' /etc/kubernetes/manifests/kube-scheduler.yaml     # every flag, numbered
+```
+</Trick>
+
+<Trick title="Check the files the flags point to">
+Most planted faults are paths. List every path in a manifest and test that it exists:
+
+```bash
+grep -oE '/etc/kubernetes/[^ "]+' /etc/kubernetes/manifests/kube-apiserver.yaml | sort -u | xargs ls -l
+```
+
+A `No such file or directory` line is your fault.
+</Trick>
+
+<Trick title="Point crictl at containerd once">
+If `crictl` complains about the runtime endpoint, tell it once:
+
+```bash
+crictl config --set runtime-endpoint=unix:///run/containerd/containerd.sock
+```
+</Trick>
+
+<Trick title="Force the kubelet to restart a static Pod">
+The kubelet restarts a component when its file changes. To force a restart without editing, move the file out and
+back:
+
+```bash
+mv /etc/kubernetes/manifests/kube-scheduler.yaml /tmp/ && sleep 20 && mv /tmp/kube-scheduler.yaml /etc/kubernetes/manifests/
+```
+</Trick>
+
+## Common mistakes
+
+- **Editing the mirror Pod.** `kubectl edit pod kube-apiserver-controlplane` cannot change a static Pod. Edit the file
+  on the node.
+- **Leaving a backup in the manifests folder.** The kubelet runs every file there, and two API servers on one port
+  break each other.
+- **Not waiting.** The kubelet needs up to 20 seconds to notice a change, then the component needs time to start.
+  Watch `crictl ps` instead of editing again.
+- **Reading `crictl logs` without `2>&1`.** Most components log to stderr; piping only stdout to `tail` or `grep`
+  shows nothing.
+- **Confusing 2379 and 2380.** Clients use 2379. 2380 is for etcd members talking to each other.
+- **Blaming the API server for a kubeconfig problem.** If `crictl ps` shows it running and stable, test with
+  `kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes` before you touch the manifest.
+
+## Recap
+
+- Each component has one job, so the symptom names it: refused kubectl is the API server or etcd, silent `Pending` is
+  the scheduler, nothing created is the controller manager.
+- On kubeadm they are static Pods: files in `/etc/kubernetes/manifests`, restarted by the kubelet when the file
+  changes.
+- API server up: `kubectl -n kube-system get pods`, `describe`, `logs`.
+- API server down: on the node, `crictl ps -a`, `crictl logs <id> 2>&1`, `journalctl -u kubelet`.
+- The planted fault is usually one line: a flag, a path, an etcd port, an image tag or the YAML itself.
