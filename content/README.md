@@ -263,6 +263,12 @@ seed: |                            # Kubernetes manifests: the starting state, a
 setup: |                           # optional shell, run in the grader with cluster-admin after the seed: for
                                    # what manifests cannot do (wait for a rollout, break something on purpose)
   kubectl -n shop rollout status deployment/storefront --timeout=90s
+workstationSetup: |                # optional shell, run once on the workstation as the learner (candidate), in
+                                   # their home folder, after setup: the files a task starts from (a Kustomize
+                                   # folder, a values file, a broken manifest). Write them with heredocs.
+  cat > orders-queue.yaml <<'EOF'
+  ...
+  EOF
 tasks:
   - id: rollouts
     title: Let the pipeline roll out the shop
@@ -365,6 +371,20 @@ Things to know when writing checks:
   80 and 443, so checks and learners reach it with `curl -H 'Host: shop.larkspur.example' http://k8s/`. The lab
   starts once the controller is ready; such a cluster takes about half a minute longer to boot.
 
+- `setup` runs in the grader and cannot reach the learner's files. Put the files a task starts from on the
+  workstation with `workstationSetup` ([ADR 0036](../docs/adr/0036-workstation-files-charts-and-operators-for-labs.md)).
+  It runs as `candidate` in `/home/candidate` once the terminal is up, so the learner owns what it writes.
+- **Helm labs** have no internet either. `lab-chart-repo` in `setup` publishes the charts baked into the lab tools
+  image (`/opt/charts`) as a chart repository on NodePort 30080 of the cluster: the learner runs
+  `helm repo add larkspur http://k8s:30080`. List `nginx:1.29-alpine` in `images`, it serves the repository. The
+  mirror holds Larkspur's own chart `storefront` (versions 1.0.0, 1.1.0 and 1.2.0, whose image does not exist, in
+  [`platform/lab-image/charts`](../platform/lab-image/charts)) and the upstream `metrics-server` chart 3.14.0. Add a
+  chart there, and its images to the lab's `images`. The grader and the workstation both have Helm 4.
+- **Operator labs** install from release manifests baked into the image under `/opt/operators` (today the RabbitMQ
+  Cluster Operator 2.19.2, the last release with its image on Docker Hub). The operator and the images it starts go
+  in the lab's `images`, like any other; so does `rancher/mirrored-library-busybox:1.37.0` when it claims a
+  volume (the local-path provisioner's helper pod runs it).
+
 Before opening a pull request, prove the lab with a real cluster:
 `pnpm --filter @lfct/lab-controller selftest <lab-id>`. On a pull request, CI runs the self-test only for the lab
 files the pull request changed (the "Labs" workflow). Every lab is tested each night and whenever the lab engine
@@ -414,6 +434,32 @@ On a kubeadm cluster:
 - **The lab's `images` are loaded into every node**, as on k3s. A node has no other registry access to count on.
 - **Storage and network**: a default StorageClass (`standard`, local path) and the kindnet CNI, which enforces
   NetworkPolicies. There is no ingress controller and no metrics-server.
+
+**Labs that build or grow a cluster** use two more fields on a kubeadm cluster:
+
+```yaml
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 2
+    bare: 2             # the last 2 nodes boot with containerd, kubelet and kubeadm, never initialised or joined
+    loadBalancer: true  # an HAProxy answers to "k8s" and forwards :6443 to every node whose /readyz answers
+```
+
+- **`bare`** counts nodes from the last. They have the kubelet's container settings in `/etc/default/kubelet`, so a
+  learner's own `kubeadm init` or `join` works. With every node bare (`workers: 1, bare: 2`) there is no cluster at
+  all: no kubeconfig on the workstation or in the grader, so `setup` and checks reach the cluster through a node
+  (`ssh controlplane cat /etc/kubernetes/admin.conf > "$KUBECONFIG"`), and `seed` cannot be used. The first node
+  then has `/root/kubeadm-config.yaml`, the settings a node in a container needs and nothing else (no pod network,
+  no endpoint): the learner adds what the lab asks for and runs `kubeadm init --config`. kubeadm's defaults alone
+  give a kube-proxy that cannot start in a container. `kubeadm join` needs `--ignore-preflight-errors=SystemVerification`;
+  say so in the scenario. The kindnet manifest is `/kind/manifests/default-cni.yaml` on every node, with
+  `{{ .PodSubnet }}` to fill in.
+- **`loadBalancer`** takes the cluster's name (`k8s:6443`, the server in every kubeconfig) away from the first node
+  and gives it to the load balancer, and the cluster is built with that name as its `controlPlaneEndpoint`. With
+  bare nodes, the learner joins them with `--control-plane` to make an HA control plane
+  ([`labs/cka/154-three-control-planes-behind-one-address.yaml`](labs/cka/154-three-control-planes-behind-one-address.yaml)).
+  The load balancer has no shell; the scenario describes it.
 
 Two fixture labs show both types end to end:
 [`two-workers.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cka/two-workers.yaml) and

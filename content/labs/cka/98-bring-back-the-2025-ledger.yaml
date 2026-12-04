@@ -1,0 +1,234 @@
+id: cka-storage-bring-back-the-2025-ledger
+title: "Bring back the 2025 ledger"
+summary: "A claim was deleted, and its Retain volume sits Released with the data. Bind a new claim to that exact volume."
+lessons: [cka-persistent-volume-claims, cka-persistent-volumes]
+competencies:
+  - cka/storage/manage-persistent-volumes-persistent-volume
+  - cka/storage/configure-volume-types-access-modes
+type: fix
+level: 3
+minutes: 15
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Persistent Volumes, reclaiming"
+    url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#reclaiming
+  - title: "Kubernetes docs: Reserving a PersistentVolume"
+    url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#reserving-a-persistentvolume
+
+scenario: |
+  During a clean-up yesterday, someone deleted the claim `ledger-2025` in `payments`. The volume behind it,
+  `ledger-2025`, has the reclaim policy Retain, so the closing balances of 2025 are still on it, but the auditors'
+  app `ledger-reader` has been stuck since then. The volume is the only copy: whatever you do, the data must
+  survive.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: ledger-2025
+    labels:
+      ledger-year: "2025"
+  spec:
+    capacity:
+      storage: 1Gi
+    accessModes: ["ReadWriteOnce"]
+    persistentVolumeReclaimPolicy: Retain
+    storageClassName: ""
+    hostPath:
+      path: /var/lib/larkspur/ledger-2025
+      type: DirectoryOrCreate
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: ledger-2025
+    namespace: payments
+  spec:
+    storageClassName: ""
+    volumeName: ledger-2025
+    accessModes: ["ReadWriteOnce"]
+    resources:
+      requests:
+        storage: 1Gi
+
+setup: |
+  until kubectl -n payments get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl -n payments wait --for=jsonpath='{.status.phase}'=Bound pvc/ledger-2025 --timeout=60s
+  # Write the ledger onto the volume, as the old app did.
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: ledger-writer
+    namespace: payments
+  spec:
+    restartPolicy: Never
+    containers:
+      - name: writer
+        image: busybox:1.37
+        command: ["sh", "-c", "echo 'closing balance 2025: 48210.77' > /ledger/closing-balance.txt"]
+        volumeMounts:
+          - name: ledger
+            mountPath: /ledger
+    volumes:
+      - name: ledger
+        persistentVolumeClaim:
+          claimName: ledger-2025
+  YAML
+  kubectl -n payments wait --for=jsonpath='{.status.phase}'=Succeeded pod/ledger-writer --timeout=90s
+  kubectl -n payments delete pod ledger-writer --wait=true
+  # The clean-up: the claim goes, the Retain volume stays Released.
+  kubectl -n payments delete pvc ledger-2025 --wait=true
+  kubectl wait --for=jsonpath='{.status.phase}'=Released pv/ledger-2025 --timeout=60s
+  # The auditors' app, waiting for its claim.
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger-reader
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: ledger-reader
+    template:
+      metadata:
+        labels:
+          app: ledger-reader
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: reader
+            image: busybox:1.37
+            command: ["sh", "-c", "exec sleep 1d"]
+            readinessProbe:
+              exec:
+                command: ["cat", "/ledger/closing-balance.txt"]
+              periodSeconds: 2
+            volumeMounts:
+              - name: ledger
+                mountPath: /ledger
+        volumes:
+          - name: ledger
+            persistentVolumeClaim:
+              claimName: ledger-2025
+  YAML
+
+tasks:
+  - id: rebind
+    title: Give the reader its ledger back
+    weight: 100
+    goal: |
+      A claim named `ledger-2025` in `payments` must be bound to the volume that holds the 2025 ledger, and the
+      Deployment `ledger-reader` must be ready, reading `closing balance 2025: 48210.77` from it.
+    hints:
+      - "`kubectl get pv ledger-2025` says Released. Why does a Released volume not bind to a new claim of the same name? Look at its `claimRef`."
+      - "A Released volume still remembers the deleted claim, down to its UID. See 'Reclaim policies' and 'Phases' in the PersistentVolumes lesson, and the docs link on reserving a volume."
+      - "Remove the old `claimRef` from the volume (`kubectl patch pv ledger-2025 --type=json -p '[{\"op\":\"remove\",\"path\":\"/spec/claimRef\"}]'`), then create the claim with `storageClassName: \"\"` and `volumeName: ledger-2025`."
+    checks:
+      - id: claim-bound-to-ledger
+        description: The claim ledger-2025 is bound to the volume with the 2025 ledger
+        failMessage: The claim ledger-2025 in payments is not bound to a volume holding the 2025 ledger.
+        wait: 30s
+        script: |
+          [ "$(kubectl -n payments get pvc ledger-2025 -o jsonpath='{.status.phase}')" = Bound ]
+          pv="$(kubectl -n payments get pvc ledger-2025 -o jsonpath='{.spec.volumeName}')"
+          [ "$(kubectl get pv "$pv" -o jsonpath='{.spec.hostPath.path}')" = /var/lib/larkspur/ledger-2025 ]
+      - id: reader-reads
+        description: ledger-reader is ready and reads the closing balance
+        failMessage: ledger-reader is not ready, or does not read the 2025 closing balance from its claim.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n payments get deployment ledger-reader -o jsonpath='{.status.readyReplicas}')" = 1 ]
+          kubectl -n payments exec deploy/ledger-reader -- cat /ledger/closing-balance.txt | grep -qx 'closing balance 2025: 48210.77'
+      - id: data-kept
+        guard: true
+        description: The ledger volume still exists and is still retained
+        failMessage: No volume with the 2025 ledger and the reclaim policy Retain is left. That data is the only copy.
+        script: |
+          [ "$(kubectl get pv -o json | jq '[.items[] | select(.spec.hostPath.path == "/var/lib/larkspur/ledger-2025" and .spec.persistentVolumeReclaimPolicy == "Retain")] | length')" = 1 ]
+
+solutions:
+  - title: Clear the old claimRef, then claim the volume by name
+    script: |
+      kubectl patch pv ledger-2025 --type=json -p '[{"op":"remove","path":"/spec/claimRef"}]'
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: ledger-2025
+        namespace: payments
+      spec:
+        storageClassName: ""
+        volumeName: ledger-2025
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+      YAML
+      kubectl -n payments rollout status deployment/ledger-reader --timeout=60s
+  - title: Reserve the volume for the new claim, which then binds by label
+    script: |
+      kubectl patch pv ledger-2025 --type=merge -p '{"spec":{"claimRef":{"namespace":"payments","name":"ledger-2025","uid":null,"resourceVersion":null}}}'
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: ledger-2025
+        namespace: payments
+      spec:
+        storageClassName: ""
+        accessModes: ["ReadWriteOnce"]
+        selector:
+          matchLabels:
+            ledger-year: "2025"
+        resources:
+          requests:
+            storage: 1Gi
+      YAML
+      kubectl -n payments rollout status deployment/ledger-reader --timeout=60s
+
+wrong:
+  - title: A new claim while the volume still remembers the old one
+    fails: claim-bound-to-ledger
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: ledger-2025
+        namespace: payments
+      spec:
+        storageClassName: ""
+        volumeName: ledger-2025
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+      YAML
+  - title: A claim from the default StorageClass, which gets a new empty volume
+    fails: claim-bound-to-ledger
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: ledger-2025
+        namespace: payments
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+      YAML
+  - title: Deleting the volume to start over
+    fails: data-kept
+    script: |
+      kubectl delete pv ledger-2025 --wait=false
+      kubectl patch pv ledger-2025 --type=json -p '[{"op":"remove","path":"/metadata/finalizers"}]' || true

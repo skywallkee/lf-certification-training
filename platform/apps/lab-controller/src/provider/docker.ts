@@ -1,10 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Duplex } from "node:stream";
-import { clusterNodeNames, type ClusterSpec } from "@lfct/curriculum";
+import { clusterNodeNames, type ClusterSpec, isBareCluster } from "@lfct/curriculum";
 import Docker from "dockerode";
 import WebSocket from "ws";
 import { type Config, METRICS_SERVER_IMAGE, TRAEFIK_IMAGE, TRAEFIK_SUPPORT_IMAGES } from "../config.ts";
-import { AUTHORIZE_KEY_SCRIPT, importCacheScript, initScript, JOIN_COMMAND_SCRIPT, joinScript, kubeadmConfig, NODE_IMAGE_CACHE_DIR, NODE_OUTPUT_DIR, nodeContainerOptions } from "./kubeadm.ts";
+import { AUTHORIZE_KEY_SCRIPT, bareNodeScript, importCacheScript, initScript, JOIN_COMMAND_SCRIPT, joinScript, kubeadmConfig, loadBalancerConfig, NODE_IMAGE_CACHE_DIR, NODE_OUTPUT_DIR, nodeContainerOptions, STARTER_CONFIG } from "./kubeadm.ts";
 import type { ExecOptions, ExecResult, LabProvider, ProvisionContext, Resources, TerminalConnection } from "./types.ts";
 
 /**
@@ -167,7 +167,8 @@ export class DockerProvider implements LabProvider {
 
     await ctx.onStep("images", "Checking the cluster, tools and task images on this machine");
     if (kubeadm) await this.requireKubeadmImage();
-    await Promise.all([...(k3s ? [this.config.k3sImage] : []), this.config.toolsImage, ...new Set([...k3sImages, ...kubeadmImages])].map((image) => this.ensureImage(image)));
+    const loadBalancer = plans.some((p) => p.spec.loadBalancer);
+    await Promise.all([...(k3s ? [this.config.k3sImage] : []), ...(loadBalancer ? [this.config.loadBalancerImage] : []), this.config.toolsImage, ...new Set([...k3sImages, ...kubeadmImages])].map((image) => this.ensureImage(image)));
     // Saved once per set of images and imported by each node while it boots, instead of streamed into every node
     // after its API is up. Null when the cache is off or could not be built: the images are streamed in later.
     const [k3sCache, kubeadmCache] = await Promise.all([this.imageCache(k3sImages), this.imageCache(kubeadmImages)]);
@@ -182,7 +183,9 @@ export class DockerProvider implements LabProvider {
       this.docker.createVolume({ Name: volume, Labels: this.labels(sessionId, deleteAfter) }),
     ]);
 
-    const clusterEnv = `LAB_CLUSTERS=${clusterNames.join(" ")}`;
+    // A cluster nobody has built yet has no kubeconfig to wait for: the grader and the workstation leave it out.
+    const builtNames = plans.filter((p) => !isBareCluster(p.spec)).map((p) => p.name);
+    const clusterEnv = `LAB_CLUSTERS=${builtNames.join(" ")}`;
     const password = randomBytes(18).toString("base64url");
     const credential = `candidate:${password}`;
     const workstationName = `${base}-workstation`;
@@ -243,6 +246,10 @@ export class DockerProvider implements LabProvider {
       return [name, await Promise.all(nodeNames.map((_, i) => startNode(i)))];
     };
     const startKubeadm = async ({ name, spec, nodeNames }: Plan): Promise<[string, string[]]> => {
+      // The first `built` nodes become the cluster; the rest are bare: installed, never initialised or joined.
+      const built = nodeNames.length - Math.min(spec.bare ?? 0, nodeNames.length);
+      // With a load balancer, the cluster's name belongs to it and not to the first node.
+      const nameOnNode = !spec.loadBalancer;
       const ids = await Promise.all(
         nodeNames.map(async (nodeName, index) => {
           const first = index === 0;
@@ -252,9 +259,9 @@ export class DockerProvider implements LabProvider {
               hostname: nodeName,
               image: this.config.kubeadmImage,
               network,
-              aliases: first ? [name, nodeName] : [nodeName],
+              aliases: first && nameOnNode ? [name, nodeName] : [nodeName],
               labels: this.labels(sessionId, deleteAfter, first ? "cluster" : "node"),
-              binds: [...(first ? [`${volume}:${NODE_OUTPUT_DIR}`] : []), ...(kubeadmCache ? [`${IMAGE_CACHE_VOLUME}:${NODE_IMAGE_CACHE_DIR}:ro`] : [])],
+              binds: [...(first && built > 0 ? [`${volume}:${NODE_OUTPUT_DIR}`] : []), ...(kubeadmCache ? [`${IMAGE_CACHE_VOLUME}:${NODE_IMAGE_CACHE_DIR}:ro`] : [])],
             }),
           );
           await node.start();
@@ -266,14 +273,32 @@ export class DockerProvider implements LabProvider {
         if (out.exitCode !== 0) throw new Error(`${what} failed on cluster ${name}: ${out.output.trim().slice(-800)}`);
         return out.output;
       };
+      if (spec.loadBalancer) {
+        // Started once the nodes exist, so that their names resolve; HAProxy checks each node's /readyz and sends
+        // traffic only to the ones that answer.
+        const lb = await this.docker.createContainer({
+          name: `${base}-${name}-lb`,
+          Hostname: `${name}-lb`,
+          Image: this.config.loadBalancerImage,
+          Entrypoint: ["/bin/sh", "-c", 'printf "%s" "$LFCT_HAPROXY_CONFIG" > /tmp/haproxy.cfg && exec haproxy -W -db -f /tmp/haproxy.cfg'],
+          Env: [`LFCT_HAPROXY_CONFIG=${loadBalancerConfig(nodeNames)}`],
+          Labels: this.labels(sessionId, deleteAfter, "node"),
+          HostConfig: { NetworkMode: network, Memory: 64 * 1024 * 1024 },
+          NetworkingConfig: { EndpointsConfig: { [network]: { Aliases: [name, `${name}-lb`] } } },
+        });
+        await lb.start();
+      }
       // systemd starts containerd; nothing works on a node before that.
       await Promise.all(ids.map((id) => this.waitForContainer(id, "systemctl is-active containerd >/dev/null 2>&1 && ctr version >/dev/null 2>&1", 120_000, `a node of ${name} did not start`)));
       // The lab's images go into every node while kubeadm works; the image step later fills in what is missing.
       const imported = kubeadmCache ? Promise.all(ids.map((id) => this.execRaw(id, ["bash", "-c", importCacheScript(kubeadmCache)], { timeoutMs: 600_000 }))) : Promise.resolve([]);
-      await run(ids[0]!, initScript({ cluster: name, nodeName: nodeNames[0]!, workers: spec.workers }), "kubeadm init", kubeadmConfig({ cluster: name, version: "__VERSION__", nodeName: nodeNames[0]! }));
-      if (ids.length > 1) {
+      await Promise.all(ids.map((id, i) => (i < built ? null : i === 0 ? run(id, bareNodeScript({ starter: true }), "preparing a bare node", STARTER_CONFIG) : run(id, bareNodeScript({ starter: false }), "preparing a bare node"))));
+      if (built > 0) {
+        await run(ids[0]!, initScript({ cluster: name, nodeName: nodeNames[0]!, workers: spec.workers }), "kubeadm init", kubeadmConfig({ cluster: name, version: "__VERSION__", nodeName: nodeNames[0]! }));
+      }
+      if (built > 1) {
         const join = await run(ids[0]!, JOIN_COMMAND_SCRIPT, "creating the join token");
-        await Promise.all(ids.slice(1).map((id, i) => run(id, joinScript(join, nodeNames[i + 1]!), "kubeadm join")));
+        await Promise.all(ids.slice(1, built).map((id, i) => run(id, joinScript(join, nodeNames[i + 1]!), "kubeadm join")));
       }
       await imported;
       return [name, ids];
@@ -335,7 +360,9 @@ export class DockerProvider implements LabProvider {
 
     await ctx.onStep("api", nodeCount > 1 ? "Waiting for the Kubernetes API and every node" : "Waiting for the Kubernetes API and the node");
     await Promise.all(
-      plans.map(async ({ name, spec, nodeNames }) => {
+      plans.map(async ({ name, spec, nodeNames: allNodes }) => {
+        if (isBareCluster(spec)) return;
+        const nodeNames = allNodes.slice(0, allNodes.length - (spec.bare ?? 0));
         const kc = `KUBECONFIG=$HOME/.kube/clusters/${name}.yaml`;
         await this.waitFor(sessionId, resources, `${kc} kubectl get --raw /readyz >/dev/null 2>&1`, 240_000, `the Kubernetes API of ${name} did not become ready`);
         // Ready, and without the taints a node carries while it starts (not-ready, unreachable, network-unavailable):
@@ -419,6 +446,12 @@ export class DockerProvider implements LabProvider {
       "the terminal did not start",
       "workstation",
     );
+    // The terminal is up, so the learner's home and kubeconfig are in place: now the files the tasks start from.
+    if (lab.workstationSetup) {
+      await ctx.onStep("terminal", "Putting your starting files in place");
+      const result = await this.exec(sessionId, resources, "workstation", `set -e\ncd "$HOME"\n${lab.workstationSetup}`, { asCandidate: true, timeoutMs: 60_000 });
+      if (result.exitCode !== 0) throw new Error(`the workstation files could not be made: ${result.output.slice(-500)}`);
+    }
     return resources;
   }
 

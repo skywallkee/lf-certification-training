@@ -79,6 +79,88 @@ export function initScript(opts: { cluster: string; nodeName: string; workers: n
   ].join("\n");
 }
 
+/** Where the first node of a cluster with no built node finds the kubeadm settings to start from. */
+export const STARTER_CONFIG_PATH = "/root/kubeadm-config.yaml";
+
+/**
+ * The settings a learner's `kubeadm init --config` starts from on a cluster that nobody has built yet. They hold only
+ * what a node in a container needs and a real server does not, each explained, and leave every choice of the lab
+ * (pod network, endpoint, version) to the learner. kubeadm's defaults would give a kube-proxy that cannot start
+ * here: it tries to raise a kernel limit a container cannot write.
+ */
+export const STARTER_CONFIG = `# kubeadm settings for the nodes of this lab. The nodes are containers, and the settings below are the ones a
+# container needs and a real server would not. Keep them, and add what your cluster needs.
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+nodeRegistration:
+  # The host kernel's checks (cgroup v1, kernel config) do not apply to a container.
+  ignorePreflightErrors: [SystemVerification]
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+kubernetesVersion: __VERSION__
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+# The kubelet shares its machine with other containers: its own cgroup, no swap or disk pressure checks.
+cgroupRoot: /kubelet
+failSwapOn: false
+failCgroupV1: false
+imageGCHighThresholdPercent: 100
+evictionHard:
+  nodefs.available: "0%"
+  nodefs.inodesFree: "0%"
+  imagefs.available: "0%"
+---
+apiVersion: kubeproxy.config.k8s.io/v1alpha1
+kind: KubeProxyConfiguration
+# A container cannot raise the kernel's connection tracking limit, so kube-proxy must not try.
+conntrack:
+  maxPerCore: 0
+`;
+
+/**
+ * Shell for a bare node, one that boots without kubeadm so that the learner runs `kubeadm init` or `join` on it.
+ * The kubelet flags say what kubeadmConfig's KubeletConfiguration says, so that the kubelet works in a container
+ * whatever settings the learner's kubeadm writes; flags win over the config file, and /etc/default/kubelet is
+ * where a node's own kubelet flags live on a Debian or Ubuntu server (the kind image keeps one flag there). With
+ * `starter`, the node also gets STARTER_CONFIG, on stdin.
+ */
+export function bareNodeScript(opts: { starter: boolean }): string {
+  return [
+    "set -e",
+    `echo 'KUBELET_EXTRA_ARGS="--runtime-cgroups=/system.slice/containerd.service --cgroup-root=/kubelet --fail-swap-on=false --fail-cgroupv1=false --image-gc-high-threshold=100 --eviction-hard=nodefs.available<0%,nodefs.inodesFree<0%,imagefs.available<0%"' > /etc/default/kubelet`,
+    ...(opts.starter ? [`version=$(kubeadm version -o short)`, `sed "s/__VERSION__/$version/" > ${STARTER_CONFIG_PATH}`] : []),
+  ].join("\n");
+}
+
+/** The HAProxy settings of a cluster's load balancer: TCP to port 6443 of every node whose API server is ready. */
+export function loadBalancerConfig(nodeNames: string[]): string {
+  return [
+    "global",
+    "  log stdout format raw local0 warning",
+    "resolvers docker",
+    "  nameserver dns 127.0.0.11:53",
+    "  hold valid 5s",
+    "defaults",
+    "  mode tcp",
+    "  log global",
+    "  timeout connect 5s",
+    "  timeout client 1h",
+    "  timeout server 1h",
+    "frontend kube-apiserver",
+    "  bind :6443",
+    "  default_backend control-plane",
+    "backend control-plane",
+    "  option httpchk",
+    "  http-check send meth GET uri /readyz",
+    "  http-check expect status 200",
+    "  default-server check check-ssl verify none inter 2s fall 2 rise 2 resolvers docker init-addr last,libc,none",
+    ...nodeNames.map((n) => `  server ${n} ${n}:6443`),
+    "",
+  ].join("\n");
+}
+
 /** Shell that prints the `kubeadm join` command for this cluster's workers. */
 export const JOIN_COMMAND_SCRIPT = "kubeadm token create --print-join-command 2>/dev/null";
 

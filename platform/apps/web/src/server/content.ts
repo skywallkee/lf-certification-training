@@ -88,7 +88,7 @@ export function labEditOf(row: LabRow): LabEdit {
     // A cluster that is one k3s node reads as its name, as it was written.
     clusters: row.clusters.map((name) => {
       const spec = row.clusterSpecs[name];
-      return spec && (spec.type !== "k3s" || spec.workers > 0) ? { name, type: spec.type, workers: spec.workers } : name;
+      return spec && (spec.type !== "k3s" || spec.workers > 0) ? { name, type: spec.type, workers: spec.workers, ...(spec.bare ? { bare: spec.bare } : {}), ...(spec.loadBalancer ? { loadBalancer: true } : {}) } : name;
     }),
     images: row.images,
     lessons: row.lessons,
@@ -97,6 +97,7 @@ export function labEditOf(row: LabRow): LabEdit {
     ...(row.scenario ? { scenario: row.scenario } : {}),
     ...(row.seed ? { seed: row.seed } : {}),
     ...(row.setup ? { setup: row.setup } : {}),
+    ...(row.workstationSetup ? { workstationSetup: row.workstationSetup } : {}),
     ...(row.solutions.length > 0 ? { solutions: row.solutions.map(({ title, script }) => ({ title, script })) } : { solution: row.solution }),
     wrong: row.wrong.map(({ title, script, fails }) => ({ title, script, fails: fails ?? "" })),
     // The ingest fills in the cluster of single-cluster labs and copies a goal into body; undo both so the file

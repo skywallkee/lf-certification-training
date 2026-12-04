@@ -1,0 +1,233 @@
+id: cka-kubeadm-cluster-from-bare-machines
+title: "A cluster from two bare machines"
+summary: "Two new machines have containerd, kubelet and kubeadm and nothing else. Build a cluster on them with kubeadm init and join, give it a pod network, and set up kubectl for your own user."
+lessons: [cka-kubeadm-init-and-join, cka-prepare-nodes-for-kubeadm, cka-design-a-kubernetes-cluster]
+competencies:
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+  - cka/cluster-architecture-installation-configuration/prepare-underlying-infrastructure-installing
+  - cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+type: build
+level: 2
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    bare: 2
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Creating a cluster with kubeadm"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/create-cluster-kubeadm/
+  - title: "Kubernetes docs: kubeadm init with a configuration file"
+    url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-init/#config-file
+  - title: "Kubernetes docs: kubeadm join"
+    url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-join/
+  - title: "Kubernetes docs: Container runtimes"
+    url: https://kubernetes.io/docs/setup/production-environment/container-runtimes/
+
+scenario: |
+  Larkspur bought two machines for a new cluster, `controlplane` and `node01`. Both have containerd, and the
+  kubelet, kubeadm and kubectl packages of v1.36, and there is no cluster yet. Reach them with `ssh controlplane`
+  and `ssh node01`, and become root with `sudo -i`. The machines of this lab are containers, which need a few
+  kubeadm settings a real server would not: they are in `/root/kubeadm-config.yaml` on controlplane, so build on
+  that file with `kubeadm init --config`. A join needs `--ignore-preflight-errors=SystemVerification` here. The
+  network add-on the team picked is kindnet, and its manifest, written for the pod network `10.244.0.0/16`, is
+  `/opt/cni/kindnet.yaml` on controlplane.
+
+# node01 came from the workshop with containerd switched off and disabled. The network add-on is rendered for
+# the pod network the lab asks for, as a vendor's manifest would be.
+setup: |
+  ssh node01 'systemctl disable --now containerd >/dev/null 2>&1'
+  ssh controlplane 'mkdir -p /opt/cni && sed "s#{{ .PodSubnet }}#10.244.0.0/16#" /kind/manifests/default-cni.yaml > /opt/cni/kindnet.yaml'
+
+tasks:
+  - id: init
+    title: Start the control plane
+    weight: 40
+    goal: |
+      `controlplane` must be the control plane node of a new kubeadm cluster, `Ready`, with the pod network
+      `10.244.0.0/16`, and the cluster's DNS must be running.
+    hints:
+      - "`kubeadm init` takes its settings either as flags or from a file, not both. Open `/root/kubeadm-config.yaml`: it has an InitConfiguration and a ClusterConfiguration, and nothing about the pod network yet."
+      - "The pod network goes in the ClusterConfiguration as `networking:` with `podSubnet: 10.244.0.0/16` under it. It is the same setting as the `--pod-network-cidr` flag: the controller manager gives each node a slice of it, and kindnet routes those slices."
+      - "Run `kubeadm init --config /root/kubeadm-config.yaml` as root on controlplane. The node stays NotReady and CoreDNS stays Pending until a pod network runs: `kubectl apply -f /opt/cni/kindnet.yaml` (as root, `export KUBECONFIG=/etc/kubernetes/admin.conf` first)."
+    checks:
+      - id: control-plane-ready
+        description: controlplane is a Ready control plane node of a kubeadm cluster
+        failMessage: There is no cluster on controlplane yet, or its node is not Ready (a node turns Ready once a pod network runs).
+        wait: 90s
+        script: |
+          export KUBECONFIG=$(mktemp)
+          ssh controlplane cat /etc/kubernetes/admin.conf > "$KUBECONFIG"
+          kubectl get nodes -l node-role.kubernetes.io/control-plane -o name | grep -qx node/controlplane
+          [ "$(kubectl get node controlplane -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+      - id: pod-network
+        description: The cluster's pod network is 10.244.0.0/16 and CoreDNS is running
+        failMessage: The cluster was not made with the pod network 10.244.0.0/16, or CoreDNS has no ready pod yet.
+        wait: 60s
+        script: |
+          export KUBECONFIG=$(mktemp)
+          ssh controlplane cat /etc/kubernetes/admin.conf > "$KUBECONFIG"
+          kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' | grep -Eq '^ *podSubnet: *"?10\.244\.0\.0/16"?$'
+          case "$(kubectl get node controlplane -o jsonpath='{.spec.podCIDR}')" in 10.244.*) ;; *) exit 1 ;; esac
+          [ "$(kubectl -n kube-system get deployment coredns -o jsonpath='{.status.readyReplicas}')" -ge 1 ]
+
+  - id: kubectl
+    title: kubectl for your own user
+    weight: 20
+    goal: |
+      On `controlplane`, the user `candidate` must be able to run `kubectl get nodes` without `sudo`. The cluster's
+      admin kubeconfig `/etc/kubernetes/admin.conf` stays readable by root only.
+    hints:
+      - "kubectl looks for `~/.kube/config` when neither `--kubeconfig` nor `KUBECONFIG` says otherwise."
+      - "`kubeadm init` prints the three lines for this at the end of its output: make `~/.kube`, copy `/etc/kubernetes/admin.conf` into it as `config`, and give the copy to your user with `chown`."
+      - "As candidate on controlplane: `mkdir -p ~/.kube && sudo cp /etc/kubernetes/admin.conf ~/.kube/config && sudo chown $(id -u):$(id -g) ~/.kube/config`. Changing the mode of admin.conf instead fails the second rule."
+    checks:
+      - id: candidate-kubectl
+        description: candidate runs kubectl get nodes on controlplane without sudo
+        failMessage: On controlplane, `kubectl get nodes` run by candidate (without sudo) does not reach the cluster.
+        wait: 15s
+        script: |
+          ssh controlplane "su - candidate -c 'kubectl get nodes'" | grep -q controlplane
+      - id: admin-conf-private
+        guard: true
+        description: /etc/kubernetes/admin.conf stays readable by root only
+        failMessage: /etc/kubernetes/admin.conf must keep mode 600. Give candidate a copy of its own instead.
+        script: |
+          ssh controlplane 'f=/etc/kubernetes/admin.conf; [ ! -e $f ] || [ "$(stat -c %a $f)" = 600 ]'
+
+  - id: join
+    title: Add node01 as a worker
+    weight: 40
+    goal: |
+      `node01` must be a `Ready` worker node of the cluster, ready to come back by itself after a reboot, and pods
+      on it must reach Services and pods on `controlplane` by name.
+    hints:
+      - "Before a machine can be a node, its container runtime has to run. On node01, `systemctl status containerd` tells you whether it runs now, and whether it starts at boot (`enabled`)."
+      - "`systemctl enable --now containerd` does both. Then, on controlplane, `kubeadm token create --print-join-command` prints the whole `kubeadm join` line."
+      - "Run that line as root on node01 with `--ignore-preflight-errors=SystemVerification` added. Without containerd running, the preflight checks stop the join with `[ERROR CRI]`."
+    checks:
+      - id: node01-ready
+        description: node01 is a Ready worker node of the cluster
+        failMessage: node01 is not a node of the cluster yet, is not Ready, or joined as a control plane node.
+        wait: 120s
+        script: |
+          export KUBECONFIG=$(mktemp)
+          ssh controlplane cat /etc/kubernetes/admin.conf > "$KUBECONFIG"
+          [ "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+          [ -z "$(kubectl get node node01 -o jsonpath='{.metadata.labels.node-role\.kubernetes\.io/control-plane}')" ]
+          [ "$(kubectl get nodes -l node-role.kubernetes.io/control-plane -o name)" = node/controlplane ]
+      - id: containerd-at-boot
+        description: containerd runs on node01 and starts at boot
+        failMessage: containerd on node01 is not running, or is not enabled, so the node would not come back after a reboot.
+        script: |
+          [ "$(ssh node01 systemctl is-active containerd)" = active ]
+          [ "$(ssh node01 systemctl is-enabled containerd)" = enabled ]
+      - id: pods-reach-across
+        description: A pod on node01 reaches a Service whose pod runs on controlplane, by its DNS name
+        failMessage: A test pod on node01 could not fetch a page from a test Service on controlplane by name. Check the network add-on's pods and CoreDNS.
+        wait: 60s
+        script: |
+          export KUBECONFIG=$(mktemp)
+          ssh controlplane cat /etc/kubernetes/admin.conf > "$KUBECONFIG"
+          n="lfct-probe-$$"
+          trap 'kubectl -n default delete pod "$n-web" "$n-client" service "$n" --ignore-not-found --wait=false >/dev/null 2>&1' EXIT
+          kubectl -n default apply -f - >/dev/null <<EOF
+          apiVersion: v1
+          kind: Pod
+          metadata: { name: $n-web, labels: { probe: $n } }
+          spec:
+            nodeName: controlplane
+            terminationGracePeriodSeconds: 0
+            containers: [{ name: web, image: nginx:1.29-alpine }]
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata: { name: $n }
+          spec:
+            selector: { probe: $n }
+            ports: [{ port: 80 }]
+          EOF
+          kubectl -n default wait --for=condition=Ready pod/"$n-web" --timeout=40s >/dev/null
+          kubectl -n default run "$n-client" --rm -i --quiet --restart=Never --image=busybox:1.37 \
+            --overrides='{"spec":{"nodeName":"node01","terminationGracePeriodSeconds":0}}' \
+            -- wget -qO- -T 5 "http://$n.default.svc.cluster.local" | grep -q nginx
+
+solutions:
+  - title: Add the pod network to the starter file, init, kubeconfig, network add-on, then fix and join node01
+    script: |
+      ssh controlplane "sudo sed -i 's#^kubernetesVersion: .*#&\nnetworking:\n  podSubnet: 10.244.0.0/16#' /root/kubeadm-config.yaml"
+      ssh controlplane "sudo kubeadm init --config /root/kubeadm-config.yaml"
+      ssh controlplane 'mkdir -p ~/.kube && sudo cp /etc/kubernetes/admin.conf ~/.kube/config && sudo chown $(id -u):$(id -g) ~/.kube/config'
+      ssh controlplane "kubectl apply -f /opt/cni/kindnet.yaml"
+      ssh node01 "sudo systemctl enable --now containerd"
+      join=$(ssh controlplane "sudo kubeadm token create --print-join-command")
+      ssh node01 "sudo $join --ignore-preflight-errors=SystemVerification"
+  - title: A config file of your own, kubeconfig with install, and a join from a token and the CA hash
+    script: |
+      ssh controlplane 'cat > /tmp/cluster.yaml' <<'EOF'
+      apiVersion: kubeadm.k8s.io/v1beta4
+      kind: InitConfiguration
+      nodeRegistration:
+        name: controlplane
+        ignorePreflightErrors: [SystemVerification]
+      ---
+      apiVersion: kubeadm.k8s.io/v1beta4
+      kind: ClusterConfiguration
+      kubernetesVersion: v1.36.4
+      networking:
+        podSubnet: 10.244.0.0/16
+        serviceSubnet: 10.96.0.0/12
+      ---
+      apiVersion: kubelet.config.k8s.io/v1beta1
+      kind: KubeletConfiguration
+      cgroupRoot: /kubelet
+      failSwapOn: false
+      failCgroupV1: false
+      imageGCHighThresholdPercent: 100
+      evictionHard:
+        nodefs.available: "0%"
+        nodefs.inodesFree: "0%"
+        imagefs.available: "0%"
+      ---
+      apiVersion: kubeproxy.config.k8s.io/v1alpha1
+      kind: KubeProxyConfiguration
+      conntrack:
+        maxPerCore: 0
+      EOF
+      ssh controlplane "sudo kubeadm init --config /tmp/cluster.yaml"
+      ssh controlplane 'sudo install -D -m 600 -o candidate -g candidate /etc/kubernetes/admin.conf /home/candidate/.kube/config'
+      ssh controlplane "sudo kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /opt/cni/kindnet.yaml"
+      ssh node01 "sudo systemctl start containerd && sudo systemctl enable containerd"
+      token=$(ssh controlplane "sudo kubeadm token create --ttl 30m")
+      hash=$(ssh controlplane "sudo cat /etc/kubernetes/pki/ca.crt" | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | sha256sum | cut -d' ' -f1)
+      ip=$(ssh controlplane "hostname -i" | awk '{print $1}')
+      ssh node01 "sudo kubeadm join $ip:6443 --token $token --discovery-token-ca-cert-hash sha256:$hash --ignore-preflight-errors=SystemVerification"
+
+wrong:
+  - title: The starter file used as it is, so the cluster has no pod network range
+    fails: pod-network
+    script: |
+      ssh controlplane "sudo kubeadm init --config /root/kubeadm-config.yaml"
+      ssh controlplane 'mkdir -p ~/.kube && sudo cp /etc/kubernetes/admin.conf ~/.kube/config && sudo chown $(id -u):$(id -g) ~/.kube/config'
+      ssh controlplane "kubectl apply -f /opt/cni/kindnet.yaml"
+      ssh node01 "sudo systemctl enable --now containerd"
+      join=$(ssh controlplane "sudo kubeadm token create --print-join-command")
+      ssh node01 "sudo $join --ignore-preflight-errors=SystemVerification"
+  - title: containerd started on node01 but not enabled, so it would not come back after a reboot
+    fails: containerd-at-boot
+    script: |
+      ssh controlplane "sudo sed -i 's#^kubernetesVersion: .*#&\nnetworking:\n  podSubnet: 10.244.0.0/16#' /root/kubeadm-config.yaml"
+      ssh controlplane "sudo kubeadm init --config /root/kubeadm-config.yaml"
+      ssh controlplane 'mkdir -p ~/.kube && sudo cp /etc/kubernetes/admin.conf ~/.kube/config && sudo chown $(id -u):$(id -g) ~/.kube/config'
+      ssh controlplane "kubectl apply -f /opt/cni/kindnet.yaml"
+      ssh node01 "sudo systemctl start containerd"
+      join=$(ssh controlplane "sudo kubeadm token create --print-join-command")
+      ssh node01 "sudo $join --ignore-preflight-errors=SystemVerification"
+  - title: kubectl for candidate by opening up admin.conf to everyone
+    fails: admin-conf-private
+    script: |
+      ssh controlplane "sudo sed -i 's#^kubernetesVersion: .*#&\nnetworking:\n  podSubnet: 10.244.0.0/16#' /root/kubeadm-config.yaml"
+      ssh controlplane "sudo kubeadm init --config /root/kubeadm-config.yaml"
+      ssh controlplane 'sudo chmod 644 /etc/kubernetes/admin.conf && mkdir -p ~/.kube && ln -sf /etc/kubernetes/admin.conf ~/.kube/config'
+      ssh controlplane "kubectl apply -f /opt/cni/kindnet.yaml"

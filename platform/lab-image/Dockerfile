@@ -16,13 +16,21 @@ ARG TARGETARCH=amd64
 ARG KUBECTL_VERSION=v1.34.13
 ARG CHAINSAW_VERSION=v0.2.15
 ARG TTYD_VERSION=1.7.7
-ARG HELM_VERSION=v3.19.2
+ARG HELM_VERSION=v4.3.2
+# Third-party files the Helm and operator labs install offline (see "Charts and operators" below).
+ARG METRICS_SERVER_CHART_VERSION=3.14.0
+ARG METRICS_SERVER_CHART_SHA256=c2ca1185c01e6e7f53dd1b7d131f0c9b3fa50e003ed068b784563a1b5a3422a1
+# 2.19.2 is the last RabbitMQ Cluster Operator release with its image on Docker Hub (later ones are on ghcr.io only),
+# so it works with the Docker Hub mirror fallback (LAB_IMAGE_MIRROR) like every other lab image.
+ARG RABBITMQ_OPERATOR_VERSION=2.19.2
+ARG RABBITMQ_OPERATOR_SHA256=e2f1a41fb8c5be2c64fa891c50d5db16e25dd077ccb8cd48064c4e23e8ea7c8f
 ARG KUBECTX_VERSION=v0.9.5
 ARG INSTALL_HELM=true
 ARG APT_MIRROR=
 RUN --mount=type=bind,source=apt-install.sh,target=/tmp/apt-install.sh \
     sh /tmp/apt-install.sh ca-certificates curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /out
+COPY charts /tmp/chart-src
 RUN --mount=type=secret,id=extra_ca,required=false <<'SH'
 set -eu
 CA=""; [ -s /run/secrets/extra_ca ] && CA="--cacert /run/secrets/extra_ca"
@@ -58,8 +66,24 @@ if [ "$INSTALL_HELM" = "true" ]; then
   echo "$(get "https://get.helm.sh/${HT}.sha256sum" | cut -d' ' -f1)  ${HT}" | sha256sum -c -
   tar -xzf "$HT" --strip-components=1 "linux-${TARGETARCH}/helm"
   mv helm /out/
+
+  # Charts and operators: the lab clusters have no internet access, so the Helm labs install from a chart
+  # repository that a lab's setup publishes inside the cluster (lab-chart-repo) out of /opt/charts. It holds
+  # Larkspur's own storefront chart in three versions (platform/lab-image/charts) and the upstream metrics-server
+  # chart. The operator lab installs the RabbitMQ Cluster Operator from its release manifest in /opt/operators.
+  mkdir -p /lab-opt/charts /lab-opt/operators
+  for chart in /tmp/chart-src/*/; do /out/helm package "$chart" -d /lab-opt/charts >/dev/null; done
+  MS="metrics-server-${METRICS_SERVER_CHART_VERSION}.tgz"
+  get -o "/lab-opt/charts/$MS" "https://github.com/kubernetes-sigs/metrics-server/releases/download/metrics-server-helm-chart-${METRICS_SERVER_CHART_VERSION}/${MS}"
+  echo "${METRICS_SERVER_CHART_SHA256}  /lab-opt/charts/$MS" | sha256sum -c -
+  /out/helm repo index /lab-opt/charts
+  RO="/lab-opt/operators/rabbitmq-cluster-operator-${RABBITMQ_OPERATOR_VERSION}.yaml"
+  get -o "$RO" "https://github.com/rabbitmq/cluster-operator/releases/download/v${RABBITMQ_OPERATOR_VERSION}/cluster-operator.yml"
+  echo "${RABBITMQ_OPERATOR_SHA256}  $RO" | sha256sum -c -
+  chmod -R a+rX /lab-opt
 fi
 install -m 0755 kubectl ttyd chainsaw kubectx kubens /out/
+mkdir -p /lab-opt
 SH
 
 # --- Runtime ----------------------------------------------------------------------------------------------------
@@ -76,6 +100,7 @@ sh /tmp/apt-install.sh \
 apt-get clean
 rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/log/apt/* /var/log/dpkg.log
 SH
+COPY --from=downloads /lab-opt/ /opt/
 COPY --from=downloads /out/ /usr/local/bin/
 RUN useradd --create-home --shell /bin/bash candidate \
  && mkdir -p /etc/bash_completion.d && kubectl completion bash > /etc/bash_completion.d/kubectl \
@@ -86,6 +111,7 @@ RUN useradd --create-home --shell /bin/bash candidate \
 # nodes are new containers every time, so their host keys are not remembered or asked about.
 RUN printf '%s\n' 'Host *' '  StrictHostKeyChecking no' '  UserKnownHostsFile /dev/null' '  LogLevel ERROR' > /etc/ssh/ssh_config.d/lfct.conf
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/lab-entrypoint
+COPY --chmod=0755 lab-chart-repo.sh /usr/local/bin/lab-chart-repo
 COPY --chmod=0644 tmux.conf /etc/tmux.conf
 # Line editing keys (Home/End, Ctrl+Left/Right, Ctrl+Delete...) as a desktop terminal on Ubuntu has them.
 COPY --chmod=0644 inputrc /etc/inputrc
