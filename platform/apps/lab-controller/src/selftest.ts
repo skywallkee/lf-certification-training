@@ -72,6 +72,8 @@ if (labs.length === 0) {
   process.exit(1);
 }
 
+/** Pause between a wrong answer's script and its grading (see attempt). */
+const WRONG_ANSWER_SETTLE_MS = 10_000;
 const pool = new UnitPool(args.units);
 const started = Date.now();
 const outcomes = await Promise.all(labs.map((l) => testLab(l)));
@@ -164,6 +166,9 @@ async function attempt(lab: LabRow, label: string, script: string, expect: { fir
     }
     const run = await runSolution(provider, sessionId, resources, script);
     if (run.exitCode !== 0) log(`      script exited ${run.exitCode}: ${run.output.slice(-500)}`);
+    // A wrong answer is graded once the cluster settled: while k3s's network policy controller rebuilds its rules
+    // after a change, traffic can pass for a moment, and a check that passes then would accept the wrong answer.
+    if (expect.fails) await new Promise((r) => setTimeout(r, WRONG_ANSWER_SETTLE_MS));
     // Checks keep their waiting time here too: a wrong answer is rejected only if the check still fails once things settled.
     const grading = Date.now();
     const timings = expect.timings;
