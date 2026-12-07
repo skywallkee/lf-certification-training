@@ -2,8 +2,10 @@ name: Labs
 
 # Proves labs and practical mock exams on real clusters: unsolved a lab must not pass, every reference solution must
 # pass every check, and every wrong answer must fail the check it names. Each attempt boots a cluster of its own, so
-# a pull request tests only the labs it changed. Every lab is tested each night, on demand, and whenever the lab
-# engine itself changes; a full run is split over parallel jobs.
+# a pull request tests only the labs it changed. When it changes the lab engine, every lab runs its reference
+# solutions (and the changed labs their wrong answers too); every lab is tested in full each night, on demand, and
+# whenever the grader or the self-test itself changes. Work is split over parallel jobs balanced by estimated cost,
+# and each job runs several clusters at once.
 on:
   pull_request:
   push:
@@ -20,10 +22,19 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Parallel jobs for a full run, and how many changed lab files one job takes on a pull request.
-  FULL_SHARDS: 16
+  # Parallel jobs for a full run, and how many changed lab files one job takes on a pull request. A public repository
+  # gets 20 jobs at once. Measured: a job of 1/8 of every lab took about 50 min at 3 units, so 12 jobs end in about
+  # 35 min; full runs come only at night, on demand and on grader changes, so two rarely overlap.
+  FULL_SHARDS: 12
   FILES_PER_SHARD: 4
-  # A change to any of these can break every lab, so it triggers a full run.
+  # Clusters one job runs at once, in capacity units (a k3s node is 1, a two-node kubeadm cluster 3). The runners
+  # have 4 CPUs and 16 GB; at 6 units about one boot in six timed out and network checks timed out under load.
+  SELFTEST_UNITS: 3
+  # A change to any of these changes how a check is graded, so every wrong answer is tested again: a full run.
+  GRADER_PATHS: >-
+    ^(platform/apps/lab-controller/src/(grader\.ts|selftest)
+    |platform/packages/labs/src/)
+  # A change to any of these can break every lab: every lab runs its reference solutions.
   ENGINE_PATHS: >-
     ^(platform/apps/lab-controller/src/(provider/|grader\.ts|selftest|config\.ts)
     |platform/lab-image/
@@ -62,8 +73,11 @@ jobs:
           fi
           total=$FULL_SHARDS
           if [ "$mode" = changed ]; then
-            if grep -qE "$(printf '%s' "$ENGINE_PATHS" | tr -d ' \n')" changed.txt; then
+            if grep -qE "$(printf '%s' "$GRADER_PATHS" | tr -d ' \n')" changed.txt; then
               mode=full
+            elif grep -qE "$(printf '%s' "$ENGINE_PATHS" | tr -d ' \n')" changed.txt; then
+              # Every lab boots and passes; only the changed labs test their wrong answers (the nightly run tests all).
+              mode=engine
             else
               labs=$(grep -cE "$lab_files" changed.txt || true)
               total=$(( (labs + FILES_PER_SHARD - 1) / FILES_PER_SHARD ))
@@ -72,7 +86,7 @@ jobs:
             fi
           fi
           files=
-          if [ "$mode" = changed ]; then files=$(grep -E "$lab_files" changed.txt | tr '\n' ' '); fi
+          if [ "$mode" = changed ] || [ "$mode" = engine ]; then files=$(grep -E "$lab_files" changed.txt | tr '\n' ' ' || true); fi
           echo "files=$files" >> "$GITHUB_OUTPUT"
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "total=$total" >> "$GITHUB_OUTPUT"
@@ -84,7 +98,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.mode != 'none'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -107,11 +121,10 @@ jobs:
           FILES: ${{ needs.plan.outputs.files }}
           CHANGED: ${{ runner.temp }}/changed.txt
         run: |
-          args="--shard $SHARD"
-          if [ "$MODE" = changed ]; then
-            printf '%s\n' $FILES > "$CHANGED"
-            args="$args --files-from $CHANGED"
-          fi
+          args="--shard $SHARD --units $SELFTEST_UNITS"
+          printf '%s\n' $FILES > "$CHANGED"
+          if [ "$MODE" = changed ]; then args="$args --files-from $CHANGED"; fi
+          if [ "$MODE" = engine ]; then args="$args --wrong-files-from $CHANGED"; fi
           echo "args=$args" >> "$GITHUB_OUTPUT"
           # The node image of kubeadm clusters is large, so it is built only for a job that has such a lab.
           types=$(pnpm --silent --filter @lfct/lab-controller selftest $args --cluster-types | tr '\n' ' ')
