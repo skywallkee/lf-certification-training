@@ -1,0 +1,138 @@
+format: task
+id: cka-mt-the-weighbridge-outside
+title: A Service for the server outside
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: difficult
+points: 7
+minutes: 8
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Services without selectors"
+  url: https://kubernetes.io/docs/concepts/services-networking/service/#services-without-selectors
+setup: |
+  kubectl create namespace mt-weighing
+  kubectl create namespace mt-yard
+  # The "outside" server: it answers on port 9999.
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: weighbridge
+    namespace: mt-yard
+  data:
+    default.conf: |
+      server {
+        listen 9999;
+        location / { default_type text/plain; return 200 "weighbridge online\n"; }
+      }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: weighbridge
+    namespace: mt-yard
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        volumeMounts:
+          - { name: conf, mountPath: /etc/nginx/conf.d }
+    volumes:
+      - name: conf
+        configMap: { name: weighbridge }
+  YAML
+  kubectl -n mt-yard wait --for=condition=Ready pod/weighbridge --timeout=120s
+  ip=$(kubectl -n mt-yard get pod weighbridge -o jsonpath='{.status.podIP}')
+  kubectl apply -f - <<YAML
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: weighbridge
+    namespace: mt-weighing
+  spec:
+    ports:
+      - name: http
+        port: 80
+        targetPort: 9999
+  ---
+  apiVersion: discovery.k8s.io/v1
+  kind: EndpointSlice
+  metadata:
+    name: weighbridge-1
+    namespace: mt-weighing
+    labels:
+      kubernetes.io/service-name: weighbridge
+      endpointslice.kubernetes.io/managed-by: larkspur-ops
+  addressType: IPv4
+  ports:
+    - name: web
+      port: 80
+      protocol: TCP
+  endpoints:
+    - addresses: ["192.0.2.10"]
+  YAML
+  kubectl -n mt-weighing run scale-client --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-weighing wait --for=condition=Ready pod/scale-client --timeout=120s
+  kubectl -n mt-weighing create configmap mt-original-service --from-literal=uid="$(kubectl -n mt-weighing get service weighbridge -o jsonpath='{.metadata.uid}')"
+workstationSetup: |
+  mkdir -p mt-weighing
+  ip=$(kubectl -n mt-yard get pod weighbridge -o jsonpath='{.status.podIP}')
+  printf 'The weighbridge server answers at %s, TCP port 9999.\n' "$ip" > mt-weighing/README.txt
+body: |
+  The yard's weighbridge server runs outside the shop's applications. Its address is in
+  `~/mt-weighing/README.txt`. The Service `weighbridge` in the namespace `mt-weighing` has no selector: it should
+  send its port `80` to that server, but `scale-client` gets no answer from `http://weighbridge`.
+
+  Fix it so that pods in the cluster reach the server through `http://weighbridge.mt-weighing` on port `80`. Do
+  not delete or recreate the Service, and keep its port `80`.
+hints:
+  - "A Service without a selector sends traffic to the EndpointSlices (or Endpoints) labelled with its name."
+  - "An EndpointSlice port is matched to the Service port by its **name**, and it names the port to connect to."
+checks:
+  - id: service-kept
+    guard: true
+    description: The Service weighbridge keeps port 80 and has no selector
+    failMessage: The Service weighbridge was recreated, got a selector, or no longer has port 80.
+    script: |
+      kubectl -n mt-weighing get service weighbridge -o json | jq -e '.spec.selector == null and .spec.ports[0].port == 80' >/dev/null
+      [ "$(kubectl -n mt-weighing get service weighbridge -o jsonpath='{.metadata.uid}')" = "$(kubectl -n mt-weighing get configmap mt-original-service -o jsonpath='{.data.uid}')" ]
+  - id: endpoints
+    description: The Service's endpoints are the weighbridge server on 9999
+    failMessage: The EndpointSlices of the Service weighbridge do not list the server's address with port 9999 under the Service's port name.
+    wait: 20s
+    script: |
+      ip=$(kubectl -n mt-yard get pod weighbridge -o jsonpath='{.status.podIP}')
+      kubectl -n mt-weighing get endpointslices -l kubernetes.io/service-name=weighbridge -o json \
+        | jq -e --arg ip "$ip" '[.items[] | select(any(.ports[]?; .name == "http" and .port == 9999)) | .endpoints[]?.addresses[]] | index($ip) != null' >/dev/null
+  - id: reaches
+    description: scale-client reaches the server through the Service
+    failMessage: scale-client gets no answer from http://weighbridge.mt-weighing.
+    wait: 30s
+    script: |
+      kubectl -n mt-weighing exec scale-client -- wget -q -O - -T 3 http://weighbridge.mt-weighing | grep -qx 'weighbridge online'
+solution: |
+  ip=$(awk '{print $6}' ~/mt-weighing/README.txt | tr -d ',')
+  kubectl apply -f - <<YAML
+  apiVersion: discovery.k8s.io/v1
+  kind: EndpointSlice
+  metadata:
+    name: weighbridge-1
+    namespace: mt-weighing
+    labels:
+      kubernetes.io/service-name: weighbridge
+      endpointslice.kubernetes.io/managed-by: larkspur-ops
+  addressType: IPv4
+  ports:
+    - name: http
+      port: 9999
+      protocol: TCP
+  endpoints:
+    - addresses: ["$ip"]
+  YAML
+wrong:
+  - title: Address fixed, port name and number left
+    fails: reaches
+    script: |
+      ip=$(awk '{print $6}' ~/mt-weighing/README.txt | tr -d ',')
+      kubectl -n mt-weighing patch endpointslice weighbridge-1 --type=json -p "[{\"op\":\"replace\",\"path\":\"/endpoints/0/addresses/0\",\"value\":\"$ip\"}]"

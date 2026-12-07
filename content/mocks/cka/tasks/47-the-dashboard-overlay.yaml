@@ -1,0 +1,124 @@
+format: task
+id: cka-mt-the-dashboard-overlay
+title: The dashboard overlay lacks a permission
+competency: cka/cluster-architecture-installation-configuration/helm-kustomize-install-cluster-components
+difficulty: difficult
+points: 8
+minutes: 9
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Declarative Management of Kubernetes Objects Using Kustomize"
+  url: https://kubernetes.io/docs/tasks/manage-kubernetes-objects/kustomization/
+workstationSetup: |
+  mkdir -p mt-dashboard/base mt-dashboard/overlays/dev
+  cat > mt-dashboard/base/kustomization.yaml <<'YAML'
+  resources:
+    - deployment.yaml
+    - serviceaccount.yaml
+    - role.yaml
+  YAML
+  cat > mt-dashboard/base/serviceaccount.yaml <<'YAML'
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: pod-watcher
+  YAML
+  cat > mt-dashboard/base/role.yaml <<'YAML'
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: Role
+  metadata:
+    name: pod-reader
+  rules:
+    - apiGroups: [""]
+      resources: ["pods"]
+      verbs: ["get", "list", "watch"]
+  YAML
+  cat > mt-dashboard/base/deployment.yaml <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: pod-dashboard
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: pod-dashboard }
+    template:
+      metadata:
+        labels: { app: pod-dashboard }
+      spec:
+        serviceAccountName: pod-watcher
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: dashboard
+            image: busybox:1.37
+            command: ["sleep", "1d"]
+  YAML
+  cat > mt-dashboard/overlays/dev/kustomization.yaml <<'YAML'
+  namespace: mt-dashboard
+  namePrefix: dev-
+  resources:
+    - ../../base
+  labels:
+    - pairs: { env: dev }
+  YAML
+  kubectl create namespace mt-dashboard
+  kubectl kustomize mt-dashboard/overlays/dev | kubectl apply -f -
+body: |
+  The dashboard in `~/mt-dashboard` lists the pods of its namespace. It was deployed with
+  `kubectl kustomize ~/mt-dashboard/overlays/dev | kubectl apply -f -`, into the namespace `mt-dashboard`, but it
+  is not allowed to list the pods: the base defines a Role for that, and nothing grants it.
+
+  Fix the Kustomize configuration and deploy it again the same way, so that the dashboard's ServiceAccount (as the
+  overlay names it) may `list` and `watch` pods in `mt-dashboard`, and nothing more than the Role allows. Every
+  object the overlay deploys must keep the overlay's name prefix and namespace.
+hints:
+  - "Add a RoleBinding in the base, and list it in the base's `kustomization.yaml`."
+  - "Kustomize renames references for you: in the base, write the names without the prefix."
+checks:
+  - id: allowed
+    description: The dashboard's ServiceAccount may list and watch pods in mt-dashboard
+    failMessage: The ServiceAccount dev-pod-watcher in mt-dashboard may not list and watch pods there.
+    script: |
+      [ "$(kubectl auth can-i list pods -n mt-dashboard --as=system:serviceaccount:mt-dashboard:dev-pod-watcher)" = yes ]
+      [ "$(kubectl auth can-i watch pods -n mt-dashboard --as=system:serviceaccount:mt-dashboard:dev-pod-watcher)" = yes ]
+  - id: not-more
+    description: It may do nothing more
+    failMessage: dev-pod-watcher may delete pods or read secrets, which is more than the Role allows.
+    script: |
+      [ "$(kubectl auth can-i delete pods -n mt-dashboard --as=system:serviceaccount:mt-dashboard:dev-pod-watcher)" = no ]
+      [ "$(kubectl auth can-i list secrets -n mt-dashboard --as=system:serviceaccount:mt-dashboard:dev-pod-watcher)" = no ]
+      [ "$(kubectl auth can-i list pods -n default --as=system:serviceaccount:mt-dashboard:dev-pod-watcher)" = no ]
+  - id: from-kustomize
+    description: The grant is a dev- RoleBinding to the Role dev-pod-reader
+    failMessage: The permission does not come from a RoleBinding named dev-... that binds the Role dev-pod-reader to dev-pod-watcher in mt-dashboard.
+    script: |
+      kubectl -n mt-dashboard get rolebindings -o json | jq -e '[.items[] | select((.metadata.name | startswith("dev-")) and .roleRef.kind == "Role" and .roleRef.name == "dev-pod-reader" and any(.subjects[]; .kind == "ServiceAccount" and .name == "dev-pod-watcher"))] | length >= 1' >/dev/null
+  - id: rendered
+    runIn: workstation
+    description: The overlay renders the RoleBinding
+    failMessage: kubectl kustomize ~/mt-dashboard/overlays/dev does not render a RoleBinding for dev-pod-watcher.
+    script: |
+      kubectl kustomize /home/candidate/mt-dashboard/overlays/dev > /tmp/mt-dashboard-render.yaml
+      grep -q 'kind: RoleBinding' /tmp/mt-dashboard-render.yaml
+      grep -q 'name: dev-pod-watcher' /tmp/mt-dashboard-render.yaml
+solution: |
+  cat > ~/mt-dashboard/base/rolebinding.yaml <<'YAML'
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata:
+    name: pod-watcher-reads-pods
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: Role
+    name: pod-reader
+  subjects:
+    - kind: ServiceAccount
+      name: pod-watcher
+  YAML
+  echo "  - rolebinding.yaml" >> ~/mt-dashboard/base/kustomization.yaml
+  kubectl kustomize ~/mt-dashboard/overlays/dev | kubectl apply -f -
+wrong:
+  - title: Granted by hand with a ClusterRole
+    fails: from-kustomize
+    script: |
+      kubectl -n mt-dashboard create rolebinding pod-watcher-view --clusterrole=view --serviceaccount=mt-dashboard:dev-pod-watcher

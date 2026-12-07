@@ -1,0 +1,105 @@
+format: task
+id: cka-mt-a-pod-network-for-the-new-cluster
+title: A pod network for the new cluster
+competency: cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+difficulty: difficult
+points: 8
+minutes: 10
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine, busybox:1.37, flannel/flannel:v0.28.11, flannel/flannel-cni-plugin:v1.10.0-flannel1]
+doc:
+  title: "Flannel docs: Backends"
+  url: https://github.com/flannel-io/flannel/blob/master/Documentation/backends.md
+setup: |
+  kubectl -n kube-system delete daemonset kindnet --wait=true --timeout=60s
+  for n in {{controlplane}} {{node01}}; do
+    ssh "$n" 'rm -f /etc/cni/net.d/*kindnet*
+      ip route show | awk "/^10\.244\./ && /via/ {print \$1}" | while read -r r; do ip route del "$r"; done
+      for t in $(nft list tables 2>/dev/null | awk "/kindnet/ {print \$2\" \"\$3}" | tr " " ":"); do nft delete table ${t%%:*} ${t#*:}; done
+      systemctl restart kubelet'
+  done
+  kubectl get pods -A -o json \
+    | jq -r '.items[] | select(.spec.hostNetwork != true) | "\(.metadata.namespace) \(.metadata.name)"' \
+    | while read -r ns pod; do kubectl -n "$ns" delete pod "$pod" --wait=false >/dev/null; done
+  for n in {{controlplane}} {{node01}}; do
+    until [ "$(kubectl get node "$n" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" != True ]; do sleep 2; done
+  done
+body: |
+  Larkspur's new warehouse cluster has no pod network yet: its nodes are `NotReady`. Install **Flannel** from the
+  vendor manifest in `/opt/cni-manifests` on `{{controlplane}}` (`ssh {{controlplane}}`, then `sudo`; its images
+  are already on the nodes).
+
+  The network team wants Flannel's **`host-gw`** backend instead of the default `vxlan`, so that traffic between
+  nodes is routed without encapsulation. The cluster's pod network is `10.244.0.0/16`.
+
+  When you are done, both nodes are `Ready`, CoreDNS runs, and pods on different nodes reach each other.
+hints:
+  - "Flannel reads its settings from `net-conf.json` in the ConfigMap of its manifest. Change the copy before you apply it."
+  - "As root on the node: `export KUBECONFIG=/etc/kubernetes/admin.conf`."
+checks:
+  - id: backend
+    description: Flannel runs with the host-gw backend on both nodes
+    failMessage: Flannel's configuration does not use the host-gw backend, or its DaemonSet in kube-flannel does not run on both nodes.
+    wait: 60s
+    script: |
+      kubectl -n kube-flannel get configmap kube-flannel-cfg -o jsonpath='{.data.net-conf\.json}' \
+        | jq -e '.Backend.Type == "host-gw" and .Network == "10.244.0.0/16"' >/dev/null
+      [ "$(kubectl -n kube-flannel get daemonset kube-flannel-ds -o jsonpath='{.status.numberReady}')" = 2 ]
+  - id: routes
+    description: node01 routes the control plane's pod subnet without a tunnel
+    failMessage: "{{node01}} has no direct route (without flannel.1) to the pod subnet of {{controlplane}}."
+    wait: 60s
+    script: |
+      cidr=$(kubectl get node {{controlplane}} -o jsonpath='{.spec.podCIDR}')
+      [ -n "$cidr" ]
+      ssh {{node01}} "ip route show $cidr" | grep via | grep -vq flannel.1
+  - id: nodes-ready
+    description: Both nodes are Ready and CoreDNS runs
+    failMessage: A node is still NotReady, or CoreDNS has no ready pod yet.
+    wait: 120s
+    script: |
+      for n in {{controlplane}} {{node01}}; do
+        [ "$(kubectl get node "$n" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+      done
+      [ "$(kubectl -n kube-system get deployment coredns -o jsonpath='{.status.readyReplicas}')" -ge 1 ]
+  - id: across
+    description: A pod on node01 reaches a pod on the control plane by Service name
+    failMessage: A test pod on {{node01}} could not fetch a page from a test Service whose pod runs on {{controlplane}}.
+    wait: 60s
+    script: |
+      n="lfct-probe-$$"
+      trap 'kubectl -n default delete pod "$n-web" "$n-client" service "$n" --ignore-not-found --wait=false >/dev/null 2>&1' EXIT
+      kubectl -n default apply -f - >/dev/null <<YAML
+      apiVersion: v1
+      kind: Pod
+      metadata: { name: $n-web, labels: { probe: $n } }
+      spec:
+        nodeName: {{controlplane}}
+        terminationGracePeriodSeconds: 0
+        tolerations: [{ operator: Exists }]
+        containers: [{ name: web, image: nginx:1.29-alpine }]
+      ---
+      apiVersion: v1
+      kind: Service
+      metadata: { name: $n }
+      spec:
+        selector: { probe: $n }
+        ports: [{ port: 80 }]
+      YAML
+      kubectl -n default wait --for=condition=Ready pod/"$n-web" --timeout=40s >/dev/null
+      kubectl -n default run "$n-client" --rm -i --quiet --restart=Never --image=busybox:1.37 \
+        --overrides='{"spec":{"nodeName":"{{node01}}","terminationGracePeriodSeconds":0}}' \
+        -- wget -qO- -T 5 "http://$n.default.svc.cluster.local" | grep -q nginx
+solution: |
+  ssh {{controlplane}} 'sed "s/\"Type\": \"vxlan\"/\"Type\": \"host-gw\"/" /opt/cni-manifests/kube-flannel-v0.28.11.yml > /tmp/flannel.yml
+    grep -q "host-gw" /tmp/flannel.yml
+    sudo kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /tmp/flannel.yml'
+  kubectl -n kube-flannel rollout status daemonset/kube-flannel-ds --timeout=180s
+  kubectl -n kube-system rollout status deployment/coredns --timeout=120s
+wrong:
+  - title: Flannel as shipped, with vxlan
+    fails: backend
+    script: |
+      ssh {{controlplane}} 'sudo kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /opt/cni-manifests/kube-flannel-v0.28.11.yml'
+      kubectl -n kube-flannel rollout status daemonset/kube-flannel-ds --timeout=180s

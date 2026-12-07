@@ -1,0 +1,88 @@
+format: task
+id: cka-mt-two-tills-one-service
+title: Two tills behind one Service
+competency: cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+difficulty: normal
+points: 6
+minutes: 7
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Service"
+  url: https://kubernetes.io/docs/concepts/services-networking/service/
+setup: |
+  kubectl create namespace mt-tillpoint
+  for n in 1 2 3 4; do
+    kubectl -n mt-tillpoint run "till-$n" --image=nginx:1.29-alpine --labels="app=till,till=t$n"
+  done
+  kubectl -n mt-tillpoint run probe --image=busybox:1.37 --labels=app=probe -- sleep 1d
+  kubectl -n mt-tillpoint wait --for=condition=Ready pod --all --timeout=150s
+  kubectl -n mt-tillpoint create configmap mt-original-uids --from-literal=uids="$(kubectl -n mt-tillpoint get pods -l app=till -o jsonpath='{.items[*].metadata.uid}')"
+workstationSetup: |
+  mkdir -p mt-tillpoint
+body: |
+  The namespace `mt-tillpoint` runs four till pods, `till-1` to `till-4`, and a pod `probe`.
+
+  1. Create a ClusterIP Service `express-tills` in `mt-tillpoint` that sends traffic on port `8080` to port `80`
+     of the pods `till-2` and `till-4` **only**. You may add labels to pods, but do not delete or recreate any.
+  2. Save the names and IP addresses of all pods in `mt-tillpoint`, sorted by IP address (lowest first), to
+     `~/mt-tillpoint/pods.txt`, in two columns with a header line:
+
+     ```
+     POD_NAME   IP_ADDR
+     till-3     10.42.0.12
+     ...
+     ```
+hints:
+  - "A Service picks pods by label. Give the two pods a label the others do not have."
+  - "`kubectl get pods -o custom-columns=POD_NAME:.metadata.name,IP_ADDR:.status.podIP --sort-by=.status.podIP` is a start, but check how it sorts."
+checks:
+  - id: service
+    description: express-tills is a ClusterIP Service on 8080 to port 80
+    failMessage: There is no ClusterIP Service express-tills in mt-tillpoint with port 8080 and target port 80.
+    script: |
+      [ "$(kubectl -n mt-tillpoint get service express-tills -o jsonpath='{.spec.type}/{.spec.ports[0].port}/{.spec.ports[0].targetPort}')" = ClusterIP/8080/80 ]
+  - id: only-two
+    description: express-tills reaches till-2 and till-4 only
+    failMessage: The Service express-tills does not have exactly till-2 and till-4 behind it.
+    wait: 30s
+    script: |
+      want=$(kubectl --context {{cluster}} -n mt-tillpoint get pods till-2 till-4 -o jsonpath='{range .items[*]}{.status.podIP}{"\n"}{end}' | sort | tr '\n' ' ')
+      got=$(kubectl -n mt-tillpoint get endpointslices -l kubernetes.io/service-name=express-tills -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{"\n"}{end}' | sort | tr '\n' ' ')
+      [ -n "$want" ] && [ "$want" = "$got" ]
+      kubectl -n mt-tillpoint exec probe -- wget -q -O /dev/null -T 3 http://express-tills:8080
+  - id: pods-kept
+    guard: true
+    description: The till pods were not recreated
+    failMessage: A till pod was deleted or recreated. The task asked you to keep them.
+    script: |
+      [ "$(kubectl -n mt-tillpoint get pods -l app=till -o jsonpath='{range .items[*]}{.status.containerStatuses[0].ready}{"\n"}{end}' | grep -c true)" = 4 ]
+      [ "$(kubectl -n mt-tillpoint get pods -l app=till -o jsonpath='{.items[*].metadata.uid}')" = "$(kubectl -n mt-tillpoint get configmap mt-original-uids -o jsonpath='{.data.uids}')" ]
+  - id: list
+    runIn: workstation
+    description: pods.txt lists every pod with its IP, sorted by IP
+    failMessage: ~/mt-tillpoint/pods.txt does not hold the header POD_NAME IP_ADDR and every pod of mt-tillpoint with its IP, sorted by IP.
+    script: |
+      f=/home/candidate/mt-tillpoint/pods.txt
+      [ "$(head -1 "$f" | awk '{print $1" "$2}')" = "POD_NAME IP_ADDR" ]
+      want=$(kubectl --context {{cluster}} -n mt-tillpoint get pods -o jsonpath='{range .items[*]}{.metadata.name} {.status.podIP}{"\n"}{end}' | sort -k2,2V)
+      got=$(tail -n +2 "$f" | awk 'NF {print $1" "$2}')
+      [ "$want" = "$got" ]
+solution: |
+  kubectl -n mt-tillpoint label pod till-2 till-4 express=yes
+  kubectl -n mt-tillpoint create service clusterip express-tills --tcp=8080:80 --dry-run=client -o yaml \
+    | sed 's/app: express-tills/express: "yes"/' | kubectl apply -f -
+  { echo "POD_NAME   IP_ADDR"; kubectl -n mt-tillpoint get pods -o jsonpath='{range .items[*]}{.metadata.name} {.status.podIP}{"\n"}{end}' | sort -k2,2V | awk '{printf "%-10s %s\n", $1, $2}'; } > ~/mt-tillpoint/pods.txt
+wrong:
+  - title: Service on all tills
+    fails: only-two
+    script: |
+      kubectl -n mt-tillpoint create service clusterip express-tills --tcp=8080:80 --dry-run=client -o yaml \
+        | sed 's/app: express-tills/app: till/' | kubectl apply -f -
+      { echo "POD_NAME   IP_ADDR"; kubectl -n mt-tillpoint get pods -o jsonpath='{range .items[*]}{.metadata.name} {.status.podIP}{"\n"}{end}' | sort -k2,2V | awk '{printf "%-10s %s\n", $1, $2}'; } > ~/mt-tillpoint/pods.txt
+  - title: Sorted the wrong way round
+    fails: list
+    script: |
+      kubectl -n mt-tillpoint label pod till-2 till-4 express=yes
+      kubectl -n mt-tillpoint create service clusterip express-tills --tcp=8080:80 --dry-run=client -o yaml \
+        | sed 's/app: express-tills/express: "yes"/' | kubectl apply -f -
+      { echo "POD_NAME   IP_ADDR"; kubectl -n mt-tillpoint get pods -o jsonpath='{range .items[*]}{.metadata.name} {.status.podIP}{"\n"}{end}' | sort -r | awk '{printf "%-10s %s\n", $1, $2}'; } > ~/mt-tillpoint/pods.txt

@@ -1,0 +1,195 @@
+format: task
+id: cka-mt-an-api-path-for-the-loyalty-site
+title: An /api path for the loyalty site
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: normal
+points: 5
+minutes: 6
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: HTTP routing"
+  url: https://gateway-api.sigs.k8s.io/guides/http-routing/
+setup: |
+  kubectl create namespace mt-loyalty
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: loyalty-web-echo
+    namespace: mt-loyalty
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=loyalty-web path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: loyalty-web
+    namespace: mt-loyalty
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: loyalty-web }
+    template:
+      metadata:
+        labels: { app: loyalty-web }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: loyalty-web-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: loyalty-web
+    namespace: mt-loyalty
+  spec:
+    selector: { app: loyalty-web }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: loyalty-api-echo
+    namespace: mt-loyalty
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=loyalty-api path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: loyalty-api
+    namespace: mt-loyalty
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: loyalty-api }
+    template:
+      metadata:
+        labels: { app: loyalty-api }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: loyalty-api-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: loyalty-api
+    namespace: mt-loyalty
+  spec:
+    selector: { app: loyalty-api }
+    ports:
+      - port: 8080
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: loyalty
+    namespace: mt-loyalty
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        hostname: loyalty.larkspur.example
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: loyalty-route
+    namespace: mt-loyalty
+  spec:
+    parentRefs:
+      - name: loyalty
+    hostnames: ["loyalty.larkspur.example"]
+    rules:
+      - backendRefs:
+          - name: loyalty-web
+            port: 80
+  YAML
+  kubectl -n mt-loyalty rollout status deployment/loyalty-web --timeout=150s
+  kubectl -n mt-loyalty rollout status deployment/loyalty-api --timeout=150s
+body: |
+  The HTTPRoute `loyalty-route` in the namespace `mt-loyalty` sends every request for `loyalty.larkspur.example`
+  to the Service `loyalty-web`.
+
+  Extend it: requests whose path starts with `/api` must go to the Service `loyalty-api` on port `8080`, and all
+  other requests must keep going to `loyalty-web`. Test with
+  `curl -H 'Host: loyalty.larkspur.example' http://{{cluster}}/api/points`.
+hints:
+  - "A rule's `matches` with `path: { type: PathPrefix, value: /api }` picks the requests; the most specific match wins."
+checks:
+  - id: api
+    description: /api requests reach loyalty-api
+    failMessage: A request for loyalty.larkspur.example/api/points does not reach loyalty-api.
+    wait: 30s
+    script: |
+      curl -s -m 5 -H 'Host: loyalty.larkspur.example' http://{{cluster}}/api/points | grep -qx 'app=loyalty-api path=/api/points'
+  - id: rest
+    description: Other paths still reach loyalty-web
+    failMessage: A request for loyalty.larkspur.example/cards does not reach loyalty-web any more.
+    wait: 30s
+    script: |
+      curl -s -m 5 -H 'Host: loyalty.larkspur.example' http://{{cluster}}/cards | grep -qx 'app=loyalty-web path=/cards'
+      curl -s -m 5 -H 'Host: loyalty.larkspur.example' http://{{cluster}}/apiary | grep -qx 'app=loyalty-web path=/apiary'
+  - id: route
+    description: loyalty-route has a PathPrefix /api rule to loyalty-api on 8080
+    failMessage: The HTTPRoute loyalty-route has no PathPrefix /api rule that sends to loyalty-api on port 8080.
+    script: |
+      kubectl -n mt-loyalty get httproute loyalty-route -o json | jq -e '[.spec.rules[] | select(any(.matches[]?; .path.type == "PathPrefix" and .path.value == "/api") and any(.backendRefs[]; .name == "loyalty-api" and .port == 8080))] | length == 1' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: loyalty-route
+    namespace: mt-loyalty
+  spec:
+    parentRefs:
+      - name: loyalty
+    hostnames: ["loyalty.larkspur.example"]
+    rules:
+      - matches:
+          - path: { type: PathPrefix, value: /api }
+        backendRefs:
+          - name: loyalty-api
+            port: 8080
+      - backendRefs:
+          - name: loyalty-web
+            port: 80
+  YAML
+wrong:
+  - title: Everything sent to the API
+    fails: rest
+    script: |
+      kubectl -n mt-loyalty patch httproute loyalty-route --type=json -p '[{"op":"replace","path":"/spec/rules/0/backendRefs/0","value":{"name":"loyalty-api","port":8080}}]'

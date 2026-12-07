@@ -51,3 +51,5 @@ A fixed mock cannot do that, so the tasks must exist on their own and be put tog
 - A cert shows the setup card only when it has pool tasks (CKA for now).
 - A domain or difficulty with too few tasks gives a shorter exam, and the setup screen shows how many tasks each
   domain holds.
+- VerticalPodAutoscaler tasks need its CRDs, so the lab tools image carries the VPA 1.8.1 CRDs at
+  `/opt/crds/vpa-crds.yaml` (the API only: no recommender runs in a lab). A task installs them in its `setup`.

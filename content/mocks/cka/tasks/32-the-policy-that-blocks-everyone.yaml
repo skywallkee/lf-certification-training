@@ -1,0 +1,115 @@
+format: task
+id: cka-mt-the-policy-that-blocks-everyone
+title: The policy that blocks everyone
+competency: cka/servicing-networking/define-enforce-network-policies
+difficulty: normal
+points: 7
+minutes: 7
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Network Policies"
+  url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+setup: |
+  kubectl create namespace mt-payroll
+  kubectl create namespace mt-hr
+  kubectl -n mt-payroll run payroll --image=nginx:1.29-alpine --labels=app=payroll
+  kubectl -n mt-payroll expose pod payroll --port=80
+  kubectl -n mt-hr run hr-portal --image=busybox:1.37 --labels=app=hr-portal -- sleep 1d
+  kubectl -n mt-hr run hr-kiosk --image=busybox:1.37 --labels=app=hr-kiosk -- sleep 1d
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: payroll-restricted
+    namespace: mt-payroll
+  spec:
+    podSelector:
+      matchLabels: { app: payroll }
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - podSelector:
+              matchLabels: { app: hr-portal }
+        ports:
+          - protocol: TCP
+            port: 8080
+  YAML
+  kubectl -n mt-payroll wait --for=condition=Ready pod/payroll --timeout=120s
+  kubectl -n mt-hr wait --for=condition=Ready pod --all --timeout=120s
+body: |
+  The pod `payroll` in the namespace `mt-payroll` serves on port `80` (Service `payroll`). Only the pod
+  `hr-portal` in the namespace `mt-hr` may reach it; every other pod, such as `hr-kiosk` in the same namespace,
+  must be refused.
+
+  The NetworkPolicy `payroll-restricted` was written for that, but right now nobody reaches `payroll`, not even
+  `hr-portal`. Fix the policy (keep its name and namespace; do not delete it) so that it does what it was meant to.
+  You can test with `kubectl -n mt-hr exec hr-portal -- wget -q -O- -T 3 http://payroll.mt-payroll`.
+hints:
+  - "A `podSelector` alone in `from` only matches pods in the policy's own namespace."
+  - "Check the port too: it is the pod's port, not a Service port."
+checks:
+  - id: portal
+    description: hr-portal reaches payroll
+    failMessage: hr-portal in mt-hr cannot reach payroll on port 80.
+    wait: 30s
+    script: |
+      kubectl -n mt-hr exec hr-portal -- wget -q -O /dev/null -T 3 http://payroll.mt-payroll
+  - id: kiosk
+    description: hr-kiosk is refused
+    failMessage: hr-kiosk can reach payroll, so the policy lets in more than hr-portal.
+    wait: 30s
+    script: |
+      kubectl -n mt-hr exec hr-portal -- wget -q -O /dev/null -T 3 http://payroll.mt-payroll
+      ! kubectl -n mt-hr exec hr-kiosk -- wget -q -O /dev/null -T 3 http://payroll.mt-payroll
+  - id: kept
+    description: The policy payroll-restricted still guards payroll
+    failMessage: The NetworkPolicy payroll-restricted is gone or no longer selects the payroll pod for ingress.
+    script: |
+      kubectl -n mt-payroll get networkpolicy payroll-restricted -o json | jq -e '.spec.podSelector.matchLabels.app == "payroll" and (.spec.policyTypes | index("Ingress"))' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: payroll-restricted
+    namespace: mt-payroll
+  spec:
+    podSelector:
+      matchLabels: { app: payroll }
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels: { kubernetes.io/metadata.name: mt-hr }
+            podSelector:
+              matchLabels: { app: hr-portal }
+        ports:
+          - protocol: TCP
+            port: 80
+  YAML
+wrong:
+  - title: Whole namespace let in
+    fails: kiosk
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: payroll-restricted
+        namespace: mt-payroll
+      spec:
+        podSelector:
+          matchLabels: { app: payroll }
+        policyTypes: [Ingress]
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels: { kubernetes.io/metadata.name: mt-hr }
+            ports:
+              - protocol: TCP
+                port: 80
+      YAML
+  - title: Policy deleted
+    fails: kept
+    script: |
+      kubectl -n mt-payroll delete networkpolicy payroll-restricted

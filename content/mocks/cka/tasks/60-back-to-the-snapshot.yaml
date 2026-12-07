@@ -1,0 +1,59 @@
+format: task
+id: cka-mt-back-to-the-snapshot
+title: Restore the cluster from its snapshot
+competency: cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+difficulty: difficult
+points: 9
+minutes: 12
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Restoring an etcd cluster"
+  url: https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/#restoring-an-etcd-cluster
+setup: |
+  kubectl create namespace mt-pricing-rules
+  kubectl -n mt-pricing-rules create configmap rules --from-literal=autumn-discount=12
+  ssh {{controlplane}} 'mkdir -p /opt/mt-backups && etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key snapshot save /opt/mt-backups/etcd-before-change.db >/dev/null'
+  kubectl -n mt-pricing-rules create configmap made-after-backup --from-literal=note=later
+  kubectl delete namespace mt-pricing-rules --timeout=120s --wait=false
+  kubectl create namespace mt-after
+  kubectl -n mt-after create configmap marker --from-literal=written=after-the-snapshot
+body: |
+  An etcd snapshot of this cluster is stored at `/opt/mt-backups/etcd-before-change.db` on the control plane node
+  (`ssh {{controlplane}}`, then `sudo`). Restore the cluster from it:
+
+  - Restore the snapshot into the data directory `/var/lib/etcd-restored` on `{{controlplane}}`.
+  - Make the cluster's etcd use that directory.
+
+  Afterwards the namespace `mt-pricing-rules` and its ConfigMap `rules` are back, and the namespace `mt-after`,
+  created after the snapshot, is gone.
+hints:
+  - "`etcdutl snapshot restore <file> --data-dir <dir>` writes a new data directory."
+  - "etcd is a static pod: point the `hostPath` of its data volume in `/etc/kubernetes/manifests/etcd.yaml` at the new directory."
+checks:
+  - id: data-dir
+    description: etcd runs on /var/lib/etcd-restored
+    failMessage: The etcd manifest does not mount /var/lib/etcd-restored as its data directory, or the directory holds no restored member.
+    script: |
+      ssh {{controlplane}} 'grep -q "path: /var/lib/etcd-restored$" /etc/kubernetes/manifests/etcd.yaml && sudo test -d /var/lib/etcd-restored/member'
+  - id: restored
+    description: The cluster is in the state of the snapshot
+    failMessage: The API server does not answer, the ConfigMap rules in mt-pricing-rules is not back, or the namespace mt-after still exists.
+    wait: 120s
+    script: |
+      [ "$(kubectl get --raw /readyz)" = ok ]
+      [ "$(kubectl -n mt-pricing-rules get configmap rules -o jsonpath='{.data.autumn-discount}')" = 12 ]
+      ! kubectl get namespace mt-after >/dev/null 2>&1
+solution: |
+  ssh {{controlplane}} 'sudo etcdutl snapshot restore /opt/mt-backups/etcd-before-change.db --data-dir /var/lib/etcd-restored'
+  ssh {{controlplane}} 'sudo mkdir -p /opt/parked-manifests && sudo mv /etc/kubernetes/manifests/*.yaml /opt/parked-manifests/'
+  ssh {{controlplane}} 'timeout 90 sh -c "until [ -z \"\$(sudo crictl ps -q --name \"etcd|kube-apiserver\")\" ]; do sleep 2; done"'
+  ssh {{controlplane}} 'sudo sed -i "s#path: /var/lib/etcd\$#path: /var/lib/etcd-restored#" /opt/parked-manifests/etcd.yaml && sudo mv /opt/parked-manifests/*.yaml /etc/kubernetes/manifests/'
+  ssh {{controlplane}} 'sudo systemctl restart kubelet'
+  ssh {{node01}} 'sudo systemctl restart kubelet'
+wrong:
+  - title: Restored, but etcd still runs on the old directory
+    fails: data-dir
+    script: |
+      ssh {{controlplane}} 'sudo etcdutl snapshot restore /opt/mt-backups/etcd-before-change.db --data-dir /var/lib/etcd-restored'

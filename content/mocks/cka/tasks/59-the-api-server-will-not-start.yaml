@@ -1,0 +1,57 @@
+format: task
+id: cka-mt-the-api-server-will-not-start
+title: The API server will not start
+competency: cka/troubleshooting/troubleshoot-cluster-components
+difficulty: difficult
+points: 8
+minutes: 9
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: kube-apiserver flags"
+  url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
+setup: |
+  kubectl create namespace mt-tickets
+  kubectl -n mt-tickets create deployment ticket-desk --image=nginx:1.29-alpine --replicas=2
+  kubectl -n mt-tickets rollout status deployment/ticket-desk --timeout=150s
+  ssh {{controlplane}} 'sed -i "s#--tls-private-key-file=/etc/kubernetes/pki/apiserver.key#--tls-private-key-file=/etc/kubernetes/pki/apiserver-key.pem#" /etc/kubernetes/manifests/kube-apiserver.yaml
+    grep -q "apiserver-key.pem" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  timeout 120 sh -c 'while kubectl get --raw /readyz >/dev/null 2>&1; do sleep 2; done'
+body: |
+  After a certificate clean-up on the control plane node of this cluster, every `kubectl` command fails with
+  "connection refused". Reach the node with `ssh {{controlplane}}` (use `sudo`), find out why the API server does
+  not start, and fix it. The cluster's workloads, such as the Deployment `ticket-desk` in `mt-tickets`, must be
+  there again afterwards.
+hints:
+  - "With the API server down, kubectl cannot help: `sudo crictl ps -a` and `sudo crictl logs <container>` on the node can."
+  - "The kubelet's log (`journalctl -u kubelet`) and the manifests in `/etc/kubernetes/manifests` tell you what it tries to start."
+checks:
+  - id: answers
+    description: The API server answers and is ready
+    failMessage: The API server does not answer, or does not report itself ready.
+    wait: 120s
+    script: |
+      [ "$(kubectl get --raw /readyz)" = ok ]
+      [ "$(kubectl -n kube-system get pod kube-apiserver-{{controlplane}} -o jsonpath='{.status.containerStatuses[0].ready}')" = true ]
+  - id: right-key
+    description: The API server uses its own key file
+    failMessage: The API server manifest does not use /etc/kubernetes/pki/apiserver.key as its TLS key.
+    script: |
+      ssh {{controlplane}} 'grep -q -- "--tls-private-key-file=/etc/kubernetes/pki/apiserver.key$" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  - id: intact
+    guard: true
+    description: The workloads are still there
+    failMessage: The Deployment ticket-desk in mt-tickets is gone or not running. Is this still the same cluster?
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-tickets get deployment ticket-desk -o jsonpath='{.status.availableReplicas}')" = 2 ]
+solution: |
+  ssh {{controlplane}} 'sudo sed -i "s#--tls-private-key-file=/etc/kubernetes/pki/apiserver-key.pem#--tls-private-key-file=/etc/kubernetes/pki/apiserver.key#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  timeout 180 sh -c 'until [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 3; done'
+wrong:
+  - title: Key copied to the wrong name instead
+    fails: right-key
+    script: |
+      ssh {{controlplane}} 'sudo cp /etc/kubernetes/pki/apiserver.key /etc/kubernetes/pki/apiserver-key.pem'
+      timeout 180 sh -c 'until [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 3; done'

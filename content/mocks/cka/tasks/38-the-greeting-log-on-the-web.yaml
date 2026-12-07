@@ -1,0 +1,101 @@
+format: task
+id: cka-mt-the-greeting-log-on-the-web
+title: The greeting log on the web
+competency: cka/workloads-scheduling/primitives-used-create-robust-self
+difficulty: normal
+points: 6
+minutes: 7
+images: [busybox:1.37, nginx:1.29-alpine, nginx:1.28-alpine]
+doc:
+  title: "Kubernetes docs: Communicate Between Containers in the Same Pod Using a Shared Volume"
+  url: https://kubernetes.io/docs/tasks/access-application-cluster/communicate-containers-same-pod-shared-volume/
+setup: |
+  kubectl create namespace mt-greeter
+  kubectl -n mt-greeter run greeter-probe --image=busybox:1.37 -- sleep 1d
+body: |
+  In the namespace `mt-greeter`, create a pod named `greeter` with two containers and one `emptyDir` volume named
+  `shared`:
+
+  1. A container `writer`, image `busybox:1.37`, that appends the current date and the line
+     `Hello from the greeter` to `/log/greeter.log` every 5 seconds. Mount `shared` at `/log`.
+  2. A container `web`, image `nginx:1.28-alpine`, that serves that same file as `http://<pod-ip>/greeter.log`.
+     Mount `shared` at `/usr/share/nginx/html`. Do not rename the file.
+
+  `kubectl -n mt-greeter exec greeter-probe -- wget -q -O- http://<greeter's pod IP>/greeter.log` must show the
+  greeting.
+hints:
+  - "One volume, mounted in both containers at different paths: each container sees the same files."
+  - "`sh -c 'while true; do date >> /log/greeter.log; echo Hello from the greeter >> /log/greeter.log; sleep 5; done'`"
+checks:
+  - id: containers
+    description: greeter has the writer and web containers sharing the emptyDir shared
+    failMessage: The pod greeter does not have the containers writer (busybox:1.37, shared at /log) and web (nginx:1.28-alpine, shared at /usr/share/nginx/html) with the emptyDir volume shared.
+    script: |
+      kubectl -n mt-greeter get pod greeter -o json | jq -e '
+        ([.spec.volumes[] | select(.name == "shared" and .emptyDir != null)] | length == 1)
+        and ([.spec.containers[] | select(.name == "writer" and .image == "busybox:1.37" and any(.volumeMounts[]; .name == "shared" and .mountPath == "/log"))] | length == 1)
+        and ([.spec.containers[] | select(.name == "web" and .image == "nginx:1.28-alpine" and any(.volumeMounts[]; .name == "shared" and .mountPath == "/usr/share/nginx/html"))] | length == 1)' >/dev/null
+  - id: log
+    description: The writer appends the greeting
+    failMessage: /log/greeter.log in the writer container does not hold the greeting.
+    wait: 60s
+    script: |
+      kubectl -n mt-greeter exec greeter -c writer -- grep -q 'Hello from the greeter' /log/greeter.log
+  - id: served
+    description: The web container serves greeter.log
+    failMessage: http://<greeter's IP>/greeter.log does not show the greeting.
+    wait: 60s
+    script: |
+      ip=$(kubectl -n mt-greeter get pod greeter -o jsonpath='{.status.podIP}')
+      kubectl -n mt-greeter exec greeter-probe -- wget -q -O - -T 3 "http://$ip/greeter.log" | grep -q 'Hello from the greeter'
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: greeter
+    namespace: mt-greeter
+  spec:
+    terminationGracePeriodSeconds: 1
+    volumes:
+      - name: shared
+        emptyDir: {}
+    containers:
+      - name: writer
+        image: busybox:1.37
+        command: ["sh", "-c", "while true; do date >> /log/greeter.log; echo Hello from the greeter >> /log/greeter.log; sleep 5; done"]
+        volumeMounts:
+          - { name: shared, mountPath: /log }
+      - name: web
+        image: nginx:1.28-alpine
+        volumeMounts:
+          - { name: shared, mountPath: /usr/share/nginx/html }
+  YAML
+wrong:
+  - title: Two separate emptyDir volumes
+    fails: served
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: greeter
+        namespace: mt-greeter
+      spec:
+        terminationGracePeriodSeconds: 1
+        volumes:
+          - name: shared
+            emptyDir: {}
+          - name: html
+            emptyDir: {}
+        containers:
+          - name: writer
+            image: busybox:1.37
+            command: ["sh", "-c", "while true; do date >> /log/greeter.log; echo Hello from the greeter >> /log/greeter.log; sleep 5; done"]
+            volumeMounts:
+              - { name: shared, mountPath: /log }
+          - name: web
+            image: nginx:1.28-alpine
+            volumeMounts:
+              - { name: html, mountPath: /usr/share/nginx/html }
+      YAML

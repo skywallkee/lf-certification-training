@@ -28,6 +28,9 @@ ARG CERT_MANAGER_CHART_SHA256=9ec67938b2981d8b333af61b3fcf53e26b4f6f5deb7ccda3de
 # so it works with the Docker Hub mirror fallback (LAB_IMAGE_MIRROR) like every other lab image.
 ARG RABBITMQ_OPERATOR_VERSION=2.19.2
 ARG RABBITMQ_OPERATOR_SHA256=e2f1a41fb8c5be2c64fa891c50d5db16e25dd077ccb8cd48064c4e23e8ea7c8f
+# The VerticalPodAutoscaler CRDs, for the VPA mock exam tasks (the API only: no recommender runs in a lab).
+ARG VPA_VERSION=1.8.1
+ARG VPA_CRD_SHA256=2916e9b8e0699375ed8eca8af81e00c5a8cf9d68a70b4796e24d43794838d623
 ARG KUBECTX_VERSION=v0.9.5
 ARG INSTALL_HELM=true
 ARG APT_MIRROR=
@@ -91,7 +94,10 @@ if [ "$INSTALL_HELM" = "true" ]; then
   chmod -R a+rX /lab-opt
 fi
 install -m 0755 kubectl ttyd chainsaw kubectx kubens /out/
-mkdir -p /lab-opt
+mkdir -p /lab-opt/crds
+get -o /lab-opt/crds/vpa-crds.yaml "https://raw.githubusercontent.com/kubernetes/autoscaler/vertical-pod-autoscaler-${VPA_VERSION}/vertical-pod-autoscaler/deploy/vpa-v1-crd-gen.yaml"
+echo "${VPA_CRD_SHA256}  /lab-opt/crds/vpa-crds.yaml" | sha256sum -c -
+chmod -R a+rX /lab-opt
 SH
 
 # --- Runtime ----------------------------------------------------------------------------------------------------

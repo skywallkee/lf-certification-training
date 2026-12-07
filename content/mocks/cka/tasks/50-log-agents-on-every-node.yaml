@@ -1,0 +1,67 @@
+format: task
+id: cka-mt-log-agents-on-every-node
+title: Log agents on every node
+competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+difficulty: normal
+points: 5
+minutes: 5
+cluster: { type: k3s, workers: 1 }
+exclusive: true
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: DaemonSet, taints and tolerations"
+  url: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/#taints-and-tolerations
+setup: |
+  kubectl taint node {{controlplane}} node-role.kubernetes.io/control-plane=:NoSchedule --overwrite
+  kubectl create namespace mt-logging
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: DaemonSet
+  metadata:
+    name: log-agent
+    namespace: mt-logging
+  spec:
+    selector:
+      matchLabels: { app: log-agent }
+    template:
+      metadata:
+        labels: { app: log-agent }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: agent
+            image: busybox:1.37
+            command: ["sleep", "1d"]
+  YAML
+  kubectl -n mt-logging rollout status daemonset/log-agent --timeout=150s
+body: |
+  The DaemonSet `log-agent` in the namespace `mt-logging` must collect logs from **every** node of this cluster,
+  including the control plane node `{{controlplane}}`. Right now it runs no pod there.
+
+  Fix the DaemonSet so that it runs one pod on every node. Do not remove the taint from `{{controlplane}}`.
+hints:
+  - "`kubectl describe node {{controlplane}}` shows its taints."
+  - "A toleration in the pod template lets the pods onto a tainted node."
+checks:
+  - id: taint-kept
+    guard: true
+    description: The control plane node keeps its taint
+    failMessage: The node {{controlplane}} lost its NoSchedule taint. The task asked you to tolerate it, not remove it.
+    script: |
+      kubectl get node {{controlplane}} -o json | jq -e '[.spec.taints[]? | select(.key == "node-role.kubernetes.io/control-plane" and .effect == "NoSchedule")] | length == 1' >/dev/null
+  - id: everywhere
+    description: log-agent runs a ready pod on every node
+    failMessage: The DaemonSet log-agent does not run a ready pod on every node, the control plane included.
+    wait: 60s
+    script: |
+      nodes=$(kubectl get nodes --no-headers | wc -l)
+      [ "$(kubectl -n mt-logging get daemonset log-agent -o jsonpath='{.status.desiredNumberScheduled}/{.status.numberReady}')" = "$nodes/$nodes" ]
+      kubectl -n mt-logging get pods -l app=log-agent -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | grep -qx '{{controlplane}}'
+solution: |
+  kubectl -n mt-logging patch daemonset log-agent --type=json -p '[{"op":"add","path":"/spec/template/spec/tolerations","value":[{"key":"node-role.kubernetes.io/control-plane","operator":"Exists","effect":"NoSchedule"}]}]'
+  kubectl -n mt-logging rollout status daemonset/log-agent --timeout=150s
+wrong:
+  - title: Taint removed from the node
+    fails: taint-kept
+    script: |
+      kubectl taint node {{controlplane}} node-role.kubernetes.io/control-plane:NoSchedule-
