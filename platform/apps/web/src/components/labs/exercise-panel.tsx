@@ -38,8 +38,15 @@ export function ExercisePanel(props: {
   hideStates?: boolean;
   /** Word for one task in the navigator and headings: "Exercise" (labs) or "Task" (mock exams). */
   noun?: string;
+  /**
+   * Mock exams with a clock per task: only this task can be open. Earlier tasks are closed and later ones not open
+   * yet; `footer` replaces Previous and Next.
+   */
+  lockedTo?: number;
+  footer?: ReactNode;
 }) {
-  const { tasks, current: rawCurrent, flags } = props;
+  const { tasks, flags } = props;
+  const rawCurrent = props.lockedTo ?? props.current;
   const noun = props.noun ?? "Exercise";
   const current = Math.min(Math.max(0, rawCurrent), tasks.length - 1);
   const setCurrent = (next: number | ((c: number) => number)) => props.onCurrentChange(typeof next === "function" ? next(current) : next);
@@ -67,12 +74,16 @@ export function ExercisePanel(props: {
           {tasks.map((t, i) => {
             const st = props.states[t.id] ?? "unchecked";
             const isFlagged = flags.includes(t.id);
-            const label = `${noun} ${i + 1}: ${t.title}. ${stateLabel(st)}${isFlagged ? ", flagged" : ""}`;
+            const closed = props.lockedTo !== undefined && i !== props.lockedTo;
+            const label = closed
+              ? `${noun} ${i + 1}: ${i < props.lockedTo! ? "closed" : "not open yet"}`
+              : `${noun} ${i + 1}: ${t.title}. ${stateLabel(st)}${isFlagged ? ", flagged" : ""}`;
             return (
               <li key={t.id}>
                 <button
                   type="button"
                   onClick={() => setCurrent(i)}
+                  disabled={closed}
                   aria-current={i === current ? "step" : undefined}
                   aria-label={label}
                   title={label}
@@ -81,6 +92,7 @@ export function ExercisePanel(props: {
                     i === current ? "border-primary bg-primary text-primary-foreground" : "bg-card hover:bg-muted",
                     i !== current && st === "passed" && "border-success text-success",
                     i !== current && st === "failed" && "border-destructive/60",
+                    closed && "cursor-not-allowed opacity-50 hover:bg-card",
                   )}
                 >
                   {i + 1}
@@ -199,6 +211,9 @@ export function ExercisePanel(props: {
         ) : null}
       </article>
 
+      {props.footer !== undefined ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">{props.footer}</div>
+      ) : (
       <div className="flex items-center justify-between gap-2 border-t pt-3">
         <Button type="button" size="sm" variant="outline" disabled={current === 0} onClick={() => setCurrent((c) => Math.max(0, c - 1))}>
           <ChevronLeft aria-hidden="true" />
@@ -215,6 +230,7 @@ export function ExercisePanel(props: {
           <ChevronRight aria-hidden="true" />
         </Button>
       </div>
+      )}
     </div>
   );
 }

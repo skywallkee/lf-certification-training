@@ -1,0 +1,75 @@
+format: task
+id: cka-mt-name-lookups-on-record
+title: Name lookups on record
+competency: cka/servicing-networking/coredns
+difficulty: normal
+points: 6
+minutes: 7
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: DNS for Services and Pods"
+  url: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/
+setup: |
+  kubectl create namespace mt-dns
+workstationSetup: |
+  mkdir -p mt-dns
+body: |
+  In the namespace `mt-dns`, create a pod `lookup-target` with the image `nginx:1.29-alpine`, and expose it inside
+  the cluster with a ClusterIP Service named `lookup-target-svc` on port 80.
+
+  Then check that both names resolve from inside the cluster, with lookup pods using the image `busybox:1.37`:
+
+  - Save the `nslookup` output for the Service's name to `~/mt-dns/service.txt`.
+  - Save the `nslookup` output for the pod's IP-based DNS name to `~/mt-dns/pod.txt`. That name is the pod IP with
+    dashes, in the namespace's `pod` domain, for example `10-42-0-5.mt-dns.pod`.
+
+  Run the lookup pods from your terminal and redirect their output, for example
+  `kubectl run probe -n mt-dns --image=busybox:1.37 --rm -i --restart=Never -- nslookup <name> > <file>`.
+checks:
+  - id: pod
+    description: The pod lookup-target runs nginx
+    failMessage: The pod lookup-target in mt-dns is not running nginx:1.29-alpine.
+    wait: 30s
+    script: |
+      [ "$(kubectl -n mt-dns get pod lookup-target -o jsonpath='{.spec.containers[0].image}/{.status.phase}')" = nginx:1.29-alpine/Running ]
+  - id: service
+    description: lookup-target-svc sends traffic to the pod
+    failMessage: The Service lookup-target-svc does not send traffic to the pod lookup-target on port 80.
+    script: |
+      ip=$(kubectl -n mt-dns get pod lookup-target -o jsonpath='{.status.podIP}')
+      kubectl -n mt-dns get endpointslices -l kubernetes.io/service-name=lookup-target-svc -o json | jq -e --arg ip "$ip" '[.items[].endpoints[]?.addresses[] | select(. == $ip)] | length > 0' >/dev/null
+      [ "$(kubectl -n mt-dns get service lookup-target-svc -o jsonpath='{.spec.ports[0].port}')" = 80 ]
+  - id: service-file
+    runIn: workstation
+    description: service.txt holds a successful lookup of lookup-target-svc
+    failMessage: ~/mt-dns/service.txt does not hold a successful nslookup answer for lookup-target-svc.
+    script: |
+      f=/home/candidate/mt-dns/service.txt
+      grep -q 'lookup-target-svc.mt-dns.svc.cluster.local' "$f"
+      grep -A3 'lookup-target-svc' "$f" | grep -Eq 'Address:? *(1: )?10\.'
+  - id: pod-file
+    runIn: workstation
+    description: pod.txt holds a successful lookup of the pod's IP-based name
+    failMessage: ~/mt-dns/pod.txt does not hold a successful nslookup answer for the pod's IP-based name.
+    script: |
+      f=/home/candidate/mt-dns/pod.txt
+      name=$(grep -Eo '[0-9]+-[0-9]+-[0-9]+-[0-9]+\.mt-dns\.pod\.cluster\.local' "$f" | head -1)
+      [ -n "$name" ]
+      ip=$(echo "${name%%.*}" | tr - .)
+      grep -A3 "$name" "$f" | grep -qF "$ip"
+solution: |
+  kubectl -n mt-dns run lookup-target --image=nginx:1.29-alpine
+  kubectl -n mt-dns expose pod lookup-target --name=lookup-target-svc --port=80
+  kubectl -n mt-dns wait pod/lookup-target --for=condition=Ready --timeout=120s
+  # busybox nslookup exits 1 when one record type (AAAA) has no answer, and a brand-new name can take a moment.
+  for i in 1 2 3 4 5; do
+    kubectl -n mt-dns run probe-svc --image=busybox:1.37 --rm -i --restart=Never -- nslookup lookup-target-svc.mt-dns.svc.cluster.local > ~/mt-dns/service.txt || true
+    grep -A3 'lookup-target-svc' ~/mt-dns/service.txt | grep -Eq 'Address:? *(1: )?10\.' && break
+    sleep 3
+  done
+  ip=$(kubectl -n mt-dns get pod lookup-target -o jsonpath='{.status.podIP}')
+  for i in 1 2 3 4 5; do
+    kubectl -n mt-dns run probe-pod --image=busybox:1.37 --rm -i --restart=Never -- nslookup "$(echo "$ip" | tr . -).mt-dns.pod.cluster.local" > ~/mt-dns/pod.txt || true
+    grep -A3 'mt-dns.pod.cluster.local' ~/mt-dns/pod.txt | grep -qF "$ip" && break
+    sleep 3
+  done

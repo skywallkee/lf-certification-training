@@ -137,6 +137,8 @@ describe.skipIf(!url)("content ingest", () => {
       removedQuestions: SAMPLE.questions,
       removedLabs: SAMPLE.labs,
       removedQuizMocks: SAMPLE.quizMocks,
+      mockTasks: withoutSample.mockTasks.length,
+      removedMockTasks: 0,
     });
   }, 30_000);
 

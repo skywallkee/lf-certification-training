@@ -40,3 +40,4 @@ in the code. To change a decision, add a new record that supersedes the old one.
 | [0035](0035-public-access-with-tailscale-funnel.md) | Public access with Tailscale Funnel: the terminal under the app's port, docs on 8443 and 10000, and invite-only sign-ups | Accepted |
 | [0036](0036-workstation-files-charts-and-operators-for-labs.md) | Labs can put starting files on the workstation (`workstationSetup`), and Helm 4, a chart mirror and operator manifests are baked into the lab tools image | Accepted |
 | [0037](0037-bare-kubeadm-nodes-and-a-load-balancer.md) | Bare kubeadm nodes and an HAProxy load balancer, so labs can build a cluster from scratch and join more control plane nodes | Accepted |
+| [0038](0038-configurable-mock-exams-from-a-task-pool.md) | Configurable mock exams: a setup screen (time mode, difficulty, domain weights) and exams drawn per attempt from a pool of tasks | Accepted |

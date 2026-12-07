@@ -1,0 +1,114 @@
+format: task
+id: cka-mt-ship-the-journal-logs
+title: Ship the journal logs with a sidecar
+competency: cka/troubleshooting/manage-evaluate-container-output-streams
+difficulty: difficult
+points: 7
+minutes: 7
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Sidecar containers"
+  url: https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/
+setup: |
+  kubectl create namespace mt-journal
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: journal
+    namespace: mt-journal
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: journal
+    template:
+      metadata:
+        labels:
+          app: journal
+      spec:
+        containers:
+          - name: writer
+            image: busybox:1.37
+            command: ["sh", "-c", "mkdir -p /var/log/journal; i=0; while true; do i=$((i+1)); echo \"journal entry $i\" >> /var/log/journal/app.log; sleep 2; done"]
+  YAML
+  kubectl -n mt-journal rollout status deployment/journal --timeout=150s
+body: |
+  The Deployment `journal` in the namespace `mt-journal` writes its log to the file
+  `/var/log/journal/app.log` inside its container, so `kubectl logs` shows nothing.
+
+  Change the Deployment so that:
+
+  1. The directory `/var/log/journal` is an `emptyDir` volume named `logs`, mounted in the container `writer`.
+  2. A sidecar container named `shipper`, image `busybox:1.37`, runs `tail -n+1 -F /var/log/journal/app.log`
+     with the same volume mounted at `/var/log/journal`.
+  3. The sidecar is a **native sidecar**: it is declared as an init container that keeps running for the
+     whole life of the pod, so it starts before `writer`.
+
+  When you are done, `kubectl -n mt-journal logs deploy/journal -c shipper` shows the journal entries.
+hints:
+  - "A native sidecar is an entry in `initContainers` with `restartPolicy: Always`."
+checks:
+  - id: volume
+    description: logs is an emptyDir mounted at /var/log/journal in writer
+    failMessage: The pod template has no emptyDir volume logs mounted at /var/log/journal in the container writer.
+    script: |
+      kubectl -n mt-journal get deployment journal -o json | jq -e '.spec.template.spec as $s | ([$s.volumes[]? | select(.name == "logs" and .emptyDir != null)] | length) == 1 and ([$s.containers[] | select(.name == "writer") | .volumeMounts[]? | select(.name == "logs" and .mountPath == "/var/log/journal")] | length) == 1' >/dev/null
+  - id: native-sidecar
+    description: shipper is an init container with restartPolicy Always
+    failMessage: There is no init container shipper with restartPolicy Always, image busybox:1.37 and the logs volume at /var/log/journal.
+    script: |
+      kubectl -n mt-journal get deployment journal -o json | jq -e '[.spec.template.spec.initContainers[]? | select(.name == "shipper" and .restartPolicy == "Always" and .image == "busybox:1.37" and ([.volumeMounts[]? | select(.name == "logs" and .mountPath == "/var/log/journal")] | length) == 1)] | length == 1' >/dev/null
+  - id: shipping
+    description: The shipper's log shows journal entries
+    failMessage: The ready journal pod's shipper container does not print journal entries.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-journal get deployment journal -o jsonpath='{.status.readyReplicas}/{.status.updatedReplicas}/{.status.replicas}')" = 1/1/1 ]
+      kubectl -n mt-journal logs deploy/journal -c shipper --tail=20 | grep -q 'journal entry'
+solution: |
+  kubectl -n mt-journal patch deployment journal --type=strategic -p '
+  spec:
+    template:
+      spec:
+        volumes:
+          - name: logs
+            emptyDir: {}
+        initContainers:
+          - name: shipper
+            image: busybox:1.37
+            restartPolicy: Always
+            command: ["tail", "-n+1", "-F", "/var/log/journal/app.log"]
+            volumeMounts:
+              - name: logs
+                mountPath: /var/log/journal
+        containers:
+          - name: writer
+            volumeMounts:
+              - name: logs
+                mountPath: /var/log/journal
+  '
+  kubectl -n mt-journal rollout status deployment/journal --timeout=150s
+wrong:
+  - title: Sidecar as a second regular container
+    fails: native-sidecar
+    script: |
+      kubectl -n mt-journal patch deployment journal --type=strategic -p '
+      spec:
+        template:
+          spec:
+            volumes:
+              - name: logs
+                emptyDir: {}
+            containers:
+              - name: writer
+                volumeMounts:
+                  - name: logs
+                    mountPath: /var/log/journal
+              - name: shipper
+                image: busybox:1.37
+                command: ["tail", "-n+1", "-F", "/var/log/journal/app.log"]
+                volumeMounts:
+                  - name: logs
+                    mountPath: /var/log/journal
+      '

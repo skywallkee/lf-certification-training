@@ -342,6 +342,12 @@ export interface LabCheckResultJson {
   guard?: boolean;
 }
 
+export interface TaskClockJson {
+  index: number;
+  openedAt: string;
+  locked: string[];
+}
+
 export interface PlayerStateJson {
   current: number;
   flags: string[];
@@ -394,6 +400,11 @@ export const labSession = pgTable(
      * meanwhile shows the grading screen instead of a terminal that is about to close.
      */
     endingAt: timestamp("ending_at", { withTimezone: true }),
+    /**
+     * Mock exams with a clock per task: the task on screen (index), when its clock started, and the tasks already
+     * locked (graded and closed). Written by the server only.
+     */
+    taskClock: jsonb("task_clock").$type<TaskClockJson>(),
   },
   (t) => [
     index("lab_session_user_idx").on(t.userId, t.createdAt),
@@ -426,9 +437,12 @@ export const labQueue = pgTable(
   (t) => [index("lab_queue_order_idx").on(t.createdAt)],
 );
 
-export const labCheckKind = pgEnum("lab_check_kind", ["check", "final"]);
+export const labCheckKind = pgEnum("lab_check_kind", ["check", "final", "lock"]);
 
-/** One grading run: "Check my work" during the lab, or the final grading when it ends. */
+/**
+ * One grading run: "Check my work" during the lab, the final grading when it ends, or a "lock": a task of an exam with
+ * a clock per task, graded when its clock ran out or the learner moved on, whose grade stands in the final score.
+ */
 export const labCheckRun = pgTable(
   "lab_check_run",
   {

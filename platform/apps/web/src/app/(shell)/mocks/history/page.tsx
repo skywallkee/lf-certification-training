@@ -11,7 +11,7 @@ import { Card, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 import { getCatalog } from "@/server/catalog";
 import { getHistory } from "@/server/labs";
-import { domainName, getMockHistory, listMocks } from "@/server/mocks";
+import { domainName, getMockHistory, listMocks, mockTitleFallback } from "@/server/mocks";
 import { getQuizMockHistory, listQuizAttempts } from "@/server/quiz-mocks";
 import { requireUser } from "@/server/session";
 
@@ -41,7 +41,7 @@ export default async function MockHistoryPage() {
     ...sessions.map((a) => ({
       id: a.id,
       href: `/mocks/results/${a.id}`,
-      title: titles.get(a.labId) ?? a.labId,
+      title: titles.get(a.labId) ?? mockTitleFallback(a),
       mode: a.mode === "exam" ? "Exam" : "Practice",
       at: a.startedAt ?? a.createdAt,
       status: <SessionStatus status={a.status} />,

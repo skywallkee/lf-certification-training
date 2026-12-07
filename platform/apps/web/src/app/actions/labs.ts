@@ -135,6 +135,8 @@ export async function revealHintAction(sessionId: string, taskId: string): Promi
   const user = await requireUser(`/labs/sessions/${id}`);
   const session = await getSession(id, user.id);
   if (!session || session.status !== "ready") return { ok: false, error: "This lab is not running." };
+  // A mock exam shows its tasks (and their hints, when the learner turned hints on) only after Start.
+  if (session.mode !== "lab" && !session.startedAt) return { ok: false, error: "The exam has not started." };
   const lab = await getLab(session.labId);
   const task = lab?.tasks.find((t) => t.id === taskId);
   if (!task) return { ok: false, error: "No such task." };
