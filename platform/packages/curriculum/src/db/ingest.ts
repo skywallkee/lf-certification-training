@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { and, eq, inArray, like, ne, notInArray, or } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import pg from "pg";
-import { labColumns, loadContent, type Content } from "../content.ts";
+import { labColumns, loadContent, mockTaskColumns, type Content } from "../content.ts";
 import { loadCurriculum, type Cert, type Curriculum } from "../load.ts";
 import { sourceUrl } from "../queries.ts";
 import { migrateFolder } from "./migrate.ts";
@@ -142,6 +142,8 @@ export interface ContentIngestResult {
   removedLabs: number;
   quizMocks: number;
   removedQuizMocks: number;
+  mockTasks: number;
+  removedMockTasks: number;
 }
 
 /**
@@ -254,6 +256,18 @@ export async function ingestContent(db: Db, content: Content): Promise<ContentIn
         .values({ id: m.id, ...values })
         .onConflictDoUpdate({ target: schema.quizMock.id, set: { ...values, updatedAt: new Date() }, setWhere: eq(schema.quizMock.origin, "file") });
     }
+    for (const t of content.mockTasks) {
+      const values = mockTaskColumns(t);
+      await tx
+        .insert(schema.mockTask)
+        .values({ id: t.id, ...values })
+        .onConflictDoUpdate({ target: schema.mockTask.id, set: { ...values, updatedAt: new Date() } });
+    }
+    const mockTaskIds = content.mockTasks.map((t) => t.id);
+    const removedMockTasks = await tx
+      .delete(schema.mockTask)
+      .where(mockTaskIds.length > 0 ? notInArray(schema.mockTask.id, mockTaskIds) : undefined)
+      .returning({ id: schema.mockTask.id });
     const retired = (t: typeof schema.question | typeof schema.lab | typeof schema.quizMock) =>
       and(eq(t.mock, true), like(t.id, `${RETIRED_SAMPLE_PREFIX}%`));
     const lessonIds = content.lessons.map((l) => l.id);
@@ -300,6 +314,8 @@ export async function ingestContent(db: Db, content: Content): Promise<ContentIn
       removedLabs: removedLabs.length,
       quizMocks: content.quizMocks.length,
       removedQuizMocks: removedQuizMocks.length,
+      mockTasks: content.mockTasks.length,
+      removedMockTasks: removedMockTasks.length,
     };
   });
 }

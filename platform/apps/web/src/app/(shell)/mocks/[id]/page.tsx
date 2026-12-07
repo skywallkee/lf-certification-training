@@ -8,8 +8,8 @@ import { DraftBadge, SampleBadge } from "@/components/status-chip";
 import { Card, CardTitle } from "@/components/ui/card";
 import { en } from "@/messages/en";
 import { getCatalog } from "@/server/catalog";
-import { bootEstimate, canOpen, getBootTimes, getCapacity, getUsage, queueEntryFor } from "@/server/labs";
-import { domainName, getMock, getMockAttemptsUsed, mockAllowance, mockBlockFor, usedFor } from "@/server/mocks";
+import { bootEstimate, getBootTimes, getCapacity, getUsage, queueEntryFor } from "@/server/labs";
+import { canOpenMock, domainName, getMock, getMockAttemptsUsed, mockAllowance, mockBlockFor, usedFor } from "@/server/mocks";
 import { requireUser } from "@/server/session";
 
 export async function generateMetadata({ params }: { params: Promise<{ id: string }> }): Promise<Metadata> {
@@ -27,7 +27,7 @@ export default async function MockPage({
   const { id } = await params;
   const user = await requireUser(`/mocks/${id}`);
   const mock = await getMock(id);
-  if (!mock || !canOpen(mock, user)) notFound();
+  if (!mock || !canOpenMock(mock, user)) notFound();
   const [used, usage, capacity, catalog, bootTimes] = await Promise.all([getMockAttemptsUsed(user.id), getUsage(user.id), getCapacity(), getCatalog(), getBootTimes()]);
   const { blocked, mode: modeParam } = await searchParams;
   const initialMode: MockMode = modeParam === "practice" ? "practice" : "exam";

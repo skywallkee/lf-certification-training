@@ -31,6 +31,8 @@ export class Sessions {
   /** The newest grading run of each live session: what the player's progress display reads. */
   private readonly runs = new Map<string, Run>();
   private runCounter = 0;
+  /** Per-task clock locks still grading, per session, chained so they run one after another. */
+  private readonly lockChains = new Map<string, Promise<void>>();
   /** Called when a session ends, so open terminals can be closed. */
   onEnded: (sessionId: string) => void = () => undefined;
 
@@ -137,7 +139,23 @@ export class Sessions {
     const progress: CheckProgress = { run: ++this.runCounter, kind, ...(onlyTask !== undefined ? { taskId: onlyTask } : {}), state: "running", total, done: 0, results: [], waiting: [] };
     const outcome = (async (): Promise<GradeOutcome> => {
       try {
-        const results = await runChecks(this.provider, session.id, session.resources as Resources, lab, onlyTask, {
+        // Per-task clocks: a task whose clock ran out (or that the learner moved on from) was graded then, and keeps
+        // that grade; the final grading only checks the tasks still open.
+        const locked: CheckResult[] = [];
+        if (kind === "final" && lab.examConfig?.timeMode === "per-task") {
+          const locks = await this.db
+            .select({ results: labCheckRun.results })
+            .from(labCheckRun)
+            .where(and(eq(labCheckRun.sessionId, session.id), eq(labCheckRun.kind, "lock")));
+          for (const lock of locks) {
+            const taskId = lock.results[0]?.taskId;
+            if (taskId && !locked.some((r) => r.taskId === taskId)) locked.push(...lock.results);
+          }
+        }
+        const lockedIds = new Set(locked.map((r) => r.taskId));
+        const open = lockedIds.size > 0 ? { ...lab, tasks: lab.tasks.filter((t) => !lockedIds.has(t.id)) } : lab;
+        progress.total = open.tasks.filter((t) => onlyTask === undefined || t.id === onlyTask).reduce((n, t) => n + t.checks.length, 0);
+        const checked = await runChecks(this.provider, session.id, session.resources as Resources, open, onlyTask, {
           signal: abort.signal,
           retryMs: this.opts.checkRetryMs,
           onProgress: (p) => {
@@ -147,6 +165,7 @@ export class Sessions {
             if (kind === "check") progress.results = p.results;
           },
         });
+        const results = [...checked, ...locked];
         const score = scoreOf(lab.tasks, results);
         const [row] = await this.db.insert(labCheckRun).values({ sessionId: session.id, kind, results, score }).returning({ id: labCheckRun.id });
         progress.state = "done";
@@ -207,6 +226,38 @@ export class Sessions {
     return this.startRun(session, lab, "check", taskId);
   }
 
+  /**
+   * Per-task clocks: grades one task as it is now and keeps that grade for the final score (a "lock" run), because
+   * the learner has moved on from it. Locks queue behind each other and never show their results; the final
+   * grading waits for them. Refused unless the exam has per-task clocks.
+   */
+  async lockTask(sessionId: string, taskId: string): Promise<void> {
+    const found = await this.get(sessionId);
+    if (!found) throw new HttpError(404, "no such session");
+    const { session, lab } = found;
+    if (session.status !== "ready" || session.endingAt || !session.startedAt) throw new HttpError(409, "the exam is not running");
+    if (lab.examConfig?.timeMode !== "per-task") throw new HttpError(403, "only exams with a clock per task lock tasks");
+    if (!lab.tasks.some((t) => t.id === taskId)) throw new HttpError(400, "no such task");
+    const prev = this.lockChains.get(sessionId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(async () => {
+        const done = await this.db
+          .select({ id: labCheckRun.id, results: labCheckRun.results })
+          .from(labCheckRun)
+          .where(and(eq(labCheckRun.sessionId, sessionId), eq(labCheckRun.kind, "lock")));
+        if (done.some((r) => r.results[0]?.taskId === taskId)) return;
+        const results = await runChecks(this.provider, sessionId, session.resources as Resources, lab, taskId, { retryMs: this.opts.checkRetryMs });
+        await this.db.insert(labCheckRun).values({ sessionId, kind: "lock", results, score: scoreOf(lab.tasks, results) });
+      });
+    this.lockChains.set(sessionId, next);
+    void next
+      .catch((err) => console.error(`[lab ${sessionId}] locking task ${taskId} failed`, err))
+      .finally(() => {
+        if (this.lockChains.get(sessionId) === next) this.lockChains.delete(sessionId);
+      });
+  }
+
   /** Where the session's newest grading run stands, or null if there has been none since the controller started. */
   checkProgress(sessionId: string): CheckProgress | null {
     const run = this.runs.get(sessionId);
@@ -260,6 +311,8 @@ export class Sessions {
       }
       // Mock exams freeze the terminal before grading, so no command runs while the checks do.
       if (mock) this.onEnded(sessionId);
+      // Tasks locked by their clock are graded before the end: wait for those grades.
+      await this.lockChains.get(sessionId)?.catch(() => undefined);
       let score: number | null = null;
       // A mock attempt that never started is not graded (and does not count against the quota).
       const gradable = session.status === "ready" && reason !== "killed" && (!mock || session.startedAt !== null);

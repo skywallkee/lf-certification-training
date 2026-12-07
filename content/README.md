@@ -511,6 +511,44 @@ lab: `pnpm --filter @lfct/lab-controller selftest <mock-id>`.
 Match the real exam's layout: its duration, its pass mark (66% for CKA and CKAD, 67% for CKS) and task weights
 that add up per domain to the curriculum's domain weights (a unit test checks this for the CKAD and CKS fixture mocks).
 
+### Mock exam pool tasks
+
+The setup screen (`/mocks/custom/<cert>`) builds a practical mock per attempt from the cert's pool: one YAML file
+per task under `mocks/<cert>/tasks/`, starting with `format: task`. A task has the lab task fields plus what the
+drawing needs:
+
+```yaml
+format: task
+id: cka-mt-hpa-for-checkout         # unique, starts with the cert
+title: Autoscale the checkout
+competency: cka/workloads-scheduling/configure-workload-autoscaling   # decides the domain
+difficulty: normal                 # normal (like the exam) or difficult (a bit harder)
+points: 4                          # 1-20, its weight in the score
+minutes: 4                         # 1-30, its share of the exam time and its per-task timer
+cluster: { type: k3s, workers: 0 } # optional; kubeadm or workers for node tasks
+exclusive: false                   # true: needs a cluster of its own (breaks or changes nodes)
+images: [nginx:1.29-alpine]
+setup: |                           # runs on its cluster, as in labs
+workstationSetup: |                # optional, as in labs
+body: ...
+hints: [...]                       # optional, at most 3; shown only when the learner turns hints on
+checks: [...]
+solution: |                        # or solutions
+wrong: [...]
+```
+
+Rules:
+
+- Shared tasks run together on one cluster, so use a namespace of your own (`mt-<something>`) and never change
+  cluster-wide things another task may look at. A task that does (nodes, the control plane, default classes) is
+  `exclusive: true`.
+- Write `{{cluster}}` for the cluster's name (also the Ingress/Gateway host the node answers on) and
+  `{{controlplane}}`, `{{node01}}`, `{{node02}}` for node names; node placeholders need workers or `exclusive`.
+- Workstation checks run as root: write `/home/candidate/...`, not `~/...`, in check scripts.
+- Example questions the user shares are ideas only: write original Larkspur-themed tasks.
+
+Prove a task alone like a lab: `pnpm --filter @lfct/lab-controller selftest <task-id>`.
+
 ### Multiple-choice mock exams
 
 A multiple-choice mock is a short YAML file under `mocks/` that starts with `format: multiple-choice`. It asks

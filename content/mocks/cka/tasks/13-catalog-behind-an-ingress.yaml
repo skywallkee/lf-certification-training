@@ -1,0 +1,125 @@
+format: task
+id: cka-mt-catalog-behind-an-ingress
+title: The catalog behind an Ingress
+competency: cka/servicing-networking/ingress-controllers-ingress-resources
+difficulty: normal
+points: 6
+minutes: 6
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Kubernetes docs: Ingress"
+  url: https://kubernetes.io/docs/concepts/services-networking/ingress/
+setup: |
+  kubectl create namespace mt-catalog
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: catalog-echo
+    namespace: mt-catalog
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=catalog path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: mt-catalog
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: catalog }
+    template:
+      metadata:
+        labels: { app: catalog }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: catalog-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: catalog-svc
+    namespace: mt-catalog
+  spec:
+    selector: { app: catalog }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-catalog rollout status deployment/catalog --timeout=150s
+body: |
+  The Deployment `catalog` in the namespace `mt-catalog` is exposed by the Service `catalog-svc`.
+
+  Create an Ingress `catalog-ingress` in `mt-catalog` with these settings:
+
+  - `ingressClassName: nginx`
+  - host `catalog.larkspur.example`
+  - `path: /` with `pathType: Prefix`
+  - backend Service `catalog-svc`, port `80`
+  - the annotation `nginx.ingress.kubernetes.io/ssl-redirect: "false"`
+
+  The ingress controller answers on the cluster's own address:
+  `curl -H 'Host: catalog.larkspur.example' http://{{cluster}}/`.
+checks:
+  - id: spec
+    description: catalog-ingress has the class, host, path and backend asked for
+    failMessage: The Ingress catalog-ingress in mt-catalog is missing, or its class, host, path, path type or backend differ from the task.
+    script: |
+      kubectl -n mt-catalog get ingress catalog-ingress -o json | jq -e '
+        .spec.ingressClassName == "nginx"
+        and ([.spec.rules[] | select(.host == "catalog.larkspur.example") | .http.paths[]
+              | select(.path == "/" and .pathType == "Prefix" and .backend.service.name == "catalog-svc" and .backend.service.port.number == 80)] | length == 1)' >/dev/null
+  - id: annotation
+    description: catalog-ingress turns the SSL redirect off
+    failMessage: The Ingress catalog-ingress does not carry nginx.ingress.kubernetes.io/ssl-redirect set to "false".
+    script: |
+      [ "$(kubectl -n mt-catalog get ingress catalog-ingress -o jsonpath='{.metadata.annotations.nginx\.ingress\.kubernetes\.io/ssl-redirect}')" = false ]
+  - id: works
+    description: catalog.larkspur.example reaches the catalog
+    failMessage: A request for catalog.larkspur.example does not reach the catalog through the ingress controller.
+    wait: 30s
+    script: |
+      curl -s -m 5 -H 'Host: catalog.larkspur.example' http://{{cluster}}/tents | grep -qx 'app=catalog path=/tents'
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata:
+    name: catalog-ingress
+    namespace: mt-catalog
+    annotations:
+      nginx.ingress.kubernetes.io/ssl-redirect: "false"
+  spec:
+    ingressClassName: nginx
+    rules:
+      - host: catalog.larkspur.example
+        http:
+          paths:
+            - path: /
+              pathType: Prefix
+              backend:
+                service:
+                  name: catalog-svc
+                  port:
+                    number: 80
+  YAML
+wrong:
+  - title: Exact path type
+    fails: spec
+    script: |
+      kubectl -n mt-catalog create ingress catalog-ingress --class=nginx --rule='catalog.larkspur.example/=catalog-svc:80' --annotation=nginx.ingress.kubernetes.io/ssl-redirect=false

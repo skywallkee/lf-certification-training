@@ -1,0 +1,117 @@
+format: task
+id: cka-mt-vault-takes-only-the-api
+title: Let only the API reach the vault
+competency: cka/servicing-networking/define-enforce-network-policies
+difficulty: difficult
+points: 8
+minutes: 8
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Network Policies"
+  url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+setup: |
+  for ns in mt-vault mt-api mt-web; do kubectl create namespace "$ns"; done
+  kubectl -n mt-vault create deployment vault --image=nginx:1.29-alpine
+  kubectl -n mt-vault expose deployment vault --port=80
+  kubectl -n mt-vault create deployment vault-audit --image=busybox:1.37 -- sleep 1d
+  for ns in mt-api mt-web; do
+    kubectl -n "$ns" create deployment api --image=busybox:1.37 -- sleep 1d
+  done
+  for ns in mt-vault mt-api mt-web; do kubectl -n "$ns" rollout status deployment --timeout=150s; done
+body: |
+  The pods of the Deployment `vault` in the namespace `mt-vault` (label `app=vault`) answer on port `80`.
+  Right now every pod in the cluster can reach them.
+
+  Create a NetworkPolicy named `vault-ingress` in `mt-vault` so that the vault pods accept connections
+  **only** on TCP port `80`, and **only** from pods labelled `app=api` that run in the namespace `mt-api`.
+
+  Pods labelled `app=api` exist in other namespaces too (for example `mt-web`): they must be refused. Do not
+  change any pod, label or namespace, and do not limit the vault pods' own outgoing traffic.
+hints:
+  - "Every namespace carries the label `kubernetes.io/metadata.name`."
+  - "Two selectors in one `from` entry must both match; two entries mean either one."
+checks:
+  - id: from-api
+    description: Pods app=api in mt-api reach the vault on port 80
+    failMessage: A pod labelled app=api in mt-api cannot reach vault.mt-vault on port 80.
+    wait: 30s
+    script: |
+      kubectl -n mt-api exec deploy/api -- wget -q -O /dev/null -T 3 http://vault.mt-vault
+  - id: policy
+    description: The NetworkPolicy vault-ingress selects the vault pods for ingress only
+    failMessage: There is no NetworkPolicy vault-ingress in mt-vault that selects app=vault and limits ingress only.
+    script: |
+      kubectl -n mt-vault get networkpolicy vault-ingress -o json | jq -e '.spec.podSelector.matchLabels == {"app":"vault"} and .spec.policyTypes == ["Ingress"] and ([.spec.ingress[]?.ports[]? | select((.protocol // "TCP") == "TCP" and .port == 80)] | length) >= 1 and ([.spec.ingress[]?.ports[]?] | all((.protocol // "TCP") == "TCP" and .port == 80))' >/dev/null
+  - id: web-refused
+    description: Pods app=api in mt-web are refused
+    failMessage: A pod labelled app=api in mt-web can still reach the vault, so the policy matches the label in any namespace.
+    wait: 30s
+    script: |
+      # The vault answers the API pods, so a refusal here is the policy and not a vault that is down.
+      kubectl -n mt-api exec deploy/api -- wget -q -O /dev/null -T 3 http://vault.mt-vault
+      ! kubectl -n mt-web exec deploy/api -- wget -q -O /dev/null -T 3 http://vault.mt-vault
+  - id: neighbour-refused
+    description: Other pods in mt-vault are refused
+    failMessage: A pod in mt-vault without the label app=api can still reach the vault.
+    wait: 30s
+    script: |
+      # The vault answers the API pods, so a refusal here is the policy and not a vault that is down.
+      kubectl -n mt-api exec deploy/api -- wget -q -O /dev/null -T 3 http://vault.mt-vault
+      ! kubectl -n mt-vault exec deploy/vault-audit -- wget -q -O /dev/null -T 3 http://vault.mt-vault
+  - id: untouched
+    guard: true
+    description: Pods and namespace labels are unchanged
+    failMessage: A namespace or the api pods changed labels. The task asked you to leave them as they are.
+    script: |
+      [ "$(kubectl get namespace mt-web -o jsonpath='{.metadata.labels}' | jq -c 'del(."kubernetes.io/metadata.name")')" = '{}' ]
+      [ "$(kubectl -n mt-web get deployment api -o jsonpath='{.spec.template.metadata.labels.app}')" = api ]
+      [ "$(kubectl -n mt-api get deployment api -o jsonpath='{.spec.template.metadata.labels.app}')" = api ]
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: vault-ingress
+    namespace: mt-vault
+  spec:
+    podSelector:
+      matchLabels:
+        app: vault
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: mt-api
+            podSelector:
+              matchLabels:
+                app: api
+        ports:
+          - protocol: TCP
+            port: 80
+  YAML
+wrong:
+  - title: Pod selector with an empty namespace selector
+    fails: web-refused
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: vault-ingress
+        namespace: mt-vault
+      spec:
+        podSelector:
+          matchLabels:
+            app: vault
+        policyTypes: [Ingress]
+        ingress:
+          - from:
+              - namespaceSelector: {}
+                podSelector:
+                  matchLabels:
+                    app: api
+            ports:
+              - protocol: TCP
+                port: 80
+      YAML

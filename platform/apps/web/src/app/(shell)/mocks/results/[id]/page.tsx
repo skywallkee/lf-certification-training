@@ -14,7 +14,8 @@ import { Card, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 import { getCatalog } from "@/server/catalog";
 import { getLab, getLastCheck, getSession } from "@/server/labs";
-import { domainName, getMockHistory } from "@/server/mocks";
+import { domainName, getMockHistory, seriesIdOf } from "@/server/mocks";
+import { describeMockConfig } from "@lfct/curriculum/custom-mock";
 import { discussionCounts } from "@/server/discussions";
 import { requireUser } from "@/server/session";
 
@@ -30,7 +31,8 @@ export default async function MockResultsPage({ params }: { params: Promise<{ id
   if (isActive(session.status)) redirect(`/mocks/attempts/${id}`);
   const [lab, final, catalog, history] = await Promise.all([getLab(session.labId), getLastCheck(id, "final"), getCatalog(), getMockHistory(user.id)]);
   // The graded attempt of the same mock just before this one, for "compared with last time".
-  const series = history.find((h) => h.mock.id === session.labId)?.graded ?? [];
+  const series = history.find((h) => h.mock.id === (lab ? seriesIdOf(lab) : session.labId))?.graded ?? [];
+  const generated = lab?.origin === "generated";
   const index = series.findIndex((g) => g.id === id);
   const previous = index > 0 ? series[index - 1] : undefined;
   const results = final?.results ?? [];
@@ -42,7 +44,7 @@ export default async function MockResultsPage({ params }: { params: Promise<{ id
   const domains = lab ? domainScores(lab.tasks, results) : [];
   const weakest = domains[0];
   const mode = session.mode === "exam" ? "Exam mode" : "Practice mode";
-  const talk = lab ? await discussionCounts("mock-task", lab.tasks.map((t) => `${lab.id}/${t.id}`)) : new Map<string, number>();
+  const talk = lab && lab.origin !== "generated" ? await discussionCounts("mock-task", lab.tasks.map((t) => `${lab.id}/${t.id}`)) : new Map<string, number>();
 
   return (
     <article className="flex flex-col gap-6">
@@ -59,6 +61,12 @@ export default async function MockResultsPage({ params }: { params: Promise<{ id
           {mode} · started <LocalTime value={session.startedAt ?? session.createdAt} /> · time used {durationLabel(session.startedAt, session.endedAt)} of{" "}
           {session.minutes} min
         </p>
+        {lab?.examConfig ? (
+          <p className="text-sm">
+            Your settings: {describeMockConfig(lab.examConfig, new Map(cert?.domains.map((d) => [d.key, d.name]) ?? []), lab.tasks.length)}
+            {lab.examConfig.hints ? " · hints on" : ""} · {lab.examConfig.order === "by-domain" ? "grouped by domain" : "shuffled"}
+          </p>
+        ) : null}
         {session.statusMessage ? <p className="text-[15px]">{session.statusMessage}</p> : null}
       </header>
 
@@ -170,9 +178,11 @@ export default async function MockResultsPage({ params }: { params: Promise<{ id
                       <ExternalLink aria-hidden="true" className="size-3.5" />
                     </a>
                   ) : null}
-                  <div className="mt-2">
-                    <DiscussLink type="mock-task" id={`${lab.id}/${t.id}`} count={talk.get(`${lab.id}/${t.id}`) ?? 0} />
-                  </div>
+                  {generated ? null : (
+                    <div className="mt-2">
+                      <DiscussLink type="mock-task" id={`${lab.id}/${t.id}`} count={talk.get(`${lab.id}/${t.id}`) ?? 0} />
+                    </div>
+                  )}
                 </li>
               );
             })}
@@ -191,7 +201,11 @@ export default async function MockResultsPage({ params }: { params: Promise<{ id
       ) : null}
 
       <div className="flex flex-wrap gap-3">
-        {lab ? (
+        {lab && generated ? (
+          <Link href={`/mocks/custom/${lab.certCode.toLowerCase()}?from=${lab.id}`} className={buttonVariants({ variant: "outline" })}>
+            New exam with these settings
+          </Link>
+        ) : lab ? (
           <Link href={`/mocks/${lab.id}`} className={buttonVariants({ variant: "outline" })}>
             Take it again
           </Link>

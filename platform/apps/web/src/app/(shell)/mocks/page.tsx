@@ -1,7 +1,9 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { LocalTime } from "@/components/local-time";
-import { ListChecks, Timer } from "lucide-react";
+import { ListChecks, SlidersHorizontal, Timer } from "lucide-react";
+import { examShape } from "@lfct/curriculum/custom-mock";
+import { poolCerts } from "@/server/custom-mocks";
 import { MOCK_MODES, trendSummary } from "@lfct/labs";
 import { PageHeader } from "@/components/page-header";
 import { SessionStatus } from "@/components/labs/session-status";
@@ -11,7 +13,7 @@ import { Card, CardTitle } from "@/components/ui/card";
 import { en } from "@/messages/en";
 import { getCatalog } from "@/server/catalog";
 import { getCapacity, getHistory } from "@/server/labs";
-import { getMockAttemptsUsed, getMockHistory, listMocks, mockAllowance, usedFor } from "@/server/mocks";
+import { customSeriesId, getMockAttemptsUsed, getMockHistory, listMocks, mockAllowance, mockTitleFallback, usedFor } from "@/server/mocks";
 import { requireUser } from "@/server/session";
 import { startQuizMockAction } from "@/app/actions/quiz-mocks";
 import { getQuizMockHistory, getRunningAttempt, listQuizAttempts, listQuizMocks, plannedCount, type QuizMockRow } from "@/server/quiz-mocks";
@@ -20,7 +22,7 @@ export const metadata: Metadata = { title: "Mock exams" };
 
 export default async function MocksPage({ searchParams }: { searchParams: Promise<{ empty?: string }> }) {
   const user = await requireUser("/mocks");
-  const [mocks, used, capacity, catalog, sessions, history, quizMocks, quizHistory, quizAttempts] = await Promise.all([
+  const [mocks, used, capacity, catalog, sessions, history, quizMocks, quizHistory, quizAttempts, pools] = await Promise.all([
     listMocks(),
     getMockAttemptsUsed(user.id),
     getCapacity(),
@@ -30,12 +32,13 @@ export default async function MocksPage({ searchParams }: { searchParams: Promis
     listQuizMocks(),
     getQuizMockHistory(user.id),
     listQuizAttempts(user.id, 20),
+    poolCerts(),
   ]);
   const { empty } = await searchParams;
   const trends = new Map([...history, ...quizHistory].map((h) => [h.mock.id, trendSummary(h.graded)]));
   const titles = new Map(mocks.map((m) => [m.id, m.title]));
   const attempts = [
-    ...sessions.map((a) => ({ id: a.id, href: `/mocks/results/${a.id}`, title: titles.get(a.labId) ?? a.labId, mode: a.mode === "exam" ? "Exam" : "Practice", at: a.startedAt ?? a.createdAt, status: <SessionStatus status={a.status} />, score: a.score })),
+    ...sessions.map((a) => ({ id: a.id, href: `/mocks/results/${a.id}`, title: titles.get(a.labId) ?? mockTitleFallback(a), mode: a.mode === "exam" ? "Exam" : "Practice", at: a.startedAt ?? a.createdAt, status: <SessionStatus status={a.status} />, score: a.score })),
     ...quizAttempts.map((a) => ({
       id: a.id,
       href: a.finished ? `/mocks/quiz-results/${a.id}` : `/mocks/quiz/${a.id}`,
@@ -52,7 +55,7 @@ export default async function MocksPage({ searchParams }: { searchParams: Promis
       quizMocks.map(async (m) => [m.id, { planned: await plannedCount(m), running: (await getRunningAttempt(user.id, m.id))?.id ?? null }] as const),
     ),
   );
-  const certs = [...new Set([...mocks, ...quizMocks].map((m) => m.certCode))].sort();
+  const certs = [...new Set([...mocks, ...quizMocks].map((m) => m.certCode).concat([...pools.keys()]))].sort();
 
   return (
     <>
@@ -90,11 +93,31 @@ export default async function MocksPage({ searchParams }: { searchParams: Promis
                   {cert} · {catalog.certs.get(cert)?.name ?? ""}
                 </h2>
                 <p className="mb-3 text-sm text-muted-foreground">
-                  {list.length > 0
+                  {list.length > 0 || pools.has(cert)
                     ? MOCK_MODES.map((mode) => `${mode === "exam" ? en.mocks.examMode : en.mocks.practiceMode}: ${en.mocks.left(usedFor(used, cert, mode), mockAllowance(mode))}`).join(" · ")
                     : "Multiple choice, like the real exam. No monthly limit."}
                 </p>
                 <ul className="grid gap-4 lg:grid-cols-2">
+                  {pools.has(cert) ? (
+                    <li>
+                      <Card className="flex h-full flex-col gap-3 border-primary/40">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <SlidersHorizontal aria-hidden="true" className="size-4 text-primary" />
+                          <h3 className="text-base font-semibold">
+                            <Link href={`/mocks/custom/${cert.toLowerCase()}`}>{en.customMocks.cardTitle(cert)}</Link>
+                          </h3>
+                        </div>
+                        <p className="text-[15px] text-muted-foreground">{en.customMocks.cardBody}</p>
+                        <p className="text-sm">Hands-on · {pools.get(cert)} tasks in the pool · time, difficulty and domains up to you</p>
+                        <MockTrendLine summary={trends.get(customSeriesId(cert))} passMark={examShape(cert).passPercent} />
+                        <div className="mt-auto">
+                          <Link href={`/mocks/custom/${cert.toLowerCase()}`} className={buttonVariants()}>
+                            Set up an exam
+                          </Link>
+                        </div>
+                      </Card>
+                    </li>
+                  ) : null}
                   {list.map((m) => (
                     <li key={m.id}>
                       <Card className="flex h-full flex-col gap-3">

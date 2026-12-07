@@ -1,5 +1,5 @@
 /**
- * Lab self-test: for every lab under content/labs and mock exam under content/mocks (or the ids given as arguments), boot a real session with the
+ * Lab self-test: for every lab under content/labs, mock exam and mock pool task under content/mocks (or the ids given as arguments), boot a real session with the
  * local Docker provider, grade it before anything is done (some checks must fail, so they are not vacuous),
  * apply the reference solution as the learner, grade again (every check must pass), and delete the session.
  *
@@ -16,7 +16,7 @@
  */
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { clusterSpecs, labColumns, labSolutions, loadContent, loadCurriculum } from "@lfct/curriculum";
+import { clusterSpecs, labColumns, labSolutions, loadContent, loadCurriculum, mockTaskAsLab } from "@lfct/curriculum";
 import { loadConfig } from "./config.ts";
 import { parseSelftestArgs, selectLabs } from "./selftest-select.ts";
 import type { LabRow } from "./db.ts";
@@ -35,7 +35,8 @@ const args = parseSelftestArgs(process.argv.slice(2));
 // The real labs in content/labs, and the fixture labs and mock exams next to them; ids never clash.
 const content = await loadContent(await loadCurriculum(), { testFixtures: true });
 const changed = args.filesFrom === undefined ? undefined : (await readFile(args.filesFrom, "utf8")).split("\n");
-const labs = selectLabs(content.labs, { ...args, ...(changed ? { files: changed } : {}) });
+// Mock exam pool tasks are tested one by one, each as a lab of one task on its own cluster.
+const labs = selectLabs([...content.labs, ...content.mockTasks.map(mockTaskAsLab)], { ...args, ...(changed ? { files: changed } : {}) });
 if (args.list) {
   for (const l of labs) console.log(l.id);
   process.exit(0);
@@ -64,6 +65,7 @@ for (const l of labs) {
     published: true,
     file: l.file,
     contentHash: l.hash,
+    examConfig: null,
     updatedAt: new Date(),
   };
   console.log(`\n== ${lab.id}`);
