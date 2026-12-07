@@ -5,11 +5,12 @@ import { MOCK_MODES } from "@lfct/labs";
 import { examShape, parseMockConfig } from "@lfct/curriculum/custom-mock";
 import { CustomMockSetup } from "@/components/mocks/custom-mock-setup";
 import { mockBlockMessage } from "@/components/mocks/start-mock";
+import { mockLeftText } from "@/lib/limits";
 import { en } from "@/messages/en";
 import { getCatalog } from "@/server/catalog";
 import { certForMock, getMockPool } from "@/server/custom-mocks";
 import { getCapacity, getUsage } from "@/server/labs";
-import { getMock, getMockAttemptsUsed, mockAllowance, mockBlockFor, usedFor } from "@/server/mocks";
+import { getMock, getMockUsage, mockBlockFor } from "@/server/mocks";
 import { requireUser } from "@/server/session";
 
 export async function generateMetadata({ params }: { params: Promise<{ cert: string }> }): Promise<Metadata> {
@@ -30,28 +31,28 @@ export default async function CustomMockPage({
   const { from, error, blocked } = await searchParams;
   const [pool, used, usage, capacity, earlier] = await Promise.all([
     getMockPool(cert.code),
-    getMockAttemptsUsed(user.id),
+    getMockUsage(user.id),
     getUsage(user.id),
     getCapacity(),
     from && /^custom-[a-z0-9-]{1,40}$/.test(from) ? getMock(from) : Promise.resolve(null),
   ]);
   const initial = earlier?.origin === "generated" && earlier.examConfig?.owner === user.id ? parseMockConfig(earlier.examConfig, cert) : null;
   const modes = MOCK_MODES.map((mode) => {
-    const block = mockBlockFor({ certCode: cert.code, capacityUnits: 1 }, mode, used, usage, capacity);
+    const block = mockBlockFor({ certCode: cert.code, capacityUnits: 1 }, used, usage, capacity);
     return {
       mode,
-      left: en.mocks.left(usedFor(used, cert.code, mode), mockAllowance(mode)),
-      blocked: block?.reason === "quota" ? mockBlockMessage(block, mode) : null,
+      left: mockLeftText(used.limit, used.left),
+      blocked: block?.reason === "quota" ? mockBlockMessage(block) : null,
     };
   });
-  const shared = mockBlockFor({ certCode: cert.code, capacityUnits: 1 }, "exam", used, usage, capacity);
+  const shared = mockBlockFor({ certCode: cert.code, capacityUnits: 1 }, used, usage, capacity);
   const notice =
     error === "empty"
       ? en.customMocks.empty
       : error === "too-big"
         ? en.customMocks.tooBig
         : shared && shared.reason !== "quota"
-          ? mockBlockMessage(shared, "exam")
+          ? mockBlockMessage(shared)
           : blocked
             ? "That mode cannot start now."
             : null;

@@ -123,3 +123,57 @@ test("learners cannot open the users page", async ({ page }) => {
   await page.goto("/admin/users");
   await expect(page).toHaveURL("/today");
 });
+
+test("admins set lab time and mock exam limits per user and for everyone", async ({ page }) => {
+  await signIn(page, "admin@example.com");
+  await page.goto("/admin/users");
+  await expect(page.getByText("Now: 300 minutes a day")).toBeVisible();
+  await expect(page.getByText("Now: 5 mock exams a day")).toBeVisible();
+
+  // One learner: 90 minutes a week of lab time, unlimited mock exams.
+  await page.getByLabel("Lab time limit for golden@example.com").selectOption("week");
+  await page.getByLabel("minutes for golden@example.com").fill("90");
+  await page.getByRole("button", { name: "Save lab time limit for golden@example.com" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Limit saved." })).toBeVisible();
+  await expect(page.getByLabel("Lab time limit for golden@example.com")).toHaveValue("week");
+  await page.getByLabel("Mock exams limit for golden@example.com").selectOption("unlimited");
+  await page.getByRole("button", { name: "Save mock exams limit for golden@example.com" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Limit saved." })).toBeVisible();
+  let rows = await query<{ kind: string; period: string; amount: number | null }>(
+    `select kind, period, amount from user_limit l join "user" u on u.id = l.user_id where u.email = 'golden@example.com' order by kind`,
+  );
+  expect(rows).toEqual([
+    { kind: "lab_minutes", period: "week", amount: 90 },
+    { kind: "mock_exams", period: "unlimited", amount: null },
+  ]);
+
+  // The learner sees their own limit and period.
+  await page.context().clearCookies();
+  await signIn(page, "golden@example.com");
+  await page.goto("/labs");
+  await expect(page.getByRole("heading", { name: "Lab time this week" })).toBeVisible();
+  await expect(page.getByText(/of 90 minutes left this week/)).toBeVisible();
+  await page.context().clearCookies();
+
+  // A new default for everyone, replacing users' own lab limits.
+  await signIn(page, "admin@example.com");
+  await page.goto("/admin/users");
+  const form = page.locator("form").filter({ hasText: "Save lab time default" });
+  await form.getByLabel("Minutes").fill("120");
+  await form.getByLabel("Period").selectOption("month");
+  await form.getByLabel(/so this applies to everyone/).check();
+  await form.getByRole("button", { name: "Save lab time default" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Limit saved for everyone." })).toBeVisible();
+  await expect(page.getByText("Now: 120 minutes a month")).toBeVisible();
+  rows = await query(`select kind from user_limit l join "user" u on u.id = l.user_id where u.email = 'golden@example.com'`);
+  expect(rows).toEqual([{ kind: "mock_exams" }]);
+
+  await page.context().clearCookies();
+  await signIn(page, "golden@example.com");
+  await page.goto("/labs");
+  await expect(page.getByRole("heading", { name: "Lab time this month" })).toBeVisible();
+  await expect(page.getByText(/of 120 minutes left this month/)).toBeVisible();
+
+  // Back to the shipped defaults so other tests see them.
+  await query(`delete from user_limit; delete from site_setting`);
+});

@@ -2,6 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   CLOSE_CODES,
   minutesUsed,
+  periodStart,
+  nextPeriodStart,
+  describeLimit,
+  DEFAULT_LIMITS,
   monthStart,
   nextMonthStart,
   parseClientMessage,
@@ -81,6 +85,28 @@ describe("quota", () => {
     );
   });
 
+  it("knows day, week (Monday) and month periods in UTC", () => {
+    // 2026-11-25 is a Wednesday.
+    expect(periodStart("day", now).toISOString()).toBe("2026-11-25T00:00:00.000Z");
+    expect(nextPeriodStart("day", now).toISOString()).toBe("2026-11-26T00:00:00.000Z");
+    expect(periodStart("week", now).toISOString()).toBe("2026-11-23T00:00:00.000Z");
+    expect(nextPeriodStart("week", now).toISOString()).toBe("2026-11-30T00:00:00.000Z");
+    const sunday = new Date("2026-11-29T23:59:00Z");
+    expect(periodStart("week", sunday).toISOString()).toBe("2026-11-23T00:00:00.000Z");
+    expect(periodStart("week", new Date("2026-12-02T10:00:00Z")).toISOString()).toBe("2026-11-30T00:00:00.000Z");
+    expect(nextPeriodStart("month", new Date("2026-12-31T23:00:00Z")).toISOString()).toBe("2027-01-01T00:00:00.000Z");
+    expect(describeLimit(DEFAULT_LIMITS.lab_minutes, "lab_minutes")).toBe("300 minutes a day");
+    expect(describeLimit(DEFAULT_LIMITS.mock_exams, "mock_exams")).toBe("5 mock exams a day");
+    expect(describeLimit({ kind: "limited", period: "week", amount: 1 }, "mock_exams")).toBe("1 mock exam a week");
+    expect(describeLimit({ kind: "unlimited" }, "lab_minutes")).toBe("Unlimited");
+  });
+
+  it("counts only the part of a session inside the period", () => {
+    const rows = [{ readyAt: new Date("2026-11-24T23:40:00Z"), endedAt: new Date("2026-11-25T00:15:00Z"), expiresAt: null }];
+    expect(minutesUsed(rows, now, periodStart("day", now))).toBe(15);
+    expect(minutesUsed(rows, now, periodStart("week", now))).toBe(35);
+  });
+
   it("counts minutes from ready to end, caps at expiry, ignores failed boots and last month", () => {
     const rows = [
       {
@@ -116,7 +142,7 @@ describe("quota", () => {
     const base = {
       labMinutes: 30,
       minutesUsed: 0,
-      monthlyMinutes: 600,
+      limit: { kind: "limited", period: "month", amount: 600 } as const,
       activeSessionId: null,
       slot: { ok: true } as const,
       now,
@@ -129,6 +155,12 @@ describe("quota", () => {
     expect(startBlock({ ...base, minutesUsed: 580 })).toMatchObject({
       reason: "quota",
       minutesLeft: 20,
+    });
+    expect(startBlock({ ...base, minutesUsed: 5000, limit: { kind: "unlimited" } })).toBeNull();
+    expect(startBlock({ ...base, minutesUsed: 290, limit: { kind: "limited", period: "day", amount: 300 } })).toMatchObject({
+      reason: "quota",
+      minutesLeft: 10,
+      resetsOn: new Date("2026-11-26T00:00:00Z"),
     });
     expect(startBlock({ ...base, slot: { ok: false, position: null, waiting: 2 } })).toEqual({
       reason: "capacity",
@@ -221,11 +253,13 @@ describe("docs viewer links", () => {
 describe("mock exams", async () => {
   const { domainScores, mockStartBlock, taskScores } = await import("../src/mock.ts");
   const now = new Date("2026-11-25T12:00:00Z");
-  const base = { used: 0, allowed: 2, activeSessionId: null, slot: { ok: true } as const, controllerUp: true, now };
+  const base = { used: 0, limit: { kind: "limited", period: "day", amount: 5 } as const, activeSessionId: null, slot: { ok: true } as const, controllerUp: true, now };
 
-  it("allows a start inside the monthly attempts and refuses past them", () => {
+  it("allows a start inside the attempts for the period and refuses past them", () => {
     expect(mockStartBlock(base)).toBeNull();
-    expect(mockStartBlock({ ...base, used: 2 })).toMatchObject({ reason: "quota", used: 2, allowed: 2 });
+    expect(mockStartBlock({ ...base, used: 4 })).toBeNull();
+    expect(mockStartBlock({ ...base, used: 5 })).toMatchObject({ reason: "quota", used: 5, allowed: 5, period: "day", resetsOn: new Date("2026-11-26T00:00:00Z") });
+    expect(mockStartBlock({ ...base, used: 50, limit: { kind: "unlimited" } })).toBeNull();
     expect(mockStartBlock({ ...base, activeSessionId: "s1", used: 9 })).toEqual({ reason: "active-session", sessionId: "s1" });
     expect(mockStartBlock({ ...base, controllerUp: false })).toEqual({ reason: "controller-down" });
     expect(mockStartBlock({ ...base, slot: { ok: false, position: 1, waiting: 1 } })).toMatchObject({ reason: "capacity" });

@@ -354,8 +354,9 @@ plane counts 2 and every two worker nodes count 1, so the largest lab cluster (k
 2 GB under load) counts 3. With the defaults, two of those run side by side. The kubeadm node image is built with
 the rest by `docker compose up --build`; the first build downloads about 2.5 GB.
 
-`LAB_MONTHLY_MINUTES` (600) is each learner's monthly lab time; `MOCK_EXAMS_PER_MONTH` and
-`MOCK_PRACTICE_PER_MONTH` limit mock attempts.
+Each learner's lab time and mock exams are limited in the app, not in `.env`: Admin > Users sets the default for
+everyone (300 lab minutes and 5 mock exams a day to start) and, per user, their own limit: unlimited, or a number
+per day, week or month (UTC; weeks start on Monday).
 
 ## Backups
 

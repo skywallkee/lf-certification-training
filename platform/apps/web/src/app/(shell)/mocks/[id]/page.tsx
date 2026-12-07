@@ -4,12 +4,13 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { MOCK_MODES, START_WINDOW_MINUTES, type MockMode } from "@lfct/labs";
 import { StartMock, mockBlockMessage } from "@/components/mocks/start-mock";
+import { mockLeftText } from "@/lib/limits";
 import { DraftBadge, SampleBadge } from "@/components/status-chip";
 import { Card, CardTitle } from "@/components/ui/card";
 import { en } from "@/messages/en";
 import { getCatalog } from "@/server/catalog";
 import { bootEstimate, getBootTimes, getCapacity, getUsage, queueEntryFor } from "@/server/labs";
-import { canOpenMock, domainName, getMock, getMockAttemptsUsed, mockAllowance, mockBlockFor, usedFor } from "@/server/mocks";
+import { canOpenMock, domainName, getMock, getMockUsage, mockBlockFor } from "@/server/mocks";
 import { requireUser } from "@/server/session";
 
 export async function generateMetadata({ params }: { params: Promise<{ id: string }> }): Promise<Metadata> {
@@ -28,14 +29,12 @@ export default async function MockPage({
   const user = await requireUser(`/mocks/${id}`);
   const mock = await getMock(id);
   if (!mock || !canOpenMock(mock, user)) notFound();
-  const [used, usage, capacity, catalog, bootTimes] = await Promise.all([getMockAttemptsUsed(user.id), getUsage(user.id), getCapacity(), getCatalog(), getBootTimes()]);
+  const [used, usage, capacity, catalog, bootTimes] = await Promise.all([getMockUsage(user.id), getUsage(user.id), getCapacity(), getCatalog(), getBootTimes()]);
   const { blocked, mode: modeParam } = await searchParams;
   const initialMode: MockMode = modeParam === "practice" ? "practice" : "exam";
   const modes = MOCK_MODES.map((mode) => ({
     mode,
-    used: usedFor(used, mock.certCode, mode),
-    allowed: mockAllowance(mode),
-    block: mockBlockFor(mock, mode, used, usage, capacity),
+    block: mockBlockFor(mock, used, usage, capacity),
   }));
   const blockedNow = blocked ? modes.find((m) => m.mode === initialMode)?.block : null;
   const cert = catalog.certs.get(mock.certCode);
@@ -66,7 +65,7 @@ export default async function MockPage({
       </header>
       {blockedNow && blockedNow.reason !== "capacity" ? (
         <p role="alert" className="max-w-[72ch] rounded-md bg-warning-soft px-4 py-3 text-[15px]">
-          {mockBlockMessage(blockedNow, initialMode)}
+          {mockBlockMessage(blockedNow)}
         </p>
       ) : null}
       <div className="grid gap-6 lg:grid-cols-[1fr_380px]">
@@ -110,7 +109,7 @@ export default async function MockPage({
               You get {clustersNote(mock)}, a terminal, the official docs, and {mock.minutes} minutes.{" "}
               {bootEstimate(mock.tier, bootTimes.get(mock.id))}; the clock starts only when you press Start.
             </p>
-            <StartMock mockId={mock.id} modes={modes} initialMode={initialMode} queued={queueEntryFor(user.id, capacity)} />
+            <StartMock mockId={mock.id} modes={modes} left={mockLeftText(used.limit, used.left)} initialMode={initialMode} queued={queueEntryFor(user.id, capacity)} />
           </Card>
           {mock.docs.length > 0 ? (
             <Card aria-labelledby="docs">

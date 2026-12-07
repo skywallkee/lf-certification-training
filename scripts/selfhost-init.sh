@@ -80,7 +80,6 @@ POSTGRES_PASSWORD=$(secret)
 # Labs at once on this machine: sessions, and clusters in all (a 3-cluster mock counts 3). 3 and 6 suit 16 GB.
 LAB_MAX_ACTIVE_SESSIONS=${LAB_MAX_ACTIVE_SESSIONS:-3}
 LAB_MAX_CLUSTERS=${LAB_MAX_CLUSTERS:-6}
-# LAB_MONTHLY_MINUTES=600
 # LAB_CLUSTER_MEMORY_MB=1536
 
 # Backups go to ./backups once a day, newest 14 kept. A second copy on another disk or a NAS mount:
