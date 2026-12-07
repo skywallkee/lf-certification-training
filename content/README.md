@@ -339,8 +339,8 @@ only when the goal asked for one.
    all traffic) and add a `guard` check for each. A guard must hold on the untouched lab.
 5. **Prove it.** Give every really different way as a solution, and the lazy answers as `wrong`. The self-test
    runs each on a cluster of its own: unsolved the lab must not pass, every solution must pass every check, and
-   every wrong answer must fail the check it names. A wrong answer is graded on that check alone, and the check
-   waits about twice as long as the first solution needed to pass it (at least 20 s, never more than its `wait`),
+   every wrong answer must fail the check it names. For a wrong answer every check waits only about twice as
+   long as the first solution needed to pass it (at least 20 s, never more than its `wait`),
    so a wrong answer must fail for good, not merely be slow.
 
 Write fail messages about the gap ("the pipeline can read Secrets"), never about the command that closes it.

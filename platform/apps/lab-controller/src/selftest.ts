@@ -13,9 +13,9 @@
  * kubeadm cluster 3); each attempt's output is printed in one block once it ends. `--wrong-files-from` tests the
  * wrong answers only of the labs whose file it lists (the others run their reference solutions only).
  *
- * A wrong answer is graded on the check it names alone, and that check waits about twice as long as the first
- * reference solution needed to pass it (never more than its own `wait`): a check the solution passes in 5 s does
- * not need two minutes to show that a wrong answer fails it. `--list` prints the chosen lab ids and stops; `--cluster-types` prints the kinds of
+ * A wrong answer is graded as before, but each check waits about twice as long as the first reference solution
+ * needed to pass it (never more than its own `wait`): a check the solution passes in 5 s does not need two minutes
+ * to show that a wrong answer fails it. `--list` prints the chosen lab ids and stops; `--cluster-types` prints the kinds of
  * cluster they boot (k3s, kubeadm) and stops. With either filter, choosing
  * no lab is not an error.
  *
@@ -101,7 +101,7 @@ async function testLab(l: LabInput): Promise<boolean> {
     ...others.map((solution, i) => pool.run(units, () => attempt(lab, `solution ${i + 2}/${solutions.length}: ${solution.title}`, solution.script, {}))),
     // Every wrong answer must leave the check it names failing.
     ...(testsWrong(l) ? l.wrong : []).map((wrong) =>
-      pool.run(units, () => attempt(onlyCheck(lab, wrong.fails, firstOk ? timings.get(wrong.fails) : undefined), `wrong answer: ${wrong.title}`, wrong.script, { fails: wrong.fails })),
+      pool.run(units, () => attempt(boundedWaits(lab, firstOk ? timings : undefined), `wrong answer: ${wrong.title}`, wrong.script, { fails: wrong.fails })),
     ),
   ]);
   const skipped = testsWrong(l) || l.wrong.length === 0 ? "" : ` (${l.wrong.length} wrong answer(s) left for the full run)`;
@@ -110,18 +110,18 @@ async function testLab(l: LabInput): Promise<boolean> {
   return ok;
 }
 
-/** The lab with one check left (the one a wrong answer must fail), its wait bounded by the solution's timing. */
-function onlyCheck(lab: LabRow, checkId: string, solutionSeconds: number | undefined): LabRow {
+/**
+ * The lab as a wrong answer is graded: every check in its usual order (the checks before the named one also give
+ * the cluster time to settle, so a passing moment while a policy is being applied does not count), each check's
+ * wait bounded by how long the first reference solution needed to pass it.
+ */
+function boundedWaits(lab: LabRow, timings: Map<string, number> | undefined): LabRow {
   return {
     ...lab,
-    tasks: lab.tasks
-      .filter((t) => t.checks.some((c) => c.id === checkId))
-      .map((t) => ({
-        ...t,
-        checks: t.checks
-          .filter((c) => c.id === checkId)
-          .map((c) => (c.wait ? { ...c, wait: `${wrongAnswerWait(waitSeconds(c.wait), solutionSeconds)}s` } : c)),
-      })),
+    tasks: lab.tasks.map((t) => ({
+      ...t,
+      checks: t.checks.map((c) => (c.wait ? { ...c, wait: `${wrongAnswerWait(waitSeconds(c.wait), timings?.get(c.id))}s` } : c)),
+    })),
   };
 }
 
