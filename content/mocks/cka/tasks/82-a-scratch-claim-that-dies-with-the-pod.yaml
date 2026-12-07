@@ -1,0 +1,98 @@
+format: task
+id: cka-mt-a-scratch-claim-that-dies-with-the-pod
+title: A scratch claim that lives and dies with the pod
+competency: cka/storage/implement-storage-classes-dynamic-volume
+difficulty: normal
+points: 6
+minutes: 7
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+doc:
+  title: "Kubernetes docs: Ephemeral volumes, generic ephemeral volumes"
+  url: https://kubernetes.io/docs/concepts/storage/ephemeral-volumes/#generic-ephemeral-volumes
+setup: |
+  kubectl create namespace mt-batch
+body: |
+  The nightly price recalculation needs a real provisioned volume as scratch space, but only for as long as its pod
+  lives. In the namespace `mt-batch`, create a pod `price-recalc` (image `busybox:1.37`, command `sleep 1d`) with a
+  **generic ephemeral volume** named `scratch` mounted at `/scratch`: `48Mi`, `ReadWriteOnce`, class `local-path`.
+
+  Do not create a claim yourself: Kubernetes must create it for the pod (and delete it with the pod).
+hints:
+  - "`volumes[].ephemeral.volumeClaimTemplate` makes a claim named `<pod>-<volume>` owned by the pod."
+checks:
+  - id: ephemeral
+    description: price-recalc has an ephemeral volume scratch at /scratch
+    failMessage: The pod price-recalc has no generic ephemeral volume scratch (48Mi, ReadWriteOnce, local-path) mounted at /scratch.
+    script: |
+      kubectl -n mt-batch get pod price-recalc -o json | jq -e '
+        ([.spec.volumes[] | select(.name == "scratch") | .ephemeral.volumeClaimTemplate.spec
+          | select(.storageClassName == "local-path" and .accessModes == ["ReadWriteOnce"] and .resources.requests.storage == "48Mi")] | length == 1)
+        and ([.spec.containers[0].volumeMounts[] | select(.name == "scratch" and .mountPath == "/scratch")] | length == 1)' >/dev/null
+  - id: owned-claim
+    description: The claim price-recalc-scratch is bound and owned by the pod
+    failMessage: The claim price-recalc-scratch is not Bound, or is not owned by the pod price-recalc.
+    wait: 90s
+    script: |
+      uid=$(kubectl -n mt-batch get pod price-recalc -o jsonpath='{.metadata.uid}')
+      kubectl -n mt-batch get pvc price-recalc-scratch -o json | jq -e --arg uid "$uid" '.status.phase == "Bound" and ([.metadata.ownerReferences[]? | select(.uid == $uid and .kind == "Pod")] | length == 1)' >/dev/null
+      [ "$(kubectl -n mt-batch get pod price-recalc -o jsonpath='{.status.phase}')" = Running ]
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: price-recalc
+    namespace: mt-batch
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: recalc
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        volumeMounts: [{ name: scratch, mountPath: /scratch }]
+    volumes:
+      - name: scratch
+        ephemeral:
+          volumeClaimTemplate:
+            spec:
+              accessModes: [ReadWriteOnce]
+              storageClassName: local-path
+              resources:
+                requests:
+                  storage: 48Mi
+  YAML
+  kubectl -n mt-batch wait pod/price-recalc --for=condition=Ready --timeout=120s
+wrong:
+  - title: A claim created by hand
+    fails: ephemeral
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: price-recalc-scratch
+        namespace: mt-batch
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 48Mi
+      ---
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: price-recalc
+        namespace: mt-batch
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: recalc
+            image: busybox:1.37
+            command: ["sleep", "1d"]
+            volumeMounts: [{ name: scratch, mountPath: /scratch }]
+        volumes:
+          - name: scratch
+            persistentVolumeClaim: { claimName: price-recalc-scratch }
+      YAML
+      kubectl -n mt-batch wait pod/price-recalc --for=condition=Ready --timeout=120s

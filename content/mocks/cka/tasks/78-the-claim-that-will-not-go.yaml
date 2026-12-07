@@ -1,0 +1,92 @@
+format: task
+id: cka-mt-the-claim-that-will-not-go
+title: The claim that will not go away
+competency: cka/storage/manage-persistent-volumes-persistent-volume
+difficulty: normal
+points: 5
+minutes: 6
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+doc:
+  title: "Kubernetes docs: Storage Object in Use Protection"
+  url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#storage-object-in-use-protection
+setup: |
+  kubectl create namespace mt-promo
+  timeout 60 sh -c 'until kubectl -n mt-promo get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: old-banners
+    namespace: mt-promo
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: local-path
+    resources: { requests: { storage: 32Mi } }
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: new-banners
+    namespace: mt-promo
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: local-path
+    resources: { requests: { storage: 32Mi } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: banner-cleanup-legacy
+    namespace: mt-promo
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: c, image: busybox:1.37, command: [sleep, 1d], volumeMounts: [{ name: b, mountPath: /b }] }]
+    volumes: [{ name: b, persistentVolumeClaim: { claimName: old-banners } }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: banner-server
+    namespace: mt-promo
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: c, image: busybox:1.37, command: [sleep, 1d], volumeMounts: [{ name: b, mountPath: /b }] }]
+    volumes: [{ name: b, persistentVolumeClaim: { claimName: new-banners } }]
+  YAML
+  kubectl -n mt-promo wait pod --all --for=condition=Ready --timeout=150s
+  kubectl -n mt-promo delete pvc old-banners --wait=false
+  kubectl -n mt-promo create configmap server-uid --from-literal=uid="$(kubectl -n mt-promo get pod banner-server -o jsonpath='{.metadata.uid}')"
+body: |
+  Someone deleted the claim `old-banners` in the namespace `mt-promo` an hour ago, but it still shows
+  `Terminating`. Find out what keeps it and make the deletion finish. Do not remove finalizers by hand, and do not
+  touch the pod `banner-server` or the claim `new-banners`.
+hints:
+  - "Kubernetes keeps a claim that a pod still uses: `kubectl describe pvc old-banners` shows `Used By`."
+checks:
+  - id: gone
+    description: old-banners is gone
+    failMessage: The claim old-banners still exists.
+    wait: 60s
+    script: |
+      [ "$(kubectl -n mt-promo get pvc -o name)" = persistentvolumeclaim/new-banners ]
+  - id: kept
+    guard: true
+    description: banner-server and new-banners are untouched
+    failMessage: The pod banner-server was replaced, or the claim new-banners is gone. The task asked to leave them alone.
+    script: |
+      [ "$(kubectl -n mt-promo get pod banner-server -o jsonpath='{.metadata.uid}/{.status.phase}')" = "$(kubectl -n mt-promo get configmap server-uid -o jsonpath='{.data.uid}')/Running" ]
+      [ "$(kubectl -n mt-promo get pvc new-banners -o jsonpath='{.status.phase}')" = Bound ]
+  - id: by-the-book
+    description: The claim was released by its pod, not by removing the finalizer
+    failMessage: The pod banner-cleanup-legacy still exists. The claim went because its finalizer was removed, not because nothing used it any more.
+    script: |
+      ! kubectl -n mt-promo get pod banner-cleanup-legacy >/dev/null 2>&1
+solution: |
+  kubectl -n mt-promo describe pvc old-banners | grep -A2 'Used By'
+  kubectl -n mt-promo delete pod banner-cleanup-legacy --wait
+  kubectl -n mt-promo wait pvc/old-banners --for=delete --timeout=60s
+wrong:
+  - title: Finalizer removed while the pod still uses the claim
+    fails: by-the-book
+    script: |
+      kubectl -n mt-promo patch pvc old-banners --type=merge -p '{"metadata":{"finalizers":null}}'

@@ -1,0 +1,128 @@
+format: task
+id: cka-mt-a-class-that-keeps-its-volumes
+title: A class that keeps its volumes
+competency: cka/storage/implement-storage-classes-dynamic-volume
+difficulty: normal
+points: 6
+minutes: 7
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+doc:
+  title: "Kubernetes docs: Storage Classes, reclaim policy"
+  url: https://kubernetes.io/docs/concepts/storage/storage-classes/#reclaim-policy
+setup: |
+  kubectl create namespace mt-invoices
+body: |
+  Invoices must never be lost when someone deletes a claim.
+
+  1. Create a StorageClass `mt-invoice-keep` that uses the same provisioner as the cluster's `local-path` class,
+     binds volumes only when a pod uses the claim, and **keeps** the volumes it provisions when their claims are
+     deleted. It must not become the default class.
+  2. In the namespace `mt-invoices`, create a claim `invoice-archive` (`40Mi`, `ReadWriteOnce`) of that class, and a
+     pod `invoice-writer` (image `busybox:1.37`, command `sleep 1d`) that mounts it at `/archive`.
+
+  The volume provisioned for the claim must have the reclaim policy `Retain`.
+hints:
+  - "`kubectl get storageclass local-path -o yaml` shows the provisioner."
+  - "`reclaimPolicy` on a StorageClass sets the reclaim policy of the volumes it provisions."
+checks:
+  - id: class
+    description: mt-invoice-keep provisions with local-path's provisioner, binds on first use and retains volumes
+    failMessage: The StorageClass mt-invoice-keep is missing, uses another provisioner, does not wait for the first consumer, does not retain its volumes, or is marked default.
+    script: |
+      prov=$(kubectl get storageclass local-path -o jsonpath='{.provisioner}')
+      kubectl get storageclass mt-invoice-keep -o json | jq -e --arg p "$prov" '.provisioner == $p and .reclaimPolicy == "Retain" and .volumeBindingMode == "WaitForFirstConsumer" and (.metadata.annotations["storageclass.kubernetes.io/is-default-class"] // "false") != "true"' >/dev/null
+  - id: volume
+    description: invoice-archive is bound to a volume with the reclaim policy Retain
+    failMessage: The claim invoice-archive is not Bound with class mt-invoice-keep, or its volume does not have the reclaim policy Retain.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-invoices get pvc invoice-archive -o jsonpath='{.spec.storageClassName}/{.status.phase}')" = mt-invoice-keep/Bound ]
+      pv=$(kubectl -n mt-invoices get pvc invoice-archive -o jsonpath='{.spec.volumeName}')
+      [ "$(kubectl get pv "$pv" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')" = Retain ]
+  - id: pod
+    description: invoice-writer runs with the claim at /archive
+    failMessage: The pod invoice-writer is not Running with the claim invoice-archive mounted at /archive.
+    wait: 60s
+    script: |
+      [ "$(kubectl -n mt-invoices get pod invoice-writer -o jsonpath='{.status.phase}')" = Running ]
+      kubectl -n mt-invoices get pod invoice-writer -o json | jq -e '[.spec.volumes[] | select(.persistentVolumeClaim.claimName == "invoice-archive") | .name] as $v | [.spec.containers[0].volumeMounts[] | select(.mountPath == "/archive" and (.name | IN($v[])))] | length == 1' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: storage.k8s.io/v1
+  kind: StorageClass
+  metadata:
+    name: mt-invoice-keep
+  provisioner: rancher.io/local-path
+  reclaimPolicy: Retain
+  volumeBindingMode: WaitForFirstConsumer
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: invoice-archive
+    namespace: mt-invoices
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: mt-invoice-keep
+    resources:
+      requests:
+        storage: 40Mi
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: invoice-writer
+    namespace: mt-invoices
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: writer
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        volumeMounts: [{ name: archive, mountPath: /archive }]
+    volumes:
+      - name: archive
+        persistentVolumeClaim: { claimName: invoice-archive }
+  YAML
+  kubectl -n mt-invoices wait pod/invoice-writer --for=condition=Ready --timeout=120s
+wrong:
+  - title: A class without a reclaim policy, so volumes are deleted
+    fails: class
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: mt-invoice-keep
+      provisioner: rancher.io/local-path
+      volumeBindingMode: WaitForFirstConsumer
+      ---
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: invoice-archive
+        namespace: mt-invoices
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: mt-invoice-keep
+        resources:
+          requests:
+            storage: 40Mi
+      ---
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: invoice-writer
+        namespace: mt-invoices
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: writer
+            image: busybox:1.37
+            command: ["sleep", "1d"]
+            volumeMounts: [{ name: archive, mountPath: /archive }]
+        volumes:
+          - name: archive
+            persistentVolumeClaim: { claimName: invoice-archive }
+      YAML
+      kubectl -n mt-invoices wait pod/invoice-writer --for=condition=Ready --timeout=120s

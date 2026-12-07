@@ -1,0 +1,184 @@
+format: task
+id: cka-mt-the-volume-points-at-a-gone-node
+title: The volume points at a node that is gone
+competency: cka/storage/manage-persistent-volumes-persistent-volume
+difficulty: difficult
+points: 8
+minutes: 9
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Persistent Volumes, node affinity"
+  url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#node-affinity
+setup: |
+  kubectl create namespace mt-labels
+  timeout 60 sh -c 'until kubectl -n mt-labels get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  node=$(kubectl get nodes -l node-role.kubernetes.io/control-plane -o jsonpath='{.items[0].metadata.name}')
+  kubectl apply -f - <<YAML
+  apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: seed
+    namespace: mt-labels
+  spec:
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: s
+            image: busybox:1.37
+            command: ["sh", "-c", "echo 'template v3: 62x29mm' > /d/label-template.txt"]
+            volumeMounts: [{ name: d, mountPath: /d }]
+        volumes:
+          - name: d
+            hostPath: { path: /opt/mt-label-printer, type: DirectoryOrCreate }
+  YAML
+  kubectl -n mt-labels wait job/seed --for=condition=Complete --timeout=120s
+  kubectl -n mt-labels delete job seed --wait
+  kubectl apply -f - <<'YAML'
+  apiVersion: storage.k8s.io/v1
+  kind: StorageClass
+  metadata:
+    name: mt-label-disks
+  provisioner: kubernetes.io/no-provisioner
+  volumeBindingMode: WaitForFirstConsumer
+  ---
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: mt-label-printer-pv
+  spec:
+    capacity: { storage: 50Mi }
+    accessModes: [ReadWriteOnce]
+    persistentVolumeReclaimPolicy: Retain
+    storageClassName: mt-label-disks
+    local: { path: /opt/mt-label-printer }
+    nodeAffinity:
+      required:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - { key: kubernetes.io/hostname, operator: In, values: [printer-node-old] }
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: label-printer
+    namespace: mt-labels
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: mt-label-disks
+    resources: { requests: { storage: 50Mi } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: label-printer
+    namespace: mt-labels
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: printer
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        volumeMounts: [{ name: d, mountPath: /templates }]
+    volumes:
+      - name: d
+        persistentVolumeClaim: { claimName: label-printer }
+  YAML
+body: |
+  The pod `label-printer` in the namespace `mt-labels` is `Pending`. Its data, the label template, is on this
+  cluster's node in `/opt/mt-label-printer`, and the volume `mt-label-printer-pv` points at that folder.
+
+  Fix it so that the pod runs and reads `/templates/label-template.txt`. Keep the data where it is, keep the volume
+  name `mt-label-printer-pv`, its class and its path, and keep the claim and pod names.
+hints:
+  - "`kubectl describe pod label-printer` explains why no node fits; compare the volume's node affinity with `kubectl get nodes`."
+  - "A volume's node affinity cannot be changed: export the volume, delete and recreate it. Its reclaim policy keeps the folder."
+checks:
+  - id: running
+    description: label-printer runs and reads the template
+    failMessage: The pod label-printer is not running, or cannot read /templates/label-template.txt.
+    wait: 120s
+    script: |
+      [ "$(kubectl -n mt-labels get pod label-printer -o jsonpath='{.status.phase}')" = Running ]
+      [ "$(kubectl -n mt-labels exec label-printer -- cat /templates/label-template.txt)" = 'template v3: 62x29mm' ]
+  - id: volume
+    description: mt-label-printer-pv is still a local volume at the same path, now tied to the real node
+    failMessage: mt-label-printer-pv is not a local volume at /opt/mt-label-printer of class mt-label-disks with node affinity to the cluster's node, bound to label-printer.
+    script: |
+      node=$(kubectl get nodes -l node-role.kubernetes.io/control-plane -o jsonpath='{.items[0].metadata.name}')
+      kubectl get pv mt-label-printer-pv -o json | jq -e --arg n "$node" '.spec.local.path == "/opt/mt-label-printer" and .spec.storageClassName == "mt-label-disks" and .spec.claimRef.name == "label-printer"
+        and ([.spec.nodeAffinity.required.nodeSelectorTerms[].matchExpressions[] | select(.key == "kubernetes.io/hostname" and (.values | index($n)))] | length >= 1)' >/dev/null
+solution: |
+  node=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+  kubectl get pv mt-label-printer-pv -o json \
+    | jq --arg n "$node" 'del(.status, .metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.managedFields, .metadata.annotations, .spec.claimRef)
+        | .spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values = [$n]' > /tmp/label-pv.json
+  kubectl -n mt-labels delete pod label-printer --wait
+  kubectl -n mt-labels get pvc label-printer -o json | jq 'del(.status, .metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.managedFields, .metadata.annotations, .spec.volumeName)' > /tmp/label-pvc.json
+  kubectl -n mt-labels delete pvc label-printer --wait
+  kubectl delete pv mt-label-printer-pv --wait
+  kubectl apply -f /tmp/label-pv.json
+  kubectl apply -f /tmp/label-pvc.json
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: label-printer
+    namespace: mt-labels
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: printer
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        volumeMounts: [{ name: d, mountPath: /templates }]
+    volumes:
+      - name: d
+        persistentVolumeClaim: { claimName: label-printer }
+  YAML
+  kubectl -n mt-labels wait pod/label-printer --for=condition=Ready --timeout=120s
+wrong:
+  - title: A new hostPath volume with another name
+    fails: volume
+    script: |
+      kubectl -n mt-labels delete pod label-printer --wait
+      kubectl -n mt-labels delete pvc label-printer --wait
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolume
+      metadata:
+        name: mt-label-printer-pv2
+      spec:
+        capacity: { storage: 50Mi }
+        accessModes: [ReadWriteOnce]
+        storageClassName: mt-label-disks
+        hostPath: { path: /opt/mt-label-printer }
+      ---
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: label-printer
+        namespace: mt-labels
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: mt-label-disks
+        volumeName: mt-label-printer-pv2
+        resources: { requests: { storage: 50Mi } }
+      ---
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: label-printer
+        namespace: mt-labels
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: printer
+            image: busybox:1.37
+            command: ["sleep", "1d"]
+            volumeMounts: [{ name: d, mountPath: /templates }]
+        volumes:
+          - name: d
+            persistentVolumeClaim: { claimName: label-printer }
+      YAML
+      kubectl -n mt-labels wait pod/label-printer --for=condition=Ready --timeout=120s

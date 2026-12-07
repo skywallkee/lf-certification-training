@@ -1,0 +1,118 @@
+format: task
+id: cka-mt-one-writer-at-a-time
+title: One writer at a time for the stock ledger
+competency: cka/storage/configure-volume-types-access-modes
+difficulty: difficult
+points: 8
+minutes: 9
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+doc:
+  title: "Kubernetes docs: Persistent Volumes, ReadWriteOncePod"
+  url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes
+setup: |
+  kubectl create namespace mt-stock-ledger
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: stock-ledger
+    namespace: mt-stock-ledger
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: local-path
+    resources: { requests: { storage: 32Mi } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger-writer
+    namespace: mt-stock-ledger
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: ledger-writer }
+    template:
+      metadata:
+        labels: { app: ledger-writer, version: v1 }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: writer
+            image: busybox:1.37
+            command: ["sh", "-c", "while true; do date >> /ledger/log; sleep 5; done"]
+            volumeMounts: [{ name: ledger, mountPath: /ledger }]
+        volumes:
+          - name: ledger
+            persistentVolumeClaim: { claimName: stock-ledger }
+  YAML
+  kubectl -n mt-stock-ledger rollout status deployment/ledger-writer --timeout=150s
+body: |
+  Two pods writing the stock ledger at the same time corrupt it. On a single node, `ReadWriteOnce` does not stop
+  that: every pod on the node may mount the volume.
+
+  1. Make the claim `stock-ledger` in the namespace `mt-stock-ledger` usable by **one pod at a time** in the
+     whole cluster. Its data may be lost (it is rebuilt from the shop's orders), but the claim keeps its name, size
+     and class.
+  2. The Deployment `ledger-writer` must still be able to roll out a new version: change it so that an update does
+     not get stuck with the new pod waiting for the volume the old pod holds. Then roll it out with the pod label
+     `version: v2`.
+hints:
+  - "The access mode `ReadWriteOncePod` allows one pod. A claim's access modes cannot be changed in place."
+  - "A rolling update starts the new pod before the old one stops. Which Deployment strategy stops the old pod first?"
+checks:
+  - id: rwop
+    description: stock-ledger is a bound ReadWriteOncePod claim
+    failMessage: The claim stock-ledger is not a Bound 32Mi local-path claim with the only access mode ReadWriteOncePod.
+    wait: 60s
+    script: |
+      kubectl -n mt-stock-ledger get pvc stock-ledger -o json | jq -e '.spec.accessModes == ["ReadWriteOncePod"] and .spec.storageClassName == "local-path" and .spec.resources.requests.storage == "32Mi" and .status.phase == "Bound"' >/dev/null
+  - id: strategy
+    description: ledger-writer uses the Recreate strategy
+    failMessage: The Deployment ledger-writer does not use the Recreate strategy, so an update waits for the volume forever.
+    script: |
+      [ "$(kubectl -n mt-stock-ledger get deployment ledger-writer -o jsonpath='{.spec.strategy.type}')" = Recreate ]
+  - id: rolled-out
+    description: Version v2 runs with the claim
+    failMessage: The Deployment ledger-writer has not rolled out pods labelled version=v2 that run with the claim stock-ledger.
+    wait: 90s
+    script: |
+      kubectl -n mt-stock-ledger get deployment ledger-writer -o json | jq -e '.spec.template.metadata.labels.version == "v2" and .status.updatedReplicas == 1 and .status.readyReplicas == 1 and (.status.replicas == 1)' >/dev/null
+      [ "$(kubectl -n mt-stock-ledger get pods -l app=ledger-writer,version=v2 --field-selector=status.phase=Running -o jsonpath='{.items[0].spec.volumes[0].persistentVolumeClaim.claimName}')" = stock-ledger ]
+solution: |
+  kubectl -n mt-stock-ledger scale deployment ledger-writer --replicas=0
+  kubectl -n mt-stock-ledger wait pod -l app=ledger-writer --for=delete --timeout=60s
+  kubectl -n mt-stock-ledger delete pvc stock-ledger --wait
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: stock-ledger
+    namespace: mt-stock-ledger
+  spec:
+    accessModes: [ReadWriteOncePod]
+    storageClassName: local-path
+    resources: { requests: { storage: 32Mi } }
+  YAML
+  kubectl -n mt-stock-ledger patch deployment ledger-writer --type=merge -p '{"spec":{"replicas":1,"strategy":{"type":"Recreate","rollingUpdate":null},"template":{"metadata":{"labels":{"version":"v2"}}}}}'
+  kubectl -n mt-stock-ledger rollout status deployment/ledger-writer --timeout=150s
+wrong:
+  - title: ReadWriteOncePod, but the rolling update kept
+    fails: strategy
+    script: |
+      kubectl -n mt-stock-ledger scale deployment ledger-writer --replicas=0
+      kubectl -n mt-stock-ledger wait pod -l app=ledger-writer --for=delete --timeout=60s
+      kubectl -n mt-stock-ledger delete pvc stock-ledger --wait
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: stock-ledger
+        namespace: mt-stock-ledger
+      spec:
+        accessModes: [ReadWriteOncePod]
+        storageClassName: local-path
+        resources: { requests: { storage: 32Mi } }
+      YAML
+      kubectl -n mt-stock-ledger scale deployment ledger-writer --replicas=1
+      kubectl -n mt-stock-ledger rollout status deployment/ledger-writer --timeout=150s
+      kubectl -n mt-stock-ledger patch deployment ledger-writer --type=merge -p '{"spec":{"template":{"metadata":{"labels":{"version":"v2"}}}}}'

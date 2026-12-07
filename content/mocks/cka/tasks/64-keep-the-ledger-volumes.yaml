@@ -1,0 +1,87 @@
+format: task
+id: cka-mt-keep-the-ledger-volumes
+title: Keep the ledger volumes when their claims go
+competency: cka/storage/configure-volume-types-access-modes
+difficulty: normal
+points: 4
+minutes: 5
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+doc:
+  title: "Kubernetes docs: Change the reclaim policy of a PersistentVolume"
+  url: https://kubernetes.io/docs/tasks/administer-cluster/change-pv-reclaim-policy/
+setup: |
+  kubectl create namespace mt-ledger
+  timeout 60 sh -c 'until kubectl -n mt-ledger get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  for n in january february; do
+    kubectl apply -f - <<YAML
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: ledger-$n
+    namespace: mt-ledger
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: local-path
+    resources:
+      requests:
+        storage: 32Mi
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: writer-$n
+    namespace: mt-ledger
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: writer
+        image: busybox:1.37
+        command: ["sh", "-c", "echo $n > /books/month && sleep 1d"]
+        volumeMounts: [{ name: books, mountPath: /books }]
+    volumes:
+      - name: books
+        persistentVolumeClaim: { claimName: ledger-$n }
+  YAML
+  done
+  kubectl -n mt-ledger wait pod --all --for=condition=Ready --timeout=150s
+  kubectl -n mt-ledger create configmap volume-names \
+    --from-literal=january="$(kubectl -n mt-ledger get pvc ledger-january -o jsonpath='{.spec.volumeName}')" \
+    --from-literal=february="$(kubectl -n mt-ledger get pvc ledger-february -o jsonpath='{.spec.volumeName}')"
+body: |
+  The claims `ledger-january` and `ledger-february` in the namespace `mt-ledger` got their volumes from the
+  `local-path` StorageClass, which deletes a volume when its claim is deleted. The auditors want both volumes
+  kept if anyone deletes the claims.
+
+  Change the **two existing PersistentVolumes** so that they are kept. Do not recreate the claims or the pods.
+hints:
+  - "`kubectl get pvc -n mt-ledger` shows each claim's volume."
+  - "A volume's reclaim policy is `spec.persistentVolumeReclaimPolicy`, and it can be patched."
+checks:
+  - id: retained
+    description: Both ledger volumes have the reclaim policy Retain
+    failMessage: The volume of ledger-january or ledger-february does not have the reclaim policy Retain.
+    script: |
+      for n in january february; do
+        pv=$(kubectl -n mt-ledger get configmap volume-names -o jsonpath="{.data.$n}")
+        [ "$(kubectl get pv "$pv" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')" = Retain ]
+      done
+  - id: same-claims
+    guard: true
+    description: The claims are still bound to their original volumes
+    failMessage: A ledger claim was recreated or is bound to another volume. The task asked to change the existing volumes.
+    script: |
+      for n in january february; do
+        pv=$(kubectl -n mt-ledger get configmap volume-names -o jsonpath="{.data.$n}")
+        [ "$(kubectl -n mt-ledger get pvc "ledger-$n" -o jsonpath='{.spec.volumeName}/{.status.phase}')" = "$pv/Bound" ]
+      done
+solution: |
+  for n in january february; do
+    pv=$(kubectl -n mt-ledger get pvc "ledger-$n" -o jsonpath='{.spec.volumeName}')
+    kubectl patch pv "$pv" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+  done
+wrong:
+  - title: Only one of the two volumes
+    fails: retained
+    script: |
+      pv=$(kubectl -n mt-ledger get pvc ledger-january -o jsonpath='{.spec.volumeName}')
+      kubectl patch pv "$pv" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'

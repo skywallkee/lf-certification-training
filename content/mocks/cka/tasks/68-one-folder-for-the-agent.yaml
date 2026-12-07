@@ -1,0 +1,104 @@
+format: task
+id: cka-mt-one-folder-for-the-agent
+title: One folder for everything the agent reads
+competency: cka/storage/configure-volume-types-access-modes
+difficulty: normal
+points: 6
+minutes: 7
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Projected volumes"
+  url: https://kubernetes.io/docs/concepts/storage/projected-volumes/
+setup: |
+  kubectl create namespace mt-agent
+  kubectl -n mt-agent create configmap agent-config --from-literal=agent.conf='interval=30s'
+  kubectl -n mt-agent create secret generic agent-token --from-literal=token='lk-7731-agent'
+body: |
+  The shipping agent reads everything from one folder. In the namespace `mt-agent`, create a pod `shipping-agent`
+  (image `busybox:1.37`, command `sleep 1d`, label `app=shipping-agent`) with **one** volume mounted at
+  `/etc/agent` that holds:
+
+  - `agent.conf` from the ConfigMap `agent-config`,
+  - `token` from the Secret `agent-token`,
+  - `labels`: the pod's own labels, from the Downward API.
+hints:
+  - "A `projected` volume combines `configMap`, `secret` and `downwardAPI` sources in one folder."
+checks:
+  - id: one-volume
+    description: /etc/agent is one projected volume with the three sources
+    failMessage: The pod shipping-agent does not mount one projected volume at /etc/agent with the ConfigMap, the Secret and the Downward API.
+    script: |
+      kubectl -n mt-agent get pod shipping-agent -o json | jq -e '
+        (.spec.containers[0].volumeMounts | map(select(.mountPath == "/etc/agent")) | length == 1)
+        and (.spec.containers[0].volumeMounts[] | select(.mountPath == "/etc/agent") | .name) as $n
+        | [.spec.volumes[] | select(.name == $n) | .projected.sources[]] as $s
+        | ([$s[] | select(.configMap.name == "agent-config")] | length == 1)
+          and ([$s[] | select(.secret.name == "agent-token")] | length == 1)
+          and ([$s[] | select(.downwardAPI)] | length == 1)' >/dev/null
+  - id: files
+    description: The three files hold the right content
+    failMessage: /etc/agent in shipping-agent does not hold agent.conf, token and labels with the expected content.
+    wait: 60s
+    script: |
+      [ "$(kubectl -n mt-agent exec shipping-agent -- cat /etc/agent/agent.conf)" = 'interval=30s' ]
+      [ "$(kubectl -n mt-agent exec shipping-agent -- cat /etc/agent/token)" = 'lk-7731-agent' ]
+      kubectl -n mt-agent exec shipping-agent -- grep -q 'app="shipping-agent"' /etc/agent/labels
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: shipping-agent
+    namespace: mt-agent
+    labels: { app: shipping-agent }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: agent
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        volumeMounts:
+          - name: agent
+            mountPath: /etc/agent
+    volumes:
+      - name: agent
+        projected:
+          sources:
+            - configMap:
+                name: agent-config
+            - secret:
+                name: agent-token
+            - downwardAPI:
+                items:
+                  - path: labels
+                    fieldRef:
+                      fieldPath: metadata.labels
+  YAML
+  kubectl -n mt-agent wait pod/shipping-agent --for=condition=Ready --timeout=120s
+wrong:
+  - title: Three volumes in three folders
+    fails: one-volume
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: shipping-agent
+        namespace: mt-agent
+        labels: { app: shipping-agent }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: agent
+            image: busybox:1.37
+            command: ["sleep", "1d"]
+            volumeMounts:
+              - { name: config, mountPath: /etc/agent }
+              - { name: token, mountPath: /etc/agent-token }
+        volumes:
+          - name: config
+            configMap: { name: agent-config }
+          - name: token
+            secret: { secretName: agent-token }
+      YAML
+      kubectl -n mt-agent wait pod/shipping-agent --for=condition=Ready --timeout=120s
