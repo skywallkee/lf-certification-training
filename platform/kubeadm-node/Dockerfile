@@ -65,11 +65,14 @@ set -eu
 printf '%s\n' 'Acquire::Retries "5";' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' > /etc/apt/apt.conf.d/80-retries
 attempts=5 n=1 delay=10
 until apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    bash-completion ca-certificates iputils-ping less netcat-openbsd openssh-server sudo vim; do
+    bash-completion ca-certificates containernetworking-plugins iputils-ping less netcat-openbsd openssh-server sudo vim; do
   [ "$n" -lt "$attempts" ] || { echo "apt: still failing after $attempts attempts" >&2; exit 1; }
   echo "apt: attempt $n/$attempts failed, retrying in ${delay}s" >&2
   rm -rf /var/lib/apt/lists/*; sleep "$delay"; n=$((n + 1)) delay=$((delay * 2))
 done
+# kind ships only the CNI plugins kindnet needs (ptp, host-local, loopback, portmap). Flannel delegates to the
+# bridge plugin, so add that one from Debian's package without replacing kind's own binaries.
+cp -n /usr/lib/cni/bridge /opt/cni/bin/bridge
 apt-get clean
 rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/log/apt/* /var/log/dpkg.log
 SH
