@@ -1,0 +1,344 @@
+id: cka-netpol-pick-the-narrowest-policy
+title: "Pick the narrowest policy"
+summary: "Read five ready-made NetworkPolicies, work out what each one really allows, and apply only the one that lets the storefront reach the stock API and nothing more."
+lessons: [cka-developing-network-policies, cka-network-policy]
+competencies:
+  - cka/servicing-networking/define-enforce-network-policies
+  - cka/servicing-networking/connectivity-between-pods
+type: investigate
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Network Policies, behavior of to and from selectors"
+    url: https://kubernetes.io/docs/concepts/services-networking/network-policies/#behavior-of-to-and-from-selectors
+
+scenario: |
+  Larkspur's stock API, the Deployment `stock-api` in `inventory`, sits behind a default-deny policy, so the
+  storefront in the namespace `storefront` can no longer read stock levels. A contractor left five candidate
+  policies in `~/policies` on your workstation before going on holiday. The security team wants exactly one of
+  them applied: the one that lets the storefront's web pods call the stock API and allows nothing beyond that.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: inventory
+    labels: { team: inventory }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: storefront
+    labels: { team: storefront }
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: stock-api
+    namespace: inventory
+  data:
+    default.conf: |
+      server {
+        listen 8080;
+        location / {
+          default_type text/plain;
+          return 200 "stock-api: 214 tents in stock\n";
+        }
+      }
+      server {
+        listen 9090;
+        location / {
+          default_type text/plain;
+          return 200 "stock-api admin\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: stock-api
+    namespace: inventory
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: stock-api }
+    template:
+      metadata:
+        labels: { app: stock-api }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: api
+            image: nginx:1.29-alpine
+            volumeMounts: [{ name: conf, mountPath: /etc/nginx/conf.d }]
+        volumes: [{ name: conf, configMap: { name: stock-api } }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: stock-api
+    namespace: inventory
+  spec:
+    selector: { app: stock-api }
+    ports:
+      - { name: api, port: 8080, targetPort: 8080 }
+      - { name: admin, port: 9090, targetPort: 9090 }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: stock-auditor
+    namespace: inventory
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: stock-auditor }
+    template:
+      metadata:
+        labels: { app: stock-auditor }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers: [{ name: auditor, image: nginx:1.29-alpine }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: web
+    namespace: storefront
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: web }
+    template:
+      metadata:
+        labels: { app: web }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers: [{ name: web, image: nginx:1.29-alpine }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: banner-bot
+    namespace: storefront
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: banner-bot }
+    template:
+      metadata:
+        labels: { app: banner-bot }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers: [{ name: bot, image: nginx:1.29-alpine }]
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: default-deny-ingress
+    namespace: inventory
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress]
+
+setup: |
+  for d in inventory/stock-api inventory/stock-auditor storefront/web storefront/banner-bot; do
+    kubectl -n "${d%/*}" rollout status deployment/"${d#*/}" --timeout=150s
+  done
+
+# The five candidates. Only allow-web-to-stock-api is both enough and nothing more:
+#   open-inventory         every pod in every namespace, every port
+#   storefront-to-inventory  every pod of storefront, to every pod and port in inventory
+#   web-or-storefront      two `from` entries (OR): any pod of storefront, or any app=web pod of inventory
+#   allow-web-to-stock-api  app=web pods of storefront (AND), to stock-api on 8080 only
+#   web-to-stock-api-80    the right peers, but port 80, where the API does not listen
+workstationSetup: |
+  mkdir -p policies
+  cat > policies/1-open-inventory.yaml <<'EOF'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: open-inventory
+    namespace: inventory
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - namespaceSelector: {}
+  EOF
+  cat > policies/2-storefront-to-inventory.yaml <<'EOF'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: storefront-to-inventory
+    namespace: inventory
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: storefront
+  EOF
+  cat > policies/3-web-or-storefront.yaml <<'EOF'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: web-or-storefront
+    namespace: inventory
+  spec:
+    podSelector:
+      matchLabels:
+        app: stock-api
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: storefront
+          - podSelector:
+              matchLabels:
+                app: web
+        ports:
+          - protocol: TCP
+            port: 8080
+  EOF
+  cat > policies/4-allow-web-to-stock-api.yaml <<'EOF'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: allow-web-to-stock-api
+    namespace: inventory
+  spec:
+    podSelector:
+      matchLabels:
+        app: stock-api
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: storefront
+            podSelector:
+              matchLabels:
+                app: web
+        ports:
+          - protocol: TCP
+            port: 8080
+  EOF
+  cat > policies/5-web-to-stock-api-80.yaml <<'EOF'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: web-to-stock-api-80
+    namespace: inventory
+  spec:
+    podSelector:
+      matchLabels:
+        app: stock-api
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: storefront
+            podSelector:
+              matchLabels:
+                app: web
+        ports:
+          - protocol: TCP
+            port: 80
+  EOF
+
+tasks:
+  - id: choose
+    title: Apply the one right policy
+    weight: 100
+    goal: |
+      Apply **exactly one** of the files in `~/policies`, unchanged: the one under which the `web` pods of
+      `storefront` reach `stock-api` on port 8080, and nothing else gets in. The default-deny policy stays.
+
+      Test from inside the pods, for example:
+      `kubectl -n storefront exec deploy/web -- curl -s -m 3 http://stock-api.inventory:8080`
+    hints:
+      - "For each file, answer three questions: which pods in inventory does it select, who may come in, and on which ports?"
+      - "Inside one `from` entry, a `namespaceSelector` and a `podSelector` together mean AND (these pods in those namespaces). As two separate entries, each starting with `-`, they mean OR. See 'AND and OR in the selectors' in the Developing network policies lesson."
+      - "Rule out the files that open every pod, every namespace or every port, then the one whose port the API does not listen on. Apply the remaining file with `kubectl apply -f`, and test one allowed and two refused clients."
+    checks:
+      - id: web-reaches-api
+        description: The storefront's web pods reach stock-api on port 8080
+        failMessage: The web pod in storefront cannot reach stock-api on port 8080.
+        wait: 30s
+        script: |
+          kubectl -n storefront exec deploy/web -- curl -s -m 3 http://stock-api.inventory:8080 | grep -q 'stock-api: 214'
+      - id: others-refused
+        description: Other pods of storefront and pods of inventory itself cannot reach stock-api
+        failMessage: banner-bot in storefront, or stock-auditor in inventory, can still reach stock-api on port 8080.
+        wait: 30s
+        script: |
+          for client in storefront/banner-bot inventory/stock-auditor; do
+            kubectl -n "${client%/*}" exec deploy/"${client#*/}" -- true
+            for i in 1 2; do
+              if kubectl -n "${client%/*}" exec deploy/"${client#*/}" -- curl -s -m 3 -o /dev/null http://stock-api.inventory:8080; then
+                echo "$client got through"; exit 1
+              fi
+            done
+          done
+      - id: admin-port-closed
+        description: Even the web pods cannot reach the admin port 9090
+        failMessage: The web pod in storefront can reach the admin port 9090 of stock-api.
+        wait: 30s
+        script: |
+          kubectl -n storefront exec deploy/web -- true
+          for i in 1 2; do
+            if kubectl -n storefront exec deploy/web -- curl -s -m 3 -o /dev/null http://stock-api.inventory:9090; then exit 1; fi
+          done
+      - id: one-file
+        description: Exactly one of the candidate policies is applied, unchanged
+        failMessage: The policies in inventory are not the default-deny policy plus exactly one of the files from ~/policies as written.
+        script: |
+          names=$(kubectl -n inventory get networkpolicy -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | grep -vx default-deny-ingress)
+          [ "$(echo "$names" | grep -c .)" = 1 ]
+          case "$names" in open-inventory|storefront-to-inventory|web-or-storefront|allow-web-to-stock-api|web-to-stock-api-80) ;; *) exit 1 ;; esac
+      - id: deny-stays
+        guard: true
+        description: The default-deny policy and the apps stay as they were
+        failMessage: The default-deny policy in inventory was changed or deleted, or an app was relabelled or scaled.
+        script: |
+          kubectl -n inventory get networkpolicy default-deny-ingress -o json \
+            | jq -e '.spec.podSelector == {} and .spec.policyTypes == ["Ingress"] and ((.spec.ingress // []) | length) == 0' >/dev/null
+          for d in inventory/stock-api inventory/stock-auditor storefront/web storefront/banner-bot; do
+            [ "$(kubectl -n "${d%/*}" get pods -l app="${d#*/}" --field-selector=status.phase=Running -o name | wc -l)" = 1 ]
+          done
+
+solution: |
+  cd ~/policies
+  grep -A12 'ingress:' *.yaml
+  kubectl apply -f 4-allow-web-to-stock-api.yaml
+  kubectl -n storefront exec deploy/web -- curl -s -m 3 http://stock-api.inventory:8080
+  ! kubectl -n storefront exec deploy/banner-bot -- curl -s -m 3 http://stock-api.inventory:8080
+
+wrong:
+  - title: The OR policy, which also lets every pod of storefront in
+    fails: others-refused
+    script: |
+      kubectl apply -f ~/policies/3-web-or-storefront.yaml
+  - title: The whole storefront namespace, every port
+    fails: admin-port-closed
+    script: |
+      kubectl apply -f ~/policies/2-storefront-to-inventory.yaml
+  - title: The right peers on the wrong port
+    fails: web-reaches-api
+    script: |
+      kubectl apply -f ~/policies/5-web-to-stock-api-80.yaml
+  - title: Two files applied to be safe
+    fails: one-file
+    script: |
+      kubectl apply -f ~/policies/4-allow-web-to-stock-api.yaml -f ~/policies/5-web-to-stock-api-80.yaml
+  - title: The default-deny policy deleted instead
+    fails: deny-stays
+    script: |
+      kubectl -n inventory delete networkpolicy default-deny-ingress

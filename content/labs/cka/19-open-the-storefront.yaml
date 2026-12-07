@@ -1,6 +1,6 @@
 id: cka-open-the-storefront
 title: "Open the storefront to visitors"
-summary: "Put two Deployments behind NodePort Services: one on a fixed port, one on a port the cluster picks."
+summary: "Put two Deployments behind NodePort Services: one on a fixed port that targets a named container port, one on a port the cluster picks."
 lessons: [cka-services]
 competencies:
   - cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
@@ -79,10 +79,14 @@ tasks:
     goal: |
       A Service named `storefront` in `shop` must make the three storefront Pods reachable from outside the
       cluster on port **30080** of the node. The Pods listen on port 80.
+
+      The shop team plans to move the container to another port next year without touching the Service. So the
+      storefront's container must declare its port 80 under the name `http` (TCP), and the Service must send
+      traffic to the port **by that name**.
     hints:
       - "Which Service type opens a port on every node? And which of its three port fields is the one on the node?"
       - "`kubectl expose` cannot choose the node port. Write a manifest, or expose first and then set `nodePort` on the Service."
-      - "You need `type: NodePort`, the selector `app: storefront`, and one port with `port: 80`, `targetPort: 80`, `nodePort: 30080`."
+      - "Name the port in the Deployment's container (`ports: [{ name: http, containerPort: 80 }]`). Then the Service needs `type: NodePort`, the selector `app: storefront`, and one port with `port: 80`, `targetPort: http`, `nodePort: 30080`."
     checks:
       - id: storefront-reachable
         description: Port 30080 of the node answers with the storefront
@@ -92,6 +96,13 @@ tasks:
           node=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
           [ "$(kubectl -n shop get service storefront -o jsonpath='{.spec.ports[0].nodePort}')" = 30080 ]
           curl -fsS -m 3 "http://$node:30080" | grep -qi 'welcome to nginx'
+      - id: named-port
+        description: The container declares port 80 as http, and the Service targets it by name
+        failMessage: The storefront container has no TCP port 80 named http, or the Service storefront targets a number instead of the name http.
+        script: |
+          kubectl -n shop get deployment storefront -o json \
+            | jq -e '[.spec.template.spec.containers[].ports[]? | select(.name == "http" and .containerPort == 80 and ((.protocol // "TCP") == "TCP"))] | length == 1' >/dev/null
+          [ "$(kubectl -n shop get service storefront -o jsonpath='{.spec.ports[0].targetPort}')" = http ]
       - id: storefront-pods-only
         description: The Service sends traffic to the three storefront Pods and to nothing else
         failMessage: The Service storefront does not have exactly the three storefront Pods behind it. Compare its selector with the Pod labels.
@@ -145,12 +156,15 @@ tasks:
 solutions:
   - title: Expose both, then set the fixed port with a patch
     script: |
-      kubectl -n shop expose deployment storefront --type=NodePort --port=80
+      kubectl -n shop patch deployment storefront --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/ports/0/name","value":"http"}]'
+      kubectl -n shop rollout status deployment storefront --timeout=90s
+      kubectl -n shop expose deployment storefront --type=NodePort --port=80 --target-port=http
       kubectl -n shop patch service storefront --type=json -p '[{"op":"replace","path":"/spec/ports/0/nodePort","value":30080}]'
       kubectl -n shop expose deployment preview --type=NodePort --port=80
       kubectl -n shop get service preview -o jsonpath='{.spec.ports[0].nodePort}' > /opt/answers/preview-port.txt
   - title: Manifests and kubectl create service
     script: |
+      kubectl -n shop patch deployment storefront -p '{"spec":{"template":{"spec":{"containers":[{"name":"web","ports":[{"containerPort":80,"name":"http","protocol":"TCP"}]}]}}}}'
       kubectl apply -f - <<'YAML'
       apiVersion: v1
       kind: Service
@@ -163,13 +177,19 @@ solutions:
           app: storefront
         ports:
           - port: 80
-            targetPort: 80
+            targetPort: http
             nodePort: 30080
       YAML
       kubectl -n shop create service nodeport preview --tcp=80:80
       kubectl -n shop get service preview -o jsonpath='{.spec.ports[0].nodePort}{"\n"}' > /opt/answers/preview-port.txt
 
 wrong:
+  - title: The port named in the Pods, but the Service still targets the number
+    fails: named-port
+    script: |
+      kubectl -n shop patch deployment storefront --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/ports/0/name","value":"http"}]'
+      kubectl -n shop expose deployment storefront --type=NodePort --port=80 --target-port=80
+      kubectl -n shop patch service storefront --type=json -p '[{"op":"replace","path":"/spec/ports/0/nodePort","value":30080}]'
   - title: The storefront exposed inside the cluster only
     fails: storefront-reachable
     script: |

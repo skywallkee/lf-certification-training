@@ -1,0 +1,176 @@
+id: cka-limits-three-equal-shares-of-the-node
+title: "Three equal shares of the node"
+summary: "Read what a node can still give, split it evenly between three replicas with room to spare, and give init and main containers the same requests and limits."
+lessons: [cka-resource-limits, cka-resource-requirements, cka-init-containers]
+competencies:
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+type: build
+level: 3
+minutes: 20
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Resource Management for Pods and Containers"
+    url: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+  - title: "Kubernetes docs: Init containers and resources"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/init-containers/#resource-sharing-within-containers
+  - title: "Kubernetes docs: Pod Quality of Service classes"
+    url: https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/
+
+scenario: |
+  Larkspur's search service `catalog-search` in `shop` got this node to itself for the winter sale: three
+  replicas, and nothing else of the shop's will run here. Today its pods ask for nothing and limit nothing, so
+  one busy pod can starve the other two, and the kubelet would evict them first when memory runs short. Every
+  pod also runs an init container, `warm-index`, that loads the search index before the server starts.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog-search
+    namespace: shop
+  spec:
+    replicas: 3
+    selector:
+      matchLabels:
+        app: catalog-search
+    template:
+      metadata:
+        labels:
+          app: catalog-search
+      spec:
+        terminationGracePeriodSeconds: 2
+        initContainers:
+          - name: warm-index
+            image: busybox:1.37
+            command: ["sh", "-c", "echo loading the search index; sleep 2"]
+        containers:
+          - name: search
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl -n shop rollout status deployment/catalog-search --timeout=150s
+
+tasks:
+  - id: shares
+    title: Give each replica an equal share
+    weight: 100
+    goal: |
+      Change `catalog-search` so that:
+
+      - **every container** of its pods, the init container `warm-index` and the server `search` alike, has the
+        **same** CPU and memory requests, and limits equal to those requests;
+      - each replica gets an **equal share of what the node can still give** for both CPU and memory: at least a
+        quarter of the node's allocatable CPU and allocatable memory, while all three replicas together still fit
+        next to what already runs on the node, with some headroom left over;
+      - all **three replicas** run the new settings and are ready.
+    hints:
+      - "`kubectl describe node` shows `Allocatable` and, under `Allocated resources`, what the pods already running there request. A pod is only scheduled where its requests fit into what is left."
+      - "A pod's effective request is the larger of its biggest init container and the sum of its app containers. With requests equal to limits on every container the pod is in the Guaranteed QoS class. Leave room: the node's own pods (CoreDNS and friends) keep their requests."
+      - "Take about 30% of the allocatable CPU (in millicores) and of the allocatable memory (in Mi) per replica. Set the same `resources` on both containers, with `kubectl edit` or with `kubectl set resources` (which changes every container unless `-c` names one) and both `--requests` and `--limits`."
+    checks:
+      - id: same-everywhere
+        description: The init container and the server have the same requests, and limits equal to the requests
+        failMessage: Not every container of catalog-search has CPU and memory requests, limits equal to its requests, and the same values as the other container.
+        script: |
+          kubectl -n shop get deployment catalog-search -o json | jq -e '
+            [.spec.template.spec.initContainers[]?, .spec.template.spec.containers[]] as $c
+            | ($c | length) == 2
+            and all($c[]; .resources.requests.cpu != null and .resources.requests.memory != null
+                         and .resources.limits.cpu == .resources.requests.cpu
+                         and .resources.limits.memory == .resources.requests.memory)
+            and ([$c[] | .resources.requests] | unique | length) == 1' >/dev/null
+      - id: rolled-out
+        description: Three replicas run the new template and are ready
+        failMessage: catalog-search does not have three ready replicas of its current template. Is a new pod Pending?
+        wait: 90s
+        script: |
+          d=$(kubectl -n shop get deployment catalog-search -o json)
+          echo "$d" | jq -e '.status.observedGeneration == .metadata.generation
+            and .status.updatedReplicas == 3 and .status.readyReplicas == 3 and .status.replicas == 3' >/dev/null
+      - id: fair-share
+        description: Each replica holds at least a quarter of the node, and the three fit with headroom
+        failMessage: A replica requests less than a quarter of the node's allocatable CPU or memory, or the three replicas together with the node's other pods ask for more than the node can give.
+        script: |
+          node=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+          # Quantities to millicores and bytes.
+          q='def cpu: if test("m$") then (.[:-1] | tonumber) else (tonumber * 1000) end;
+             def mem: (capture("^(?<n>[0-9.]+)(?<u>[A-Za-z]*)$")) as $m
+               | ($m.n | tonumber) * ({"":1,"k":1000,"M":1e6,"G":1e9,"Ki":1024,"Mi":1048576,"Gi":1073741824}[$m.u]);'
+          alloc=$(kubectl get node "$node" -o json | jq -c "$q"' {cpu: (.status.allocatable.cpu | cpu), mem: (.status.allocatable.memory | mem)}')
+          mine=$(kubectl -n shop get deployment catalog-search -o json | jq -c "$q"' .spec.template.spec.containers[0].resources.requests | {cpu: (.cpu | cpu), mem: (.memory | mem)}')
+          others=$(kubectl get pods -A --field-selector "spec.nodeName=$node,status.phase!=Succeeded,status.phase!=Failed" -o json \
+            | jq -c "$q"' [.items[] | select(.metadata.labels.app != "catalog-search") | .spec.containers[].resources.requests // {}]
+                | {cpu: (map(.cpu // "0" | cpu) | add // 0), mem: (map(.memory // "0" | mem) | add // 0)}')
+          echo "allocatable $alloc, one replica $mine, other pods $others"
+          jq -n --argjson a "$alloc" --argjson m "$mine" --argjson o "$others" -e '
+            $m.cpu >= $a.cpu / 4 and $m.mem >= $a.mem / 4
+            and (3 * $m.cpu + $o.cpu) < $a.cpu and (3 * $m.mem + $o.mem) < $a.mem' >/dev/null
+      - id: init-kept
+        guard: true
+        description: The init container warm-index still loads the index before the server starts
+        failMessage: The init container warm-index was removed or changed. Every pod must still load the index first.
+        script: |
+          kubectl -n shop get deployment catalog-search -o json \
+            | jq -e '[.spec.template.spec.initContainers[]? | select(.name == "warm-index" and .image == "busybox:1.37")] | length == 1' >/dev/null
+
+solutions:
+  - title: Work out 30% of the node, scale to zero, kubectl set resources, scale back
+    script: |
+      node=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+      kubectl describe node "$node" | sed -n '/^Allocatable:/,/^System Info:/p'
+      cpu=$(kubectl get node "$node" -o jsonpath='{.status.allocatable.cpu}')
+      case "$cpu" in *m) cpu=${cpu%m} ;; *) cpu=$((cpu * 1000)) ;; esac
+      mem=$(kubectl get node "$node" -o jsonpath='{.status.allocatable.memory}')
+      mem=$(( ${mem%Ki} / 1024 ))
+      share_cpu="$((cpu * 30 / 100))m"
+      share_mem="$((mem * 30 / 100))Mi"
+      kubectl -n shop scale deployment catalog-search --replicas=0
+      kubectl -n shop set resources deployment catalog-search \
+        --requests=cpu=$share_cpu,memory=$share_mem --limits=cpu=$share_cpu,memory=$share_mem
+      kubectl -n shop scale deployment catalog-search --replicas=3
+      kubectl -n shop rollout status deployment/catalog-search --timeout=120s
+  - title: A JSON patch for both containers, with Recreate so that old and new pods never overlap
+    script: |
+      node=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+      cpu=$(kubectl get node "$node" -o jsonpath='{.status.allocatable.cpu}')
+      case "$cpu" in *m) cpu=${cpu%m} ;; *) cpu=$((cpu * 1000)) ;; esac
+      mem=$(kubectl get node "$node" -o jsonpath='{.status.allocatable.memory}')
+      mem=$(( ${mem%Ki} / 1024 ))
+      r="{\"requests\":{\"cpu\":\"$((cpu * 28 / 100))m\",\"memory\":\"$((mem * 28 / 100))Mi\"},\"limits\":{\"cpu\":\"$((cpu * 28 / 100))m\",\"memory\":\"$((mem * 28 / 100))Mi\"}}"
+      kubectl -n shop patch deployment catalog-search --type=json -p "[
+        {\"op\":\"replace\",\"path\":\"/spec/strategy\",\"value\":{\"type\":\"Recreate\"}},
+        {\"op\":\"add\",\"path\":\"/spec/template/spec/initContainers/0/resources\",\"value\":$r},
+        {\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/resources\",\"value\":$r}]"
+      kubectl -n shop rollout status deployment/catalog-search --timeout=120s
+
+wrong:
+  - title: Requests and limits on the server only, the init container left without
+    fails: same-everywhere
+    script: |
+      kubectl -n shop scale deployment catalog-search --replicas=0
+      kubectl -n shop set resources deployment catalog-search -c search --requests=cpu=1,memory=2Gi --limits=cpu=1,memory=2Gi
+      kubectl -n shop scale deployment catalog-search --replicas=3
+  - title: A token reservation that protects nobody
+    fails: fair-share
+    script: |
+      kubectl -n shop set resources deployment catalog-search \
+        --requests=cpu=100m,memory=128Mi --limits=cpu=100m,memory=128Mi
+      kubectl -n shop rollout status deployment/catalog-search --timeout=120s
+  - title: Exactly a third of the node each, with no room for what already runs there
+    fails: rolled-out
+    script: |
+      node=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+      cpu=$(kubectl get node "$node" -o jsonpath='{.status.allocatable.cpu}')
+      case "$cpu" in *m) cpu=${cpu%m} ;; *) cpu=$((cpu * 1000)) ;; esac
+      mem=$(kubectl get node "$node" -o jsonpath='{.status.allocatable.memory}')
+      mem=$(( ${mem%Ki} / 1024 ))
+      kubectl -n shop scale deployment catalog-search --replicas=0
+      kubectl -n shop set resources deployment catalog-search \
+        --requests=cpu=$((cpu / 3))m,memory=$((mem / 3))Mi --limits=cpu=$((cpu / 3))m,memory=$((mem / 3))Mi
+      kubectl -n shop scale deployment catalog-search --replicas=3

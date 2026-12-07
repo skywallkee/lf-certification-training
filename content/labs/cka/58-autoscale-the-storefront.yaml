@@ -1,6 +1,6 @@
 id: cka-hpa-autoscale-the-storefront
 title: "Autoscale the storefront on CPU"
-summary: "Create a HorizontalPodAutoscaler for a Deployment, and give it what it needs to read a CPU percentage at all."
+summary: "Create a HorizontalPodAutoscaler for a Deployment, give it what it needs to read a CPU percentage at all, and make it shrink sooner after a rush."
 lessons: [cka-horizontal-pod-autoscaler, cka-autoscaling]
 competencies:
   - cka/workloads-scheduling/configure-workload-autoscaling
@@ -53,7 +53,7 @@ setup: |
 tasks:
   - id: autoscaler
     title: Create the autoscaler
-    weight: 50
+    weight: 40
     goal: |
       Autoscale the Deployment `storefront` in `shop` on CPU: never fewer than 2 copies, never more than 6, and
       aim for an average CPU utilization of 60 percent.
@@ -81,7 +81,7 @@ tasks:
 
   - id: working
     title: Make sure it can measure
-    weight: 50
+    weight: 40
     goal: |
       An autoscaler that shows `<unknown>` where the CPU percentage should be will never scale up. Make sure
       yours reads a real percentage for `storefront`, and that it has brought the Deployment up to its
@@ -109,11 +109,41 @@ tasks:
           [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.readyReplicas}')" -ge 2 ]
           [ "$(kubectl -n shop get horizontalpodautoscalers.autoscaling -o json | jq '[.items[] | select(.spec.scaleTargetRef.name == "storefront") | .status.currentReplicas][0]')" -ge 2 ]
 
+
+  - id: calm-nights
+    title: Shrink quickly once the rush is over
+    weight: 20
+    goal: |
+      Last winter the storefront kept six copies running for five minutes after every rush, and the finance team
+      noticed. Once CPU usage drops, the autoscaler for `storefront` must wait only **30 seconds** of calm before
+      it removes copies. How fast it scales up stays as it is.
+    hints:
+      - "An autoscaler waits before it shrinks, so that a short dip does not remove copies that are needed a moment later. How long it waits is part of the autoscaler's own spec, not a flag on the cluster."
+      - "`autoscaling/v2` has `spec.behavior` with a `scaleUp` and a `scaleDown` section. See 'Fast up, slow down' in the lesson."
+      - "Set `spec.behavior.scaleDown.stabilizationWindowSeconds: 30` on the autoscaler (`kubectl edit hpa`, or `kubectl patch` with that path). `kubectl autoscale` has no flag for it."
+    checks:
+      - id: scale-down-window
+        description: The autoscaler waits 30 seconds of calm before it scales storefront down
+        failMessage: The autoscaler for storefront does not set a scale-down stabilization window of 30 seconds.
+        script: |
+          kubectl -n shop get horizontalpodautoscalers.autoscaling -o json | jq -e '
+            [.items[] | select(.spec.scaleTargetRef.name == "storefront")
+             | select(.spec.behavior.scaleDown.stabilizationWindowSeconds == 30)] | length == 1' >/dev/null
+      - id: scale-up-unchanged
+        guard: true
+        description: Scaling up keeps its default speed
+        failMessage: The autoscaler's scale-up behaviour changed. Only the scale-down side was asked for.
+        script: |
+          kubectl -n shop get horizontalpodautoscalers.autoscaling -o json | jq -e '
+            all(.items[] | select(.spec.scaleTargetRef.name == "storefront");
+              (.spec.behavior.scaleUp.stabilizationWindowSeconds // 0) == 0)' >/dev/null
+
 solutions:
   - title: With kubectl commands
     script: |
       kubectl -n shop set resources deployment storefront --requests=cpu=100m
       kubectl -n shop autoscale deployment storefront --min=2 --max=6 --cpu-percent=60
+      kubectl -n shop patch hpa storefront --type=merge -p '{"spec":{"behavior":{"scaleDown":{"stabilizationWindowSeconds":30}}}}'
   - title: With a manifest
     script: |
       kubectl -n shop patch deployment storefront --type=json -p '[
@@ -138,6 +168,9 @@ solutions:
               target:
                 type: Utilization
                 averageUtilization: 60
+        behavior:
+          scaleDown:
+            stabilizationWindowSeconds: 30
       YAML
 
 wrong:
@@ -155,3 +188,9 @@ wrong:
     script: |
       kubectl -n shop set resources deployment storefront --requests=cpu=100m
       kubectl -n shop autoscale deployment storefront --min=1 --max=6 --cpu-percent=60
+  - title: The 30 seconds put on the scale-up side
+    fails: scale-down-window
+    script: |
+      kubectl -n shop set resources deployment storefront --requests=cpu=100m
+      kubectl -n shop autoscale deployment storefront --min=2 --max=6 --cpu-percent=60
+      kubectl -n shop patch hpa storefront --type=merge -p '{"spec":{"behavior":{"scaleUp":{"stabilizationWindowSeconds":30}}}}'

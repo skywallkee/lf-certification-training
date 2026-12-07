@@ -1,0 +1,271 @@
+id: cka-cni-a-network-that-keeps-its-rules
+title: "A network that keeps its rules"
+summary: "A new cluster has no pod network. Choose, between two vendor manifests, the add-on that enforces NetworkPolicies, fit it to the cluster's pod network, install it, and see an existing policy take effect."
+lessons: [cka-cni-in-kubernetes, cka-cni, cka-network-policy, cka-kubeadm-init-and-join]
+competencies:
+  - cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+  - cka/servicing-networking/define-enforce-network-policies
+  - cka/servicing-networking/connectivity-between-pods
+type: build
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+images:
+  - nginx:1.29-alpine
+  - busybox:1.37
+  - calico/node:v3.31.3
+  - calico/cni:v3.31.3
+  - calico/kube-controllers:v3.31.3
+  - flannel/flannel:v0.28.11
+  - flannel/flannel-cni-plugin:v1.10.0-flannel1
+docs:
+  - title: "Kubernetes docs: Network Plugins"
+    url: https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/
+  - title: "Kubernetes docs: Installing a Pod network add-on"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/create-cluster-kubeadm/#pod-network
+  - title: "Calico docs: Install Calico with Kubernetes API datastore, 50 nodes or less"
+    url: https://docs.tigera.io/calico/latest/getting-started/kubernetes/self-managed-onprem/onpremises#install-calico-with-kubernetes-api-datastore-50-nodes-or-less
+
+scenario: |
+  Larkspur's new payments cluster was built last night with kubeadm, but nobody installed a network add-on: both
+  nodes are `NotReady` and every pod waits in `ContainerCreating`. The card auditors come on Thursday, and their
+  first question will be whether the cluster really enforces NetworkPolicies; the payments team has already put
+  its policy in place. The cluster's pod network is `10.244.0.0/16`.
+
+  The team downloaded two vendor manifests to `/opt/cni-manifests` on `controlplane` (reach it with
+  `ssh controlplane`): Calico and Flannel. Their images are already on the nodes.
+
+# The payments app and its policy are in place before the pod network exists, as after a restore.
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: ledger }
+    template:
+      metadata:
+        labels: { app: ledger }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers: [{ name: ledger, image: nginx:1.29-alpine }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    selector: { app: ledger }
+    ports: [{ port: 80 }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: teller
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: teller }
+    template:
+      metadata:
+        labels: { app: teller }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers: [{ name: teller, image: nginx:1.29-alpine }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: browser
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: browser }
+    template:
+      metadata:
+        labels: { app: browser }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers: [{ name: browser, image: nginx:1.29-alpine }]
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: ledger-tellers-only
+    namespace: payments
+  spec:
+    podSelector:
+      matchLabels: { app: ledger }
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - podSelector:
+              matchLabels: { app: teller }
+
+# Take the cluster's network add-on away: its DaemonSet, its CNI config, its routes and its nftables tables. Then
+# every pod that is not on the host network starts again and waits for a new pod network.
+setup: |
+  kubectl -n kube-system delete daemonset kindnet --wait=true --timeout=60s
+  for n in controlplane node01; do
+    ssh "$n" 'rm -f /etc/cni/net.d/*kindnet*
+      ip route show | awk "/^10\.244\./ && /via/ {print \$1}" | while read -r r; do ip route del "$r"; done
+      for t in $(nft list tables 2>/dev/null | awk "/kindnet/ {print \$2\" \"\$3}" | tr " " ":"); do nft delete table ${t%%:*} ${t#*:}; done
+      systemctl restart kubelet'
+  done
+  kubectl get pods -A -o json \
+    | jq -r '.items[] | select(.spec.hostNetwork != true) | "\(.metadata.namespace) \(.metadata.name)"' \
+    | while read -r ns pod; do kubectl -n "$ns" delete pod "$pod" --wait=false >/dev/null; done
+  for n in controlplane node01; do
+    until [ "$(kubectl get node "$n" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" != True ]; do sleep 2; done
+  done
+
+tasks:
+  - id: network
+    title: Give the cluster a pod network
+    weight: 50
+    goal: |
+      Install a network add-on from one of the manifests in `/opt/cni-manifests`: both nodes must be `Ready`,
+      CoreDNS must run, pods must get their addresses from the cluster's pod network `10.244.0.0/16`, and a pod on
+      `node01` must reach a Service whose pod runs on `controlplane`, by its DNS name.
+    hints:
+      - "`kubectl get nodes` and `kubectl describe node node01`: the Ready condition names what is missing. `ls /etc/cni/net.d` on a node shows which add-on the kubelet would use, and it is empty."
+      - "An add-on assigns pod addresses from a range in its own configuration, which must match the cluster's. Open each manifest and look for it: Flannel's `net-conf.json`, and Calico's `CALICO_IPV4POOL_CIDR` (commented out, in which case Calico takes the range kubeadm recorded in the `kubeadm-config` ConfigMap). Setting it yourself makes the choice visible. See 'Choosing a plugin' in the CNI in Kubernetes lesson."
+      - "On controlplane, copy the manifest you chose, set its pod network to 10.244.0.0/16 (for Calico, uncomment the two lines of `CALICO_IPV4POOL_CIDR` and set the value), then `kubectl apply -f` it as root (`export KUBECONFIG=/etc/kubernetes/admin.conf`) and wait for its pods."
+    checks:
+      - id: nodes-ready
+        description: Both nodes are Ready and CoreDNS runs
+        failMessage: A node is still NotReady, or CoreDNS has no ready pod yet.
+        wait: 120s
+        script: |
+          for n in controlplane node01; do
+            [ "$(kubectl get node "$n" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+          done
+          [ "$(kubectl -n kube-system get deployment coredns -o jsonpath='{.status.readyReplicas}')" -ge 1 ]
+      - id: pod-addresses
+        description: Pods get their addresses from 10.244.0.0/16
+        failMessage: A pod got an address outside the cluster's pod network 10.244.0.0/16. The add-on has its own range set.
+        wait: 30s
+        script: |
+          [ "$(kubectl -n kube-system get deployment coredns -o jsonpath='{.status.readyReplicas}')" -ge 1 ]
+          ips=$(kubectl get pods -A -o json | jq -r '.items[] | select(.spec.hostNetwork != true and .status.phase == "Running" and .status.podIP != null) | .status.podIP')
+          [ -n "$ips" ]
+          echo "$ips" | grep -v '^10\.244\.' && exit 1
+          true
+      - id: pods-reach-across
+        description: A pod on node01 reaches a Service whose pod runs on controlplane, by its DNS name
+        failMessage: A test pod on node01 could not fetch a page from a test Service on controlplane by name.
+        wait: 60s
+        script: |
+          n="lfct-probe-$$"
+          trap 'kubectl -n default delete pod "$n-web" "$n-client" service "$n" --ignore-not-found --wait=false >/dev/null 2>&1' EXIT
+          kubectl -n default apply -f - >/dev/null <<EOF
+          apiVersion: v1
+          kind: Pod
+          metadata: { name: $n-web, labels: { probe: $n } }
+          spec:
+            nodeName: controlplane
+            terminationGracePeriodSeconds: 0
+            containers: [{ name: web, image: nginx:1.29-alpine }]
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata: { name: $n }
+          spec:
+            selector: { probe: $n }
+            ports: [{ port: 80 }]
+          EOF
+          kubectl -n default wait --for=condition=Ready pod/"$n-web" --timeout=40s >/dev/null
+          kubectl -n default run "$n-client" --rm -i --quiet --restart=Never --image=busybox:1.37 \
+            --overrides='{"spec":{"nodeName":"node01","terminationGracePeriodSeconds":0}}' \
+            -- wget -qO- -T 5 "http://$n.default.svc.cluster.local" | grep -q nginx
+
+  - id: policy
+    title: Make the payments policy count
+    weight: 50
+    goal: |
+      The policy `ledger-tellers-only` in `payments` must actually be enforced: the `teller` pods reach the
+      Service `ledger`, and the `browser` pod in `shop` is refused. The policy itself stays as the payments team
+      wrote it.
+
+      Test from inside the pods, for example:
+      `kubectl -n shop exec deploy/browser -- curl -s -m 3 http://ledger.payments`
+    hints:
+      - "A NetworkPolicy is only an object in the API. Nothing happens unless the network add-on reads it and programs every node."
+      - "Not every add-on does that. Which of the two manifests ships a component that watches NetworkPolicies? Look for the `networkpolicies` resource in each manifest's ClusterRole. See 'Who enforces it' in the Network Policy lesson."
+      - "Calico enforces NetworkPolicies, Flannel does not. If you installed Flannel, remove it (`kubectl delete -f` the same manifest, then `rm /etc/cni/net.d/10-flannel.conflist` on both nodes) and install Calico, then restart the pods that got Flannel addresses."
+    checks:
+      - id: teller-reaches-ledger
+        description: The teller reaches the ledger
+        failMessage: The teller pod cannot reach the ledger Service.
+        wait: 60s
+        script: |
+          kubectl -n payments exec deploy/teller -- curl -s -m 3 http://ledger.payments | grep -q nginx
+      - id: browser-refused
+        description: The browser in shop is refused by the ledger
+        failMessage: The browser pod in shop still reaches the ledger, so the policy is not enforced (or the browser is not running).
+        wait: 60s
+        script: |
+          kubectl -n shop exec deploy/browser -- true
+          for i in 1 2; do
+            if kubectl -n shop exec deploy/browser -- curl -s -m 3 -o /dev/null http://ledger.payments; then exit 1; fi
+          done
+      - id: policy-unchanged
+        guard: true
+        description: The policy ledger-tellers-only is unchanged and the apps keep their labels
+        failMessage: The policy ledger-tellers-only was changed or removed, or an app was relabelled.
+        script: |
+          kubectl -n payments get networkpolicy ledger-tellers-only -o json \
+            | jq -e '.spec.podSelector.matchLabels == {"app":"ledger"} and .spec.ingress == [{"from":[{"podSelector":{"matchLabels":{"app":"teller"}}}]}]' >/dev/null
+          kubectl -n payments get deployment ledger teller -o jsonpath='{.items[*].spec.template.metadata.labels.app}' | grep -qx 'ledger teller'
+          [ "$(kubectl -n shop get deployment browser -o jsonpath='{.spec.template.metadata.labels.app}')" = browser ]
+
+solutions:
+  - title: Calico with its pool set to the cluster's pod network, applied on controlplane
+    script: |
+      ssh controlplane 'ls /opt/cni-manifests'
+      ssh controlplane 'cp /opt/cni-manifests/calico-v3.31.3.yaml /tmp/calico.yaml
+        sed -i -e "s|# - name: CALICO_IPV4POOL_CIDR|- name: CALICO_IPV4POOL_CIDR|" \
+               -e "s|#   value: \"192.168.0.0/16\"|  value: \"10.244.0.0/16\"|" /tmp/calico.yaml
+        grep -A1 "name: CALICO_IPV4POOL_CIDR" /tmp/calico.yaml
+        sudo kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /tmp/calico.yaml'
+      kubectl -n kube-system rollout status daemonset/calico-node --timeout=240s
+      kubectl -n kube-system rollout status deployment/coredns --timeout=120s
+  - title: Calico from your own terminal, the pool added as a new environment variable
+    script: |
+      ssh controlplane cat /opt/cni-manifests/calico-v3.31.3.yaml > /tmp/calico.yaml
+      awk '{print} /- name: CALICO_IPV4POOL_IPIP/ {ind=$0; sub(/-.*/, "", ind); ipip=1; next} ipip && /value:/ {print ind "- name: CALICO_IPV4POOL_CIDR"; print ind "  value: \"10.244.0.0/16\""; ipip=0}' \
+        /tmp/calico.yaml > /tmp/calico-larkspur.yaml
+      grep -B1 -A1 '10.244.0.0/16' /tmp/calico-larkspur.yaml
+      kubectl apply -f /tmp/calico-larkspur.yaml
+      kubectl -n kube-system rollout status daemonset/calico-node --timeout=240s
+      kubectl -n kube-system rollout status deployment/coredns --timeout=120s
+
+wrong:
+  - title: Flannel, which gives pods a network but never enforces a policy
+    fails: browser-refused
+    script: |
+      ssh controlplane 'sudo kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /opt/cni-manifests/kube-flannel-v0.28.11.yml'
+      kubectl -n kube-flannel rollout status daemonset/kube-flannel-ds --timeout=180s
+  - title: The policy deleted, so that nothing needs enforcing
+    fails: policy-unchanged
+    script: |
+      kubectl -n payments delete networkpolicy ledger-tellers-only

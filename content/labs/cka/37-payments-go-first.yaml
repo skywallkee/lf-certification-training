@@ -17,7 +17,8 @@ docs:
 scenario: |
   It is month end at Larkspur Outfitters. The reports team started four number crunchers that reserve nearly
   all the memory of the node, and now the payments ledger cannot start. Buying a bigger node takes days;
-  the ledger has to run today. Report crunching can wait, payments cannot.
+  the ledger has to run today. Report crunching can wait, payments cannot. The cluster already has priority
+  classes of its own: the platform team's, which must always stay on top, and the ML team's.
 
 seed: |
   apiVersion: v1
@@ -29,6 +30,21 @@ seed: |
   kind: Namespace
   metadata:
     name: payments
+  ---
+  apiVersion: scheduling.k8s.io/v1
+  kind: PriorityClass
+  metadata:
+    name: platform-monitoring
+  value: 750000
+  description: The platform team's monitoring. Nothing of the business ranks above it.
+  ---
+  apiVersion: scheduling.k8s.io/v1
+  kind: PriorityClass
+  metadata:
+    name: ml-training
+  value: 2000
+  preemptionPolicy: Never
+  description: ML training jobs, ahead of ordinary pods in the queue.
 
 # The crunchers together reserve 88% of the node's memory, whatever its size, so a fifth pod of the same size
 # fits nowhere. They are placed first; the ledger is created once the node is full.
@@ -75,13 +91,16 @@ tasks:
       The pod of the Deployment `ledger` in `payments` is waiting because the node is full. Make it run today
       by letting it outrank the report workloads, so that the scheduler makes room for it by itself.
 
+      The ledger's priority must be **exactly one less** than the highest priority class that people (not
+      Kubernetes itself) have created in the cluster so far, so that the platform team keeps the top spot.
+
       The Deployment `cruncher` in `reports` must stay as it is: four copies wanted, same size. Do not use the
       classes Kubernetes reserves for its own components, and do not raise the priority of pods that do not
       ask for it.
     hints:
       - "Ask the waiting pod why it waits. Then ask yourself what tells the scheduler that one pod matters more than another."
       - "A pod's priority is a number that comes from a class it names. See 'How a name becomes a number' and 'Preemption' in the lesson."
-      - "Create a PriorityClass with a value above zero and name it in the ledger's pod template. The scheduler then evicts a cruncher pod to make room; you do not have to."
+      - "`kubectl get priorityclasses` lists them all; the ones named `system-` belong to Kubernetes. Create a PriorityClass whose value is one less than the highest of the others, and name it in the ledger's pod template. The scheduler then evicts a cruncher pod to make room; you do not have to."
     checks:
       - id: ledger-runs
         description: The ledger's pod runs
@@ -96,6 +115,15 @@ tasks:
           p=$(kubectl -n payments get pods -l app=ledger -o json | jq '[.items[] | select(.metadata.deletionTimestamp == null) | .spec.priority // 0] | min')
           [ "$p" -gt 0 ]
           [ "$p" -le 1000000000 ]
+      - id: just-below-the-top
+        description: The ledger's priority is one less than the highest class that existed before
+        failMessage: The ledger's priority is not exactly one less than the highest user-defined priority class (platform-monitoring, 750000).
+        script: |
+          own=$(kubectl -n payments get deployment ledger -o jsonpath='{.spec.template.spec.priorityClassName}')
+          top=$(kubectl get priorityclasses -o json | jq --arg own "$own" '[.items[] | select((.metadata.name | startswith("system-")) | not) | select(.metadata.name != $own) | .value] | max')
+          p=$(kubectl -n payments get pods -l app=ledger -o json | jq '[.items[] | select(.metadata.deletionTimestamp == null) | .spec.priority // 0] | min')
+          echo "highest other class $top, ledger $p"
+          [ "$p" -eq $(( top - 1 )) ]
       - id: crunchers-untouched
         guard: true
         description: The Deployment cruncher still wants four copies of the same size
@@ -144,18 +172,21 @@ tasks:
 solutions:
   - title: Classes with kubectl create, assigned by patch
     script: |
-      kubectl create priorityclass payments-first --value=100000 --description="Payment workloads that must run"
+      kubectl create priorityclass payments-first --value=749999 --description="Payment workloads that must run"
       kubectl create priorityclass reports-soon --value=1000 --preemption-policy=Never --description="Ahead in the queue, never evicts"
       kubectl -n payments patch deployment ledger --type merge -p '{"spec":{"template":{"spec":{"priorityClassName":"payments-first"}}}}'
       kubectl -n reports patch deployment export --type merge -p '{"spec":{"template":{"spec":{"priorityClassName":"reports-soon"}}}}'
-  - title: Classes from a manifest, assigned by editing the exported Deployments
+  - title: Classes from a manifest, the value worked out from the existing classes, assigned by editing the Deployments
     script: |
+      kubectl get priorityclasses --sort-by=.value
+      top=$(kubectl get priorityclasses -o jsonpath='{range .items[*]}{.metadata.name} {.value}{"\n"}{end}' | grep -v '^system-' | sort -k2 -n | tail -n 1 | cut -d' ' -f2)
+      echo "highest user-defined class: $top"
       kubectl apply -f - <<'YAML'
       apiVersion: scheduling.k8s.io/v1
       kind: PriorityClass
       metadata:
         name: critical-business
-      value: 1000000
+      value: 749999
       globalDefault: false
       description: Workloads the business cannot run without
       ---
@@ -192,3 +223,8 @@ wrong:
       kubectl create priorityclass reports-soon --value=1000
       kubectl -n payments patch deployment ledger --type merge -p '{"spec":{"template":{"spec":{"priorityClassName":"payments-first"}}}}'
       kubectl -n reports patch deployment export --type merge -p '{"spec":{"template":{"spec":{"priorityClassName":"reports-soon"}}}}'
+  - title: A ledger class above the platform team's
+    fails: just-below-the-top
+    script: |
+      kubectl create priorityclass payments-first --value=1000000
+      kubectl -n payments patch deployment ledger --type merge -p '{"spec":{"template":{"spec":{"priorityClassName":"payments-first"}}}}'

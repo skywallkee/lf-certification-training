@@ -8,6 +8,7 @@
 #     (`ssh node01`, then `sudo -i`);
 #   - etcdctl and etcdutl on every node, for the backup and restore labs;
 #   - ping and nc, for the labs on Linux networking (routes, network namespaces, bridges);
+#   - the Calico and Flannel release manifests in /opt/cni-manifests, for the labs that install a network add-on;
 #   - a local apt repository with kubeadm, kubelet and kubectl packages of this version and of the next minor
 #     version, plus the next version's control plane images in containerd, so that a cluster upgrade
 #     (apt-get install kubeadm=..., kubeadm upgrade apply, kubelet) works with no internet.
@@ -84,6 +85,28 @@ get "https://github.com/etcd-io/etcd/releases/download/${ETCD_VERSION}/SHA256SUM
 tar -xzf "$T" --strip-components=1 -C /usr/local/bin "etcd-${ETCD_VERSION}-linux-${TARGETARCH}/etcdctl" "etcd-${ETCD_VERSION}-linux-${TARGETARCH}/etcdutl"
 rm -f "$T"
 etcdctl version
+SH
+
+# Two network add-on manifests for the labs that install one: Calico (enforces NetworkPolicies) and Flannel (does
+# not). Both are the upstream release manifests, checksum-verified, with their images pointed at Docker Hub (where
+# both projects publish them too), so that a lab loads them like any other image and the mirror fallback works.
+ARG CALICO_VERSION=v3.31.3
+ARG CALICO_SHA256=4b2e4053abc87427c214128f0e1b065d2f0dbadeb6be4ca3bdc6754e33af0ca7
+ARG FLANNEL_VERSION=v0.28.11
+ARG FLANNEL_SHA256=bc9e5462c8d09ee79d5bf29cefd9e31a6da109fbdebc358cca957d4ea0328133
+RUN --mount=type=secret,id=extra_ca,required=false <<'SH'
+set -eu
+CA=""; [ -s /run/secrets/extra_ca ] && CA="--cacert /run/secrets/extra_ca"
+get() { curl -fsSL --connect-timeout 20 --retry 5 --retry-delay 3 --retry-all-errors $CA "$@"; }
+mkdir -p /opt/cni-manifests
+get -o /tmp/calico.yaml "https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/calico.yaml"
+echo "${CALICO_SHA256}  /tmp/calico.yaml" | sha256sum -c -
+sed 's#image: quay.io/calico/#image: docker.io/calico/#' /tmp/calico.yaml > "/opt/cni-manifests/calico-${CALICO_VERSION}.yaml"
+get -o /tmp/flannel.yml "https://github.com/flannel-io/flannel/releases/download/${FLANNEL_VERSION}/kube-flannel.yml"
+echo "${FLANNEL_SHA256}  /tmp/flannel.yml" | sha256sum -c -
+sed 's#image: ghcr.io/flannel-io/#image: docker.io/flannel/#' /tmp/flannel.yml > "/opt/cni-manifests/kube-flannel-${FLANNEL_VERSION}.yml"
+rm -f /tmp/calico.yaml /tmp/flannel.yml
+! grep -E 'image: (quay|ghcr)\.io' /opt/cni-manifests/*
 SH
 
 # The local package repository. Each minor version has a folder shaped like the real one

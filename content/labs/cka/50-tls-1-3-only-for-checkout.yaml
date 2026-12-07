@@ -1,0 +1,202 @@
+id: cka-configmaps-tls-1-3-only-for-checkout
+title: "TLS 1.3 only for the checkout"
+summary: "Change a web server's TLS settings that live in a ConfigMap, get the running pods to use them, and prove the old protocol is refused."
+lessons: [cka-configuring-configmaps-in-applications, cka-tls-introduction]
+competencies:
+  - cka/workloads-scheduling/configmaps-secrets-configure-applications
+  - cka/workloads-scheduling/application-deployments-perform-rolling-update
+type: build
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Configure a Pod to use a ConfigMap"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-pod-configmap/
+  - title: "Kubernetes docs: Mounted ConfigMaps are updated automatically"
+    url: https://kubernetes.io/docs/concepts/configuration/configmap/#mounted-configmaps-are-updated-automatically
+  - title: "nginx docs: ssl_protocols"
+    url: https://nginx.org/en/docs/http/ngx_http_ssl_module.html#ssl_protocols
+
+scenario: |
+  Larkspur's card processor sent a notice: from Monday it only talks to checkout servers that refuse anything
+  older than TLS 1.3. The checkout's TLS front, the Deployment `checkout-tls` in `payments`, takes its nginx
+  settings from the ConfigMap `checkout-nginx` and its certificate from the Secret `checkout-cert`. It answers on
+  port 30443 of the node (NodePort Service `checkout`), and today it still accepts TLS 1.2.
+
+# The certificate is made in setup so that no private key is ever committed.
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: checkout-nginx
+    namespace: payments
+  data:
+    checkout.conf: |
+      server {
+        listen 443 ssl;
+        server_name checkout.larkspur.example;
+
+        ssl_certificate     /etc/nginx/tls/tls.crt;
+        ssl_certificate_key /etc/nginx/tls/tls.key;
+        ssl_protocols       TLSv1.2 TLSv1.3;
+        ssl_session_timeout 10m;
+
+        location / {
+          default_type text/plain;
+          return 200 "checkout ok $ssl_protocol\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: checkout-tls
+    namespace: payments
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: checkout-tls
+    template:
+      metadata:
+        labels:
+          app: checkout-tls
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: nginx
+            image: nginx:1.29-alpine
+            ports:
+              - containerPort: 443
+            volumeMounts:
+              - name: config
+                mountPath: /etc/nginx/conf.d
+              - name: cert
+                mountPath: /etc/nginx/tls
+                readOnly: true
+        volumes:
+          - name: config
+            configMap:
+              name: checkout-nginx
+          - name: cert
+            secret:
+              secretName: checkout-cert
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: checkout
+    namespace: payments
+  spec:
+    type: NodePort
+    selector:
+      app: checkout-tls
+    ports:
+      - port: 443
+        targetPort: 443
+        nodePort: 30443
+
+setup: |
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout /tmp/c.key -out /tmp/c.crt \
+    -subj "/CN=checkout.larkspur.example/O=Larkspur Outfitters" -addext "subjectAltName=DNS:checkout.larkspur.example" 2>/dev/null
+  kubectl -n payments create secret tls checkout-cert --cert=/tmp/c.crt --key=/tmp/c.key
+  rm -f /tmp/c.key /tmp/c.crt
+  kubectl -n payments rollout status deployment/checkout-tls --timeout=150s
+  until curl -sk -m 3 https://k8s:30443/ >/dev/null; do sleep 1; done
+
+tasks:
+  - id: tls13
+    title: Refuse everything older than TLS 1.3
+    weight: 100
+    goal: |
+      Every copy of `checkout-tls` must accept TLS 1.3 and refuse TLS 1.2 and older, with the settings kept in the
+      ConfigMap `checkout-nginx` so that the next pod that starts gets them too. Keep both copies and the
+      certificate as they are.
+
+      Test from your terminal (the certificate is self-signed, hence `-k`):
+
+      ```
+      curl -k --tls-max 1.2 https://k8s:30443/   # must fail
+      curl -k --tlsv1.3 https://k8s:30443/       # must answer "checkout ok TLSv1.3"
+      ```
+    hints:
+      - "Read the ConfigMap: `kubectl -n payments get configmap checkout-nginx -o yaml`. Which nginx directive lists the protocols?"
+      - "A ConfigMap mounted as a folder is updated in the pod after a while, but nginx read its configuration when it started and does not notice. See 'When the ConfigMap changes' in the ConfigMaps lesson."
+      - "Change `ssl_protocols` to `TLSv1.3` only (`kubectl edit configmap`), then `kubectl -n payments rollout restart deployment checkout-tls` and wait for the rollout."
+    checks:
+      - id: tls12-refused
+        description: TLS 1.2 is refused by every copy
+        failMessage: A connection limited to TLS 1.2 still gets an answer from the checkout.
+        wait: 60s
+        script: |
+          for i in $(seq 1 8); do
+            if curl -sk -m 3 --tls-max 1.2 -o /dev/null https://k8s:30443/; then echo "attempt $i got an answer over TLS 1.2"; exit 1; fi
+          done
+      - id: tls13-served
+        description: TLS 1.3 is answered by every copy, with the checkout's certificate
+        failMessage: A TLS 1.3 connection to the checkout does not get "checkout ok TLSv1.3", or not with the checkout's certificate.
+        wait: 30s
+        script: |
+          for i in $(seq 1 8); do
+            curl -sk -m 3 --tlsv1.3 https://k8s:30443/ | grep -qx 'checkout ok TLSv1.3'
+          done
+          curl -vsk -m 3 --tlsv1.3 -o /dev/null https://k8s:30443/ 2>&1 | grep -i 'subject:' | grep -q 'CN=checkout.larkspur.example'
+      - id: config-in-configmap
+        description: The ConfigMap checkout-nginx allows TLS 1.3 only
+        failMessage: The ConfigMap checkout-nginx still allows another protocol than TLS 1.3, so a new pod would accept it again.
+        script: |
+          conf=$(kubectl -n payments get configmap checkout-nginx -o json | jq -r '.data | to_entries[] | .value')
+          echo "$conf" | grep -E '^\s*ssl_protocols\s' | grep -Eq '^\s*ssl_protocols\s+TLSv1\.3\s*;'
+      - id: two-copies
+        guard: true
+        description: Both copies of checkout-tls are ready, with the original certificate
+        failMessage: checkout-tls must keep two ready copies and use the Secret checkout-cert.
+        script: |
+          [ "$(kubectl -n payments get deployment checkout-tls -o jsonpath='{.status.readyReplicas}')" = 2 ]
+          kubectl -n payments get deployment checkout-tls -o json \
+            | jq -e '[.spec.template.spec.volumes[] | select(.secret.secretName == "checkout-cert")] | length == 1' >/dev/null
+
+solutions:
+  - title: Edit the ConfigMap, then restart the rollout
+    script: |
+      kubectl -n payments get configmap checkout-nginx -o yaml \
+        | sed 's/ssl_protocols       TLSv1.2 TLSv1.3;/ssl_protocols       TLSv1.3;/' | kubectl apply -f -
+      kubectl -n payments rollout restart deployment checkout-tls
+      kubectl -n payments rollout status deployment checkout-tls --timeout=90s
+      ! curl -sk -m 3 --tls-max 1.2 https://k8s:30443/
+      curl -sk --tlsv1.3 https://k8s:30443/
+  - title: Replace the ConfigMap from a file, and roll the pods by changing the template
+    script: |
+      kubectl -n payments get configmap checkout-nginx -o jsonpath='{.data.checkout\.conf}' > /tmp/checkout.conf
+      sed -i 's/^\(\s*ssl_protocols\s\+\).*;/\1TLSv1.3;/' /tmp/checkout.conf
+      kubectl -n payments create configmap checkout-nginx --from-file=checkout.conf=/tmp/checkout.conf \
+        --dry-run=client -o yaml | kubectl replace -f -
+      kubectl -n payments patch deployment checkout-tls -p \
+        '{"spec":{"template":{"metadata":{"annotations":{"larkspur.example/config":"tls13"}}}}}'
+      kubectl -n payments rollout status deployment checkout-tls --timeout=90s
+
+wrong:
+  - title: The ConfigMap changed, but the running nginx never reloads it
+    fails: tls12-refused
+    script: |
+      kubectl -n payments get configmap checkout-nginx -o yaml \
+        | sed 's/ssl_protocols       TLSv1.2 TLSv1.3;/ssl_protocols       TLSv1.3;/' | kubectl apply -f -
+  - title: The setting fixed inside each running pod, the ConfigMap left as it was
+    fails: config-in-configmap
+    script: |
+      for p in $(kubectl -n payments get pods -l app=checkout-tls -o name); do
+        kubectl -n payments exec "$p" -- sh -c "sed 's/TLSv1.2 TLSv1.3/TLSv1.3/' /etc/nginx/conf.d/checkout.conf > /etc/nginx/nginx-tls.conf; sed -i 's#include /etc/nginx/conf.d/\*.conf;#include /etc/nginx/nginx-tls.conf;#' /etc/nginx/nginx.conf; nginx -s reload"
+      done
+      sleep 2
+  - title: TLS 1.3 put first in the list, which still accepts TLS 1.2
+    fails: tls12-refused
+    script: |
+      kubectl -n payments get configmap checkout-nginx -o yaml \
+        | sed 's/ssl_protocols       TLSv1.2 TLSv1.3;/ssl_protocols       TLSv1.3 TLSv1.2;/' | kubectl apply -f -
+      kubectl -n payments rollout restart deployment checkout-tls
+      kubectl -n payments rollout status deployment checkout-tls --timeout=90s
