@@ -87,7 +87,7 @@ export default async function LabResultPage({ params }: { params: Promise<{ id: 
                   <h3 className="font-semibold">
                     {i + 1}. {t.title} <span className="font-normal text-muted-foreground">· {t.weight}%{used ? ` · ${used} hint${used === 1 ? "" : "s"} used` : ""}</span>
                   </h3>
-                  <Markdown className="mt-1 text-[15px] text-muted-foreground">{t.body}</Markdown>
+                  <Markdown className="mt-1 text-[15px] text-muted-foreground" copyable>{t.body}</Markdown>
                   {mine.length > 0 ? (
                     <ul className="mt-2 flex flex-col gap-1.5">
                       {mine.map((r) => (

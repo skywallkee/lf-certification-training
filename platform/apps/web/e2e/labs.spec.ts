@@ -317,3 +317,30 @@ test("the lab terminal copies and pastes like a desktop terminal and passes line
     await expect(page).toHaveURL(/\/labs\/history\//, { timeout: 30_000 });
   }
 });
+
+test("values in task text and hints copy with one click, as in the exam", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const readClipboard = () => page.evaluate(() => navigator.clipboard.readText());
+  await signIn(page, "golden@example.com");
+  await page.goto(`/labs/${LAB}`);
+  await page.getByRole("button", { name: "Start lab" }).click();
+  await expect(page).toHaveURL(/\/labs\/sessions\//);
+  const task = page.locator("article[aria-labelledby=exercise-title]");
+
+  await task.getByRole("button", { name: "Copy team-a" }).first().click();
+  await expect.poll(readClipboard).toBe("team-a");
+  await expect(task.getByRole("status").filter({ hasText: "Copied to the clipboard" })).toHaveCount(1);
+
+  // Keyboard users copy with Enter.
+  await task.getByRole("button", { name: "Copy pod-reader" }).focus();
+  await page.keyboard.press("Enter");
+  await expect.poll(readClipboard).toBe("pod-reader");
+
+  // Hints are plain text where backticks mark values: those copy too.
+  await task.getByRole("button", { name: /Show hint 1/ }).click();
+  await task.getByRole("button", { name: "Copy kubectl create role" }).click();
+  await expect.poll(readClipboard).toBe("kubectl create role");
+
+  await page.getByRole("button", { name: "Finish" }).click();
+  await page.getByRole("button", { name: "Finish and delete cluster" }).click();
+});

@@ -156,7 +156,7 @@ export default async function MockResultsPage({ params }: { params: Promise<{ id
                       {score?.earned ?? 0} / {t.weight}
                     </span>
                   </div>
-                  <Markdown className="mt-1 text-[15px] text-muted-foreground">{t.body}</Markdown>
+                  <Markdown className="mt-1 text-[15px] text-muted-foreground" copyable>{t.body}</Markdown>
                   <ul className="mt-2 flex flex-col gap-1.5">
                     {mine.map((r) => (
                       <li key={r.checkId} className="flex items-start gap-2 text-sm">

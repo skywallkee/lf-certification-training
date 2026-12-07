@@ -6,6 +6,7 @@ import type { CheckProgress, CheckResult } from "@lfct/labs/status";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { en } from "@/messages/en";
+import { CopyCode } from "@/components/copy-code";
 import type { PlayerTask } from "./lab-player";
 
 type TaskState = "passed" | "failed" | "unchecked" | "checking";
@@ -138,7 +139,7 @@ export function ExercisePanel(props: {
         {props.multiCluster ? (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-primary/30 bg-primary-soft px-3 py-2 text-sm">
             <span>
-              Cluster <strong>{task.cluster}</strong>. Switch first: <code className="font-mono text-[13px]">{contextCommand}</code>
+              Cluster <strong>{task.cluster}</strong>. Switch first: <CopyCode className="font-mono text-[13px]">{contextCommand}</CopyCode>
             </span>
             <Button type="button" size="sm" variant="ghost" onClick={copyContext} aria-label={`Copy ${contextCommand}`}>
               <Copy aria-hidden="true" />
@@ -195,7 +196,7 @@ export function ExercisePanel(props: {
                     <Lightbulb aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-primary" />
                     <span>
                       <span className="font-semibold">Hint {j + 1}: </span>
-                      {h}
+                      <InlineCode text={h} />
                     </span>
                   </li>
                 ))}
@@ -251,5 +252,15 @@ function TaskChip({ state }: { state: TaskState }) {
       <map.Icon aria-hidden="true" className={cn("size-3.5", state === "checking" && "animate-spin motion-reduce:animate-none")} />
       {stateLabel(state)}
     </span>
+  );
+}
+
+/** Hints are short plain text where `backticks` mark values and commands: those copy when clicked. */
+function InlineCode({ text }: { text: string }) {
+  const parts = text.split(/`([^`]+)`/);
+  return (
+    <>
+      {parts.map((part, i) => (i % 2 === 1 ? <CopyCode key={i} className="copy-code-plain">{part}</CopyCode> : part))}
+    </>
   );
 }

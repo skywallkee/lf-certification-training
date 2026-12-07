@@ -35,7 +35,7 @@ export default async function MockAttemptPage({ params }: { params: Promise<{ id
     cluster: t.cluster ?? lab.clusters[0] ?? "k8s",
     checks: t.checks.map((c) => ({ id: c.id })),
   }));
-  const bodies = started ? Object.fromEntries(lab.tasks.map((t) => [t.id, <Markdown key={t.id}>{t.body}</Markdown>])) : {};
+  const bodies = started ? Object.fromEntries(lab.tasks.map((t) => [t.id, <Markdown key={t.id} copyable>{t.body}</Markdown>])) : {};
   const hosts = parseDocsHosts(env.labs.docsHosts);
   const docLinks = [{ title: "Kubernetes documentation (home)", url: "https://kubernetes.io/docs/home/" }, ...lab.docs];
   const docs = docLinks

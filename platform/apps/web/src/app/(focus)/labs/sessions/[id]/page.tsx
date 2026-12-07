@@ -44,7 +44,7 @@ export default async function LabSessionPage({ params }: { params: Promise<{ id:
   const brief = lab.scenario ? (
     <details open className="mb-3 rounded-md bg-primary-soft px-3 py-2 text-sm">
       <summary className="cursor-pointer font-medium">The situation · target {lab.minutes} min</summary>
-      <Markdown className="mt-2">{lab.scenario}</Markdown>
+      <Markdown className="mt-2" copyable>{lab.scenario}</Markdown>
     </details>
   ) : null;
   const bodies = Object.fromEntries(
@@ -52,7 +52,7 @@ export default async function LabSessionPage({ params }: { params: Promise<{ id:
       t.id,
       <div key={t.id}>
         {brief}
-        <Markdown>{t.body}</Markdown>
+        <Markdown copyable>{t.body}</Markdown>
       </div>,
     ]),
   );
