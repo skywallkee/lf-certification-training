@@ -1,5 +1,5 @@
 /**
- * Lab self-test: for every lab under content/labs and mock exam under content/mocks (or the ids given as arguments), boot a real session with the
+ * Lab self-test: for every lab under content/labs, mock exam and mock pool task under content/mocks (or the ids given as arguments), boot a real session with the
  * local Docker provider, grade it before anything is done (some checks must fail, so they are not vacuous),
  * apply the reference solution as the learner, grade again (every check must pass), and delete the session.
  *
@@ -24,7 +24,7 @@
  */
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { capacityUnits, type ClusterSpec, clusterSpecs, labColumns, labSolutions, loadContent, loadCurriculum } from "@lfct/curriculum";
+import { capacityUnits, type ClusterSpec, clusterSpecs, labColumns, labSolutions, loadContent, loadCurriculum, mockTaskAsLab } from "@lfct/curriculum";
 import { loadConfig } from "./config.ts";
 import { labInFiles, parseSelftestArgs, selectLabs, UnitPool, wrongAnswerWait } from "./selftest-select.ts";
 import type { LabRow } from "./db.ts";
@@ -54,7 +54,8 @@ const labCost = (l: LabInput) => {
   const boot = bootSeconds(Object.values(clusterSpecs(l)));
   return labSolutions(l).length * (boot + 30) + (testsWrong(l) ? l.wrong.length * (boot + 45) : 0);
 };
-const labs = selectLabs(content.labs, { ...args, ...(changed ? { files: changed } : {}), cost: labCost });
+// Mock exam pool tasks are tested one by one, each as a lab of one task on its own cluster.
+const labs = selectLabs([...content.labs, ...content.mockTasks.map(mockTaskAsLab)], { ...args, ...(changed ? { files: changed } : {}), cost: labCost });
 if (args.list) {
   for (const l of labs) console.log(l.id);
   process.exit(0);
@@ -90,6 +91,7 @@ async function testLab(l: LabInput): Promise<boolean> {
     published: true,
     file: l.file,
     contentHash: l.hash,
+    examConfig: null,
     updatedAt: new Date(),
   };
   const units = capacityUnits(clusterSpecs(l));

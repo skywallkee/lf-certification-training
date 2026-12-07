@@ -1,0 +1,106 @@
+format: task
+id: cka-mt-meter-watch-errors
+title: The meter watcher reports errors
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: normal
+points: 6
+minutes: 6
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Debug Services"
+  url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
+setup: |
+  kubectl create namespace mt-meter
+  timeout 60 sh -c 'until kubectl -n mt-meter get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: meter-echo
+    namespace: mt-meter
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "meter ok\n";
+        }
+      }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: meter
+    namespace: mt-meter
+    labels: { app: meter, tier: backend }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        ports:
+          - containerPort: 80
+        volumeMounts:
+          - { name: echo, mountPath: /etc/nginx/templates }
+    volumes:
+      - name: echo
+        configMap: { name: meter-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: meter-svc
+    namespace: mt-meter
+  spec:
+    type: ClusterIP
+    selector: { app: meters }
+    ports:
+      - port: 80
+        targetPort: 8080
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: meter-watch
+    namespace: mt-meter
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: watch
+        image: busybox:1.37
+        command: ["sh", "-c", "while true; do if wget -q -T 2 -O- http://meter-svc >/dev/null 2>&1; then echo \"$(date -u +%T) meter ok\"; else echo \"$(date -u +%T) ERROR: meter-svc did not answer\"; fi; sleep 3; done"]
+  YAML
+  kubectl -n mt-meter wait pod/meter pod/meter-watch --for=condition=Ready --timeout=150s
+body: |
+  The pod `meter` in the namespace `mt-meter` runs an nginx app on container port `80`, exposed inside the cluster by
+  the ClusterIP Service `meter-svc`. The pod `meter-watch` calls the app through `meter-svc` every few seconds.
+
+  Lately the logs of `meter-watch` show only errors. Read them, find the problem and fix it. Leave the pods as they are.
+checks:
+  - id: answers
+    description: meter-svc answers with the meter app
+    failMessage: A request to meter-svc from inside the namespace still does not reach the meter app.
+    wait: 30s
+    script: |
+      kubectl -n mt-meter exec meter-watch -- wget -q -T 3 -O- http://meter-svc | grep -qx 'meter ok'
+  - id: watch-ok
+    description: meter-watch logs successes again
+    failMessage: The newest lines of meter-watch's log are not successes yet.
+    wait: 30s
+    script: |
+      kubectl -n mt-meter logs meter-watch --tail=1 | grep -q 'meter ok'
+  - id: pods-kept
+    guard: true
+    description: The pods meter and meter-watch were left as they were
+    failMessage: The pod meter or meter-watch was replaced or changed. Fix the Service instead.
+    script: |
+      [ "$(kubectl -n mt-meter get pod meter -o jsonpath='{.metadata.labels.app}/{.spec.containers[0].ports[0].containerPort}')" = meter/80 ]
+      kubectl -n mt-meter get pod meter-watch >/dev/null
+solution: |
+  kubectl -n mt-meter patch service meter-svc -p '{"spec":{"selector":{"app":"meter"},"ports":[{"port":80,"targetPort":80}]}}'
+wrong:
+  - title: Fix only the selector
+    fails: answers
+    script: |
+      kubectl -n mt-meter patch service meter-svc -p '{"spec":{"selector":{"app":"meter"}}}'

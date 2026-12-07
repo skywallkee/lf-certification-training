@@ -6,7 +6,8 @@ import { useCallback, useEffect, useRef, useState, useTransition, type ReactNode
 import { AlertTriangle, BookOpen, CheckCircle2, ListChecks, Loader2, Play } from "lucide-react";
 import type { PlayerState } from "@lfct/labs/player";
 import { taskStates, type CheckResult } from "@lfct/labs/status";
-import { beginMockAction, checkMockTaskAction, submitMockAction } from "@/app/actions/mocks";
+import { beginMockAction, checkMockTaskAction, lockMockTaskAction, submitMockAction } from "@/app/actions/mocks";
+import { revealHintAction } from "@/app/actions/labs";
 import { BootProgress } from "@/components/labs/boot-progress";
 import { DocsPanel, type DocsLink } from "@/components/labs/docs-panel";
 import { ExercisePanel } from "@/components/labs/exercise-panel";
@@ -54,6 +55,17 @@ export interface MockPlayerProps {
   lastResults: CheckResult[];
   /** Where the learner was (task, flags, panel), saved on the server for resuming after a refresh. */
   playerState: PlayerState;
+  /** Configurable mock exams: one clock (default), a clock per task, or no clock (the clusters still close in the end). */
+  timeMode?: "exam" | "per-task" | "unlimited";
+  minutesPerTask?: number;
+  /** Per-task clocks: the task on screen, when its clock started, and the closed tasks. */
+  taskClock?: TaskClock | null;
+}
+
+export interface TaskClock {
+  index: number;
+  openedAt: string;
+  locked: string[];
 }
 
 /**
@@ -76,6 +88,12 @@ export function MockPlayer(props: MockPlayerProps) {
   const [starting, startStarting] = useTransition();
   const [grading, setGrading] = useState<null | "submit" | "time">(props.initial.ending ? "submit" : null);
   const [warning, setWarning] = useState<number | null>(null);
+  const perTask = props.timeMode === "per-task";
+  const unlimited = props.timeMode === "unlimited";
+  const [clock, setClock] = useState<TaskClock | null>(props.taskClock ?? null);
+  const [locking, setLocking] = useState(false);
+  const [taskLeft, setTaskLeft] = useState<number | null>(null);
+  const [hints, setHints] = useState<Record<string, string[]>>(() => Object.fromEntries(props.tasks.map((t) => [t.id, t.hints])));
   const submitForm = useRef<HTMLFormElement>(null);
   const toolbar = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLDivElement>(null);
@@ -186,9 +204,48 @@ export function MockPlayer(props: MockPlayerProps) {
         return;
       }
       setPoll((p) => ({ ...p, startedAt: out.startedAt, expiresAt: out.expiresAt }));
+      setClock(out.taskClock);
       // The task statements are rendered on the server and sent only now.
       router.refresh();
     });
+  };
+
+  // Per-task clocks: close the task on screen (time ran out, or the learner moved on). It is graded as it is now;
+  // the next task's clock starts. Closing the last task submits the exam.
+  const lockCurrent = useCallback(async () => {
+    if (!clock || locking) return;
+    const task = props.tasks[clock.index];
+    if (!task) return;
+    setLocking(true);
+    const out = await lockMockTaskAction(props.sessionId, task.id);
+    setLocking(false);
+    if (!out.ok) {
+      setNotice(out.error);
+      return;
+    }
+    setClock(out.taskClock);
+    if (out.done) {
+      setGrading((g) => g ?? "time");
+      submitForm.current?.requestSubmit();
+    }
+  }, [clock, locking, props.tasks, props.sessionId]);
+  useEffect(() => {
+    if (!perTask || !started || !clock || grading || !props.minutesPerTask) return;
+    const deadline = new Date(clock.openedAt).getTime() + props.minutesPerTask * 60_000;
+    const tick = () => {
+      const left = deadline - (Date.now() + skewMs);
+      setTaskLeft(Math.max(0, left));
+      if (left <= 0) void lockCurrent();
+    };
+    tick();
+    const t = setInterval(tick, 1000);
+    return () => clearInterval(t);
+  }, [perTask, started, clock, grading, props.minutesPerTask, skewMs, lockCurrent]);
+
+  const showHint = async (taskId: string) => {
+    const out = await revealHintAction(props.sessionId, taskId);
+    if (out.ok) setHints((h) => ({ ...h, [taskId]: [...(h[taskId] ?? []), out.text] }));
+    else setNotice(out.error);
   };
 
   // Practice mode: a task's check runs in the background on the lab controller and is followed here.
@@ -239,12 +296,35 @@ export function MockPlayer(props: MockPlayerProps) {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <ThemeToggle showLabel={false} />
-          <SessionTimer
-            expiresAt={started ? poll.expiresAt : null}
-            skewMs={skewMs}
-            what="exam"
-            waitingLabel={`${props.minutes} min · the clock starts when you press Start`}
-          />
+          {perTask && started && clock && taskLeft !== null && !grading ? (
+            <span
+              aria-label={`Task ${clock.index + 1} of ${props.tasks.length}: ${formatClock(taskLeft)} left on this task`}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-mono text-sm font-semibold tabular-nums",
+                taskLeft < 60_000 ? "bg-destructive-soft text-destructive" : "bg-primary-soft text-primary",
+              )}
+            >
+              Task {Math.min(clock.index + 1, props.tasks.length)}/{props.tasks.length} · {formatClock(taskLeft)}
+            </span>
+          ) : null}
+          {unlimited && started ? (
+            <span className="text-sm text-muted-foreground" title="The clusters still close after 4 hours.">
+              No time limit
+            </span>
+          ) : (
+            <SessionTimer
+              expiresAt={started ? poll.expiresAt : null}
+              skewMs={skewMs}
+              what="exam"
+              waitingLabel={
+                unlimited
+                  ? "No time limit · starts when you press Start"
+                  : perTask
+                    ? `${props.minutesPerTask} min per task · the clock starts when you press Start`
+                    : `${props.minutes} min · the clock starts when you press Start`
+              }
+            />
+          )}
           {started ? (
             <Dialog>
               <DialogTrigger asChild>
@@ -321,6 +401,7 @@ export function MockPlayer(props: MockPlayerProps) {
           clusters={props.clusters}
           taskCount={props.tasks.length}
           minutes={props.minutes}
+          timeLabel={unlimited ? "no time limit" : perTask ? `${props.minutesPerTask} minutes per task` : `${props.minutes} minutes`}
           docs={props.docs}
           startWindowMinutes={props.startWindowMinutes}
           skewMs={skewMs}
@@ -364,10 +445,24 @@ export function MockPlayer(props: MockPlayerProps) {
                   bodies={props.bodies}
                   states={states}
                   results={props.mode === "practice" ? results : []}
-                  hints={{}}
+                  hints={hints}
                   multiCluster={props.clusters.length > 1}
                   canAct={started}
-                  onShowHint={() => undefined}
+                  onShowHint={(taskId) => void showHint(taskId)}
+                  {...(perTask && clock
+                    ? {
+                        lockedTo: Math.min(clock.index, props.tasks.length - 1),
+                        footer: (
+                          <>
+                            <span className="text-[13px] text-muted-foreground">{en.mocks.perTaskNote}</span>
+                            <Button type="button" size="sm" variant="outline" disabled={locking || grading !== null} onClick={() => void lockCurrent()}>
+                              {locking ? <Loader2 aria-hidden="true" className="animate-spin motion-reduce:animate-none" /> : null}
+                              {clock.index >= props.tasks.length - 1 ? en.mocks.closeLastTask : en.mocks.closeTask}
+                            </Button>
+                          </>
+                        ),
+                      }
+                    : {})}
                   current={saved.current}
                   flags={flags}
                   onCurrentChange={(current) => save({ current })}
@@ -412,6 +507,7 @@ function PrepareScreen(props: {
   clusters: string[];
   taskCount: number;
   minutes: number;
+  timeLabel: string;
   docs: DocsLink[];
   startWindowMinutes: number;
   skewMs: number;
@@ -429,7 +525,7 @@ function PrepareScreen(props: {
             {en.mocks.rulesTitle}
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            {props.taskCount} tasks · {props.minutes} minutes · clusters {props.clusters.join(", ")}
+            {props.taskCount} tasks · {props.timeLabel} · clusters {props.clusters.join(", ")}
           </p>
         </div>
         <ul className="flex list-disc flex-col gap-2 pl-5 text-[15px]">
@@ -454,7 +550,7 @@ function PrepareScreen(props: {
               Your clusters are ready
             </h2>
             <p className="text-[15px] text-muted-foreground">
-              Press Start when you are ready. The {props.minutes}-minute clock starts then.
+              Press Start when you are ready. The clock ({props.timeLabel}) starts then.
             </p>
             <Button type="button" onClick={props.onStart} disabled={props.starting} className="self-start">
               {props.starting ? <Loader2 aria-hidden="true" className="animate-spin motion-reduce:animate-none" /> : <Play aria-hidden="true" />}
@@ -479,4 +575,9 @@ function PrepareScreen(props: {
       </div>
     </div>
   );
+}
+
+function formatClock(ms: number): string {
+  const total = Math.ceil(ms / 1000);
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
 }

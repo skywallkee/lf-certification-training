@@ -7,3 +7,5 @@ export * from "./authoring.ts";
 export * from "./quiz-mock.ts";
 export * from "./lesson-media.ts";
 export * from "./pronunciation.ts";
+export * from "./custom-mock.ts";
+export * from "./custom-mock-assemble.ts";

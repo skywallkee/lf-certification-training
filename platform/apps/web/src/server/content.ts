@@ -1,5 +1,5 @@
 import "server-only";
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, ne } from "drizzle-orm";
 import {
   certOfItem,
   hashOfItem,
@@ -223,8 +223,9 @@ export async function getItem(type: ItemType, id: string): Promise<LoadedItem | 
     const [row] = await db.select().from(quizMockTable).where(eq(quizMockTable.id, id));
     return row ? { meta: { type, id, title: row.title, certCode: row.certCode, origin: row.origin, published: row.published, mock: row.mock, file: row.file, knownIssue: false, updatedAt: row.updatedAt }, edit: quizMockEditOf(row) } : null;
   }
-  const [row] = await db.select().from(labTable).where(and(eq(labTable.id, id), eq(labTable.kind, type)));
-  return row ? { meta: { type, id, title: row.title, certCode: row.certCode, origin: row.origin, published: row.published, mock: row.mock, file: row.file, knownIssue: false, updatedAt: row.updatedAt }, edit: labEditOf(row) } : null;
+  // Exams put together for one attempt are not content: the editor never opens them.
+  const [row] = await db.select().from(labTable).where(and(eq(labTable.id, id), eq(labTable.kind, type), ne(labTable.origin, "generated")));
+  return row && row.origin !== "generated" ? { meta: { type, id, title: row.title, certCode: row.certCode, origin: row.origin, published: row.published, mock: row.mock, file: row.file, knownIssue: false, updatedAt: row.updatedAt }, edit: labEditOf(row) } : null;
 }
 
 /** True when any content table already uses this id for this type (labs and both kinds of mock exam share one id space). */
@@ -254,6 +255,7 @@ export async function listItems(): Promise<ItemMeta[]> {
     db
       .select({ id: labTable.id, title: labTable.title, kind: labTable.kind, certCode: labTable.certCode, origin: labTable.origin, published: labTable.published, mock: labTable.mock, file: labTable.file, updatedAt: labTable.updatedAt })
       .from(labTable)
+      .where(ne(labTable.origin, "generated"))
       .orderBy(asc(labTable.certCode), asc(labTable.title)),
     db
       .select({ id: quizMockTable.id, title: quizMockTable.title, certCode: quizMockTable.certCode, origin: quizMockTable.origin, published: quizMockTable.published, mock: quizMockTable.mock, file: quizMockTable.file, updatedAt: quizMockTable.updatedAt })
@@ -263,7 +265,7 @@ export async function listItems(): Promise<ItemMeta[]> {
   return [
     ...lessons.map((l) => ({ ...l, type: "lesson" as const, knownIssue: false })),
     ...questions.map(({ stem, knownIssue, ...q }) => ({ ...q, type: "question" as const, title: firstLine(stem), knownIssue: Boolean(knownIssue) })),
-    ...labs.map(({ kind, ...l }) => ({ ...l, type: kind, knownIssue: false })),
+    ...labs.flatMap(({ kind, origin, ...l }) => (origin === "generated" ? [] : [{ ...l, origin, type: kind, knownIssue: false }])),
     ...quizMocks.map((m) => ({ ...m, type: "quiz-mock" as const, knownIssue: false })),
   ];
 }

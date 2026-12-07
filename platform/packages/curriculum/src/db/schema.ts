@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import type { MockExamConfig } from "../custom-mock.ts";
 import type { Diagrams, Video } from "../lesson-media.ts";
 import {
   boolean,
@@ -297,9 +298,14 @@ export const lab = pgTable(
     kind: text("kind").$type<"lab" | "mock">().notNull().default("lab"),
     /** Mock exams: pass mark in percent. */
     passPercent: integer("pass_percent"),
+    /**
+     * Configurable mock exams only: the settings the learner picked. Such an exam is put together from the cert's task
+     * pool for one attempt (origin "generated", never published or listed).
+     */
+    examConfig: jsonb("exam_config").$type<MockExamConfig>(),
     mock: boolean("mock").notNull().default(false),
     /** "file": loaded from content/ by the ingest. "app": created or edited in the admin editor; the ingest leaves it alone. */
-    origin: text("origin").$type<"file" | "app">().notNull().default("file"),
+    origin: text("origin").$type<"file" | "app" | "generated">().notNull().default("file"),
     /** Drafts are hidden from learners until an admin publishes them. Ingested items are always published. */
     published: boolean("published").notNull().default(true),
     file: text("file").notNull(),
@@ -337,6 +343,46 @@ export const quizMock = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("quiz_mock_cert_idx").on(t.certCode)],
+);
+
+/**
+ * The mock exam task pools (content/mocks/<cert>/tasks, `format: task`). Configurable mock exams draw their tasks from
+ * here by domain and difficulty. A task's text and scripts may hold placeholders ({{cluster}}, {{controlplane}},
+ * {{node01}}, {{node02}}), filled in when the exam is put together.
+ */
+export const mockTask = pgTable(
+  "mock_task",
+  {
+    id: text("id").primaryKey(),
+    certCode: text("cert_code")
+      .notNull()
+      .references(() => certification.code),
+    /** The domain key of the competency: the pool the task belongs to. */
+    domain: text("domain").notNull(),
+    competency: text("competency").notNull(),
+    difficulty: text("difficulty").$type<"normal" | "difficult">().notNull(),
+    title: text("title").notNull(),
+    points: integer("points").notNull(),
+    minutes: integer("minutes").notNull(),
+    clusterSpec: jsonb("cluster_spec").$type<{ type: "k3s" | "kubeadm"; workers: number }>().notNull(),
+    exclusive: boolean("exclusive").notNull().default(false),
+    images: text("images").array().notNull().default([]),
+    setup: text("setup"),
+    workstationSetup: text("workstation_setup"),
+    solutions: jsonb("solutions").$type<LabScriptJson[]>().notNull(),
+    wrong: jsonb("wrong").$type<LabScriptJson[]>().notNull().default([]),
+    body: text("body").notNull(),
+    hints: text("hints").array().notNull().default([]),
+    doc: jsonb("doc").$type<DocLinkJson>(),
+    docs: jsonb("docs").$type<DocLinkJson[]>().notNull().default([]),
+    checks: jsonb("checks").$type<LabCheckJson[]>().notNull(),
+    mock: boolean("mock").notNull().default(false),
+    published: boolean("published").notNull().default(true),
+    file: text("file").notNull(),
+    contentHash: text("content_hash").notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("mock_task_pool_idx").on(t.certCode, t.domain, t.difficulty)],
 );
 
 /** One row per ingest run, for the admin page. */

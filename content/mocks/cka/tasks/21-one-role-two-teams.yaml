@@ -1,0 +1,64 @@
+format: task
+id: cka-mt-one-role-two-teams
+title: One role for two team namespaces
+competency: cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+difficulty: difficult
+points: 7
+minutes: 7
+setup: |
+  for ns in mt-ci mt-team-north mt-team-south mt-finance; do kubectl create namespace "$ns"; done
+  kubectl -n mt-ci create serviceaccount robot
+doc:
+  title: "Kubernetes docs: Using RBAC Authorization"
+  url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+body: |
+  The ServiceAccount `robot` in the namespace `mt-ci` runs the build pipelines of two teams. It must read
+  ConfigMaps (`get`, `list` and `watch`) in the namespaces `mt-team-north` and `mt-team-south`, and nothing
+  more: no other namespace, no other resource, no other verb.
+
+  The platform team wants a single definition of the permissions that both namespaces reuse:
+
+  1. Create a ClusterRole `mt-configmap-reader` with exactly those permissions.
+  2. Grant it to `robot` in the two team namespaces only, with bindings named `robot-reads-configmaps`.
+hints:
+  - "A RoleBinding may refer to a ClusterRole. The permissions then apply only in the RoleBinding's namespace."
+  - "`kubectl auth can-i ... --as=system:serviceaccount:<namespace>:<name>` checks your work."
+checks:
+  - id: role
+    description: The ClusterRole grants get, list and watch on configmaps only
+    failMessage: The ClusterRole mt-configmap-reader does not grant exactly get, list and watch on configmaps.
+    script: |
+      kubectl get clusterrole mt-configmap-reader -o json | jq -e '[.rules[] | {g: (.apiGroups // [""]), r: .resources, v: (.verbs | sort)}] == [{g: [""], r: ["configmaps"], v: ["get","list","watch"]}]' >/dev/null
+  - id: north
+    description: robot can list configmaps in mt-team-north
+    failMessage: The ServiceAccount robot cannot list ConfigMaps in mt-team-north.
+    script: |
+      [ "$(kubectl auth can-i list configmaps -n mt-team-north --as=system:serviceaccount:mt-ci:robot)" = yes ]
+      kubectl -n mt-team-north get rolebinding robot-reads-configmaps -o json | jq -e '.roleRef.kind == "ClusterRole" and .roleRef.name == "mt-configmap-reader"' >/dev/null
+  - id: south
+    description: robot can watch configmaps in mt-team-south
+    failMessage: The ServiceAccount robot cannot watch ConfigMaps in mt-team-south.
+    script: |
+      [ "$(kubectl auth can-i watch configmaps -n mt-team-south --as=system:serviceaccount:mt-ci:robot)" = yes ]
+      kubectl -n mt-team-south get rolebinding robot-reads-configmaps -o json | jq -e '.roleRef.kind == "ClusterRole" and .roleRef.name == "mt-configmap-reader"' >/dev/null
+  - id: scoped
+    description: robot cannot read configmaps elsewhere or change them
+    failMessage: robot can read ConfigMaps outside the two team namespaces, or change them, so the grant reaches too far.
+    script: |
+      [ "$(kubectl auth can-i list configmaps -n mt-finance --as=system:serviceaccount:mt-ci:robot)" = no ]
+      [ "$(kubectl auth can-i delete configmaps -n mt-team-north --as=system:serviceaccount:mt-ci:robot)" = no ]
+      [ "$(kubectl auth can-i list secrets -n mt-team-south --as=system:serviceaccount:mt-ci:robot)" = no ]
+solution: |
+  kubectl create clusterrole mt-configmap-reader --verb=get,list,watch --resource=configmaps
+  for ns in mt-team-north mt-team-south; do
+    kubectl -n "$ns" create rolebinding robot-reads-configmaps --clusterrole=mt-configmap-reader --serviceaccount=mt-ci:robot
+  done
+wrong:
+  - title: A ClusterRoleBinding instead of two RoleBindings
+    fails: scoped
+    script: |
+      kubectl create clusterrole mt-configmap-reader --verb=get,list,watch --resource=configmaps
+      kubectl create clusterrolebinding robot-reads-configmaps --clusterrole=mt-configmap-reader --serviceaccount=mt-ci:robot
+      for ns in mt-team-north mt-team-south; do
+        kubectl -n "$ns" create rolebinding robot-reads-configmaps --clusterrole=mt-configmap-reader --serviceaccount=mt-ci:robot
+      done

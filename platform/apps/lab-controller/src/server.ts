@@ -11,6 +11,7 @@ import type { TerminalRelay } from "./relay.ts";
  *   POST /sessions/:id/provision    start booting a `requested` session (202)
  *   POST /sessions/:id/check        start grading in the background (202, the run's progress); ?task=<id> grades one task (mock practice)
  *   GET  /sessions/:id/check        progress of the newest grading run: verdicts so far, checks still waiting, the score when done
+ *   POST /sessions/:id/lock?task=<id> per-task clocks: grade one task now and keep that grade (202)
  *   POST /sessions/:id/finish       start the final grading and the deletion in the background (202); the session's status tells the rest
  *   POST /sessions/:id/kill         delete resources without grading (admin)
  *
@@ -45,7 +46,7 @@ export function createServer(deps: {
         console.warn(`[relay] a terminal request arrived as plain HTTP, without "Upgrade: websocket" (connection: ${req.headers.connection ?? "none"}, upgrade: ${req.headers.upgrade ?? "none"}, via: ${req.headers.via ?? "none"})`);
         return send(426, { error: "the terminal needs a WebSocket connection" });
       }
-      const match = /^\/sessions\/([0-9a-f-]{36})\/(provision|check|finish|kill)$/.exec(url.pathname);
+      const match = /^\/sessions\/([0-9a-f-]{36})\/(provision|check|lock|finish|kill)$/.exec(url.pathname);
       const progress = match && req.method === "GET" && match[2] === "check";
       if (!match || (req.method !== "POST" && !progress)) return send(404, { error: "not found" });
       if (!authorized(req)) return send(401, { error: "unauthorized" });
@@ -56,6 +57,12 @@ export function createServer(deps: {
           return (await deps.sessions.startProvisioning(id)) ? send(202, { ok: true }) : send(409, { error: "session is not waiting to start" });
         case "check":
           return send(202, { progress: await deps.sessions.startCheck(id, url.searchParams.get("task") ?? undefined) });
+        case "lock": {
+          const task = url.searchParams.get("task");
+          if (!task) return send(400, { error: "name the task" });
+          await deps.sessions.lockTask(id, task);
+          return send(202, { ok: true });
+        }
         case "finish":
           return send(202, { ending: await deps.sessions.startEnd(id, "finished", "Finished by the learner.") });
         case "kill":

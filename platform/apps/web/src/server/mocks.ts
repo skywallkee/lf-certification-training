@@ -13,6 +13,22 @@ export async function listMocks(): Promise<LabRow[]> {
   return rows.sort((a, b) => a.certCode.localeCompare(b.certCode) || b.minutes - a.minutes || a.title.localeCompare(b.title));
 }
 
+/** The history series of a cert's configurable mock exams (they share one score trend). */
+export function customSeriesId(cert: string): string {
+  return `custom-${cert.toLowerCase()}`;
+}
+
+/** The series a mock attempt belongs to on the history page: its own mock, or its cert's custom series. */
+export function seriesIdOf(mock: Pick<LabRow, "id" | "origin" | "certCode">): string {
+  return mock.origin === "generated" ? customSeriesId(mock.certCode) : mock.id;
+}
+
+/** Authored mocks open as labs do (published, or for admins); an exam made for one attempt opens for its learner only. */
+export function canOpenMock(mock: Pick<LabRow, "origin" | "published" | "examConfig">, user: { id: string; role: string }): boolean {
+  if (mock.origin === "generated") return mock.examConfig?.owner === user.id || user.role === "admin";
+  return mock.published || user.role === "admin";
+}
+
 export async function getMock(id: string): Promise<LabRow | null> {
   const [row] = await getDb()
     .select()
@@ -107,8 +123,10 @@ export async function getMockHistory(userId: string): Promise<MockHistory[]> {
     .where(and(eq(labSession.userId, userId), ne(labSession.mode, "lab"), isNotNull(labSession.startedAt), isNotNull(labSession.score)))
     .orderBy(labSession.startedAt);
   if (sessions.length === 0) return [];
-  const [mocks, finals] = await Promise.all([
+  const generatedIds = [...new Set(sessions.map((s) => s.labId).filter((id) => id.startsWith("custom-")))];
+  const [mocks, generated, finals] = await Promise.all([
     listMocks(),
+    generatedIds.length > 0 ? db.select().from(labTable).where(and(inArray(labTable.id, generatedIds), eq(labTable.origin, "generated"))) : Promise.resolve([]),
     db
       .select({ sessionId: labCheckRun.sessionId, results: labCheckRun.results, id: labCheckRun.id })
       .from(labCheckRun)
@@ -130,5 +148,31 @@ export async function getMockHistory(userId: string): Promise<MockHistory[]> {
       }));
     if (graded.length > 0) out.push({ mock, graded });
   }
+  // Configurable mock exams: every attempt has an exam of its own, so they form one series per cert.
+  const byCert = new Map<string, LabRow[]>();
+  for (const g of generated) byCert.set(g.certCode, [...(byCert.get(g.certCode) ?? []), g]);
+  for (const [cert, exams] of byCert) {
+    const examById = new Map(exams.map((e) => [e.id, e]));
+    const graded = sessions
+      .filter((s) => examById.has(s.labId))
+      .map((s) => {
+        const exam = examById.get(s.labId)!;
+        return {
+          id: s.id,
+          at: s.startedAt!,
+          score: s.score!,
+          mode: s.mode,
+          passMark: exam.passPercent ?? 66,
+          domains: domainScores(exam.tasks, finalBySession.get(s.id) ?? []).map((d) => ({ domain: d.domain, percent: d.percent })),
+        };
+      });
+    const latest = exams.reduce((a, b) => (a.updatedAt > b.updatedAt ? a : b));
+    if (graded.length > 0) out.push({ mock: { ...latest, id: customSeriesId(cert), title: `Custom ${cert} mock exams`, summary: "Exams you put together on the setup screen." }, graded });
+  }
   return out;
+}
+
+/** A title for an attempt whose mock is not in the published list: a configurable exam, or a removed mock. */
+export function mockTitleFallback(a: { labId: string; certCode: string }): string {
+  return a.labId.startsWith("custom-") ? `Custom ${a.certCode} mock exam` : a.labId;
 }

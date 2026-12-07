@@ -130,3 +130,37 @@ test("the full KCNA mock draws what the sample bank holds and keeps the real exa
   await card.getByRole("button", { name: "Start the exam" }).click();
   await expect(page.getByRole("heading", { name: /^Question 1 of \d+$/ })).toBeVisible();
 });
+
+test("a learner builds a custom CKA mock: settings, per-task clock, closing tasks, results with the settings", async ({ page }) => {
+  test.setTimeout(90_000);
+  await signIn(page, "golden@example.com");
+  await page.goto("/mocks");
+  await page.getByRole("link", { name: /Build your own CKA mock exam/ }).click();
+  await expect(page).toHaveURL(/\/mocks\/custom\/cka/i);
+  await expectAccessible(page, "Custom mock setup");
+
+  await page.getByRole("button", { name: "Per-task sprint" }).click();
+  await page.getByLabel("Number of tasks", { exact: true }).fill("2");
+  await page.getByText(/^Practice mode/).click();
+  await expect(page.getByText("6 min per task (12 min)")).toBeVisible();
+  await page.getByRole("button", { name: "Prepare the exam" }).click();
+  await expect(page).toHaveURL(/\/mocks\/attempts\//, { timeout: 30_000 });
+
+  await page.getByRole("button", { name: "Start the exam" }).click({ timeout: 30_000 });
+  await page.locator("[data-region=terminal][data-state=connected]").waitFor({ timeout: 30_000 });
+  await expect(page.getByLabel(/^Task 1 of 2: \d+:\d\d left on this task$/)).toBeVisible();
+
+  await page.getByTestId("terminal").click();
+  await page.keyboard.type("solve");
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("terminal")).toContainText("Applied the reference solution");
+
+  // Closing a task grades it as it is now; the next task's clock starts and the closed one cannot be reopened.
+  await page.getByRole("button", { name: "Close task and go to the next" }).click();
+  await expect(page.getByLabel(/^Task 2 of 2: /)).toBeVisible();
+  await page.getByRole("button", { name: "Close the last task and submit" }).click();
+  await expect(page).toHaveURL(/\/mocks\/results\//, { timeout: 60_000 });
+  await expect(page.getByText("100%", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Your settings:/)).toBeVisible();
+  await expect(page.getByRole("link", { name: "New exam with these settings" })).toBeVisible();
+});

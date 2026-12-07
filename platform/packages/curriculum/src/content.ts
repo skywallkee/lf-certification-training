@@ -5,6 +5,9 @@ import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import * as z from "zod";
 import { KeySchema } from "./schema.ts";
+import { clusterNodeNames, fillPlaceholders, type ClusterSpec } from "./content-clusters.ts";
+
+export { clusterNodeNames, fillPlaceholders, type ClusterSpec };
 import type { Curriculum } from "./load.ts";
 import { DiagramsSchema, VideoSchema, lessonMediaProblems } from "./lesson-media.ts";
 
@@ -190,15 +193,6 @@ export const ClusterNameSchema = z
 export const CLUSTER_TYPES = ["k3s", "kubeadm"] as const;
 export type ClusterType = (typeof CLUSTER_TYPES)[number];
 
-/** How one cluster of a lab is built: its type and its worker nodes. */
-export interface ClusterSpec {
-  type: ClusterType;
-  workers: number;
-  /** kubeadm only: how many nodes, counted from the last, boot without kubeadm (installed, not joined). */
-  bare?: number;
-  /** kubeadm only: an HAProxy in front of every node's API server answers to the cluster's name. */
-  loadBalancer?: boolean;
-}
 
 /**
  * One cluster of a lab, written out: `{ name: k8s, type: kubeadm, workers: 2 }`. A plain name means one k3s node.
@@ -275,12 +269,6 @@ export function isBareCluster(spec: ClusterSpec): boolean {
   return (spec.bare ?? 0) >= spec.workers + 1;
 }
 
-/** The node names of one cluster, control plane first. See ClusterSpecSchema for the naming. */
-export function clusterNodeNames(name: string, spec: ClusterSpec, clusterCount: number): string[] {
-  const prefix = clusterCount > 1 ? `${name}-` : "";
-  const first = spec.type === "k3s" && spec.workers === 0 ? `${name}-node` : `${prefix}controlplane`;
-  return [first, ...Array.from({ length: spec.workers }, (_, i) => `${prefix}node${String(i + 1).padStart(2, "0")}`)];
-}
 
 /** A named shell script run in the workstation as the learner: a reference solution, or a tempting wrong answer. */
 const LabScriptSchema = z.string().trim().min(1);
@@ -416,6 +404,174 @@ export const QuizMockSchema = z
 
 export type QuizMockInput = z.infer<typeof QuizMockSchema>;
 
+/** How hard a mock exam task is: "normal" is pitched like the real exam, "difficult" a step harder. */
+export const MOCK_DIFFICULTIES = ["normal", "difficult"] as const;
+export type MockDifficulty = (typeof MOCK_DIFFICULTIES)[number];
+
+/**
+ * Placeholders a mock task's text and scripts may use, replaced when the task is put into an exam: the cluster
+ * (kubectl context) it runs on, and that cluster's node names (which carry the cluster's name when an exam boots
+ * several clusters).
+ */
+export const MOCK_TASK_PLACEHOLDERS = ["{{cluster}}", "{{controlplane}}", "{{node01}}", "{{node02}}"] as const;
+
+/**
+ * One task of a cert's mock exam pool. One YAML file per task under content/mocks/<cert>/tasks with `format: task`.
+ * Configurable mock exams draw their tasks from the pool by domain (from the task's competency), difficulty and
+ * count, so a task stands on its own: its own setup, solution and checks, and its own namespaces and object names,
+ * because tasks that are not `exclusive` share one cluster with the other tasks of the exam.
+ */
+export const MockTaskSchema = z
+  .strictObject({
+    format: z.literal("task"),
+    id: KeySchema,
+    title: z.string().trim().min(1).max(120),
+    /** The competency the task tests; its domain is the pool the task belongs to and groups the score. */
+    competency: CompetencyRefSchema,
+    difficulty: z.enum(MOCK_DIFFICULTIES),
+    /** The task's worth in points, like the percentages the real exam shows next to each task (4 to 13 in the CKA). */
+    points: z.int().min(1).max(20),
+    /** Minutes an exam-ready candidate needs: the per-task timer and the suggested exam length come from it. */
+    minutes: z.int().min(1).max(30),
+    /**
+     * The cluster the task needs: one k3s node unless it says otherwise. Tasks that share a cluster run on the
+     * largest cluster any of them needs, so a shared task must not depend on node names or the node count.
+     */
+    cluster: z
+      .strictObject({ type: z.enum(CLUSTER_TYPES).default("k3s"), workers: z.int().min(0).max(2).default(0) })
+      .default({ type: "k3s", workers: 0 }),
+    /**
+     * True when the task changes or breaks something cluster-wide (nodes, the control plane, kubelet, the default
+     * StorageClass): it gets a cluster of its own. An exam has at most two of these.
+     */
+    exclusive: z.boolean().default(false),
+    images: z.array(z.string().regex(/^[a-z0-9./_:-]+$/, "must be an image reference")).default([]),
+    /** Shell run in the grader before the exam starts, with the task's cluster as the current context. */
+    setup: z.string().trim().min(1).optional(),
+    /** Shell run on the workstation as the learner before the exam starts: files the task starts from (keep them in a folder named after the task). */
+    workstationSetup: z.string().trim().min(1).optional(),
+    solution: LabScriptSchema.optional(),
+    solutions: z.array(z.strictObject({ title: z.string().trim().min(1).max(120), script: LabScriptSchema })).min(1).max(4).optional(),
+    wrong: z.array(z.strictObject({ title: z.string().trim().min(1).max(120), fails: KeySchema, script: LabScriptSchema })).max(6).default([]),
+    /** Markdown task text, written like an exam task. */
+    body: z.string().trim().min(1),
+    /** Shown only when the learner turns hints on in the exam setup. Using one is recorded. */
+    hints: z.array(z.string().trim().min(1)).max(3).default([]),
+    /** The doc page that covers the task: linked from the results page when the task is missed. */
+    doc: DocLinkSchema.optional(),
+    /** Extra doc pages for the exam's docs pane. */
+    docs: z.array(DocLinkSchema).default([]),
+    checks: z.array(LabCheckSchema).min(1),
+    mock: z.boolean().default(false),
+  })
+  .superRefine((t, ctx) => {
+    const checkIds = t.checks.map((c) => c.id);
+    if (new Set(checkIds).size !== checkIds.length) ctx.addIssue({ code: "custom", path: ["checks"], message: "duplicate check id" });
+    if (t.checks.every((c) => c.guard)) ctx.addIssue({ code: "custom", path: ["checks"], message: "a task needs at least one check that is not a guard" });
+    if (Boolean(t.solution) === Boolean(t.solutions)) ctx.addIssue({ code: "custom", path: ["solutions"], message: "a task needs exactly one of solution or solutions" });
+    t.wrong.forEach((w, i) => {
+      if (!checkIds.includes(w.fails)) ctx.addIssue({ code: "custom", path: ["wrong", i, "fails"], message: `"${w.fails}" is not a check of this task` });
+    });
+    if (t.cluster.workers < 2 && /\{\{node02\}\}/.test(JSON.stringify(t))) {
+      ctx.addIssue({ code: "custom", path: ["cluster", "workers"], message: "{{node02}} needs a cluster with 2 workers" });
+    }
+    if (t.cluster.workers < 1 && /\{\{node01\}\}/.test(JSON.stringify(t))) {
+      ctx.addIssue({ code: "custom", path: ["cluster", "workers"], message: "{{node01}} needs a cluster with a worker" });
+    }
+    if (!t.exclusive && /\{\{(controlplane|node0[12])\}\}/.test(JSON.stringify(t))) {
+      ctx.addIssue({ code: "custom", path: ["exclusive"], message: "a task that names nodes changes or reads them: mark it exclusive so it gets its own cluster" });
+    }
+  });
+
+export type MockTaskInput = z.infer<typeof MockTaskSchema>;
+
+export interface MockTask extends MockTaskInput {
+  cert: string;
+  /** The domain key, from the competency (cka/<domain>/<competency>). */
+  domain: string;
+  file: string;
+  hash: string;
+}
+
+/** True for a file under content/mocks that is one task of a mock exam pool (it says `format: task`). */
+export function isMockTaskFile(raw: unknown): boolean {
+  return typeof raw === "object" && raw !== null && (raw as Record<string, unknown>).format === "task";
+}
+
+
+/** The columns of the mock_task table for a pool task. */
+export function mockTaskColumns(t: MockTask) {
+  return {
+    certCode: t.cert,
+    domain: t.domain,
+    competency: t.competency,
+    difficulty: t.difficulty,
+    title: t.title,
+    points: t.points,
+    minutes: t.minutes,
+    clusterSpec: { type: t.cluster.type, workers: t.cluster.workers },
+    exclusive: t.exclusive,
+    images: t.images,
+    setup: t.setup ?? null,
+    workstationSetup: t.workstationSetup ?? null,
+    solutions: labSolutions(t),
+    wrong: t.wrong,
+    body: t.body,
+    hints: t.hints,
+    doc: t.doc ?? null,
+    docs: t.docs,
+    checks: t.checks,
+    mock: t.mock,
+    file: t.file,
+    contentHash: t.hash,
+  };
+}
+
+/**
+ * A pool task as a lab of one task on its own cluster, for the lab self-test: the reference solution must pass every
+ * check and each wrong answer must fail its check, as for labs.
+ */
+export function mockTaskAsLab(t: MockTask): Lab {
+  const cluster = "k8s";
+  const nodes = clusterNodeNames(cluster, t.cluster, 1);
+  const fill = (s: string) => fillPlaceholders(s, { cluster, nodes });
+  const lab: Lab = {
+    id: t.id,
+    title: t.title,
+    summary: `Mock exam pool task (${t.difficulty}).`,
+    tier: 1,
+    minutes: Math.max(5, t.minutes),
+    lessons: [],
+    competencies: [t.competency],
+    docs: t.docs,
+    clusters: t.cluster.type === "k3s" && t.cluster.workers === 0 ? [cluster] : [{ name: cluster, type: t.cluster.type, workers: t.cluster.workers }],
+    images: t.images,
+    ...(t.setup ? { setup: fill(t.setup) } : {}),
+    ...(t.workstationSetup ? { workstationSetup: fill(t.workstationSetup) } : {}),
+    ...(t.solution ? { solution: fill(t.solution) } : {}),
+    ...(t.solutions ? { solutions: t.solutions.map((s) => ({ ...s, script: fill(s.script) })) } : {}),
+    wrong: t.wrong.map((w) => ({ ...w, script: fill(w.script) })),
+    tasks: [
+      {
+        id: "task",
+        title: t.title,
+        weight: 100,
+        body: fill(t.body),
+        hints: t.hints.map(fill),
+        competency: t.competency,
+        ...(t.doc ? { doc: t.doc } : {}),
+        checks: t.checks.map((c) => JSON.parse(fill(JSON.stringify(c))) as LabCheck),
+      },
+    ],
+    mock: t.mock,
+    kind: "mock",
+    cert: t.cert,
+    file: t.file,
+    hash: t.hash,
+  };
+  return lab;
+}
+
 export type LabInput = z.infer<typeof LabSchema>;
 
 /** A task's text, whichever field holds it. */
@@ -516,6 +672,8 @@ export interface Content {
   questions: Question[];
   labs: Lab[];
   quizMocks: QuizMock[];
+  /** The mock exam task pools of every cert (content/mocks/<cert>/tasks). */
+  mockTasks: MockTask[];
 }
 
 export class ContentError extends Error {
@@ -574,6 +732,7 @@ export async function loadContent(curriculum: Curriculum, opts: LoadContentOptio
   const questions: Question[] = [];
   const labs: Lab[] = [];
   const quizMocks: QuizMock[] = [];
+  const mockTasks: MockTask[] = [];
   const rel = (full: string) =>
     full.startsWith(TEST_FIXTURES_DIR + path.sep)
       ? `test-fixtures/${path.relative(TEST_FIXTURES_DIR, full).split(path.sep).join("/")}`
@@ -666,6 +825,21 @@ export async function loadContent(curriculum: Curriculum, opts: LoadContentOptio
       problems.push(`${file}: YAML parse error: ${(err as Error).message}`);
       continue;
     }
+    if (kind === "mock" && isMockTaskFile(raw)) {
+      const mt = MockTaskSchema.safeParse(raw);
+      if (!mt.success) {
+        problems.push(...mt.error.issues.map((i) => `${file}: ${i.path.join(".") || "(root)"}: ${i.message}`));
+        continue;
+      }
+      const t = mt.data;
+      if (labIds.has(t.id)) problems.push(`${file}: duplicate mock task, mock or lab id ${t.id}`);
+      labIds.add(t.id);
+      checkRefs(file, "competency", [t.competency]);
+      if (t.mock && !file.includes("/sample/")) problems.push(`${file}: mock tasks marked mock belong under a sample/ folder`);
+      if (!t.mock && file.includes("/sample/")) problems.push(`${file}: files under sample/ must set mock: true`);
+      mockTasks.push({ ...t, cert: certOf(t.competency), domain: t.competency.split("/")[1]!, file, hash: hashOf(t) });
+      continue;
+    }
     if (kind === "mock" && isQuizMockFile(raw)) {
       const qm = QuizMockSchema.safeParse(raw);
       if (!qm.success) {
@@ -716,7 +890,7 @@ export async function loadContent(curriculum: Curriculum, opts: LoadContentOptio
   }
 
   if (problems.length > 0) throw new ContentError(problems);
-  return { lessons, lessonSections, questions, labs, quizMocks };
+  return { lessons, lessonSections, questions, labs, quizMocks, mockTasks };
 }
 
 /**

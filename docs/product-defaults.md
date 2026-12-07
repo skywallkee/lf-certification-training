@@ -25,6 +25,9 @@ named next to it.
 | B3 | 2 exam and 2 practice attempts per cert per month, counted at Start | `MOCK_EXAMS_PER_MONTH`, `MOCK_PRACTICE_PER_MONTH` |
 | B4 | Start now on a prepare screen; timer starts when clusters are healthy; 15 minutes to begin | mock prepare screen |
 | B5 | Leaving the window is logged and shown only in results | mock results |
+| B6 | Custom mock exams (ADR 0038) start from the exam-like preset: 16 tasks, exam domain weights, normal difficulty, 120 minutes for the whole exam, no hints, new tasks first | `defaultMockConfig` |
+| B7 | Per-task timer: a task closes and is graded when its time runs out or the learner closes it; it cannot be reopened | mock player, `lockTask` |
+| B8 | "No time limit" still ends an exam after 4 hours to free its clusters | `UNLIMITED_MINUTES` |
 
 ## C. Labs (ADR 0010)
 

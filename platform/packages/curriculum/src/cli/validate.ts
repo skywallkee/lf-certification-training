@@ -12,7 +12,7 @@ try {
   const golden = programMembers(curriculum, "golden-kubestronaut");
   console.log(
     `OK: ${curriculum.certs.size} certifications, ${curriculum.competencies.size} competencies, ` +
-      `${golden.length} in Golden Kubestronaut. ${content.lessons.length} lessons, ${content.questions.length} questions, ${content.labs.filter((l) => l.kind === "lab").length} labs, ${content.labs.filter((l) => l.kind === "mock").length} practical and ${content.quizMocks.length} multiple-choice mock exams ` +
+      `${golden.length} in Golden Kubestronaut. ${content.lessons.length} lessons, ${content.questions.length} questions, ${content.labs.filter((l) => l.kind === "lab").length} labs, ${content.labs.filter((l) => l.kind === "mock").length} practical and ${content.quizMocks.length} multiple-choice mock exams, ${content.mockTasks.length} mock exam pool tasks ` +
       `(${[...content.lessons, ...content.questions, ...content.labs, ...content.quizMocks].filter((i) => i.mock).length} sample items). ` +
       `Test fixtures: ${fixtures.questions.length - content.questions.length} questions, ${fixtures.labs.length - content.labs.length} labs and practical mock exams, ` +
       `${fixtures.quizMocks.length - content.quizMocks.length} multiple-choice mock exams.`,

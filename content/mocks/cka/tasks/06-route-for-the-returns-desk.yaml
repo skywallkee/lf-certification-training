@@ -1,0 +1,140 @@
+format: task
+id: cka-mt-route-for-the-returns-desk
+title: A route for the returns desk
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: normal
+points: 6
+minutes: 6
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: HTTP routing"
+  url: https://gateway-api.sigs.k8s.io/guides/http-routing/
+setup: |
+  kubectl create namespace mt-edge
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: returns-echo
+    namespace: mt-edge
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=returns path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: returns-desk
+    namespace: mt-edge
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: returns-desk }
+    template:
+      metadata:
+        labels: { app: returns-desk }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: returns-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: returns-desk
+    namespace: mt-edge
+  spec:
+    selector: { app: returns-desk }
+    ports:
+      - port: 8080
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: edge
+    namespace: mt-edge
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes:
+          namespaces:
+            from: Same
+  YAML
+  kubectl -n mt-edge rollout status deployment/returns-desk --timeout=150s
+body: |
+  The Gateway `edge` in the namespace `mt-edge` accepts HTTP on port 80.
+
+  Create an HTTPRoute named `returns-route` in `mt-edge` that sends the traffic arriving at `edge` to the Service
+  `returns-desk` on port `8080`, but only for requests with the host name `returns.larkspur.example`.
+
+  The Gateway answers on the cluster's own address. Test it with
+  `curl -H 'Host: returns.larkspur.example' http://{{cluster}}/`.
+checks:
+  - id: route
+    description: The route returns-route is accepted by the Gateway edge
+    failMessage: There is no HTTPRoute returns-route in mt-edge accepted by the Gateway edge.
+    wait: 20s
+    script: |
+      kubectl -n mt-edge get httproute returns-route -o jsonpath='{range .status.parents[*]}{.parentRef.name}={.conditions[?(@.type=="Accepted")].status}{"\n"}{end}' | grep -qx 'edge=True'
+  - id: reaches
+    description: returns.larkspur.example reaches the returns desk
+    failMessage: A request for returns.larkspur.example through the Gateway does not reach the returns desk.
+    wait: 30s
+    script: |
+      curl -s -m 5 -H 'Host: returns.larkspur.example' http://{{cluster}}/label/7 | grep -qx 'app=returns path=/label/7'
+  - id: only-host
+    description: Other host names do not reach the returns desk
+    failMessage: Requests for other host names reach the returns desk. Name the host in the route.
+    script: |
+      if curl -s -m 5 -H 'Host: mt-other.larkspur.example' http://{{cluster}}/ | grep -q 'app=returns'; then exit 1; fi
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: returns-route
+    namespace: mt-edge
+  spec:
+    parentRefs:
+      - name: edge
+    hostnames:
+      - returns.larkspur.example
+    rules:
+      - backendRefs:
+          - name: returns-desk
+            port: 8080
+  YAML
+wrong:
+  - title: No host name
+    fails: only-host
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: returns-route
+        namespace: mt-edge
+      spec:
+        parentRefs:
+          - name: edge
+        rules:
+          - backendRefs:
+              - name: returns-desk
+                port: 8080
+      YAML

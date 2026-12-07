@@ -5,7 +5,7 @@ import { START_WINDOW_MINUTES, docsViewerUrl, isActive, parseDocsHosts, parsePla
 import { MockPlayer } from "@/components/mocks/mock-player";
 import { Markdown } from "@/components/markdown";
 import { env } from "@/env";
-import { getLab, getSession } from "@/server/labs";
+import { getHintUses, getLab, getSession } from "@/server/labs";
 import { getLastChecksPerTask } from "@/server/mocks";
 import { requireUser } from "@/server/session";
 
@@ -19,17 +19,19 @@ export default async function MockAttemptPage({ params }: { params: Promise<{ id
   if (!session) notFound();
   if (session.mode === "lab") redirect(`/labs/sessions/${id}`);
   if (!isActive(session.status) && session.status !== "failed") redirect(`/mocks/results/${id}`);
-  const lab = await getLab(session.labId);
+  const [lab, hintUses] = await Promise.all([getLab(session.labId), getHintUses(id)]);
   if (!lab) notFound();
   const started = session.startedAt !== null;
+  const usedHints = (taskId: string, all: string[]) => all.slice(0, hintUses.filter((h) => h.taskId === taskId).length);
 
   // Only what the learner may see. Task statements appear after Start; checks and the solution stay here.
   const tasks = lab.tasks.map((t) => ({
     id: t.id,
     title: started ? t.title : "",
     weight: t.weight,
-    hintsTotal: 0,
-    hints: [],
+    // Authored mocks have no hints; a configurable exam has them when the learner turned hints on.
+    hintsTotal: started ? t.hints.length : 0,
+    hints: started ? usedHints(t.id, t.hints) : [],
     cluster: t.cluster ?? lab.clusters[0] ?? "k8s",
     checks: t.checks.map((c) => ({ id: c.id })),
   }));
@@ -67,6 +69,9 @@ export default async function MockAttemptPage({ params }: { params: Promise<{ id
       }}
       lastResults={last}
       playerState={parsePlayerState(session.playerState, lab.tasks.map((t) => t.id))}
+      timeMode={lab.examConfig?.timeMode ?? "exam"}
+      minutesPerTask={lab.examConfig?.minutesPerTask ?? 0}
+      taskClock={session.taskClock ?? null}
     />
   );
 }

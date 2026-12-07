@@ -147,6 +147,17 @@ export const en = {
     warn: (minutes: number) => `${minutes} minutes left.`,
     checkTask: "Check this task",
     noFeedback: "Exam mode: no feedback until you submit. Flag tasks to come back to them.",
+    perTaskNote: "Each task has its own clock. Once it closes you cannot come back to it.",
+    closeTask: "Close task and go to the next",
+    closeLastTask: "Close the last task and submit",
+  },
+  customMocks: {
+    title: (cert: string) => `Build a ${cert} mock exam`,
+    lead: "Pick the time, the difficulty and the domains. Tasks are drawn from the pool for your settings, so every exam is different.",
+    cardTitle: (cert: string) => `Build your own ${cert} mock exam`,
+    cardBody: "Choose the time, difficulty, domains and number of tasks. Tasks come from the pool, unseen ones first.",
+    empty: "The pool has no task for these settings. Pick another difficulty or turn more domains on.",
+    tooBig: "These tasks need more clusters than this server can run at once. Pick fewer tasks that need a cluster of their own, or ask the admin to raise LAB_MAX_CLUSTERS.",
   },
   quizMocks: {
     lead: "Timed multiple-choice exams for the knowledge certs, drawn from the question bank by domain weight. No feedback until you submit. They need no lab, so there is no monthly limit.",
