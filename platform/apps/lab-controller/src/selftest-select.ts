@@ -17,10 +17,17 @@ export interface SelftestArgs {
    * engine, so every lab still boots and passes while the slow wrong answers wait for the nightly run.
    */
   wrongFilesFrom?: string;
+  /** Keep only the labs that boot a cluster of this type (k3s, kubeadm), plus those named by --wrong-files-from. */
+  clusterType?: string;
+  /**
+   * Keep, for each cluster type, the cheapest lab that has wrong answers, plus those named by --wrong-files-from:
+   * enough to show that a change to the self-test itself still boots, grades and rejects.
+   */
+  smoke: boolean;
 }
 
 export function parseSelftestArgs(argv: string[]): SelftestArgs {
-  const args: SelftestArgs = { ids: [], list: false, clusterTypes: false, units: 1 };
+  const args: SelftestArgs = { ids: [], list: false, clusterTypes: false, units: 1, smoke: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--list") args.list = true;
@@ -33,6 +40,11 @@ export function parseSelftestArgs(argv: string[]): SelftestArgs {
       const file = argv[++i];
       if (!file) throw new Error("--wrong-files-from needs a file");
       args.wrongFilesFrom = file;
+    } else if (a === "--smoke") args.smoke = true;
+    else if (a === "--cluster-type") {
+      const type = argv[++i];
+      if (!type) throw new Error("--cluster-type needs a type, for example kubeadm");
+      args.clusterType = type;
     } else if (a === "--units") {
       const units = Number(argv[++i]);
       if (!Number.isInteger(units) || units < 1) throw new Error("--units needs a whole number of 1 or more");
@@ -84,6 +96,30 @@ export function selectLabs<L extends { id: string; file: string }>(
     if (target === shard.index - 1) mine.add(l.id);
   }
   return chosen.filter((l) => mine.has(l.id));
+}
+
+/**
+ * Narrows the labs before they are split over shards: `clusterType` keeps the labs that boot such a cluster, `smoke`
+ * keeps the cheapest lab with wrong answers per cluster type. Labs in `always` (the changed ones) are kept either way.
+ */
+export function narrowLabs<L extends { id: string; wrong: unknown[] }>(
+  labs: L[],
+  opts: { clusterType?: string; smoke?: boolean; types: (lab: L) => string[]; cost: (lab: L) => number; always?: (lab: L) => boolean },
+): L[] {
+  const always = opts.always ?? (() => false);
+  let kept = labs;
+  if (opts.clusterType) kept = kept.filter((l) => always(l) || opts.types(l).includes(opts.clusterType!));
+  if (opts.smoke) {
+    const picks = new Set<string>();
+    for (const type of new Set(kept.flatMap(opts.types))) {
+      const cheapest = kept
+        .filter((l) => l.wrong.length > 0 && opts.types(l).includes(type))
+        .sort((a, b) => opts.cost(a) - opts.cost(b) || a.id.localeCompare(b.id))[0];
+      if (cheapest) picks.add(cheapest.id);
+    }
+    kept = kept.filter((l) => always(l) || picks.has(l.id));
+  }
+  return kept;
 }
 
 /**

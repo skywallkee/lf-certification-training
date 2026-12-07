@@ -4,7 +4,7 @@
  * apply the reference solution as the learner, grade again (every check must pass), and delete the session.
  *
  *   pnpm --filter @lfct/lab-controller selftest [lab-id ...] [--files-from <list>] [--wrong-files-from <list>]
- *     [--shard <i>/<n>] [--units <n>] [--list | --cluster-types]
+ *     [--cluster-type <type>] [--smoke] [--shard <i>/<n>] [--units <n>] [--list | --cluster-types]
  *
  * `--files-from` keeps only the labs whose file is named in a list of repository paths, one per line (CI passes
  * the files a pull request changed). `--shard 2/4` keeps every fourth lab, starting at the second, so that a full
@@ -12,6 +12,8 @@
  * `--units 3` runs attempts side by side while their clusters fit in 3 capacity units (a k3s node is 1, a two-node
  * kubeadm cluster 3); each attempt's output is printed in one block once it ends. `--wrong-files-from` tests the
  * wrong answers only of the labs whose file it lists (the others run their reference solutions only).
+ * `--cluster-type kubeadm` keeps the labs that boot such a cluster, and `--smoke` the cheapest lab with wrong answers
+ * per cluster type; both keep the labs `--wrong-files-from` lists.
  *
  * A wrong answer is graded as before, but each check waits about twice as long as the first reference solution
  * needed to pass it (never more than its own `wait`): a check the solution passes in 5 s does not need two minutes
@@ -26,7 +28,7 @@ import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { capacityUnits, type ClusterSpec, clusterSpecs, labColumns, labSolutions, loadContent, loadCurriculum, mockTaskAsLab } from "@lfct/curriculum";
 import { loadConfig } from "./config.ts";
-import { labInFiles, parseSelftestArgs, selectLabs, UnitPool, wrongAnswerWait } from "./selftest-select.ts";
+import { labInFiles, narrowLabs, parseSelftestArgs, selectLabs, UnitPool, wrongAnswerWait } from "./selftest-select.ts";
 import type { LabRow } from "./db.ts";
 import { runChecks, runSolution, waitSeconds } from "./grader.ts";
 import { DockerProvider } from "./provider/docker.ts";
@@ -55,7 +57,14 @@ const labCost = (l: LabInput) => {
   return labSolutions(l).length * (boot + 30) + (testsWrong(l) ? l.wrong.length * (boot + 45) : 0);
 };
 // Mock exam pool tasks are tested one by one, each as a lab of one task on its own cluster.
-const labs = selectLabs([...content.labs, ...content.mockTasks.map(mockTaskAsLab)], { ...args, ...(changed ? { files: changed } : {}), cost: labCost });
+const narrowed = narrowLabs([...content.labs, ...content.mockTasks.map(mockTaskAsLab)], {
+  ...(args.clusterType ? { clusterType: args.clusterType } : {}),
+  smoke: args.smoke,
+  types: (l) => Object.values(clusterSpecs(l)).map((s) => s.type),
+  cost: labCost,
+  ...(wrongFiles ? { always: (l: LabInput) => labInFiles(l, wrongFiles) } : {}),
+});
+const labs = selectLabs(narrowed, { ...args, ...(changed ? { files: changed } : {}), cost: labCost });
 if (args.list) {
   for (const l of labs) console.log(l.id);
   process.exit(0);
@@ -65,7 +74,7 @@ if (args.clusterTypes) {
   process.exit(0);
 }
 if (labs.length === 0) {
-  if (changed || args.shard) {
+  if (changed || args.shard || args.smoke || args.clusterType) {
     console.log("No lab to test here.");
     process.exit(0);
   }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { labInFiles, parseSelftestArgs, selectLabs, UnitPool, wrongAnswerWait } from "../src/selftest-select.ts";
+import { labInFiles, narrowLabs, parseSelftestArgs, selectLabs, UnitPool, wrongAnswerWait } from "../src/selftest-select.ts";
 
 const labs = [
   { id: "cka-b", file: "labs/cka/45-b.yaml" },
@@ -17,7 +17,9 @@ describe("parseSelftestArgs", () => {
       list: true,
       clusterTypes: false,
       units: 1,
+      smoke: false,
     });
+    expect(parseSelftestArgs(["--smoke", "--cluster-type", "kubeadm"])).toMatchObject({ smoke: true, clusterType: "kubeadm" });
     expect(parseSelftestArgs(["--units", "6", "--wrong-files-from", "wrong.txt"])).toMatchObject({ units: 6, wrongFilesFrom: "wrong.txt" });
     expect(parseSelftestArgs(["--cluster-types"])).toMatchObject({ list: false, clusterTypes: true });
   });
@@ -100,5 +102,25 @@ describe("UnitPool", () => {
     expect(results).toEqual(["big", "small", "second big", "huge"]);
     expect(order).toEqual(["big", "small", "second big", "huge"]);
     expect(peak).toBe(2);
+  });
+});
+
+describe("narrowLabs", () => {
+  const pool = [
+    { id: "k3s-cheap", wrong: [1], type: "k3s", cost: 10 },
+    { id: "k3s-dear", wrong: [1], type: "k3s", cost: 50 },
+    { id: "k3s-no-wrong", wrong: [], type: "k3s", cost: 1 },
+    { id: "kubeadm-a", wrong: [1], type: "kubeadm", cost: 90 },
+    { id: "kubeadm-b", wrong: [1], type: "kubeadm", cost: 70 },
+  ];
+  const base = { types: (l: (typeof pool)[number]) => [l.type], cost: (l: (typeof pool)[number]) => l.cost };
+
+  it("keeps the labs of one cluster type, and the changed ones", () => {
+    expect(narrowLabs(pool, { ...base, clusterType: "kubeadm" }).map((l) => l.id)).toEqual(["kubeadm-a", "kubeadm-b"]);
+    expect(narrowLabs(pool, { ...base, clusterType: "kubeadm", always: (l) => l.id === "k3s-dear" }).map((l) => l.id)).toEqual(["k3s-dear", "kubeadm-a", "kubeadm-b"]);
+  });
+
+  it("keeps the cheapest lab with wrong answers per type for a smoke run", () => {
+    expect(narrowLabs(pool, { ...base, smoke: true }).map((l) => l.id)).toEqual(["k3s-cheap", "kubeadm-b"]);
   });
 });
