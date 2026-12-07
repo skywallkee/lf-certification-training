@@ -379,8 +379,8 @@ Things to know when writing checks:
   `helm repo add larkspur http://k8s:30080`. List `nginx:1.29-alpine` in `images`, it serves the repository. The
   mirror holds Larkspur's own charts (in [`platform/lab-image/charts`](../platform/lab-image/charts)): `storefront`
   (versions 1.0.0, 1.1.0 and 1.2.0, whose image does not exist) and `stock-sync` (0.4.0 and 0.5.0, whose CRD is a
-  template switched by the value `crds.install`, so `--skip-crds` does not leave it out), and the upstream
-  `metrics-server` chart 3.14.0. Add a
+  template switched by the value `crds.install`, so `--skip-crds` does not leave it out), the upstream
+  `metrics-server` chart 3.14.0 and the `cert-manager` chart v1.21.3 (images on quay.io). Add a
   chart there, and its images to the lab's `images`. The grader and the workstation both have Helm 4.
 - **Operator labs** install from release manifests baked into the image under `/opt/operators` (today the RabbitMQ
   Cluster Operator 2.19.2, the last release with its image on Docker Hub). The operator and the images it starts go
