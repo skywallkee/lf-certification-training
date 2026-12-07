@@ -9,7 +9,7 @@
  * `--files-from` keeps only the labs whose file is named in a list of repository paths, one per line (CI passes
  * the files a pull request changed). `--shard 2/4` keeps every fourth lab, starting at the second, so that a full
  * run can be split over parallel jobs; the split balances the labs' estimated cost, so the jobs end together.
- * `--units 6` runs attempts side by side while their clusters fit in 6 capacity units (a k3s node is 1, a two-node
+ * `--units 3` runs attempts side by side while their clusters fit in 3 capacity units (a k3s node is 1, a two-node
  * kubeadm cluster 3); each attempt's output is printed in one block once it ends. `--wrong-files-from` tests the
  * wrong answers only of the labs whose file it lists (the others run their reference solutions only).
  *
