@@ -1,15 +1,17 @@
 name: Labs
 
 # Proves labs and practical mock exams on real clusters: unsolved a lab must not pass, every reference solution must
-# pass every check, and every wrong answer must fail the check it names. Each attempt boots a cluster of its own, so
-# a pull request tests only the labs it changed. When it changes the lab engine, every lab runs its reference
-# solutions (and the changed labs their wrong answers too); every lab is tested in full each night, on demand, and
-# whenever the grader or the self-test itself changes. Work is split over parallel jobs balanced by estimated cost,
+# pass every check, and every wrong answer must fail the check it names. Each attempt boots a cluster of its own, so a
+# pull request tests only what its changes can break:
+# - lab or mock files: those labs, in full;
+# - the lab engine (provider, grader, tools image): every lab runs its reference solutions, the changed labs in full;
+# - the kubeadm node image or its provider: the same, for the labs on a kubeadm cluster only;
+# - the self-test, this workflow or the content schema: one cheap lab per cluster type, in full (a smoke run);
+# - anything else: nothing.
+# Every lab is tested in full each night and on demand. Work is split over parallel jobs balanced by estimated cost,
 # and each job runs several clusters at once.
 on:
   pull_request:
-  push:
-    branches: [main]
   schedule:
     - cron: "17 2 * * *"
   workflow_dispatch:
@@ -22,24 +24,27 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Parallel jobs for a full run, and how many changed lab files one job takes on a pull request. A public repository
-  # gets 20 jobs at once. Measured: a job of 1/8 of every lab took about 50 min at 3 units, so 12 jobs end in about
-  # 35 min; full runs come only at night, on demand and on grader changes, so two rarely overlap.
+  # Parallel jobs for a full run and for a run of every lab's solutions, and how many changed lab files one job takes.
+  # A public repository gets 20 jobs at once. Measured: a job of 1/8 of every lab took about 50 min at 3 units.
   FULL_SHARDS: 12
+  ENGINE_SHARDS: 8
+  KUBEADM_SHARDS: 4
   FILES_PER_SHARD: 4
   # Clusters one job runs at once, in capacity units (a k3s node is 1, a two-node kubeadm cluster 3). The runners
   # have 4 CPUs and 16 GB; at 6 units about one boot in six timed out and network checks timed out under load.
   SELFTEST_UNITS: 3
-  # A change to any of these changes how a check is graded, so every wrong answer is tested again: a full run.
-  GRADER_PATHS: >-
-    ^(platform/apps/lab-controller/src/(grader\.ts|selftest)
-    |platform/packages/labs/src/)
-  # A change to any of these can break every lab: every lab runs its reference solutions.
+  # Can break any lab: every lab runs its reference solutions.
   ENGINE_PATHS: >-
-    ^(platform/apps/lab-controller/src/(provider/|grader\.ts|selftest|config\.ts)
+    ^(platform/apps/lab-controller/src/(provider/(docker|types)\.ts|grader\.ts|config\.ts)
     |platform/lab-image/
-    |platform/kubeadm-node/
-    |platform/packages/labs/src/
+    |platform/packages/labs/src/)
+  # Can break only the labs on a kubeadm cluster.
+  KUBEADM_PATHS: >-
+    ^(platform/kubeadm-node/
+    |platform/apps/lab-controller/src/provider/kubeadm\.ts)
+  # The self-test and how it picks labs: a smoke run shows it still boots, grades and rejects.
+  SMOKE_PATHS: >-
+    ^(platform/apps/lab-controller/src/selftest
     |platform/packages/curriculum/src/content\.ts
     |\.github/workflows/labs\.yml)
 
@@ -59,34 +64,30 @@ jobs:
       - id: plan
         env:
           EVENT: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
         run: |
           mode=full
           lab_files='^(content/(labs|mocks)/|platform/packages/curriculum/test/fixtures/sample-content/(labs|mocks)/).*\.ya?ml$'
+          touch changed.txt
           if [ "$EVENT" = pull_request ]; then
             # The checkout is the merge of the pull request into its base: the first parent is the base.
             git diff --name-only HEAD^1 HEAD > changed.txt
             mode=changed
-          elif [ "$EVENT" = push ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            git diff --name-only "$BEFORE" HEAD > changed.txt
-            mode=changed
           fi
+          matches() { grep -qE "$(printf '%s' "$1" | tr -d ' \n')" changed.txt; }
+          labs=$(grep -cE "$lab_files" changed.txt || true)
+          per_files=$(( (labs + FILES_PER_SHARD - 1) / FILES_PER_SHARD ))
           total=$FULL_SHARDS
           if [ "$mode" = changed ]; then
-            if grep -qE "$(printf '%s' "$GRADER_PATHS" | tr -d ' \n')" changed.txt; then
-              mode=full
-            elif grep -qE "$(printf '%s' "$ENGINE_PATHS" | tr -d ' \n')" changed.txt; then
-              # Every lab boots and passes; only the changed labs test their wrong answers (the nightly run tests all).
-              mode=engine
-            else
-              labs=$(grep -cE "$lab_files" changed.txt || true)
-              total=$(( (labs + FILES_PER_SHARD - 1) / FILES_PER_SHARD ))
-              [ "$total" -gt "$FULL_SHARDS" ] && total=$FULL_SHARDS
-              if [ "$labs" -eq 0 ]; then mode=none; total=1; fi
+            if matches "$ENGINE_PATHS"; then mode=engine; total=$ENGINE_SHARDS
+            elif matches "$KUBEADM_PATHS"; then mode=kubeadm; total=$KUBEADM_SHARDS
+            elif matches "$SMOKE_PATHS"; then mode=smoke; total=$(( per_files > 0 ? per_files : 1 ))
+            elif [ "$labs" -gt 0 ]; then total=$per_files
+            else mode=none; total=1
             fi
+            [ "$total" -gt "$FULL_SHARDS" ] && total=$FULL_SHARDS
           fi
           files=
-          if [ "$mode" = changed ] || [ "$mode" = engine ]; then files=$(grep -E "$lab_files" changed.txt | tr '\n' ' ' || true); fi
+          if [ "$mode" != full ]; then files=$(grep -E "$lab_files" changed.txt | tr '\n' ' ' || true); fi
           echo "files=$files" >> "$GITHUB_OUTPUT"
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "total=$total" >> "$GITHUB_OUTPUT"
@@ -123,8 +124,12 @@ jobs:
         run: |
           args="--shard $SHARD --units $SELFTEST_UNITS"
           printf '%s\n' $FILES > "$CHANGED"
-          if [ "$MODE" = changed ]; then args="$args --files-from $CHANGED"; fi
-          if [ "$MODE" = engine ]; then args="$args --wrong-files-from $CHANGED"; fi
+          case "$MODE" in
+            changed) args="$args --files-from $CHANGED" ;;
+            engine) args="$args --wrong-files-from $CHANGED" ;;
+            kubeadm) args="$args --cluster-type kubeadm --wrong-files-from $CHANGED" ;;
+            smoke) args="$args --smoke --wrong-files-from $CHANGED" ;;
+          esac
           echo "args=$args" >> "$GITHUB_OUTPUT"
           # The node image of kubeadm clusters is large, so it is built only for a job that has such a lab.
           types=$(pnpm --silent --filter @lfct/lab-controller selftest $args --cluster-types | tr '\n' ' ')
