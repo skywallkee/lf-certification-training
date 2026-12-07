@@ -1,0 +1,173 @@
+id: cka-prepare-node-ready-for-the-fleet
+title: "A node ready for the fleet"
+summary: "Prepare a new machine before it joins: install a vendor .deb with dpkg and run its service at boot, set kernel parameters that survive a reboot, then join it to the cluster."
+lessons: [cka-prepare-nodes-for-kubeadm, cka-kubeadm-init-and-join]
+competencies:
+  - cka/cluster-architecture-installation-configuration/prepare-underlying-infrastructure-installing
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+type: build
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    bare: 1
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Installing kubeadm, before you begin"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/#before-you-begin
+  - title: "Kubernetes docs: Container runtimes, network configuration"
+    url: https://kubernetes.io/docs/setup/production-environment/container-runtimes/#network-configuration
+  - title: "Kubernetes docs: kubeadm join"
+    url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-join/
+
+scenario: |
+  Larkspur's cluster `k8s` gets a new worker, `node01`. It has containerd, the kubelet and kubeadm, but it came
+  straight from the hardware vendor's image, not from Larkspur's own. Larkspur's runbook asks for two things on
+  every node before it joins: the fleet agent from `/opt/larkspur/larkspur-node-agent_1.4.0_amd64.deb` on
+  `node01`, and the network kernel parameters in the table below. Reach the node with `ssh node01`, then
+  `sudo -i`. A join needs `--ignore-preflight-errors=SystemVerification` here, because the node is a container.
+
+  | Parameter | Value |
+  |---|---|
+  | `net.ipv4.ip_forward` | `1` |
+  | `net.bridge.bridge-nf-call-iptables` | `1` |
+  | `net.ipv4.ip_local_reserved_ports` | `30000-32767` |
+
+# The vendor image: forwarding and bridge filtering off, no reserved ports, nothing in /etc/sysctl.d about them.
+# The fleet agent is packaged here as a real .deb: a binary and a systemd unit, enabled by nobody.
+setup: |
+  ssh node01 'set -e
+    sysctl -q -w net.ipv4.ip_forward=0 net.bridge.bridge-nf-call-iptables=0 net.ipv4.ip_local_reserved_ports=
+    grep -lE "ip_forward|bridge-nf-call|ip_local_reserved_ports" /etc/sysctl.conf /etc/sysctl.d/*.conf 2>/dev/null | while read -r f; do
+      sed -i -E "/ip_forward|bridge-nf-call|ip_local_reserved_ports/d" "$f"
+    done
+    root=$(mktemp -d)
+    chmod 0755 "$root"
+    mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/lib/systemd/system"
+    printf "%s\n" "#!/bin/sh" "# Larkspur fleet agent: reports that this node is alive." \
+      "mkdir -p /var/lib/larkspur-node-agent" \
+      "while true; do date +%s > /var/lib/larkspur-node-agent/heartbeat; sleep 5; done" > "$root/usr/bin/larkspur-node-agent"
+    chmod 0755 "$root/usr/bin/larkspur-node-agent"
+    printf "%s\n" "[Unit]" "Description=Larkspur fleet agent" "After=network-online.target" "" \
+      "[Service]" "ExecStart=/usr/bin/larkspur-node-agent" "Restart=always" "" \
+      "[Install]" "WantedBy=multi-user.target" > "$root/usr/lib/systemd/system/larkspur-node-agent.service"
+    printf "%s\n" "Package: larkspur-node-agent" "Version: 1.4.0" "Architecture: amd64" "Section: admin" "Priority: optional" \
+      "Maintainer: Larkspur Platform Team <platform@larkspur.example>" \
+      "Description: Larkspur fleet agent" " Reports node health to the Larkspur fleet dashboard." > "$root/DEBIAN/control"
+    mkdir -p /opt/larkspur
+    dpkg-deb --build --root-owner-group "$root" /opt/larkspur/larkspur-node-agent_1.4.0_amd64.deb >/dev/null
+    chmod 0644 /opt/larkspur/larkspur-node-agent_1.4.0_amd64.deb
+    rm -rf "$root"'
+
+tasks:
+  - id: agent
+    title: Install the fleet agent
+    weight: 30
+    goal: |
+      Install the package `/opt/larkspur/larkspur-node-agent_1.4.0_amd64.deb` on `node01` so that the package
+      manager knows it, and make its service `larkspur-node-agent` run now and start again at every boot.
+    hints:
+      - "A `.deb` file on disk is installed with the low-level package tool, not with `apt-get install <name>` (there is no repository that has it). `dpkg -c` lists what a package contains."
+      - "Installing a package does not always start its service. `systemctl status larkspur-node-agent` shows both halves: whether it runs (`active`) and whether it starts at boot (`enabled`)."
+      - "As root on node01: `dpkg -i /opt/larkspur/larkspur-node-agent_1.4.0_amd64.deb`, then `systemctl enable --now larkspur-node-agent`."
+    checks:
+      - id: package-installed
+        description: The package larkspur-node-agent 1.4.0 is installed
+        failMessage: dpkg does not list larkspur-node-agent 1.4.0 as installed on node01.
+        script: |
+          [ "$(ssh node01 "dpkg-query -W -f='\${Status} \${Version}' larkspur-node-agent")" = "install ok installed 1.4.0" ]
+      - id: service-runs
+        description: The service larkspur-node-agent runs, starts at boot, and reports
+        failMessage: The service larkspur-node-agent is not running, is not enabled at boot, or has not written a heartbeat in the last 30 seconds.
+        wait: 20s
+        script: |
+          [ "$(ssh node01 systemctl is-active larkspur-node-agent)" = active ]
+          [ "$(ssh node01 systemctl is-enabled larkspur-node-agent)" = enabled ]
+          age=$(ssh node01 'echo $(( $(date +%s) - $(cat /var/lib/larkspur-node-agent/heartbeat) ))')
+          [ "$age" -lt 30 ]
+
+  - id: kernel
+    title: Set the kernel parameters for good
+    weight: 35
+    goal: |
+      On `node01`, the three kernel parameters in the scenario's table must have their values now, and get them
+      again by themselves after a reboot.
+    hints:
+      - "`sysctl <name>` reads a value and `sysctl -w` changes it, but only until the next boot. What does the system read at boot?"
+      - "At boot, systemd applies every `*.conf` file in `/etc/sysctl.d/`. `sysctl --system` applies them all now, the same way. See 'IP forwarding' in the Prepare nodes lesson."
+      - "Write the three lines (`net.ipv4.ip_forward = 1` and so on) to a file such as `/etc/sysctl.d/90-larkspur.conf`, then run `sysctl --system` and check each value."
+    checks:
+      - id: values-now
+        description: The three parameters have the runbook's values now
+        failMessage: At least one of the three kernel parameters on node01 does not have the runbook's value right now.
+        script: |
+          [ "$(ssh node01 sysctl -n net.ipv4.ip_forward)" = 1 ]
+          [ "$(ssh node01 sysctl -n net.bridge.bridge-nf-call-iptables)" = 1 ]
+          [ "$(ssh node01 sysctl -n net.ipv4.ip_local_reserved_ports)" = 30000-32767 ]
+      - id: values-at-boot
+        description: The three parameters come back by themselves when the boot-time settings are applied
+        failMessage: After resetting the parameters and applying the boot-time settings (`sysctl --system`), at least one does not come back. It was set only in memory.
+        script: |
+          ssh node01 'set -e
+            sysctl -q -w net.ipv4.ip_local_reserved_ports=
+            sysctl --system >/dev/null 2>&1 || true
+            [ "$(sysctl -n net.ipv4.ip_forward)" = 1 ]
+            [ "$(sysctl -n net.bridge.bridge-nf-call-iptables)" = 1 ]
+            [ "$(sysctl -n net.ipv4.ip_local_reserved_ports)" = 30000-32767 ]'
+
+  - id: join
+    title: Join node01
+    weight: 35
+    goal: |
+      `node01` must be a `Ready` worker node of the cluster `k8s`.
+    hints:
+      - "On controlplane, `kubeadm token create --print-join-command` prints the whole join line."
+      - "Run the join on node01 as root. If it complains, read its preflight output: it names what is missing on the node."
+      - "Run the join line as root on node01 with `--ignore-preflight-errors=SystemVerification` added."
+    checks:
+      - id: node01-ready
+        description: node01 is a Ready worker node
+        failMessage: node01 is not a node of the cluster yet, or not Ready, or joined as a control plane node.
+        wait: 120s
+        script: |
+          [ "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+          [ -z "$(kubectl get node node01 -o jsonpath='{.metadata.labels.node-role\.kubernetes\.io/control-plane}')" ]
+
+solutions:
+  - title: dpkg and systemctl, a file in /etc/sysctl.d, then the printed join command
+    script: |
+      ssh node01 'sudo dpkg -i /opt/larkspur/larkspur-node-agent_1.4.0_amd64.deb && sudo systemctl enable --now larkspur-node-agent'
+      ssh node01 'printf "%s\n" "net.ipv4.ip_forward = 1" "net.bridge.bridge-nf-call-iptables = 1" "net.ipv4.ip_local_reserved_ports = 30000-32767" \
+        | sudo tee /etc/sysctl.d/90-larkspur.conf >/dev/null && sudo sysctl --system >/dev/null'
+      join=$(ssh controlplane "sudo kubeadm token create --print-join-command")
+      ssh node01 "sudo $join --ignore-preflight-errors=SystemVerification"
+  - title: dpkg -i, enable and start apart, one file per parameter, and a join from a token and the CA hash
+    script: |
+      ssh node01 'sudo dpkg --install /opt/larkspur/larkspur-node-agent_1.4.0_amd64.deb'
+      ssh node01 'sudo systemctl daemon-reload; sudo systemctl enable larkspur-node-agent; sudo systemctl start larkspur-node-agent'
+      ssh node01 'echo "net.ipv4.ip_forward=1" | sudo tee /etc/sysctl.d/80-forward.conf
+        echo "net.bridge.bridge-nf-call-iptables=1" | sudo tee /etc/sysctl.d/80-bridge.conf
+        echo "net.ipv4.ip_local_reserved_ports=30000-32767" | sudo tee /etc/sysctl.d/80-nodeports.conf
+        for f in /etc/sysctl.d/80-*.conf; do sudo sysctl -p "$f"; done'
+      token=$(ssh controlplane "sudo kubeadm token create --ttl 30m")
+      hash=$(ssh controlplane "sudo cat /etc/kubernetes/pki/ca.crt" | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | sha256sum | cut -d' ' -f1)
+      ip=$(ssh controlplane "hostname -i" | awk '{print $1}')
+      ssh node01 "sudo kubeadm join $ip:6443 --token $token --discovery-token-ca-cert-hash sha256:$hash --ignore-preflight-errors=SystemVerification"
+
+wrong:
+  - title: The service started but not enabled, so it is gone after a reboot
+    fails: service-runs
+    script: |
+      ssh node01 'sudo dpkg -i /opt/larkspur/larkspur-node-agent_1.4.0_amd64.deb && sudo systemctl start larkspur-node-agent'
+  - title: The agent copied out of the package by hand, so dpkg does not know it
+    fails: package-installed
+    script: |
+      ssh node01 'sudo dpkg-deb -x /opt/larkspur/larkspur-node-agent_1.4.0_amd64.deb / && sudo systemctl daemon-reload && sudo systemctl enable --now larkspur-node-agent'
+  - title: Kernel parameters set with sysctl -w only, gone after a reboot
+    fails: values-at-boot
+    script: |
+      ssh node01 'sudo sysctl -w net.ipv4.ip_forward=1 net.bridge.bridge-nf-call-iptables=1 net.ipv4.ip_local_reserved_ports=30000-32767'
+      join=$(ssh controlplane "sudo kubeadm token create --print-join-command")
+      ssh node01 "sudo $join --ignore-preflight-errors=SystemVerification"

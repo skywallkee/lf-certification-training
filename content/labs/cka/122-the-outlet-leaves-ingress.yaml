@@ -1,0 +1,451 @@
+id: cka-gateway-outlet-leaves-ingress
+title: "The outlet store leaves Ingress"
+summary: "Read an existing HTTPS Ingress and rebuild it as a Gateway and an HTTPRoute: same host, same certificate, same paths, the same redirect from HTTP. Then retire the Ingress."
+lessons: [cka-practical-guide-to-gateway-api, cka-gateway-api, cka-ingress]
+competencies:
+  - cka/servicing-networking/gateway-api-manage-ingress-traffic
+  - cka/servicing-networking/ingress-controllers-ingress-resources
+type: build
+level: 3
+minutes: 20
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+docs:
+  - title: "Gateway API docs: Migrating from Ingress"
+    url: https://gateway-api.sigs.k8s.io/guides/migrating-from-ingress/
+  - title: "Gateway API docs: HTTPS listeners and TLS"
+    url: https://gateway-api.sigs.k8s.io/guides/tls/
+  - title: "Gateway API docs: HTTP redirects and rewrites"
+    url: https://gateway-api.sigs.k8s.io/guides/http-redirect-rewrite/
+
+scenario: |
+  Larkspur's outlet store, `outlet.larkspur.example`, is the last site still published with an Ingress: `outlet`
+  in the namespace `outlet`. Everything else already goes through Gateway API, and the platform team wants to
+  switch the old Ingress rules off this week. The Ingress works and customers use it, so read it carefully before
+  you replace it: its host, its certificate, its paths, and what it does with plain HTTP. The GatewayClass
+  `traefik` is installed.
+
+# The certificate is made in setup so that no private key is ever committed.
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: outlet
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: echo
+    namespace: outlet
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=${APP} path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: outlet-web
+    namespace: outlet
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: outlet-web }
+    template:
+      metadata:
+        labels: { app: outlet-web }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            env: [{ name: APP, value: outlet-web }]
+            volumeMounts: [{ name: echo, mountPath: /etc/nginx/templates }]
+        volumes: [{ name: echo, configMap: { name: echo } }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: outlet-api
+    namespace: outlet
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: outlet-api }
+    template:
+      metadata:
+        labels: { app: outlet-api }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: api
+            image: nginx:1.29-alpine
+            env: [{ name: APP, value: outlet-api }]
+            volumeMounts: [{ name: echo, mountPath: /etc/nginx/templates }]
+        volumes: [{ name: echo, configMap: { name: echo } }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: outlet-web
+    namespace: outlet
+  spec:
+    selector: { app: outlet-web }
+    ports: [{ name: http, port: 80, targetPort: 80 }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: outlet-api
+    namespace: outlet
+  spec:
+    selector: { app: outlet-api }
+    ports: [{ name: http, port: 8080, targetPort: 80 }]
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata:
+    name: outlet
+    namespace: outlet
+    annotations:
+      nginx.ingress.kubernetes.io/ssl-redirect: "true"
+  spec:
+    ingressClassName: nginx
+    tls:
+      - hosts: [outlet.larkspur.example]
+        secretName: outlet-tls
+    rules:
+      - host: outlet.larkspur.example
+        http:
+          paths:
+            - path: /api
+              pathType: Prefix
+              backend:
+                service: { name: outlet-api, port: { number: 8080 } }
+            - path: /
+              pathType: Prefix
+              backend:
+                service: { name: outlet-web, port: { number: 80 } }
+
+setup: |
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout /tmp/outlet.key -out /tmp/outlet.crt \
+    -subj "/CN=outlet.larkspur.example/O=Larkspur Outfitters" -addext "subjectAltName=DNS:outlet.larkspur.example" 2>/dev/null
+  kubectl -n outlet create secret tls outlet-tls --cert=/tmp/outlet.crt --key=/tmp/outlet.key
+  rm -f /tmp/outlet.key /tmp/outlet.crt
+  kubectl -n outlet rollout status deployment/outlet-web --timeout=150s
+  kubectl -n outlet rollout status deployment/outlet-api --timeout=60s
+
+tasks:
+  - id: https
+    title: Serve the outlet over HTTPS through a Gateway
+    weight: 60
+    goal: |
+      Create a Gateway `outlet` and an HTTPRoute `outlet`, both in the namespace `outlet`, that serve
+      `outlet.larkspur.example` over **HTTPS on port 443** with the certificate the Ingress uses, and send each path
+      to the same Service as the Ingress does today. Then delete the Ingress `outlet`: the store must keep
+      answering without it.
+
+      Test from your terminal (the certificate is self-signed, hence `-k`):
+      `curl -k --connect-to outlet.larkspur.example:443:k8s:443 https://outlet.larkspur.example/api/stock`.
+    hints:
+      - "Start from the Ingress: `kubectl -n outlet get ingress outlet -o yaml`. Note the host, the Secret under `tls`, every path with its type and backend, and the annotations."
+      - "In Gateway API the host and the certificate move to a listener of the Gateway (protocol HTTPS, `tls.mode: Terminate`, `certificateRefs`), and the paths move to the rules of an HTTPRoute (`matches` with `path.type: PathPrefix`, `backendRefs` with name and port). Step 7 of the Practical guide lesson walks through such a translation."
+      - "Gateway `outlet`: gatewayClassName traefik, a listener `https` on 443 with hostname outlet.larkspur.example and the Secret outlet-tls. HTTPRoute `outlet`: parentRefs the Gateway, the same hostname, a rule for `/api` to outlet-api port 8080 and a rule for `/` to outlet-web port 80. Then `kubectl -n outlet delete ingress outlet`."
+    checks:
+      - id: ingress-retired
+        description: The Ingress outlet is gone
+        failMessage: The Ingress outlet still exists. Once the Gateway serves the store, delete it.
+        script: |
+          [ -z "$(kubectl -n outlet get ingress -o name)" ]
+      - id: https-web
+        description: HTTPS for outlet.larkspur.example reaches outlet-web, with the outlet's certificate
+        failMessage: An HTTPS request for outlet.larkspur.example/ does not reach outlet-web with the outlet's certificate.
+        wait: 30s
+        script: |
+          curl -sk -m 5 --connect-to outlet.larkspur.example:443:k8s:443 https://outlet.larkspur.example/jackets/9 | grep -qx 'app=outlet-web path=/jackets/9'
+          curl -vsk -m 5 --connect-to outlet.larkspur.example:443:k8s:443 -o /dev/null https://outlet.larkspur.example/ 2>&1 \
+            | grep -i 'subject:' | grep -q 'CN=outlet.larkspur.example'
+      - id: https-api
+        description: HTTPS for outlet.larkspur.example/api reaches outlet-api, and only /api does
+        failMessage: Requests under /api do not reach outlet-api, or a path that only starts with the same letters (/apiary) does.
+        wait: 20s
+        script: |
+          curl -sk -m 5 --connect-to outlet.larkspur.example:443:k8s:443 https://outlet.larkspur.example/api/stock | grep -qx 'app=outlet-api path=/api/stock'
+          curl -sk -m 5 --connect-to outlet.larkspur.example:443:k8s:443 https://outlet.larkspur.example/api | grep -qx 'app=outlet-api path=/api'
+          curl -sk -m 5 --connect-to outlet.larkspur.example:443:k8s:443 https://outlet.larkspur.example/apiary | grep -qx 'app=outlet-web path=/apiary'
+      - id: gateway-and-route
+        description: The Gateway outlet has an HTTPS listener on 443, and the HTTPRoute outlet is accepted by it
+        failMessage: There is no Gateway outlet with an HTTPS listener on port 443, or no HTTPRoute outlet accepted by it, in the namespace outlet.
+        wait: 20s
+        script: |
+          kubectl -n outlet get gateway outlet -o jsonpath='{range .spec.listeners[*]}{.protocol}:{.port}{"\n"}{end}' | grep -qx 'HTTPS:443'
+          kubectl -n outlet get httproute outlet -o json \
+            | jq -e '[.status.parents[] | select(.parentRef.name == "outlet") | .conditions[] | select(.type == "Accepted") | .status] | index("True") != null' >/dev/null
+      - id: certificate-stays
+        guard: true
+        description: The certificate stays in its one Secret
+        failMessage: There is a second TLS Secret in the cluster. Point the Gateway at the Secret the Ingress used.
+        script: |
+          kubectl -n outlet get secret outlet-tls >/dev/null
+          [ "$(kubectl get secrets --all-namespaces --field-selector=type=kubernetes.io/tls -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' | grep -vc '^kube-system$')" = 1 ]
+
+  - id: redirect
+    title: Keep sending plain HTTP to HTTPS
+    weight: 40
+    goal: |
+      The Ingress sent every plain HTTP request to the HTTPS address of the same page. Customers' old bookmarks
+      depend on it, so the Gateway must do the same: a request for `http://outlet.larkspur.example/<path>` on
+      port 80 is answered with a permanent redirect (301) to `https://outlet.larkspur.example/<path>`.
+
+      Test from your terminal: `curl -sI -H 'Host: outlet.larkspur.example' http://k8s/sale`.
+    hints:
+      - "Which annotation on the Ingress did this? Gateway API has no annotations for it: a redirect is a filter in an HTTPRoute rule."
+      - "The Gateway needs a second listener for plain HTTP on port 80. A route rule with a `RequestRedirect` filter answers with a redirect instead of sending the request to a backend; such a rule has no backendRefs."
+      - "Add a listener `http` (HTTP, port 80, same hostname). Bind your HTTPS route to the `https` listener only (`sectionName`), and add a second HTTPRoute bound to `http` with one rule whose filter is `type: RequestRedirect`, `requestRedirect: { scheme: https, statusCode: 301 }`."
+    checks:
+      - id: http-redirects
+        description: Plain HTTP for outlet.larkspur.example answers 301 to the same path over HTTPS
+        failMessage: A plain HTTP request for outlet.larkspur.example/sale is not answered with a 301 to https://outlet.larkspur.example/sale (or the old Ingress is still the one answering).
+        wait: 30s
+        script: |
+          [ -z "$(kubectl -n outlet get ingress -o name)" ]
+          out=$(curl -s -m 5 -o /dev/null -w '%{http_code} %{redirect_url}' -H 'Host: outlet.larkspur.example' http://k8s/sale)
+          echo "got: $out"
+          [ "$out" = "301 https://outlet.larkspur.example/sale" ] || [ "$out" = "301 https://outlet.larkspur.example:443/sale" ]
+      - id: https-still-serves
+        guard: true
+        description: HTTPS keeps serving pages instead of redirecting
+        failMessage: HTTPS requests for outlet.larkspur.example are redirected too (a redirect loop). Redirect only on the plain HTTP listener.
+        script: |
+          [ -z "$(kubectl -n outlet get gateway -o name)" ] && exit 0
+          code=$(curl -sk -m 5 -o /dev/null -w '%{http_code}' --connect-to outlet.larkspur.example:443:k8s:443 https://outlet.larkspur.example/)
+          [ "$code" != 301 ] && [ "$code" != 302 ]
+
+solutions:
+  - title: One Gateway with two listeners, a serving route on https and a redirect route on http
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      metadata:
+        name: outlet
+        namespace: outlet
+      spec:
+        gatewayClassName: traefik
+        listeners:
+          - name: http
+            protocol: HTTP
+            port: 80
+            hostname: outlet.larkspur.example
+          - name: https
+            protocol: HTTPS
+            port: 443
+            hostname: outlet.larkspur.example
+            tls:
+              mode: Terminate
+              certificateRefs:
+                - name: outlet-tls
+      ---
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: outlet
+        namespace: outlet
+      spec:
+        parentRefs:
+          - name: outlet
+            sectionName: https
+        hostnames: ["outlet.larkspur.example"]
+        rules:
+          - matches:
+              - path: { type: PathPrefix, value: /api }
+            backendRefs:
+              - name: outlet-api
+                port: 8080
+          - matches:
+              - path: { type: PathPrefix, value: / }
+            backendRefs:
+              - name: outlet-web
+                port: 80
+      ---
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: outlet-to-https
+        namespace: outlet
+      spec:
+        parentRefs:
+          - name: outlet
+            sectionName: http
+        hostnames: ["outlet.larkspur.example"]
+        rules:
+          - filters:
+              - type: RequestRedirect
+                requestRedirect:
+                  scheme: https
+                  statusCode: 301
+      YAML
+      kubectl -n outlet wait --for=condition=Programmed gateway/outlet --timeout=60s
+      kubectl -n outlet delete ingress outlet
+  - title: Built step by step with kubectl, the redirect route made from the serving one
+    script: |
+      kubectl -n outlet get ingress outlet -o yaml > /tmp/outlet-ingress.yaml
+      cat > /tmp/gw.yaml <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      metadata: { name: outlet, namespace: outlet }
+      spec:
+        gatewayClassName: traefik
+        listeners:
+          - { name: plain, protocol: HTTP, port: 80, hostname: outlet.larkspur.example }
+          - name: secure
+            protocol: HTTPS
+            port: 443
+            hostname: outlet.larkspur.example
+            tls: { mode: Terminate, certificateRefs: [{ kind: Secret, group: "", name: outlet-tls }] }
+      YAML
+      kubectl apply -f /tmp/gw.yaml
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata: { name: outlet, namespace: outlet }
+      spec:
+        parentRefs: [{ name: outlet, sectionName: secure }]
+        hostnames: [outlet.larkspur.example]
+        rules:
+          - matches: [{ path: { type: PathPrefix, value: / } }]
+            backendRefs: [{ name: outlet-web, port: 80 }]
+          - matches: [{ path: { type: PathPrefix, value: /api } }]
+            backendRefs: [{ name: outlet-api, port: 8080 }]
+      ---
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata: { name: plain-http, namespace: outlet }
+      spec:
+        parentRefs: [{ name: outlet, sectionName: plain }]
+        rules:
+          - filters: [{ type: RequestRedirect, requestRedirect: { scheme: https, port: 443, statusCode: 301 } }]
+      YAML
+      kubectl -n outlet wait --for=condition=Programmed gateway/outlet --timeout=60s
+      kubectl -n outlet delete -f /tmp/outlet-ingress.yaml
+
+wrong:
+  - title: The paths translated as exact matches, so /api/stock falls through
+    fails: https-api
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      metadata: { name: outlet, namespace: outlet }
+      spec:
+        gatewayClassName: traefik
+        listeners:
+          - name: https
+            protocol: HTTPS
+            port: 443
+            hostname: outlet.larkspur.example
+            tls: { mode: Terminate, certificateRefs: [{ name: outlet-tls }] }
+      ---
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata: { name: outlet, namespace: outlet }
+      spec:
+        parentRefs: [{ name: outlet }]
+        hostnames: [outlet.larkspur.example]
+        rules:
+          - matches: [{ path: { type: Exact, value: /api } }]
+            backendRefs: [{ name: outlet-api, port: 8080 }]
+          - matches: [{ path: { type: PathPrefix, value: / } }]
+            backendRefs: [{ name: outlet-web, port: 80 }]
+      YAML
+      kubectl -n outlet wait --for=condition=Programmed gateway/outlet --timeout=60s
+      kubectl -n outlet delete ingress outlet
+  - title: The Gateway built, but the old Ingress left in place
+    fails: ingress-retired
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      metadata: { name: outlet, namespace: outlet }
+      spec:
+        gatewayClassName: traefik
+        listeners:
+          - name: https
+            protocol: HTTPS
+            port: 443
+            hostname: outlet.larkspur.example
+            tls: { mode: Terminate, certificateRefs: [{ name: outlet-tls }] }
+      ---
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata: { name: outlet, namespace: outlet }
+      spec:
+        parentRefs: [{ name: outlet }]
+        hostnames: [outlet.larkspur.example]
+        rules:
+          - matches: [{ path: { type: PathPrefix, value: /api } }]
+            backendRefs: [{ name: outlet-api, port: 8080 }]
+          - backendRefs: [{ name: outlet-web, port: 80 }]
+      YAML
+  - title: A plain HTTP listener that serves pages instead of redirecting
+    fails: http-redirects
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      metadata: { name: outlet, namespace: outlet }
+      spec:
+        gatewayClassName: traefik
+        listeners:
+          - { name: http, protocol: HTTP, port: 80, hostname: outlet.larkspur.example }
+          - name: https
+            protocol: HTTPS
+            port: 443
+            hostname: outlet.larkspur.example
+            tls: { mode: Terminate, certificateRefs: [{ name: outlet-tls }] }
+      ---
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata: { name: outlet, namespace: outlet }
+      spec:
+        parentRefs: [{ name: outlet }]
+        hostnames: [outlet.larkspur.example]
+        rules:
+          - matches: [{ path: { type: PathPrefix, value: /api } }]
+            backendRefs: [{ name: outlet-api, port: 8080 }]
+          - backendRefs: [{ name: outlet-web, port: 80 }]
+      YAML
+      kubectl -n outlet wait --for=condition=Programmed gateway/outlet --timeout=60s
+      kubectl -n outlet delete ingress outlet
+  - title: A redirect rule attached to both listeners, so HTTPS redirects to itself
+    fails: https-still-serves
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      metadata: { name: outlet, namespace: outlet }
+      spec:
+        gatewayClassName: traefik
+        listeners:
+          - { name: http, protocol: HTTP, port: 80, hostname: outlet.larkspur.example }
+          - name: https
+            protocol: HTTPS
+            port: 443
+            hostname: outlet.larkspur.example
+            tls: { mode: Terminate, certificateRefs: [{ name: outlet-tls }] }
+      ---
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata: { name: outlet, namespace: outlet }
+      spec:
+        parentRefs: [{ name: outlet }]
+        hostnames: [outlet.larkspur.example]
+        rules:
+          - filters: [{ type: RequestRedirect, requestRedirect: { scheme: https, statusCode: 301 } }]
+      YAML
+      kubectl -n outlet wait --for=condition=Programmed gateway/outlet --timeout=60s
+      kubectl -n outlet delete ingress outlet

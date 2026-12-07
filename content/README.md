@@ -377,9 +377,10 @@ Things to know when writing checks:
 - **Helm labs** have no internet either. `lab-chart-repo` in `setup` publishes the charts baked into the lab tools
   image (`/opt/charts`) as a chart repository on NodePort 30080 of the cluster: the learner runs
   `helm repo add larkspur http://k8s:30080`. List `nginx:1.29-alpine` in `images`, it serves the repository. The
-  mirror holds Larkspur's own chart `storefront` (versions 1.0.0, 1.1.0 and 1.2.0, whose image does not exist, in
-  [`platform/lab-image/charts`](../platform/lab-image/charts)) the upstream `metrics-server` chart 3.14.0 and the
-  `cert-manager` chart v1.21.3 (images on quay.io). Add a
+  mirror holds Larkspur's own charts (in [`platform/lab-image/charts`](../platform/lab-image/charts)): `storefront`
+  (versions 1.0.0, 1.1.0 and 1.2.0, whose image does not exist) and `stock-sync` (0.4.0 and 0.5.0, whose CRD is a
+  template switched by the value `crds.install`, so `--skip-crds` does not leave it out), the upstream
+  `metrics-server` chart 3.14.0 and the `cert-manager` chart v1.21.3 (images on quay.io). Add a
   chart there, and its images to the lab's `images`. The grader and the workstation both have Helm 4.
 - **Operator labs** install from release manifests baked into the image under `/opt/operators` (today the RabbitMQ
   Cluster Operator 2.19.2, the last release with its image on Docker Hub). The operator and the images it starts go
@@ -435,6 +436,12 @@ On a kubeadm cluster:
 - **The lab's `images` are loaded into every node**, as on k3s. A node has no other registry access to count on.
 - **Storage and network**: a default StorageClass (`standard`, local path) and the kindnet CNI, which enforces
   NetworkPolicies. There is no ingress controller and no metrics-server.
+- **Two more network add-ons** wait in `/opt/cni-manifests` on every node, for labs that install one: Calico
+  (`calico-v3.31.3.yaml`, enforces NetworkPolicies, its pool CIDR left commented out as upstream ships it) and
+  Flannel (`kube-flannel-v0.28.11.yml`, does not). Their images point at Docker Hub; a lab that uses them lists
+  `calico/node`, `calico/cni` and `calico/kube-controllers` `:v3.31.3`, and `flannel/flannel:v0.28.11` and
+  `flannel/flannel-cni-plugin:v1.10.0-flannel1`, in `images`, and takes kindnet away in `setup`
+  ([`labs/cka/112-a-network-that-keeps-its-rules.yaml`](labs/cka/112-a-network-that-keeps-its-rules.yaml)).
 
 **Labs that build or grow a cluster** use two more fields on a kubeadm cluster:
 

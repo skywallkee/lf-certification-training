@@ -1,0 +1,167 @@
+id: cka-helm-stock-sync-for-review
+title: "Stock sync, rendered for review"
+summary: "Render a chart into a plain manifest file with helm template: a pinned version, a target namespace, and without the CRD the platform team already manages. Then deploy the file without a Helm release."
+lessons: [cka-helm-charts-and-values, cka-helm-basics, cka-custom-resource-definition]
+competencies:
+  - cka/cluster-architecture-installation-configuration/helm-kustomize-install-cluster-components
+  - cka/cluster-architecture-installation-configuration/crds-install-configure-operators
+type: build
+level: 2
+minutes: 15
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Helm docs: helm template"
+    url: https://helm.sh/docs/helm/helm_template/
+  - title: "Helm docs: Custom Resource Definitions"
+    url: https://helm.sh/docs/chart_best_practices/custom_resource_definitions/
+
+scenario: |
+  Larkspur's inventory team wants the `stock-sync` controller, packaged as a chart on the mirror at
+  `http://k8s:30080`. The platform team has two rules for anything new: every manifest is reviewed as a plain
+  file before it reaches the cluster, and CustomResourceDefinitions are theirs alone. They installed the
+  StockFeed CRD last week and do not want any chart to touch it. Staging tested chart version `0.4.0`.
+
+# The StockFeed CRD as the platform team installed it, marked as theirs. The chart mirror serves the charts baked
+# into the lab tools image (see lab-chart-repo); stock-sync 0.4.0 and 0.5.0 carry the same CRD as a template.
+seed: |
+  apiVersion: apiextensions.k8s.io/v1
+  kind: CustomResourceDefinition
+  metadata:
+    name: stockfeeds.larkspur.example
+    labels:
+      larkspur.example/owner: platform-team
+  spec:
+    group: larkspur.example
+    names:
+      kind: StockFeed
+      listKind: StockFeedList
+      plural: stockfeeds
+      singular: stockfeed
+    scope: Namespaced
+    versions:
+      - name: v1
+        served: true
+        storage: true
+        schema:
+          openAPIV3Schema:
+            type: object
+            properties:
+              spec:
+                type: object
+                required: [warehouse]
+                properties:
+                  warehouse:
+                    type: string
+                  intervalSeconds:
+                    type: integer
+                    minimum: 30
+
+setup: |
+  lab-chart-repo
+
+tasks:
+  - id: render
+    title: Render the chart for review
+    weight: 60
+    goal: |
+      Write the manifests of the chart `stock-sync`, version `0.4.0`, from the mirror, rendered as the release
+      `stock-sync` for the namespace `inventory`, to the file `/home/candidate/stock-sync.yaml`. The file must not
+      contain the StockFeed CRD, or any other CustomResourceDefinition.
+    hints:
+      - "Add the mirror to your Helm first (`helm repo add larkspur http://k8s:30080`). Which Helm command prints a chart's manifests without installing anything?"
+      - "`helm template` leaves out a chart's `crds/` folder unless you ask for it, and `--skip-crds` only concerns that folder. Look at the file you rendered: is the CRD still in it? Then read `helm show values larkspur/stock-sync --version 0.4.0`."
+      - "This chart makes its CRD from a template, switched by the value `crds.install`. Render with `helm template stock-sync larkspur/stock-sync --version 0.4.0 -n inventory --set crds.install=false > ~/stock-sync.yaml`."
+    checks:
+      - id: file-has-controller
+        description: The file holds the stock-sync Deployment of chart 0.4.0 for the namespace inventory
+        failMessage: /home/candidate/stock-sync.yaml does not hold a Deployment stock-sync rendered from chart stock-sync-0.4.0 for the namespace inventory.
+        runIn: workstation
+        script: |
+          f=/home/candidate/stock-sync.yaml
+          [ -s "$f" ]
+          kubectl --kubeconfig /home/candidate/.kube/config create --dry-run=client -o json -f "$f" \
+            | jq -se '[.[] | .items[]? // . | select(.kind == "Deployment" and .metadata.name == "stock-sync" and .metadata.namespace == "inventory" and .metadata.labels["helm.sh/chart"] == "stock-sync-0.4.0")] | length == 1' >/dev/null
+      - id: file-without-crd
+        description: The file has no CustomResourceDefinition in it
+        failMessage: /home/candidate/stock-sync.yaml still contains a CustomResourceDefinition. The platform team manages CRDs.
+        runIn: workstation
+        script: |
+          f=/home/candidate/stock-sync.yaml
+          [ -s "$f" ]
+          [ "$(kubectl --kubeconfig /home/candidate/.kube/config create --dry-run=client -o json -f "$f" | jq -s '[.[] | .items[]? // . | select(.kind == "CustomResourceDefinition")] | length')" = 0 ]
+
+  - id: deploy
+    title: Deploy the reviewed file
+    weight: 40
+    goal: |
+      The review passed. Deploy `/home/candidate/stock-sync.yaml` as it is: the controller `stock-sync` must run in
+      `inventory`, able to list StockFeeds. Nothing in the cluster may be managed by Helm, and the platform team's
+      CRD must stay exactly as they made it.
+    hints:
+      - "The file is plain Kubernetes YAML now. Which kubectl command creates everything in a file? Does the namespace exist?"
+      - "A `helm install` would create a release (a Secret of type `helm.sh/release.v1`), which the platform team does not want here."
+      - "`kubectl create namespace inventory`, then `kubectl apply -f ~/stock-sync.yaml`."
+    checks:
+      - id: controller-runs
+        description: The stock-sync Deployment in inventory is ready and its service account can list StockFeeds
+        failMessage: The Deployment stock-sync in inventory is not ready, or its service account cannot list StockFeeds.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n inventory get deployment stock-sync -o jsonpath='{.status.readyReplicas}')" -ge 1 ]
+          [ "$(kubectl auth can-i list stockfeeds.larkspur.example -n inventory --as=system:serviceaccount:inventory:stock-sync)" = yes ]
+      - id: no-helm-release
+        guard: true
+        description: No Helm release exists in the cluster
+        failMessage: There is a Helm release in the cluster. Deploy the reviewed file with kubectl instead.
+        script: |
+          [ "$(kubectl get secrets -A --field-selector type=helm.sh/release.v1 -o name | wc -l)" = 0 ]
+      - id: crd-untouched
+        guard: true
+        description: The StockFeed CRD is still the platform team's own
+        failMessage: The StockFeed CRD changed hands. A chart or a rendered file replaced the platform team's CRD.
+        script: |
+          crd=$(kubectl get crd stockfeeds.larkspur.example -o json)
+          echo "$crd" | jq -e '.metadata.labels["larkspur.example/owner"] == "platform-team"' >/dev/null
+          echo "$crd" | jq -e '(.metadata.labels // {}) | has("helm.sh/chart") | not' >/dev/null
+
+solutions:
+  - title: helm template with the chart's own switch, then kubectl apply
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm repo update
+      helm show values larkspur/stock-sync --version 0.4.0 | head -n 5
+      helm template stock-sync larkspur/stock-sync --version 0.4.0 --namespace inventory --set crds.install=false > /home/candidate/stock-sync.yaml
+      kubectl create namespace inventory
+      kubectl apply -f /home/candidate/stock-sync.yaml
+  - title: The chart pulled and unpacked, its default switched off in values.yaml, the namespace created on apply
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm pull larkspur/stock-sync --version 0.4.0 --untar -d /tmp
+      sed -i 's/^  install: true/  install: false/' /tmp/stock-sync/values.yaml
+      helm template stock-sync /tmp/stock-sync --namespace inventory > /home/candidate/stock-sync.yaml
+      kubectl create namespace inventory --dry-run=client -o yaml | kubectl apply -f -
+      kubectl apply -f /home/candidate/stock-sync.yaml
+
+wrong:
+  - title: --skip-crds, which does not touch a CRD made by a template
+    fails: file-without-crd
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm template stock-sync larkspur/stock-sync --version 0.4.0 -n inventory --skip-crds > /home/candidate/stock-sync.yaml
+  - title: The newest chart version instead of the one staging tested
+    fails: file-has-controller
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm template stock-sync larkspur/stock-sync -n inventory --set crds.install=false > /home/candidate/stock-sync.yaml
+  - title: helm install after rendering, which creates a release
+    fails: no-helm-release
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm template stock-sync larkspur/stock-sync --version 0.4.0 -n inventory --set crds.install=false > /home/candidate/stock-sync.yaml
+      helm install stock-sync larkspur/stock-sync --version 0.4.0 -n inventory --create-namespace --set crds.install=false
+  - title: Rendered without the namespace, so everything lands in default
+    fails: file-has-controller
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm template stock-sync larkspur/stock-sync --version 0.4.0 --set crds.install=false > /home/candidate/stock-sync.yaml
+      kubectl apply -f /home/candidate/stock-sync.yaml

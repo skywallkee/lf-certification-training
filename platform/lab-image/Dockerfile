@@ -73,8 +73,9 @@ if [ "$INSTALL_HELM" = "true" ]; then
 
   # Charts and operators: the lab clusters have no internet access, so the Helm labs install from a chart
   # repository that a lab's setup publishes inside the cluster (lab-chart-repo) out of /opt/charts. It holds
-  # Larkspur's own storefront chart in three versions (platform/lab-image/charts) and the upstream metrics-server
-  # and cert-manager charts. The operator lab installs the RabbitMQ Cluster Operator from its release manifest in /opt/operators.
+  # Larkspur's own charts, storefront (three versions) and stock-sync (two), from platform/lab-image/charts, and the
+  # upstream metrics-server and cert-manager charts. The operator lab installs the RabbitMQ Cluster Operator from its
+  # release manifest in /opt/operators.
   mkdir -p /lab-opt/charts /lab-opt/operators
   for chart in /tmp/chart-src/*/; do /out/helm package "$chart" -d /lab-opt/charts >/dev/null; done
   MS="metrics-server-${METRICS_SERVER_CHART_VERSION}.tgz"
