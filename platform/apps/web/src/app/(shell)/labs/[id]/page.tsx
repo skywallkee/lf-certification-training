@@ -59,7 +59,7 @@ export default async function LabPage({ params, searchParams }: { params: Promis
         {lab.scenario ? (
           <Card aria-labelledby="scenario">
             <CardTitle id="scenario">The situation</CardTitle>
-            <Markdown className="mt-2 text-[15px]">{lab.scenario}</Markdown>
+            <Markdown className="mt-2 text-[15px]" copyable>{lab.scenario}</Markdown>
           </Card>
         ) : null}
         <Card aria-labelledby="tasks">
@@ -73,7 +73,7 @@ export default async function LabPage({ params, searchParams }: { params: Promis
                 <h3 className="font-semibold">
                   {i + 1}. {t.title} <span className="font-normal text-muted-foreground">· {t.weight}%</span>
                 </h3>
-                <Markdown className="mt-1 text-[15px]">{t.body}</Markdown>
+                <Markdown className="mt-1 text-[15px]" copyable>{t.body}</Markdown>
               </li>
             ))}
           </ol>

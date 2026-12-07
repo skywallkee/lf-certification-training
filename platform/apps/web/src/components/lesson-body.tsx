@@ -6,6 +6,8 @@ import type { ComponentProps, ReactNode } from "react";
 import * as runtime from "react/jsx-runtime";
 import remarkGfm from "remark-gfm";
 import { CodeBlock } from "@/components/code-block";
+import { CopyCode } from "@/components/copy-code";
+import { rehypeCopyable } from "@/lib/rehype-copyable";
 import { DiagramView } from "@/components/diagram";
 import { rehypeHighlightPlugin } from "@/lib/highlight";
 import { mdxProblems } from "@/lib/mdx-safety";
@@ -131,17 +133,22 @@ function Table(props: ComponentProps<"table">) {
   );
 }
 
+/** Inline code copies itself when clicked (see lib/rehype-copyable.ts); code in fenced blocks stays as it is. */
+function Code(props: ComponentProps<"code">) {
+  return "data-copy" in props ? <CopyCode {...props} /> : <code {...props} />;
+}
+
 const compiled = new Map<string, Promise<(props: { components: Record<string, unknown> }) => ReactNode>>();
 
 async function compile(hash: string, source: string) {
   // Editor previews change with every keystroke: evaluate them without filling the cache.
   if (hash.startsWith("preview:")) {
-    const m = await evaluate(source, { ...runtime, remarkPlugins: [remarkGfm], rehypePlugins: [rehypeHighlightPlugin] });
+    const m = await evaluate(source, { ...runtime, remarkPlugins: [remarkGfm], rehypePlugins: [rehypeHighlightPlugin, rehypeCopyable] });
     return m.default as unknown as (props: { components: Record<string, unknown> }) => ReactNode;
   }
   let entry = compiled.get(hash);
   if (!entry) {
-    entry = evaluate(source, { ...runtime, remarkPlugins: [remarkGfm], rehypePlugins: [rehypeHighlightPlugin] }).then(
+    entry = evaluate(source, { ...runtime, remarkPlugins: [remarkGfm], rehypePlugins: [rehypeHighlightPlugin, rehypeCopyable] }).then(
       (m) => m.default as unknown as (props: { components: Record<string, unknown> }) => ReactNode,
     );
     compiled.set(hash, entry);
@@ -169,7 +176,7 @@ export async function LessonBody({ hash, source, untrusted = false, diagrams = {
   }
   return (
     <div className="prose-lesson">
-      <Content components={{ Callout, Flow, Diagram, KeyIdea, DeepDive, Example, Trick, a: Anchor, table: Table, pre: CodeBlock }} />
+      <Content components={{ Callout, Flow, Diagram, KeyIdea, DeepDive, Example, Trick, a: Anchor, table: Table, pre: CodeBlock, code: Code }} />
     </div>
   );
 }
