@@ -1,0 +1,61 @@
+format: task
+id: cka-mt-the-controller-manager-keeps-restarting
+title: The controller manager keeps restarting
+competency: cka/troubleshooting/troubleshoot-cluster-components
+difficulty: difficult
+points: 7
+minutes: 8
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Troubleshooting kubeadm clusters"
+  url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+setup: |
+  ssh {{controlplane}} 'sed -i "/livenessProbe:/,/port:/ s#port: 10257#port: 10267#" /etc/kubernetes/manifests/kube-controller-manager.yaml
+    grep -q "port: 10267" /etc/kubernetes/manifests/kube-controller-manager.yaml'
+  timeout 180 sh -c 'until [ "$(kubectl -n kube-system get pod kube-controller-manager-{{controlplane}} -o jsonpath="{.status.containerStatuses[0].restartCount}" 2>/dev/null || echo 0)" -ge 1 ]; do sleep 3; done'
+  kubectl create namespace mt-restock
+  timeout 60 sh -c 'until kubectl -n mt-restock get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+body: |
+  On this cluster the pod `kube-controller-manager-{{controlplane}}` restarts again and again, a minute or two
+  apart, and between restarts new Deployments do not always get their pods.
+
+  Find out why and fix it (`ssh {{controlplane}}` reaches the control plane node). Then create a Deployment
+  `restock` in the namespace `mt-restock` with the image `nginx:1.29-alpine` and `2` replicas, and make sure both
+  pods run.
+hints:
+  - "`kubectl -n kube-system describe pod kube-controller-manager-{{controlplane}}` shows why the kubelet restarts it."
+  - "Compare the liveness probe's port with the port the controller manager serves on (`--secure-port`, 10257 by default)."
+checks:
+  - id: probe
+    description: The liveness probe checks the controller manager's port
+    failMessage: The liveness probe of kube-controller-manager still checks a port the controller manager does not serve.
+    script: |
+      ssh {{controlplane}} 'grep -A6 "livenessProbe:" /etc/kubernetes/manifests/kube-controller-manager.yaml' | grep -q 'port: 10257'
+  - id: stable
+    description: The controller manager is ready and stays up
+    failMessage: kube-controller-manager is not ready, or it restarted again in the last minute.
+    wait: 120s
+    script: |
+      [ "$(kubectl -n kube-system get pod kube-controller-manager-{{controlplane}} -o jsonpath='{.status.containerStatuses[0].ready}')" = true ]
+      a=$(kubectl -n kube-system get pod kube-controller-manager-{{controlplane}} -o jsonpath='{.status.containerStatuses[0].restartCount}')
+      sleep 40
+      b=$(kubectl -n kube-system get pod kube-controller-manager-{{controlplane}} -o jsonpath='{.status.containerStatuses[0].restartCount}')
+      [ "$a" = "$b" ]
+  - id: restock
+    description: restock runs 2 pods
+    failMessage: The Deployment restock in mt-restock does not run 2 ready nginx:1.29-alpine pods.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-restock get deployment restock -o jsonpath='{.spec.template.spec.containers[0].image}/{.status.readyReplicas}')" = nginx:1.29-alpine/2 ]
+solution: |
+  ssh {{controlplane}} 'sudo sed -i "/livenessProbe:/,/port:/ s#port: 10267#port: 10257#" /etc/kubernetes/manifests/kube-controller-manager.yaml'
+  timeout 180 sh -c 'until [ "$(kubectl -n kube-system get pod kube-controller-manager-{{controlplane}} -o jsonpath="{.status.containerStatuses[0].ready}" 2>/dev/null)" = true ]; do sleep 3; done'
+  kubectl -n mt-restock create deployment restock --image=nginx:1.29-alpine --replicas=2
+  kubectl -n mt-restock rollout status deployment/restock --timeout=150s
+wrong:
+  - title: Deployment created, controller manager left as it is
+    fails: probe
+    script: |
+      kubectl -n mt-restock create deployment restock --image=nginx:1.29-alpine --replicas=2

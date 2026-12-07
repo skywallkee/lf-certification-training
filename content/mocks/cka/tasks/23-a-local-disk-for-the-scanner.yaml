@@ -1,0 +1,189 @@
+format: task
+id: cka-mt-a-local-disk-for-the-scanner
+title: A local disk for the label scanner
+competency: cka/storage/manage-persistent-volumes-persistent-volume
+difficulty: normal
+points: 7
+minutes: 8
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Local volumes"
+  url: https://kubernetes.io/docs/concepts/storage/volumes/#local
+setup: |
+  kubectl create namespace mt-scanner
+  # The scanner's disk: a folder on the node, made by a short-lived pod.
+  kubectl apply -f - <<'YAML'
+  apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: prepare-disk
+    namespace: mt-scanner
+  spec:
+    template:
+      spec:
+        restartPolicy: Never
+        nodeSelector: { node-role.kubernetes.io/control-plane: "true" }
+        containers:
+          - name: mkdir
+            image: busybox:1.37
+            command: ["sh", "-c", "echo ready > /disk/READY"]
+            volumeMounts:
+              - { name: disk, mountPath: /disk }
+        volumes:
+          - name: disk
+            hostPath: { path: /opt/mt-scanner-disk, type: DirectoryOrCreate }
+  YAML
+  kubectl -n mt-scanner wait --for=condition=complete job/prepare-disk --timeout=120s
+  kubectl -n mt-scanner delete job prepare-disk --wait=false
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: scanner
+    namespace: mt-scanner
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: scanner }
+    template:
+      metadata:
+        labels: { app: scanner }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: scanner
+            image: busybox:1.37
+            command: ["sh", "-c", "cat /scans/READY && sleep 1d"]
+            volumeMounts:
+              - { name: scans, mountPath: /scans }
+        volumes:
+          - name: scans
+            persistentVolumeClaim: { claimName: scanner-scans }
+  YAML
+body: |
+  The Deployment `scanner` in the namespace `mt-scanner` waits for a PersistentVolumeClaim `scanner-scans` that
+  does not exist yet. Its data lives on the cluster's node, in the folder `/opt/mt-scanner-disk`.
+
+  1. Create a StorageClass `mt-scanner-local` that provisions nothing by itself (`kubernetes.io/no-provisioner`)
+     and binds a volume only once a pod uses its claim.
+  2. Create a PersistentVolume `mt-scanner-pv`: `150Mi`, `ReadWriteOnce`, reclaim policy `Retain`, class
+     `mt-scanner-local`, a **local** volume at `/opt/mt-scanner-disk`, with node affinity for the control plane
+     node (look up its name).
+  3. Create the claim `scanner-scans` in `mt-scanner`: `ReadWriteOnce`, class `mt-scanner-local`, `128Mi`,
+     bound to `mt-scanner-pv` by name.
+
+  The scanner pod must then start.
+hints:
+  - "Binding only once a pod uses the claim is `volumeBindingMode: WaitForFirstConsumer`."
+  - "A local volume must have `nodeAffinity.required` with the node's `kubernetes.io/hostname` label."
+  - "`volumeName` in the claim picks the volume by name."
+checks:
+  - id: class
+    description: mt-scanner-local provisions nothing and waits for the first consumer
+    failMessage: The StorageClass mt-scanner-local does not use kubernetes.io/no-provisioner with WaitForFirstConsumer.
+    script: |
+      [ "$(kubectl get storageclass mt-scanner-local -o jsonpath='{.provisioner}/{.volumeBindingMode}')" = kubernetes.io/no-provisioner/WaitForFirstConsumer ]
+  - id: volume
+    description: mt-scanner-pv is a 150Mi local volume pinned to the node
+    failMessage: The PersistentVolume mt-scanner-pv is not a 150Mi ReadWriteOnce Retain local volume at /opt/mt-scanner-disk of class mt-scanner-local with node affinity for the control plane node.
+    script: |
+      node=$(kubectl get nodes -l node-role.kubernetes.io/control-plane -o jsonpath='{.items[0].metadata.name}')
+      kubectl get pv mt-scanner-pv -o json | jq -e --arg node "$node" '
+        .spec.capacity.storage == "150Mi" and .spec.accessModes == ["ReadWriteOnce"]
+        and .spec.persistentVolumeReclaimPolicy == "Retain" and .spec.storageClassName == "mt-scanner-local"
+        and .spec.local.path == "/opt/mt-scanner-disk"
+        and ([.spec.nodeAffinity.required.nodeSelectorTerms[].matchExpressions[]? | select(.key == "kubernetes.io/hostname" and .operator == "In" and (.values | index($node)))] | length) >= 1' >/dev/null
+  - id: claim
+    description: scanner-scans requests 128Mi and is bound to mt-scanner-pv
+    failMessage: The claim scanner-scans in mt-scanner does not request 128Mi ReadWriteOnce of class mt-scanner-local, or is not bound to mt-scanner-pv.
+    wait: 60s
+    script: |
+      kubectl -n mt-scanner get pvc scanner-scans -o json | jq -e '.spec.resources.requests.storage == "128Mi" and .spec.accessModes == ["ReadWriteOnce"] and .spec.storageClassName == "mt-scanner-local" and .spec.volumeName == "mt-scanner-pv" and .status.phase == "Bound"' >/dev/null
+  - id: scanner
+    description: The scanner pod reads its disk
+    failMessage: The scanner pod is not running with the node's /opt/mt-scanner-disk mounted.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-scanner get deployment scanner -o jsonpath='{.status.readyReplicas}')" = 1 ]
+      kubectl -n mt-scanner logs deploy/scanner | grep -qx ready
+solution: |
+  node=$(kubectl get nodes -l node-role.kubernetes.io/control-plane -o jsonpath='{.items[0].metadata.name}')
+  kubectl apply -f - <<YAML
+  apiVersion: storage.k8s.io/v1
+  kind: StorageClass
+  metadata:
+    name: mt-scanner-local
+  provisioner: kubernetes.io/no-provisioner
+  volumeBindingMode: WaitForFirstConsumer
+  ---
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: mt-scanner-pv
+  spec:
+    capacity:
+      storage: 150Mi
+    accessModes: [ReadWriteOnce]
+    persistentVolumeReclaimPolicy: Retain
+    storageClassName: mt-scanner-local
+    local:
+      path: /opt/mt-scanner-disk
+    nodeAffinity:
+      required:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: In
+                values: [$node]
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: scanner-scans
+    namespace: mt-scanner
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: mt-scanner-local
+    volumeName: mt-scanner-pv
+    resources:
+      requests:
+        storage: 128Mi
+  YAML
+wrong:
+  - title: Immediate binding and a hostPath volume
+    fails: class
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: mt-scanner-local
+      provisioner: kubernetes.io/no-provisioner
+      volumeBindingMode: Immediate
+      ---
+      apiVersion: v1
+      kind: PersistentVolume
+      metadata:
+        name: mt-scanner-pv
+      spec:
+        capacity:
+          storage: 150Mi
+        accessModes: [ReadWriteOnce]
+        persistentVolumeReclaimPolicy: Retain
+        storageClassName: mt-scanner-local
+        hostPath:
+          path: /opt/mt-scanner-disk
+      ---
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: scanner-scans
+        namespace: mt-scanner
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: mt-scanner-local
+        volumeName: mt-scanner-pv
+        resources:
+          requests:
+            storage: 128Mi
+      YAML

@@ -1,0 +1,119 @@
+format: task
+id: cka-mt-listening-on-81
+title: The fitting-room app listens on 81
+competency: cka/workloads-scheduling/primitives-used-create-robust-self
+difficulty: normal
+points: 6
+minutes: 6
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Liveness, Readiness and Startup Probes"
+  url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/
+setup: |
+  kubectl create namespace mt-fitting
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: fitting-web
+    namespace: mt-fitting
+  data:
+    default.conf: |
+      server {
+        listen 81;
+        location / { default_type text/plain; return 200 "fitting rooms open\n"; }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: fitting-rooms
+    namespace: mt-fitting
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: fitting-rooms }
+    template:
+      metadata:
+        labels: { app: fitting-rooms }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            ports:
+              - containerPort: 80
+            livenessProbe:
+              httpGet: { path: /, port: 80 }
+              initialDelaySeconds: 2
+              periodSeconds: 3
+              failureThreshold: 2
+            readinessProbe:
+              httpGet: { path: /, port: 80 }
+              periodSeconds: 3
+            volumeMounts:
+              - { name: conf, mountPath: /etc/nginx/conf.d }
+        volumes:
+          - name: conf
+            configMap: { name: fitting-web }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: fitting-rooms
+    namespace: mt-fitting
+  spec:
+    selector: { app: fitting-rooms }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-fitting create deployment probe --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-fitting rollout status deployment/probe --timeout=150s
+body: |
+  The Deployment `fitting-rooms` in the namespace `mt-fitting` keeps restarting and never becomes ready. Its web
+  server is configured to serve on port `81`, and that is how it must stay.
+
+  Fix the Deployment and its Service `fitting-rooms`, so that both replicas run without restarting and
+  `http://fitting-rooms.mt-fitting` (port 80 of the Service) answers `fitting rooms open`. Do not change the
+  ConfigMap `fitting-web`.
+hints:
+  - "`kubectl describe pod` shows why the kubelet restarts the container."
+  - "Everything that points at the server's port must point at 81: the probes, the container port and the Service's target port."
+checks:
+  - id: config-kept
+    guard: true
+    description: The web server still listens on 81
+    failMessage: The ConfigMap fitting-web changed. The server must keep serving on port 81.
+    script: |
+      kubectl -n mt-fitting get configmap fitting-web -o jsonpath='{.data.default\.conf}' | grep -q 'listen 81;'
+  - id: stable
+    description: Both replicas are ready and stay up
+    failMessage: The Deployment fitting-rooms does not have 2 ready replicas that stay up without restarts.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-fitting get deployment fitting-rooms -o jsonpath='{.status.readyReplicas}/{.status.updatedReplicas}/{.status.replicas}')" = 2/2/2 ]
+      sleep 8
+      [ "$(kubectl -n mt-fitting get pods -l app=fitting-rooms -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{"\n"}{end}' | sort -u)" = 0 ]
+  - id: service
+    description: The Service answers on port 80
+    failMessage: http://fitting-rooms.mt-fitting does not answer "fitting rooms open".
+    wait: 30s
+    script: |
+      kubectl -n mt-fitting exec deploy/probe -- wget -q -O - -T 3 http://fitting-rooms.mt-fitting | grep -qx 'fitting rooms open'
+      [ "$(kubectl -n mt-fitting get service fitting-rooms -o jsonpath='{.spec.ports[0].port}')" = 80 ]
+solution: |
+  kubectl -n mt-fitting patch deployment fitting-rooms --type=json -p '[
+    {"op":"replace","path":"/spec/template/spec/containers/0/ports/0/containerPort","value":81},
+    {"op":"replace","path":"/spec/template/spec/containers/0/livenessProbe/httpGet/port","value":81},
+    {"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/port","value":81}]'
+  kubectl -n mt-fitting patch service fitting-rooms --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":81}]'
+  kubectl -n mt-fitting rollout status deployment/fitting-rooms --timeout=150s
+wrong:
+  - title: Probes fixed, Service left on 80
+    fails: service
+    script: |
+      kubectl -n mt-fitting patch deployment fitting-rooms --type=json -p '[
+        {"op":"replace","path":"/spec/template/spec/containers/0/livenessProbe/httpGet/port","value":81},
+        {"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/port","value":81}]'
+      kubectl -n mt-fitting rollout status deployment/fitting-rooms --timeout=150s

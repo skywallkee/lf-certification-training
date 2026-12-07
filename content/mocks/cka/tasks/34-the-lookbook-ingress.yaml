@@ -1,0 +1,119 @@
+format: task
+id: cka-mt-the-lookbook-ingress
+title: The lookbook Ingress leads nowhere
+competency: cka/servicing-networking/ingress-controllers-ingress-resources
+difficulty: normal
+points: 6
+minutes: 6
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Kubernetes docs: Ingress"
+  url: https://kubernetes.io/docs/concepts/services-networking/ingress/
+setup: |
+  kubectl create namespace mt-lookbook
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: lookbook-echo
+    namespace: mt-lookbook
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=lookbook path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: lookbook
+    namespace: mt-lookbook
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: lookbook }
+    template:
+      metadata:
+        labels: { app: lookbook }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: lookbook-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: lookbook
+    namespace: mt-lookbook
+  spec:
+    selector: { app: lookbook }
+    ports:
+      - port: 3000
+        targetPort: 80
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata:
+    name: lookbook
+    namespace: mt-lookbook
+  spec:
+    ingressClassName: nginx
+    rules:
+      - host: lookbook.larkspur.example
+        http:
+          paths:
+            - path: /
+              pathType: Prefix
+              backend:
+                service:
+                  name: lookbook-svc
+                  port:
+                    number: 80
+  YAML
+  kubectl -n mt-lookbook rollout status deployment/lookbook --timeout=150s
+body: |
+  The Deployment `lookbook` in the namespace `mt-lookbook` is published through its Service and the Ingress
+  `lookbook`, for the host name `lookbook.larkspur.example`. The ingress controller answers on the cluster's own
+  address, but `curl -H 'Host: lookbook.larkspur.example' http://{{cluster}}/` does not reach the app.
+
+  Find what is wrong and fix it, so that requests for `lookbook.larkspur.example` reach the lookbook. Keep the
+  Service as it is.
+hints:
+  - "`kubectl describe ingress` shows the backend it points to and whether that backend has endpoints."
+checks:
+  - id: backend
+    description: The Ingress lookbook points at the Service lookbook on port 3000
+    failMessage: The Ingress lookbook does not send lookbook.larkspur.example to the Service lookbook on port 3000.
+    script: |
+      kubectl -n mt-lookbook get ingress lookbook -o json | jq -e '[.spec.rules[] | select(.host == "lookbook.larkspur.example") | .http.paths[] | select(.backend.service.name == "lookbook" and .backend.service.port.number == 3000)] | length >= 1' >/dev/null
+  - id: reaches
+    description: lookbook.larkspur.example reaches the lookbook
+    failMessage: A request for lookbook.larkspur.example does not reach the lookbook app.
+    wait: 30s
+    script: |
+      curl -s -m 5 -H 'Host: lookbook.larkspur.example' http://{{cluster}}/spring/3 | grep -qx 'app=lookbook path=/spring/3'
+  - id: service-kept
+    guard: true
+    description: The Service lookbook keeps port 3000
+    failMessage: The Service lookbook changed. The task asked you to fix the Ingress.
+    script: |
+      [ "$(kubectl -n mt-lookbook get service lookbook -o jsonpath='{.spec.ports[0].port}/{.spec.selector.app}')" = 3000/lookbook ]
+solution: |
+  kubectl -n mt-lookbook patch ingress lookbook --type=json -p '[
+    {"op":"replace","path":"/spec/rules/0/http/paths/0/backend/service/name","value":"lookbook"},
+    {"op":"replace","path":"/spec/rules/0/http/paths/0/backend/service/port/number","value":3000}]'
+wrong:
+  - title: Name fixed, port left at 80
+    fails: backend
+    script: |
+      kubectl -n mt-lookbook patch ingress lookbook --type=json -p '[{"op":"replace","path":"/spec/rules/0/http/paths/0/backend/service/name","value":"lookbook"}]'

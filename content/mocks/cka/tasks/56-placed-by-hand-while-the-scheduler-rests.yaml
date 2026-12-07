@@ -1,0 +1,73 @@
+format: task
+id: cka-mt-placed-by-hand-while-the-scheduler-rests
+title: Place a pod by hand while the scheduler rests
+competency: cka/troubleshooting/troubleshoot-cluster-components
+difficulty: difficult
+points: 8
+minutes: 9
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Assigning Pods to Nodes, nodeName"
+  url: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#nodename
+setup: |
+  kubectl create namespace mt-maintenance
+  timeout 60 sh -c 'until kubectl -n mt-maintenance get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+body: |
+  The platform team is testing what happens during scheduler maintenance on this cluster (`ssh {{controlplane}}`
+  reaches the control plane node).
+
+  1. Stop the `kube-scheduler` (it is a static pod).
+  2. While it is stopped, create a pod `disk-check` in the namespace `mt-maintenance`, image `nginx:1.29-alpine`,
+     that runs on the control plane node `{{controlplane}}`. Do not add tolerations, and do not remove the node's
+     taints.
+  3. Once `disk-check` runs, start the `kube-scheduler` again.
+  4. Create a second pod `label-sync` in `mt-maintenance`, image `nginx:1.29-alpine`, and let the scheduler place
+     it: it must end up on `{{node01}}`.
+hints:
+  - "Moving a static pod's manifest out of `/etc/kubernetes/manifests` stops it; moving it back starts it."
+  - "A pod with `spec.nodeName` set skips the scheduler, and NoSchedule taints are a scheduler rule."
+checks:
+  - id: disk-check
+    description: disk-check runs on the control plane node without tolerations
+    failMessage: The pod disk-check does not run on {{controlplane}}, or it carries tolerations for the control plane taint.
+    wait: 60s
+    script: |
+      kubectl -n mt-maintenance get pod disk-check -o json | jq -e '.spec.nodeName == "{{controlplane}}" and .status.phase == "Running" and ([.spec.tolerations[]? | select(.key == "node-role.kubernetes.io/control-plane" or (.operator == "Exists" and .key == null))] | length == 0)' >/dev/null
+  - id: taints-kept
+    guard: true
+    description: The control plane node keeps its taint
+    failMessage: The node {{controlplane}} lost its control-plane NoSchedule taint.
+    script: |
+      kubectl get node {{controlplane}} -o json | jq -e '[.spec.taints[]? | select(.key == "node-role.kubernetes.io/control-plane" and .effect == "NoSchedule")] | length == 1' >/dev/null
+  - id: scheduler-back
+    description: The kube-scheduler runs again
+    failMessage: The kube-scheduler is not running and ready on {{controlplane}}.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n kube-system get pod kube-scheduler-{{controlplane}} -o jsonpath='{.status.containerStatuses[0].ready}')" = true ]
+  - id: label-sync
+    description: label-sync was scheduled onto the worker
+    failMessage: The pod label-sync was not placed on {{node01}} by the scheduler, or does not run.
+    wait: 60s
+    script: |
+      kubectl -n mt-maintenance get pod label-sync -o json | jq -e '.spec.nodeName == "{{node01}}" and .status.phase == "Running" and ([.status.conditions[] | select(.type == "PodScheduled" and .status == "True")] | length == 1)' >/dev/null
+      kubectl -n mt-maintenance get events --field-selector involvedObject.name=label-sync,reason=Scheduled -o name | grep -q .
+solution: |
+  ssh {{controlplane}} 'sudo mv /etc/kubernetes/manifests/kube-scheduler.yaml /root/kube-scheduler.yaml'
+  timeout 90 sh -c 'until [ -z "$(kubectl -n kube-system get pods -l component=kube-scheduler -o name)" ]; do sleep 2; done'
+  kubectl -n mt-maintenance run disk-check --image=nginx:1.29-alpine --overrides='{"spec":{"nodeName":"{{controlplane}}"}}'
+  kubectl -n mt-maintenance wait --for=condition=Ready pod/disk-check --timeout=120s
+  ssh {{controlplane}} 'sudo mv /root/kube-scheduler.yaml /etc/kubernetes/manifests/kube-scheduler.yaml'
+  timeout 120 sh -c 'until [ "$(kubectl -n kube-system get pod kube-scheduler-{{controlplane}} -o jsonpath="{.status.containerStatuses[0].ready}" 2>/dev/null)" = true ]; do sleep 2; done'
+  kubectl -n mt-maintenance run label-sync --image=nginx:1.29-alpine
+  kubectl -n mt-maintenance wait --for=condition=Ready pod/label-sync --timeout=120s
+wrong:
+  - title: Scheduler left stopped
+    fails: scheduler-back
+    script: |
+      ssh {{controlplane}} 'sudo mv /etc/kubernetes/manifests/kube-scheduler.yaml /root/kube-scheduler.yaml'
+      timeout 90 sh -c 'until [ -z "$(kubectl -n kube-system get pods -l component=kube-scheduler -o name)" ]; do sleep 2; done'
+      kubectl -n mt-maintenance run disk-check --image=nginx:1.29-alpine --overrides='{"spec":{"nodeName":"{{controlplane}}"}}'
+      kubectl -n mt-maintenance run label-sync --image=nginx:1.29-alpine --overrides='{"spec":{"nodeName":"{{node01}}"}}'

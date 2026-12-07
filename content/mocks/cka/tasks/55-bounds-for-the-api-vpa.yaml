@@ -1,0 +1,115 @@
+format: task
+id: cka-mt-bounds-for-the-api-vpa
+title: Bounds for the API's VPA
+competency: cka/workloads-scheduling/configure-workload-autoscaling
+difficulty: difficult
+points: 7
+minutes: 7
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Vertical Pod Autoscaling, resource policies"
+  url: https://kubernetes.io/docs/concepts/workloads/autoscaling/vertical-pod-autoscale/
+setup: |
+  kubectl apply --server-side -f /opt/crds/vpa-crds.yaml >/dev/null
+  kubectl wait --for=condition=Established crd/verticalpodautoscalers.autoscaling.k8s.io --timeout=60s >/dev/null
+  kubectl create namespace mt-services
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog-api
+    namespace: mt-services
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: catalog-api }
+    template:
+      metadata:
+        labels: { app: catalog-api }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: api-server
+            image: nginx:1.29-alpine
+          - name: metrics-shipper
+            image: busybox:1.37
+            command: ["sleep", "1d"]
+  YAML
+body: |
+  Create a VerticalPodAutoscaler `catalog-api-vpa` in the namespace `mt-services` for the Deployment
+  `catalog-api`, in update mode `Recreate`:
+
+  1. For the container `api-server` (name it explicitly), it manages CPU and memory requests, never below `250m`
+     CPU and `256Mi` memory, and never above `1` CPU and `1Gi` memory.
+  2. It leaves the container `metrics-shipper` alone (no recommendations applied to it).
+hints:
+  - "`spec.resourcePolicy.containerPolicies` holds one entry per container, with `minAllowed` and `maxAllowed`."
+  - "A container policy with `mode: \"Off\"` turns the VPA off for that container."
+checks:
+  - id: target
+    description: catalog-api-vpa targets catalog-api in Recreate mode
+    failMessage: There is no VerticalPodAutoscaler catalog-api-vpa in mt-services for the Deployment catalog-api in update mode Recreate.
+    script: |
+      kubectl -n mt-services get vpa catalog-api-vpa -o json | jq -e '.spec.targetRef.kind == "Deployment" and .spec.targetRef.name == "catalog-api" and (.spec.updatePolicy.updateMode == "Recreate" or .spec.updatePolicy.updateMode == "Auto")' >/dev/null
+  - id: bounds
+    description: api-server is bounded between 250m/256Mi and 1/1Gi
+    failMessage: The policy for the container api-server does not keep CPU between 250m and 1 and memory between 256Mi and 1Gi.
+    script: |
+      kubectl -n mt-services get vpa catalog-api-vpa -o json | jq -e '[.spec.resourcePolicy.containerPolicies[] | select(.containerName == "api-server")] | length == 1 and (.[0] as $p
+        | (($p.minAllowed.cpu == "250m") or ($p.minAllowed.cpu == "0.25"))
+        and $p.minAllowed.memory == "256Mi"
+        and (($p.maxAllowed.cpu == "1") or ($p.maxAllowed.cpu == 1) or ($p.maxAllowed.cpu == "1000m"))
+        and $p.maxAllowed.memory == "1Gi"
+        and (($p.mode // "Auto") == "Auto")
+        and (($p.controlledResources // ["cpu","memory"]) | (index("cpu") != null and index("memory") != null)))' >/dev/null
+  - id: shipper-off
+    description: metrics-shipper is left alone
+    failMessage: The VPA does not turn itself off for the container metrics-shipper.
+    script: |
+      kubectl -n mt-services get vpa catalog-api-vpa -o json | jq -e '[.spec.resourcePolicy.containerPolicies[] | select(.containerName == "metrics-shipper" and .mode == "Off")] | length == 1' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: autoscaling.k8s.io/v1
+  kind: VerticalPodAutoscaler
+  metadata:
+    name: catalog-api-vpa
+    namespace: mt-services
+  spec:
+    targetRef:
+      apiVersion: apps/v1
+      kind: Deployment
+      name: catalog-api
+    updatePolicy:
+      updateMode: Recreate
+    resourcePolicy:
+      containerPolicies:
+        - containerName: api-server
+          controlledResources: ["cpu", "memory"]
+          minAllowed: { cpu: 250m, memory: 256Mi }
+          maxAllowed: { cpu: "1", memory: 1Gi }
+        - containerName: metrics-shipper
+          mode: "Off"
+  YAML
+wrong:
+  - title: One policy for every container
+    fails: shipper-off
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: autoscaling.k8s.io/v1
+      kind: VerticalPodAutoscaler
+      metadata:
+        name: catalog-api-vpa
+        namespace: mt-services
+      spec:
+        targetRef:
+          apiVersion: apps/v1
+          kind: Deployment
+          name: catalog-api
+        updatePolicy:
+          updateMode: Recreate
+        resourcePolicy:
+          containerPolicies:
+            - containerName: api-server
+              minAllowed: { cpu: 250m, memory: 256Mi }
+              maxAllowed: { cpu: "1", memory: 1Gi }
+      YAML

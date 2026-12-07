@@ -1,0 +1,226 @@
+format: task
+id: cka-mt-canary-for-the-wishlist
+title: A canary for the wishlist
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: difficult
+points: 8
+minutes: 8
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: Traffic splitting"
+  url: https://gateway-api.sigs.k8s.io/guides/traffic-splitting/
+setup: |
+  kubectl create namespace mt-wishlist
+  kubectl create namespace mt-gateways
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: wishlist-v1-echo
+    namespace: mt-wishlist
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=wishlist-v1 path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: wishlist-v1
+    namespace: mt-wishlist
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: wishlist-v1 }
+    template:
+      metadata:
+        labels: { app: wishlist-v1 }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: wishlist-v1-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: wishlist-v1
+    namespace: mt-wishlist
+  spec:
+    selector: { app: wishlist-v1 }
+    ports:
+      - port: 8080
+        targetPort: 80
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: wishlist-v2-echo
+    namespace: mt-wishlist
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=wishlist-v2 path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: wishlist-v2
+    namespace: mt-wishlist
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: wishlist-v2 }
+    template:
+      metadata:
+        labels: { app: wishlist-v2 }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: wishlist-v2-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: wishlist-v2
+    namespace: mt-wishlist
+  spec:
+    selector: { app: wishlist-v2 }
+    ports:
+      - port: 8080
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: storefront-gw
+    namespace: mt-gateways
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        hostname: wishlist.larkspur.example
+        allowedRoutes:
+          namespaces:
+            from: All
+  YAML
+  kubectl -n mt-wishlist rollout status deployment/wishlist-v1 --timeout=150s
+  kubectl -n mt-wishlist rollout status deployment/wishlist-v2 --timeout=150s
+body: |
+  Version 2 of the wishlist runs next to version 1 in the namespace `mt-wishlist` (Services `wishlist-v1` and
+  `wishlist-v2`, both on port `8080`). The Gateway `storefront-gw` in the namespace `mt-gateways` accepts HTTP for
+  `wishlist.larkspur.example`.
+
+  Create an HTTPRoute `wishlist` in `mt-wishlist`, attached to `storefront-gw`, for `wishlist.larkspur.example`:
+
+  1. Requests with the header `X-Canary: always` always go to `wishlist-v2`.
+  2. All other requests are split: `80%` to `wishlist-v1` and `20%` to `wishlist-v2`.
+
+  Test with `curl -H 'Host: wishlist.larkspur.example' http://{{cluster}}/`.
+hints:
+  - "A parentRef to a Gateway in another namespace names its `namespace`."
+  - "Weights are relative: `weight: 80` and `weight: 20` on two backendRefs of one rule."
+  - "Header matches go in `matches[].headers` with `type: Exact`."
+checks:
+  - id: attached
+    description: The route wishlist is accepted by storefront-gw
+    failMessage: There is no HTTPRoute wishlist in mt-wishlist accepted by the Gateway storefront-gw in mt-gateways.
+    wait: 30s
+    script: |
+      kubectl -n mt-wishlist get httproute wishlist -o json | jq -e '[.status.parents[]? | select(.parentRef.name == "storefront-gw" and .parentRef.namespace == "mt-gateways") | .conditions[] | select(.type == "Accepted" and .status == "True")] | length == 1' >/dev/null
+  - id: canary-header
+    description: X-Canary always reaches v2
+    failMessage: Requests with the header X-Canary always do not all reach wishlist-v2.
+    wait: 30s
+    script: |
+      for i in $(seq 1 10); do
+        curl -s -m 5 -H 'Host: wishlist.larkspur.example' -H 'X-Canary: always' http://{{cluster}}/items | grep -qx 'app=wishlist-v2 path=/items'
+      done
+  - id: weights
+    description: Other traffic is split 80/20 between v1 and v2
+    failMessage: The route does not split other requests 80/20 between wishlist-v1 and wishlist-v2.
+    script: |
+      kubectl -n mt-wishlist get httproute wishlist -o json | jq -e '[.spec.rules[] | select((.matches // []) | all(.headers == null)) | [.backendRefs[] | {name, port, w: (.weight // 1)}] | sort_by(.name)] | any(. == [{"name":"wishlist-v1","port":8080,"w":80},{"name":"wishlist-v2","port":8080,"w":20}] or . == [{"name":"wishlist-v1","port":8080,"w":4},{"name":"wishlist-v2","port":8080,"w":1}])' >/dev/null
+  - id: split-live
+    description: Plain requests reach both versions, mostly v1
+    failMessage: Plain requests for wishlist.larkspur.example do not reach both versions with most going to wishlist-v1.
+    wait: 30s
+    script: |
+      out=$(for i in $(seq 1 60); do curl -s -m 5 -H 'Host: wishlist.larkspur.example' http://{{cluster}}/; done)
+      v1=$(printf '%s\n' "$out" | grep -c 'app=wishlist-v1')
+      v2=$(printf '%s\n' "$out" | grep -c 'app=wishlist-v2')
+      [ "$v1" -ge 36 ] && [ "$v2" -ge 3 ] && [ $((v1 + v2)) = 60 ]
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: wishlist
+    namespace: mt-wishlist
+  spec:
+    parentRefs:
+      - name: storefront-gw
+        namespace: mt-gateways
+    hostnames: ["wishlist.larkspur.example"]
+    rules:
+      - matches:
+          - headers:
+              - { type: Exact, name: X-Canary, value: always }
+        backendRefs:
+          - name: wishlist-v2
+            port: 8080
+      - backendRefs:
+          - name: wishlist-v1
+            port: 8080
+            weight: 80
+          - name: wishlist-v2
+            port: 8080
+            weight: 20
+  YAML
+wrong:
+  - title: Split without the header rule
+    fails: canary-header
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: wishlist
+        namespace: mt-wishlist
+      spec:
+        parentRefs:
+          - name: storefront-gw
+            namespace: mt-gateways
+        hostnames: ["wishlist.larkspur.example"]
+        rules:
+          - backendRefs:
+              - name: wishlist-v1
+                port: 8080
+                weight: 80
+              - name: wishlist-v2
+                port: 8080
+                weight: 20
+      YAML

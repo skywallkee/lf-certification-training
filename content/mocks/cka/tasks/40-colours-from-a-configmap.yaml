@@ -1,0 +1,93 @@
+format: task
+id: cka-mt-colours-from-a-configmap
+title: Theme settings from ConfigMaps
+competency: cka/workloads-scheduling/configmaps-secrets-configure-applications
+difficulty: normal
+points: 6
+minutes: 6
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Configure a Pod to Use a ConfigMap"
+  url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-pod-configmap/
+setup: |
+  kubectl create namespace mt-theme
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: theme-banner
+    namespace: mt-theme
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: theme-banner }
+    template:
+      metadata:
+        labels: { app: theme-banner }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: banner
+            image: busybox:1.37
+            command: ["sh", "-c", "while true; do echo \"colour=$APP_COLOUR\"; cat /etc/theme/fonts.conf 2>/dev/null; sleep 5; done"]
+            env:
+              - name: APP_COLOUR
+                value: red
+  YAML
+workstationSetup: |
+  mkdir -p mt-theme
+  printf 'heading=Larkspur Serif\nbody=Larkspur Sans\n' > mt-theme/fonts.conf
+body: |
+  The Deployment `theme-banner` in the namespace `mt-theme` has its colour written into its pod template.
+
+  1. Create a ConfigMap `theme-colours` in `mt-theme` with the key `APP_COLOUR` and the value `teal`.
+  2. Create a ConfigMap `theme-fonts` from the file `~/mt-theme/fonts.conf` (the key is the file name).
+  3. Change `theme-banner` so that `APP_COLOUR` comes from `theme-colours`, and the file is mounted from
+     `theme-fonts` at `/etc/theme/fonts.conf`.
+
+  The banner's log then shows `colour=teal` and the fonts.
+hints:
+  - "`kubectl create configmap ... --from-literal` and `--from-file`."
+  - "`valueFrom.configMapKeyRef` or `envFrom`; a ConfigMap volume puts each key as a file in the mount folder."
+checks:
+  - id: colours
+    description: theme-colours holds APP_COLOUR=teal
+    failMessage: The ConfigMap theme-colours in mt-theme does not hold APP_COLOUR=teal.
+    script: |
+      [ "$(kubectl -n mt-theme get configmap theme-colours -o jsonpath='{.data.APP_COLOUR}')" = teal ]
+  - id: fonts
+    description: theme-fonts holds fonts.conf
+    failMessage: The ConfigMap theme-fonts does not hold the key fonts.conf with the file's content.
+    script: |
+      kubectl -n mt-theme get configmap theme-fonts -o jsonpath='{.data.fonts\.conf}' | grep -qx 'heading=Larkspur Serif'
+  - id: wired
+    description: The banner takes its colour and fonts from the ConfigMaps
+    failMessage: theme-banner does not take APP_COLOUR from theme-colours, or does not read fonts.conf from theme-fonts.
+    script: |
+      kubectl -n mt-theme get deployment theme-banner -o json | jq -e '.spec.template.spec as $s
+        | (([$s.containers[0].env[]? | select(.name == "APP_COLOUR" and .valueFrom.configMapKeyRef.name == "theme-colours")] | length == 1)
+           or ([$s.containers[0].envFrom[]? | select(.configMapRef.name == "theme-colours")] | length == 1 and ([$s.containers[0].env[]? | select(.name == "APP_COLOUR")] | length == 0)))
+        and ([$s.volumes[]? | select(.configMap.name == "theme-fonts")] | length == 1)' >/dev/null
+  - id: running
+    description: The banner prints colour=teal and the fonts
+    failMessage: The theme-banner pod does not print colour=teal and the fonts.
+    wait: 60s
+    script: |
+      [ "$(kubectl -n mt-theme get deployment theme-banner -o jsonpath='{.status.readyReplicas}/{.status.updatedReplicas}/{.status.replicas}')" = 1/1/1 ]
+      kubectl -n mt-theme logs deploy/theme-banner --tail=10 | grep -qx 'colour=teal'
+      kubectl -n mt-theme logs deploy/theme-banner --tail=10 | grep -qx 'body=Larkspur Sans'
+solution: |
+  kubectl -n mt-theme create configmap theme-colours --from-literal=APP_COLOUR=teal
+  kubectl -n mt-theme create configmap theme-fonts --from-file=$HOME/mt-theme/fonts.conf
+  kubectl -n mt-theme patch deployment theme-banner --type=json -p '[
+    {"op":"replace","path":"/spec/template/spec/containers/0/env/0","value":{"name":"APP_COLOUR","valueFrom":{"configMapKeyRef":{"name":"theme-colours","key":"APP_COLOUR"}}}},
+    {"op":"add","path":"/spec/template/spec/volumes","value":[{"name":"fonts","configMap":{"name":"theme-fonts"}}]},
+    {"op":"add","path":"/spec/template/spec/containers/0/volumeMounts","value":[{"name":"fonts","mountPath":"/etc/theme"}]}]'
+  kubectl -n mt-theme rollout status deployment/theme-banner --timeout=150s
+wrong:
+  - title: Value changed in the template
+    fails: wired
+    script: |
+      kubectl -n mt-theme create configmap theme-colours --from-literal=APP_COLOUR=teal
+      kubectl -n mt-theme create configmap theme-fonts --from-file=$HOME/mt-theme/fonts.conf
+      kubectl -n mt-theme set env deployment/theme-banner APP_COLOUR=teal

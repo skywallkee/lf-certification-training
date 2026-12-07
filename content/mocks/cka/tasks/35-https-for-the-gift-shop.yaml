@@ -1,0 +1,144 @@
+format: task
+id: cka-mt-https-for-the-gift-shop
+title: HTTPS for the gift shop
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: normal
+points: 6
+minutes: 7
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: HTTPS listeners"
+  url: https://gateway-api.sigs.k8s.io/guides/tls/
+setup: |
+  kubectl create namespace mt-gifts
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: gift-shop-echo
+    namespace: mt-gifts
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=gift-shop path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: gift-shop
+    namespace: mt-gifts
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: gift-shop }
+    template:
+      metadata:
+        labels: { app: gift-shop }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: gift-shop-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: gift-shop
+    namespace: mt-gifts
+  spec:
+    selector: { app: gift-shop }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: gifts-gateway
+    namespace: mt-gifts
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        hostname: gifts.larkspur.example
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: gift-shop
+    namespace: mt-gifts
+  spec:
+    parentRefs:
+      - name: gifts-gateway
+    hostnames: ["gifts.larkspur.example"]
+    rules:
+      - backendRefs:
+          - name: gift-shop
+            port: 80
+  YAML
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout /tmp/gifts.key -out /tmp/gifts.crt \
+    -subj "/CN=gifts.larkspur.example/O=Larkspur Outfitters" -addext "subjectAltName=DNS:gifts.larkspur.example" 2>/dev/null
+  kubectl -n mt-gifts create secret tls gifts-tls --cert=/tmp/gifts.crt --key=/tmp/gifts.key
+  rm -f /tmp/gifts.key /tmp/gifts.crt
+  kubectl -n mt-gifts rollout status deployment/gift-shop --timeout=150s
+  timeout 90 sh -c 'until curl -s -m 5 -H "Host: gifts.larkspur.example" http://{{cluster}}/ | grep -q app=gift-shop; do sleep 2; done'
+body: |
+  The Gateway `gifts-gateway` in the namespace `mt-gifts` serves the gift shop over plain HTTP for
+  `gifts.larkspur.example`, through the HTTPRoute `gift-shop`.
+
+  Change the Gateway so that it also accepts **HTTPS** on port `443` for `gifts.larkspur.example`, terminating TLS
+  with the certificate in the Secret `gifts-tls` (same namespace). Keep the HTTP listener, and keep the GatewayClass
+  `traefik`. The gift shop must answer over HTTPS too:
+  `curl -k --connect-to gifts.larkspur.example:443:{{cluster}}:443 https://gifts.larkspur.example/`.
+hints:
+  - "An HTTPS listener needs `tls.mode: Terminate` and `certificateRefs`."
+  - "A route without `sectionName` in its parentRef attaches to every listener whose hostname matches."
+checks:
+  - id: listener
+    description: gifts-gateway has an HTTPS listener on 443 for the host with gifts-tls
+    failMessage: The Gateway gifts-gateway has no HTTPS listener on port 443 for gifts.larkspur.example that terminates TLS with the Secret gifts-tls.
+    script: |
+      kubectl -n mt-gifts get gateway gifts-gateway -o json | jq -e '.spec.gatewayClassName == "traefik" and ([.spec.listeners[] | select(.protocol == "HTTPS" and .port == 443 and .hostname == "gifts.larkspur.example" and ((.tls.mode // "Terminate") == "Terminate") and ([.tls.certificateRefs[]? | select(.name == "gifts-tls" and ((.kind // "Secret") == "Secret"))] | length == 1))] | length == 1) and ([.spec.listeners[] | select(.protocol == "HTTP" and .port == 80)] | length == 1)' >/dev/null
+  - id: accepted
+    description: The Gateway is accepted and its HTTPS listener resolves its certificate
+    failMessage: The Gateway gifts-gateway is not accepted by Traefik, or its HTTPS listener does not resolve the certificate.
+    wait: 30s
+    script: |
+      kubectl -n mt-gifts get gateway gifts-gateway -o json | jq -e '([.status.conditions[] | select(.type == "Accepted" and .status == "True")] | length == 1) and ([.status.listeners[] | select(.conditions | any(.type == "ResolvedRefs" and .status == "True"))] | length == 2)' >/dev/null
+  - id: https
+    description: The gift shop answers over HTTPS with its certificate
+    failMessage: An HTTPS request for gifts.larkspur.example on port 443 does not reach the gift shop with the gifts.larkspur.example certificate.
+    wait: 30s
+    script: |
+      curl -sk -m 5 --connect-to gifts.larkspur.example:443:{{cluster}}:443 https://gifts.larkspur.example/cards/4 | grep -qx 'app=gift-shop path=/cards/4'
+      curl -vsk -m 5 --connect-to gifts.larkspur.example:443:{{cluster}}:443 -o /dev/null https://gifts.larkspur.example/ 2>&1 | grep -i 'subject:' | grep -q 'CN=gifts.larkspur.example'
+  - id: http-kept
+    guard: true
+    description: Plain HTTP still works
+    failMessage: The gift shop no longer answers over plain HTTP. The task asked you to keep that listener.
+    wait: 20s
+    script: |
+      curl -s -m 5 -H 'Host: gifts.larkspur.example' http://{{cluster}}/ | grep -q 'app=gift-shop'
+solution: |
+  kubectl -n mt-gifts patch gateway gifts-gateway --type=json -p '[{"op":"add","path":"/spec/listeners/-","value":{
+    "name":"https","protocol":"HTTPS","port":443,"hostname":"gifts.larkspur.example",
+    "tls":{"mode":"Terminate","certificateRefs":[{"name":"gifts-tls"}]}}}]'
+wrong:
+  - title: HTTPS listener without a certificate reference
+    fails: listener
+    script: |
+      kubectl -n mt-gifts patch gateway gifts-gateway --type=json -p '[{"op":"add","path":"/spec/listeners/-","value":{
+        "name":"https","protocol":"HTTPS","port":443,"hostname":"gifts.larkspur.example",
+        "tls":{"mode":"Terminate","certificateRefs":[{"name":"shop-tls"}]}}}]'

@@ -388,6 +388,9 @@ Things to know when writing checks:
   Cluster Operator 2.19.2, the last release with its image on Docker Hub). The operator and the images it starts go
   in the lab's `images`, like any other; so does `rancher/mirrored-library-busybox:1.37.0` when it claims a
   volume (the local-path provisioner's helper pod runs it).
+- **VerticalPodAutoscaler** objects need their CRDs, which no lab cluster has. The lab tools image carries them at
+  `/opt/crds/vpa-crds.yaml` (VPA 1.8.1, the API only: no recommender or updater runs). Install them in `setup` with
+  `kubectl apply --server-side -f /opt/crds/vpa-crds.yaml` and wait for the CRD to be `Established`.
 
 Before opening a pull request, prove the lab with a real cluster:
 `pnpm --filter @lfct/lab-controller selftest <lab-id>`. On a pull request, CI runs the self-test only for the lab

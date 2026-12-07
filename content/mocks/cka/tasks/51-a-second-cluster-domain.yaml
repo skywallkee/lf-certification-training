@@ -1,0 +1,75 @@
+format: task
+id: cka-mt-a-second-cluster-domain
+title: A second name for the cluster domain
+competency: cka/servicing-networking/coredns
+difficulty: difficult
+points: 7
+minutes: 8
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "CoreDNS docs: kubernetes plugin"
+  url: https://coredns.io/plugins/kubernetes/
+setup: |
+  kubectl create namespace mt-dns-alias
+  kubectl -n mt-dns-alias create deployment stockroom --image=nginx:1.29-alpine
+  kubectl -n mt-dns-alias expose deployment stockroom --port=80
+  kubectl -n mt-dns-alias rollout status deployment/stockroom --timeout=150s
+body: |
+  Larkspur is moving its internal names to the domain `larkspur.local`. Until every application is changed, cluster
+  DNS must answer for **both** domains.
+
+  Update the CoreDNS configuration of this cluster so that every name under `cluster.local` also resolves under
+  `larkspur.local`, with the same answer. For example, `kubernetes.default.svc.larkspur.local` must resolve to the
+  same address as `kubernetes.default.svc.cluster.local`, and `stockroom.mt-dns-alias.svc.larkspur.local` to the
+  Service `stockroom`. `cluster.local` must keep working.
+
+  Test from a fresh pod, for example
+  `kubectl run dns-test --rm -it --restart=Never --image=nginx:1.29-alpine -- getent hosts kubernetes.default.svc.larkspur.local`.
+hints:
+  - "The `kubernetes` plugin in the Corefile lists the zones it answers for."
+  - "After you change the ConfigMap, CoreDNS reloads it within a minute, or restart its Deployment."
+checks:
+  - id: new-domain
+    description: kubernetes.default.svc.larkspur.local resolves to the API Service
+    failMessage: A fresh pod cannot resolve kubernetes.default.svc.larkspur.local to the kubernetes Service's address.
+    wait: 90s
+    script: |
+      want=$(kubectl -n default get service kubernetes -o jsonpath='{.spec.clusterIP}')
+      got=$(kubectl -n default run "probe-$RANDOM" --rm -i --quiet --restart=Never --image=nginx:1.29-alpine --command -- getent hosts kubernetes.default.svc.larkspur.local | awk 'NR == 1 { print $1 }')
+      [ -n "$want" ] && [ "$got" = "$want" ]
+  - id: services
+    description: Other Services resolve under larkspur.local too
+    failMessage: stockroom.mt-dns-alias.svc.larkspur.local does not resolve to the Service stockroom.
+    wait: 60s
+    script: |
+      want=$(kubectl -n mt-dns-alias get service stockroom -o jsonpath='{.spec.clusterIP}')
+      got=$(kubectl -n default run "probe-$RANDOM" --rm -i --quiet --restart=Never --image=nginx:1.29-alpine --command -- getent hosts stockroom.mt-dns-alias.svc.larkspur.local | awk 'NR == 1 { print $1 }')
+      [ -n "$want" ] && [ "$got" = "$want" ]
+  - id: cluster-local
+    guard: true
+    description: cluster.local still resolves
+    failMessage: A fresh pod can no longer resolve kubernetes.default.svc.cluster.local. Cluster DNS must keep working.
+    wait: 60s
+    script: |
+      want=$(kubectl -n default get service kubernetes -o jsonpath='{.spec.clusterIP}')
+      got=$(kubectl -n default run "probe-$RANDOM" --rm -i --quiet --restart=Never --image=nginx:1.29-alpine --command -- getent hosts kubernetes.default.svc.cluster.local | awk 'NR == 1 { print $1 }')
+      [ -n "$want" ] && [ "$got" = "$want" ]
+solution: |
+  kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}' > /tmp/Corefile
+  sed -i 's/kubernetes cluster.local /kubernetes cluster.local larkspur.local /' /tmp/Corefile
+  kubectl -n kube-system create configmap coredns --from-file=Corefile=/tmp/Corefile --dry-run=client -o yaml > /tmp/coredns-patch.yaml
+  kubectl -n kube-system patch configmap coredns --patch-file /tmp/coredns-patch.yaml
+  kubectl -n kube-system rollout restart deployment coredns
+  kubectl -n kube-system rollout status deployment coredns --timeout=120s
+wrong:
+  - title: Only the API name added as a host entry
+    fails: services
+    script: |
+      ip=$(kubectl -n default get service kubernetes -o jsonpath='{.spec.clusterIP}')
+      kubectl -n kube-system get configmap coredns -o jsonpath='{.data.NodeHosts}' > /tmp/NodeHosts
+      printf '%s kubernetes.default.svc.larkspur.local\n' "$ip" >> /tmp/NodeHosts
+      kubectl -n kube-system create configmap coredns --from-file=NodeHosts=/tmp/NodeHosts --dry-run=client -o yaml > /tmp/coredns-patch.yaml
+      kubectl -n kube-system patch configmap coredns --patch-file /tmp/coredns-patch.yaml
+      kubectl -n kube-system rollout restart deployment coredns
+      kubectl -n kube-system rollout status deployment coredns --timeout=120s

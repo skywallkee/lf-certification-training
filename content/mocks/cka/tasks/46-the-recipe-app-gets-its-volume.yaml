@@ -1,0 +1,196 @@
+format: task
+id: cka-mt-the-recipe-app-gets-its-volume
+title: The recipe app gets its volume
+competency: cka/storage/configure-volume-types-access-modes
+difficulty: difficult
+points: 8
+minutes: 9
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Configure a Pod to Use a PersistentVolume for Storage"
+  url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-persistent-volume-storage/
+setup: |
+  kubectl create namespace mt-recipes
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: mt-recipes-pv
+  spec:
+    capacity:
+      storage: 200Mi
+    accessModes: [ReadWriteOnce]
+    persistentVolumeReclaimPolicy: Retain
+    storageClassName: mt-recipes-manual
+    hostPath:
+      path: /opt/mt-recipes
+      type: DirectoryOrCreate
+  YAML
+workstationSetup: |
+  mkdir -p mt-recipes
+  cat > mt-recipes/recipe-app.yaml <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: recipe-app
+    namespace: mt-recipes
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: recipe-app }
+    template:
+      metadata:
+        labels: { app: recipe-app }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: recipe-data, mountPath: /usr/share/nginx/html/recipes }
+        volumes:
+          - name: recipe-data
+            emptyDir: {}
+  YAML
+body: |
+  `~/mt-recipes/recipe-app.yaml` deploys the recipe app, but its data lives in an `emptyDir` and is lost with every
+  pod. Change **the file** and then apply it:
+
+  1. Add a PersistentVolumeClaim `recipe-claim` (namespace `mt-recipes`) to the file that claims `100Mi`,
+     `ReadWriteOnce`, from the existing PersistentVolume `mt-recipes-pv` (its class is `mt-recipes-manual`).
+  2. Make the volume `recipe-data` use that claim instead of the `emptyDir`.
+  3. Add a second container `backup`, image `busybox:1.37`, that keeps running (`sleep 1d`) and mounts
+     `recipe-data` at `/backup/recipes`, **read-only**.
+
+  The pod must run with both containers, and the claim must be `Bound` to `mt-recipes-pv`.
+hints:
+  - "Several documents go in one file, separated by a line with `---`."
+  - "A read-only mount is `readOnly: true` on the container's volumeMount."
+checks:
+  - id: claim
+    description: recipe-claim is Bound to mt-recipes-pv
+    failMessage: The claim recipe-claim in mt-recipes does not request 100Mi ReadWriteOnce, or is not Bound to mt-recipes-pv.
+    wait: 30s
+    script: |
+      kubectl -n mt-recipes get pvc recipe-claim -o json | jq -e '.spec.resources.requests.storage == "100Mi" and .spec.accessModes == ["ReadWriteOnce"] and .status.phase == "Bound" and .spec.volumeName == "mt-recipes-pv"' >/dev/null
+  - id: app
+    description: recipe-data uses the claim and app mounts it
+    failMessage: The volume recipe-data of recipe-app does not use the claim recipe-claim, or the container app no longer mounts it.
+    script: |
+      kubectl -n mt-recipes get deployment recipe-app -o json | jq -e '.spec.template.spec as $s
+        | ([$s.volumes[] | select(.name == "recipe-data" and .persistentVolumeClaim.claimName == "recipe-claim")] | length == 1)
+        and ([$s.containers[] | select(.name == "app") | .volumeMounts[] | select(.name == "recipe-data" and .mountPath == "/usr/share/nginx/html/recipes" and (.readOnly // false) == false)] | length == 1)' >/dev/null
+  - id: backup
+    description: backup mounts recipe-data read-only
+    failMessage: There is no container backup (busybox:1.37) with recipe-data mounted read-only at /backup/recipes.
+    script: |
+      kubectl -n mt-recipes get deployment recipe-app -o json | jq -e '[.spec.template.spec.containers[] | select(.name == "backup" and .image == "busybox:1.37" and any(.volumeMounts[]; .name == "recipe-data" and .mountPath == "/backup/recipes" and .readOnly == true))] | length == 1' >/dev/null
+  - id: running
+    description: recipe-app runs with both containers, and backup cannot write
+    failMessage: recipe-app is not ready with both containers, or the backup container can write to its mount.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-recipes get deployment recipe-app -o jsonpath='{.status.readyReplicas}/{.status.updatedReplicas}/{.status.replicas}')" = 1/1/1 ]
+      ! kubectl -n mt-recipes exec deploy/recipe-app -c backup -- touch /backup/recipes/probe 2>/dev/null
+  - id: file
+    runIn: workstation
+    description: The file holds the claim and the backup container
+    failMessage: ~/mt-recipes/recipe-app.yaml does not hold the claim recipe-claim and the container backup.
+    script: |
+      f=/home/candidate/mt-recipes/recipe-app.yaml
+      grep -q 'kind: PersistentVolumeClaim' "$f"
+      grep -q 'claimName: recipe-claim' "$f"
+      grep -q 'name: backup' "$f"
+solution: |
+  cat > ~/mt-recipes/recipe-app.yaml <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: recipe-claim
+    namespace: mt-recipes
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: mt-recipes-manual
+    volumeName: mt-recipes-pv
+    resources:
+      requests:
+        storage: 100Mi
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: recipe-app
+    namespace: mt-recipes
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: recipe-app }
+    template:
+      metadata:
+        labels: { app: recipe-app }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: recipe-data, mountPath: /usr/share/nginx/html/recipes }
+          - name: backup
+            image: busybox:1.37
+            command: ["sleep", "1d"]
+            volumeMounts:
+              - { name: recipe-data, mountPath: /backup/recipes, readOnly: true }
+        volumes:
+          - name: recipe-data
+            persistentVolumeClaim:
+              claimName: recipe-claim
+  YAML
+  kubectl apply -f ~/mt-recipes/recipe-app.yaml
+wrong:
+  - title: Backup mount left writable
+    fails: backup
+    script: |
+      cat > ~/mt-recipes/recipe-app.yaml <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: recipe-claim
+        namespace: mt-recipes
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: mt-recipes-manual
+        volumeName: mt-recipes-pv
+        resources:
+          requests:
+            storage: 100Mi
+      ---
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: recipe-app
+        namespace: mt-recipes
+      spec:
+        replicas: 1
+        selector:
+          matchLabels: { app: recipe-app }
+        template:
+          metadata:
+            labels: { app: recipe-app }
+          spec:
+            terminationGracePeriodSeconds: 1
+            containers:
+              - name: app
+                image: nginx:1.29-alpine
+                volumeMounts:
+                  - { name: recipe-data, mountPath: /usr/share/nginx/html/recipes }
+              - name: backup
+                image: busybox:1.37
+                command: ["sleep", "1d"]
+                volumeMounts:
+                  - { name: recipe-data, mountPath: /backup/recipes }
+            volumes:
+              - name: recipe-data
+                persistentVolumeClaim:
+                  claimName: recipe-claim
+      YAML
+      kubectl apply -f ~/mt-recipes/recipe-app.yaml

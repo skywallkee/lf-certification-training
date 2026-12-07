@@ -1,0 +1,254 @@
+format: task
+id: cka-mt-the-outlet-moves-to-gateway
+title: Move the outlet from Ingress to Gateway API
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: difficult
+points: 9
+minutes: 10
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: Migrating from Ingress"
+  url: https://gateway-api.sigs.k8s.io/guides/migrating-from-ingress/
+setup: |
+  kubectl create namespace mt-outlet
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: outlet-shop-echo
+    namespace: mt-outlet
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=outlet-shop path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: outlet-shop
+    namespace: mt-outlet
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: outlet-shop }
+    template:
+      metadata:
+        labels: { app: outlet-shop }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: outlet-shop-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: outlet-shop
+    namespace: mt-outlet
+  spec:
+    selector: { app: outlet-shop }
+    ports:
+      - port: 8080
+        targetPort: 80
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: outlet-stock-echo
+    namespace: mt-outlet
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=outlet-stock path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: outlet-stock
+    namespace: mt-outlet
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: outlet-stock }
+    template:
+      metadata:
+        labels: { app: outlet-stock }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: outlet-stock-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: outlet-stock
+    namespace: mt-outlet
+  spec:
+    selector: { app: outlet-stock }
+    ports:
+      - port: 9090
+        targetPort: 80
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata:
+    name: outlet
+    namespace: mt-outlet
+  spec:
+    ingressClassName: traefik
+    rules:
+      - host: outlet.larkspur.example
+        http:
+          paths:
+            - path: /stock
+              pathType: Prefix
+              backend:
+                service: { name: outlet-stock, port: { number: 9090 } }
+            - path: /
+              pathType: Prefix
+              backend:
+                service: { name: outlet-shop, port: { number: 8080 } }
+  YAML
+  kubectl -n mt-outlet rollout status deployment/outlet-shop --timeout=150s
+  kubectl -n mt-outlet rollout status deployment/outlet-stock --timeout=150s
+body: |
+  The outlet shop in the namespace `mt-outlet` is published by the Ingress `outlet` (look at its rules). It must
+  move to Gateway API:
+
+  1. Create a Gateway `outlet-gw` in a new namespace `mt-edge-gw`, GatewayClass `traefik`, with one HTTP listener
+     on port `80` that accepts routes from **all** namespaces.
+  2. Create an HTTPRoute `outlet` in `mt-outlet`, attached to that Gateway, that routes exactly like the Ingress:
+     same host name, same paths, same Services and ports.
+  3. Delete the Ingress `outlet`.
+
+  Test with `curl -H 'Host: outlet.larkspur.example' http://{{cluster}}/stock/12`.
+hints:
+  - "`allowedRoutes.namespaces.from: All` on the listener."
+  - "A parentRef to a Gateway in another namespace needs its `namespace`."
+checks:
+  - id: gateway
+    description: outlet-gw in mt-edge-gw listens on HTTP 80 for routes from all namespaces
+    failMessage: There is no Gateway outlet-gw in mt-edge-gw with class traefik and an HTTP listener on 80 that allows routes from all namespaces.
+    script: |
+      kubectl -n mt-edge-gw get gateway outlet-gw -o json | jq -e '.spec.gatewayClassName == "traefik" and ([.spec.listeners[] | select(.protocol == "HTTP" and .port == 80 and .allowedRoutes.namespaces.from == "All")] | length == 1)' >/dev/null
+  - id: route
+    description: The route outlet is accepted by outlet-gw
+    failMessage: There is no HTTPRoute outlet in mt-outlet accepted by the Gateway outlet-gw in mt-edge-gw.
+    wait: 30s
+    script: |
+      kubectl -n mt-outlet get httproute outlet -o json | jq -e '[.status.parents[]? | select(.parentRef.name == "outlet-gw" and .parentRef.namespace == "mt-edge-gw") | .conditions[] | select(.type == "Accepted" and .status == "True")] | length == 1' >/dev/null
+  - id: same-behaviour
+    description: The route sends /stock to outlet-stock and the rest to outlet-shop
+    failMessage: Through outlet-gw, /stock/... does not reach outlet-stock, or other paths do not reach outlet-shop, for outlet.larkspur.example.
+    wait: 30s
+    script: |
+      kubectl -n mt-outlet get ingress outlet >/dev/null 2>&1 && exit 1
+      curl -s -m 5 -H 'Host: outlet.larkspur.example' http://{{cluster}}/stock/12 | grep -qx 'app=outlet-stock path=/stock/12'
+      curl -s -m 5 -H 'Host: outlet.larkspur.example' http://{{cluster}}/sale | grep -qx 'app=outlet-shop path=/sale'
+      kubectl -n mt-outlet get httproute outlet -o json | jq -e '.spec.hostnames == ["outlet.larkspur.example"]' >/dev/null
+  - id: ingress-gone
+    description: The Ingress outlet is deleted
+    failMessage: The Ingress outlet still exists.
+    script: |
+      ! kubectl -n mt-outlet get ingress outlet >/dev/null 2>&1
+solution: |
+  kubectl create namespace mt-edge-gw
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: outlet-gw
+    namespace: mt-edge-gw
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes:
+          namespaces:
+            from: All
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: outlet
+    namespace: mt-outlet
+  spec:
+    parentRefs:
+      - name: outlet-gw
+        namespace: mt-edge-gw
+    hostnames: ["outlet.larkspur.example"]
+    rules:
+      - matches:
+          - path: { type: PathPrefix, value: /stock }
+        backendRefs:
+          - name: outlet-stock
+            port: 9090
+      - matches:
+          - path: { type: PathPrefix, value: / }
+        backendRefs:
+          - name: outlet-shop
+            port: 8080
+  YAML
+  kubectl -n mt-outlet delete ingress outlet
+wrong:
+  - title: Gateway only allows its own namespace
+    fails: route
+    script: |
+      kubectl create namespace mt-edge-gw
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      metadata:
+        name: outlet-gw
+        namespace: mt-edge-gw
+      spec:
+        gatewayClassName: traefik
+        listeners:
+          - name: http
+            protocol: HTTP
+            port: 80
+      ---
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: outlet
+        namespace: mt-outlet
+      spec:
+        parentRefs:
+          - name: outlet-gw
+            namespace: mt-edge-gw
+        hostnames: ["outlet.larkspur.example"]
+        rules:
+          - matches:
+              - path: { type: PathPrefix, value: /stock }
+            backendRefs:
+              - name: outlet-stock
+                port: 9090
+          - backendRefs:
+              - name: outlet-shop
+                port: 8080
+      YAML
+      kubectl -n mt-outlet delete ingress outlet

@@ -1,0 +1,79 @@
+format: task
+id: cka-mt-a-log-reader-for-the-search-app
+title: A log reader for the search app
+competency: cka/troubleshooting/manage-evaluate-container-output-streams
+difficulty: normal
+points: 6
+minutes: 7
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Logging architecture, sidecar with a logging agent"
+  url: https://kubernetes.io/docs/concepts/cluster-administration/logging/#sidecar-container-with-logging-agent
+setup: |
+  kubectl create namespace mt-search
+workstationSetup: |
+  mkdir -p mt-search
+  cat > mt-search/search-app.yaml <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: search-app
+    namespace: mt-search
+    labels: { app: search-app }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: app
+        image: busybox:1.37
+        command: ["sh", "-c", "i=0; while true; do i=$((i+1)); echo \"query $i served\" >> /var/log/search-app.log; sleep 2; done"]
+        volumeMounts:
+          - { name: logs, mountPath: /var/log }
+    volumes:
+      - name: logs
+        emptyDir: {}
+  YAML
+  kubectl apply -f mt-search/search-app.yaml
+  kubectl -n mt-search wait --for=condition=Ready pod/search-app --timeout=120s
+body: |
+  The pod `search-app` in the namespace `mt-search` was created from `~/mt-search/search-app.yaml`. Its container
+  writes its log to `/var/log/search-app.log`, so `kubectl logs` shows nothing.
+
+  1. Edit `~/mt-search/search-app.yaml`: add a second container `log-reader`, image `busybox:1.37`, that runs
+     `tail -n+1 -f /var/log/search-app.log` with the pod's volume `logs` mounted at `/var/log`.
+  2. Recreate the pod from the file.
+
+  `kubectl -n mt-search logs search-app -c log-reader` must then show the queries.
+hints:
+  - "A running pod cannot get a new container: delete it and apply the file again (or `kubectl replace --force -f`)."
+checks:
+  - id: file
+    runIn: workstation
+    description: search-app.yaml has the log-reader container
+    failMessage: ~/mt-search/search-app.yaml does not have a container log-reader (busybox:1.37) running tail -n+1 -f /var/log/search-app.log with the volume logs at /var/log.
+    script: |
+      f=/home/candidate/mt-search/search-app.yaml
+      grep -q 'name: log-reader' "$f"
+      grep -q 'tail -n+1 -f /var/log/search-app.log\|"tail", *"-n+1", *"-f", *"/var/log/search-app.log"' "$f"
+  - id: running
+    description: search-app runs with the log-reader container
+    failMessage: The pod search-app does not run a ready log-reader container with the logs volume at /var/log.
+    wait: 60s
+    script: |
+      kubectl -n mt-search get pod search-app -o json | jq -e '([.spec.containers[] | select(.name == "log-reader" and .image == "busybox:1.37" and any(.volumeMounts[]; .name == "logs" and .mountPath == "/var/log"))] | length == 1) and ([.status.containerStatuses[] | select(.ready)] | length == 2)' >/dev/null
+  - id: logs
+    description: kubectl logs shows the queries
+    failMessage: The log-reader container's log does not show the queries.
+    wait: 30s
+    script: |
+      kubectl -n mt-search logs search-app -c log-reader --tail=20 | grep -q 'query [0-9]* served'
+solution: |
+  # Insert the second container before the volumes block of the file.
+  sed -i 's/^  volumes:$/    - name: log-reader\n      image: busybox:1.37\n      command: ["tail", "-n+1", "-f", "\/var\/log\/search-app.log"]\n      volumeMounts:\n        - { name: logs, mountPath: \/var\/log }\n  volumes:/' ~/mt-search/search-app.yaml
+  kubectl replace --force -f ~/mt-search/search-app.yaml
+wrong:
+  - title: Pod changed, file left as it was
+    fails: file
+    script: |
+      kubectl -n mt-search get pod search-app -o json \
+        | jq 'del(.metadata.resourceVersion, .metadata.uid, .metadata.creationTimestamp, .status) | .spec.containers += [{"name":"log-reader","image":"busybox:1.37","command":["tail","-n+1","-f","/var/log/search-app.log"],"volumeMounts":[{"name":"logs","mountPath":"/var/log"}]}]' > /tmp/search-app.json
+      kubectl replace --force -f /tmp/search-app.json

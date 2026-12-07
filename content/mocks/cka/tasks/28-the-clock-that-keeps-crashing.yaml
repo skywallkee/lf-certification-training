@@ -1,0 +1,80 @@
+format: task
+id: cka-mt-the-clock-that-keeps-crashing
+title: The shift clock keeps crashing
+competency: cka/troubleshooting/manage-evaluate-container-output-streams
+difficulty: normal
+points: 5
+minutes: 6
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Debug Running Pods"
+  url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/
+setup: |
+  kubectl create namespace mt-shifts
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: shift-clock
+    namespace: mt-shifts
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: shift-clock }
+    template:
+      metadata:
+        labels: { app: shift-clock }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: clock
+            image: busybox:1.37
+            command: ["sh", "-c", "while true; do date >> /var/log/shifts/clock.log || exit 1; sleep 5; done"]
+            volumeMounts:
+              - { name: shifts, mountPath: /var/log/shift }
+        volumes:
+          - name: shifts
+            emptyDir: {}
+  YAML
+body: |
+  The Deployment `shift-clock` in the namespace `mt-shifts` writes the time to `/var/log/shifts/clock.log` every
+  5 seconds, into its volume `shifts`. Its pod keeps crashing.
+
+  Find the cause and fix it, so that the pod runs without restarts and keeps writing the time to
+  `/var/log/shifts/clock.log` on the volume. Do not change the container's command.
+hints:
+  - "`kubectl logs --previous` shows what the last crashed container printed."
+  - "Compare the folder the command writes to with where the volume is mounted."
+checks:
+  - id: command-kept
+    guard: true
+    description: The clock command is unchanged
+    failMessage: The container's command changed. The task asked you to keep it.
+    script: |
+      [ "$(kubectl -n mt-shifts get deployment shift-clock -o jsonpath='{.spec.template.spec.containers[0].command[2]}')" = 'while true; do date >> /var/log/shifts/clock.log || exit 1; sleep 5; done' ]
+  - id: mount
+    description: The volume shifts is mounted at /var/log/shifts
+    failMessage: The volume shifts is not mounted at /var/log/shifts in the clock container.
+    script: |
+      kubectl -n mt-shifts get deployment shift-clock -o json | jq -e '[.spec.template.spec.containers[0].volumeMounts[] | select(.name == "shifts" and .mountPath == "/var/log/shifts")] | length == 1' >/dev/null
+  - id: stable
+    description: The pod runs without restarts and writes the time
+    failMessage: The shift-clock pod is not running without restarts, or /var/log/shifts/clock.log does not grow.
+    wait: 60s
+    script: |
+      pod=$(kubectl -n mt-shifts get pods -l app=shift-clock --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+      [ -n "$pod" ]
+      [ "$(kubectl -n mt-shifts get pod "$pod" -o jsonpath='{.status.containerStatuses[0].restartCount}/{.status.containerStatuses[0].ready}')" = 0/true ]
+      [ "$(kubectl -n mt-shifts get pods -l app=shift-clock --no-headers | wc -l)" = 1 ]
+      a=$(kubectl -n mt-shifts exec "$pod" -- wc -l /var/log/shifts/clock.log | awk '{print $1}')
+      sleep 6
+      b=$(kubectl -n mt-shifts exec "$pod" -- wc -l /var/log/shifts/clock.log | awk '{print $1}')
+      [ "$b" -gt "$a" ]
+solution: |
+  kubectl -n mt-shifts patch deployment shift-clock --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/volumeMounts/0/mountPath","value":"/var/log/shifts"}]'
+  kubectl -n mt-shifts rollout status deployment/shift-clock --timeout=150s
+wrong:
+  - title: Command changed to write elsewhere
+    fails: command-kept
+    script: |
+      kubectl -n mt-shifts patch deployment shift-clock --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/command/2","value":"while true; do date >> /var/log/shift/clock.log || exit 1; sleep 5; done"}]'
