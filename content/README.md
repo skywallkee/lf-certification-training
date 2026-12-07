@@ -378,7 +378,8 @@ Things to know when writing checks:
   image (`/opt/charts`) as a chart repository on NodePort 30080 of the cluster: the learner runs
   `helm repo add larkspur http://k8s:30080`. List `nginx:1.29-alpine` in `images`, it serves the repository. The
   mirror holds Larkspur's own chart `storefront` (versions 1.0.0, 1.1.0 and 1.2.0, whose image does not exist, in
-  [`platform/lab-image/charts`](../platform/lab-image/charts)) and the upstream `metrics-server` chart 3.14.0. Add a
+  [`platform/lab-image/charts`](../platform/lab-image/charts)) the upstream `metrics-server` chart 3.14.0 and the
+  `cert-manager` chart v1.21.3 (images on quay.io). Add a
   chart there, and its images to the lab's `images`. The grader and the workstation both have Helm 4.
 - **Operator labs** install from release manifests baked into the image under `/opt/operators` (today the RabbitMQ
   Cluster Operator 2.19.2, the last release with its image on Docker Hub). The operator and the images it starts go

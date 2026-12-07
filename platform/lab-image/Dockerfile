@@ -20,6 +20,10 @@ ARG HELM_VERSION=v4.3.2
 # Third-party files the Helm and operator labs install offline (see "Charts and operators" below).
 ARG METRICS_SERVER_CHART_VERSION=3.14.0
 ARG METRICS_SERVER_CHART_SHA256=c2ca1185c01e6e7f53dd1b7d131f0c9b3fa50e003ed068b784563a1b5a3422a1
+# cert-manager for the operator lab that installs one from its chart. 1.21 supports Kubernetes 1.33 to 1.36; its
+# images are on quay.io. The checksum is the digest in charts.jetstack.io/index.yaml.
+ARG CERT_MANAGER_CHART_VERSION=v1.21.3
+ARG CERT_MANAGER_CHART_SHA256=9ec67938b2981d8b333af61b3fcf53e26b4f6f5deb7ccda3de4ea116bb373a17
 # 2.19.2 is the last RabbitMQ Cluster Operator release with its image on Docker Hub (later ones are on ghcr.io only),
 # so it works with the Docker Hub mirror fallback (LAB_IMAGE_MIRROR) like every other lab image.
 ARG RABBITMQ_OPERATOR_VERSION=2.19.2
@@ -70,12 +74,15 @@ if [ "$INSTALL_HELM" = "true" ]; then
   # Charts and operators: the lab clusters have no internet access, so the Helm labs install from a chart
   # repository that a lab's setup publishes inside the cluster (lab-chart-repo) out of /opt/charts. It holds
   # Larkspur's own storefront chart in three versions (platform/lab-image/charts) and the upstream metrics-server
-  # chart. The operator lab installs the RabbitMQ Cluster Operator from its release manifest in /opt/operators.
+  # and cert-manager charts. The operator lab installs the RabbitMQ Cluster Operator from its release manifest in /opt/operators.
   mkdir -p /lab-opt/charts /lab-opt/operators
   for chart in /tmp/chart-src/*/; do /out/helm package "$chart" -d /lab-opt/charts >/dev/null; done
   MS="metrics-server-${METRICS_SERVER_CHART_VERSION}.tgz"
   get -o "/lab-opt/charts/$MS" "https://github.com/kubernetes-sigs/metrics-server/releases/download/metrics-server-helm-chart-${METRICS_SERVER_CHART_VERSION}/${MS}"
   echo "${METRICS_SERVER_CHART_SHA256}  /lab-opt/charts/$MS" | sha256sum -c -
+  CM="cert-manager-${CERT_MANAGER_CHART_VERSION}.tgz"
+  get -o "/lab-opt/charts/$CM" "https://charts.jetstack.io/charts/${CM}"
+  echo "${CERT_MANAGER_CHART_SHA256}  /lab-opt/charts/$CM" | sha256sum -c -
   /out/helm repo index /lab-opt/charts
   RO="/lab-opt/operators/rabbitmq-cluster-operator-${RABBITMQ_OPERATOR_VERSION}.yaml"
   get -o "$RO" "https://github.com/rabbitmq/cluster-operator/releases/download/v${RABBITMQ_OPERATOR_VERSION}/cluster-operator.yml"
