@@ -1,0 +1,148 @@
+id: cka-csi-three-plugs-on-node01
+title: "Three plugs on node01"
+summary: "Find which container runtime, which network plugin and which storage drivers a node really uses, from the node itself and from the API, and write them down for the platform team."
+lessons: [cka-container-storage-interface, cka-cni-in-kubernetes, cka-docker-vs-containerd]
+competencies:
+  - cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+type: investigate
+level: 1
+minutes: 15
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+docs:
+  - title: "Kubernetes docs: Debugging Kubernetes nodes with crictl"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/
+  - title: "Kubernetes docs: Network Plugins"
+    url: https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/
+  - title: "Kubernetes docs: CSINode and CSIDriver"
+    url: https://kubernetes.io/docs/concepts/storage/volumes/#csi
+
+scenario: |
+  Larkspur wants to move its order archive to a storage system that ships a CSI driver, and the vendor asks
+  three questions before they send anything: which container runtime the nodes run and where the kubelet
+  reaches it, which network plugin wires the pods together, and which storage drivers the nodes already have.
+  Kubernetes talks to all three through a plug-in interface: CRI, CNI and CSI. Answer for `node01`. You reach
+  it with `ssh node01`, and `sudo` works there. Nothing has to be changed.
+
+tasks:
+  - id: cri
+    title: The runtime and its socket
+    weight: 35
+    goal: |
+      Write one line to `/opt/answers/node01-cri.txt` on your workstation: the container runtime and version
+      that `node01` reports to the API (written as the API writes it, such as `cri-o://1.30.2`), a space, and the
+      endpoint of the socket over which the kubelet on `node01` talks to that runtime.
+    hints:
+      - "The kubelet reports its runtime in the Node object, and it reads the runtime's address from its own configuration."
+      - "`kubectl get nodes -o wide` has a CONTAINER-RUNTIME column. On the node, the kubelet's settings are in `/var/lib/kubelet/config.yaml` (older clusters pass a flag in `/var/lib/kubelet/kubeadm-flags.env`). See 'CRI, the plug' in the Docker vs containerd lesson."
+      - "`kubectl get node node01 -o jsonpath='{.status.nodeInfo.containerRuntimeVersion}'` and `ssh node01 sudo grep containerRuntimeEndpoint /var/lib/kubelet/config.yaml`."
+    checks:
+      - id: node01-cri
+        description: The file names node01's runtime with its version and the kubelet's runtime endpoint
+        failMessage: /opt/answers/node01-cri.txt does not hold node01's runtime and version as the API reports it, followed by the socket the kubelet uses.
+        runIn: workstation
+        script: |
+          runtime=$(kubectl get node node01 -o jsonpath='{.status.nodeInfo.containerRuntimeVersion}')
+          endpoint=$(ssh node01 'sudo sed -n "s/^containerRuntimeEndpoint: *//p" /var/lib/kubelet/config.yaml' | tr -d '"')
+          [ -n "$endpoint" ] || endpoint=$(ssh node01 'sudo cat /var/lib/kubelet/kubeadm-flags.env' | grep -o 'container-runtime-endpoint=[^ "]*' | cut -d= -f2)
+          [ -n "$runtime" ] && [ -n "$endpoint" ]
+          read -r got_runtime got_endpoint rest < <(grep -v '^ *$' /opt/answers/node01-cri.txt | head -n1)
+          [ -z "$rest" ]
+          [ "$got_runtime" = "$runtime" ]
+          # unix:///run/containerd/containerd.sock and /run/containerd/containerd.sock name the same socket.
+          [ "${got_endpoint#unix://}" = "${endpoint#unix://}" ]
+
+  - id: cni
+    title: The network plugin
+    weight: 35
+    goal: |
+      The runtime on `node01` sets up each pod's network by running the plugins named in a CNI configuration
+      file. Write one line to `/opt/answers/node01-cni.txt`: the name of the file it uses (only the file name),
+      a space, and the `type` of the **first** plugin that file lists.
+    hints:
+      - "CNI configuration files live in one directory on every node. When there are several, the runtime takes the first in alphabetical order."
+      - "`ls /etc/cni/net.d` on the node, then read the file. A `.conflist` file has a `plugins` list, and each plugin a `type`: the name of the binary in `/opt/cni/bin` that does the work. See 'The two directories' and 'Reading a configuration file' in the CNI in Kubernetes lesson."
+      - "`ssh node01 ls /etc/cni/net.d` and `ssh node01 cat /etc/cni/net.d/<file> | jq -r '.plugins[0].type'`. The DaemonSet that wrote the file has its own name, which is not the plugin type. `sudo crictl info` on the node shows the configuration the runtime loaded."
+    checks:
+      - id: node01-cni
+        description: The file names the CNI configuration node01 uses and its first plugin type
+        failMessage: /opt/answers/node01-cni.txt does not hold the CNI configuration file that node01's runtime uses and the type of its first plugin.
+        runIn: workstation
+        script: |
+          file=$(ssh node01 'ls /etc/cni/net.d' | grep -E '\.(conflist|conf|json)$' | LC_ALL=C sort | head -n1)
+          [ -n "$file" ]
+          type=$(ssh node01 "cat /etc/cni/net.d/$file" | jq -r 'if .plugins then .plugins[0].type else .type end')
+          [ -n "$type" ] && [ "$type" != null ]
+          [ "$(grep -v '^ *$' /opt/answers/node01-cni.txt | head -n1 | tr -s ' \t' ' ' | sed 's/^ //; s/ $//; s#^/etc/cni/net.d/##')" = "$file $type" ]
+
+  - id: csi
+    title: The storage drivers
+    weight: 30
+    goal: |
+      Write two lines to `/opt/answers/node01-storage.txt`:
+
+      1. the provisioner of the cluster's default StorageClass;
+      2. the CSI drivers registered on `node01`, separated by commas, or the word `none` if there are none.
+    hints:
+      - "A StorageClass names the provisioner that creates its volumes. Not every provisioner is a CSI driver."
+      - "A node's kubelet records the CSI drivers it has registered in a `CSINode` object named after the node, and a cluster-wide `CSIDriver` object exists for each installed driver. See 'The API objects' in the CSI lesson."
+      - "`kubectl get storageclass` marks the default one; `kubectl get csinode node01 -o yaml` lists the drivers under `spec.drivers` (an empty or missing list means none)."
+    checks:
+      - id: node01-storage
+        description: The file names the default provisioner and node01's CSI drivers
+        failMessage: /opt/answers/node01-storage.txt does not hold the default StorageClass's provisioner on line 1 and node01's registered CSI drivers (or none) on line 2.
+        runIn: workstation
+        script: |
+          provisioner=$(kubectl get storageclass -o json | jq -r '.items[] | select(.metadata.annotations["storageclass.kubernetes.io/is-default-class"] == "true") | .provisioner' | head -n1)
+          [ -n "$provisioner" ]
+          drivers=$(kubectl get csinode node01 -o json | jq -r '[.spec.drivers // [] | .[].name] | sort | join(",")')
+          [ -n "$drivers" ] || drivers=none
+          mapfile -t lines < <(grep -v '^ *$' /opt/answers/node01-storage.txt | tr -d ' \t\r')
+          [ "${#lines[@]}" -eq 2 ]
+          [ "${lines[0]}" = "$provisioner" ]
+          [ "$(echo "${lines[1]}" | tr ',' '\n' | LC_ALL=C sort | paste -sd, -)" = "$drivers" ]
+
+solutions:
+  - title: kubectl and grep, then the files on the node
+    script: |
+      runtime=$(kubectl get node node01 -o jsonpath='{.status.nodeInfo.containerRuntimeVersion}')
+      endpoint=$(ssh node01 'sudo grep -shoE "(containerRuntimeEndpoint: *|container-runtime-endpoint=)[^ \"]+" /var/lib/kubelet/config.yaml /var/lib/kubelet/kubeadm-flags.env || true' | head -n1 | sed -E 's/.*(: *|=)//')
+      echo "$runtime $endpoint" > /opt/answers/node01-cri.txt
+      file=$(ssh node01 ls /etc/cni/net.d | sort | head -n1)
+      echo "$file $(ssh node01 cat /etc/cni/net.d/$file | jq -r '.plugins[0].type')" > /opt/answers/node01-cni.txt
+      kubectl get storageclass -o jsonpath='{range .items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")]}{.provisioner}{"\n"}{end}' > /opt/answers/node01-storage.txt
+      d=$(kubectl get csinode node01 -o jsonpath='{.spec.drivers[*].name}' | tr ' ' ',')
+      echo "${d:-none}" >> /opt/answers/node01-storage.txt
+  - title: What the runtime itself says, through crictl
+    script: |
+      ssh node01 sudo crictl info > /tmp/crictl-info.json
+      kubectl get nodes -o wide
+      endpoint=$(ssh node01 sudo cat /var/lib/kubelet/config.yaml | sed -n 's/^containerRuntimeEndpoint: *//p')
+      [ -n "$endpoint" ] || endpoint=$(ssh node01 sudo cat /var/lib/kubelet/kubeadm-flags.env | grep -o 'container-runtime-endpoint=[^ "]*' | cut -d= -f2)
+      printf '%s %s\n' "$(kubectl get node node01 -o jsonpath='{.status.nodeInfo.containerRuntimeVersion}')" "$endpoint" > /opt/answers/node01-cri.txt
+      conf=$(jq -r '[.. | objects | .confDir? // empty][0] // "/etc/cni/net.d"' /tmp/crictl-info.json)
+      file=$(ssh node01 "ls $conf" | grep -E '\.(conflist|conf)$' | sort | head -n1)
+      # A conflist has no type of its own: the first "type" in it belongs to the first plugin.
+      echo "$file $(ssh node01 cat "$conf/$file" | grep -m1 -oE '"type": *"[^"]+"' | cut -d'"' -f4)" > /opt/answers/node01-cni.txt
+      kubectl get storageclass
+      kubectl get csidriver
+      sc=$(kubectl get storageclass -o json | jq -r '.items[] | select(.metadata.annotations["storageclass.kubernetes.io/is-default-class"] == "true") | .provisioner')
+      printf '%s\n%s\n' "$sc" "$(kubectl get csinode node01 -o json | jq -r '[.spec.drivers // [] | .[].name] | if length == 0 then "none" else join(",") end')" > /opt/answers/node01-storage.txt
+
+wrong:
+  - title: The Docker socket, from habit
+    fails: node01-cri
+    script: |
+      echo "$(kubectl get node node01 -o jsonpath='{.status.nodeInfo.containerRuntimeVersion}') unix:///var/run/docker.sock" > /opt/answers/node01-cri.txt
+  - title: The name of the network DaemonSet instead of the plugin type
+    fails: node01-cni
+    script: |
+      file=$(ssh node01 ls /etc/cni/net.d | sort | head -n1)
+      echo "$file $(kubectl -n kube-system get daemonsets -o jsonpath='{.items[?(@.metadata.name!="kube-proxy")].metadata.name}' | awk '{print $1}')" > /opt/answers/node01-cni.txt
+  - title: The default provisioner counted as a CSI driver
+    fails: node01-storage
+    script: |
+      sc=$(kubectl get storageclass -o json | jq -r '.items[] | select(.metadata.annotations["storageclass.kubernetes.io/is-default-class"] == "true") | .provisioner')
+      printf '%s\n%s\n' "$sc" "$sc" > /opt/answers/node01-storage.txt

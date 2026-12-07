@@ -1,0 +1,378 @@
+id: cka-operators-certificates-that-renew-themselves
+title: "Certificates that renew themselves"
+summary: "Install cert-manager from its Helm chart with its CRDs, build Larkspur's internal CA out of its custom resources, and let the operator issue and renew the storefront's certificate."
+lessons: [cka-operator-framework, cka-helm-charts-and-values, cka-custom-resource-definition]
+competencies:
+  - cka/cluster-architecture-installation-configuration/crds-install-configure-operators
+  - cka/cluster-architecture-installation-configuration/helm-kustomize-install-cluster-components
+type: build
+level: 3
+minutes: 25
+images:
+  - nginx:1.29-alpine
+  - quay.io/jetstack/cert-manager-controller:v1.21.3
+  - quay.io/jetstack/cert-manager-webhook:v1.21.3
+  - quay.io/jetstack/cert-manager-cainjector:v1.21.3
+  - quay.io/jetstack/cert-manager-startupapicheck:v1.21.3
+docs:
+  - title: "Kubernetes docs: Operator pattern"
+    url: https://kubernetes.io/docs/concepts/extend-kubernetes/operator/
+  - title: "cert-manager docs: Installing with Helm"
+    url: https://cert-manager.io/docs/installation/helm/
+  - title: "cert-manager docs: CA issuer"
+    url: https://cert-manager.io/docs/configuration/ca/
+  - title: "cert-manager docs: Certificate resource"
+    url: https://cert-manager.io/docs/usage/certificate/
+
+scenario: |
+  Last month the storefront's TLS certificate expired on a Saturday, because the person who renewed it by hand
+  was on holiday. The security team never wants to renew a certificate by hand again. They picked cert-manager:
+  an operator that reads `Certificate` resources and keeps a valid certificate in a Secret, renewing it on its
+  own before it expires.
+
+  The cluster has no internet access. Larkspur's chart mirror at `http://k8s:30080` holds the cert-manager chart,
+  version `v1.21.3`, and the cluster already has its images. There is no `openssl` on your workstation: every
+  key and certificate in this lab is made by cert-manager.
+
+# The chart mirror (see lab-chart-repo), and the namespace of the storefront.
+setup: |
+  lab-chart-repo
+  kubectl create namespace shop
+
+tasks:
+  - id: install
+    title: Install cert-manager from its chart
+    weight: 40
+    goal: |
+      Install the chart `cert-manager`, version `v1.21.3`, from the mirror as the release `cert-manager` in the
+      namespace `cert-manager`, so that the API server serves the kinds `Certificate`, `Issuer` and
+      `ClusterIssuer`, and the operator's controller, webhook and CA injector all run.
+    hints:
+      - "Add the mirror as a Helm repository first, then `helm show values` for the chart and version. The values file is long: search it for `crds`."
+      - "By default this chart does not install its CRDs, so the operator would have nothing to watch. One value turns them on. See 'Three ways to install an operator' in the operator lesson and 'Finding the setting you need' in the charts lesson."
+      - "`helm install cert-manager larkspur/cert-manager --version v1.21.3 -n cert-manager --create-namespace --set crds.enabled=true`"
+    checks:
+      - id: release
+        description: The release cert-manager in cert-manager is deployed from chart cert-manager v1.21.3
+        failMessage: There is no deployed Helm release cert-manager of chart cert-manager-v1.21.3 in the namespace cert-manager.
+        wait: 30s
+        script: |
+          helm -n cert-manager list -o json | jq -e '.[] | select(.name == "cert-manager" and .chart == "cert-manager-v1.21.3" and .status == "deployed")' >/dev/null
+      - id: crds
+        description: The API server serves Certificate, Issuer and ClusterIssuer
+        failMessage: The cert-manager CRDs are not installed. Look at what the chart's values say about CRDs.
+        wait: 30s
+        script: |
+          for crd in certificates issuers clusterissuers certificaterequests; do
+            [ "$(kubectl get crd "$crd.cert-manager.io" -o jsonpath='{.status.conditions[?(@.type=="Established")].status}')" = True ]
+          done
+      - id: components
+        description: The controller, the webhook and the CA injector are available
+        failMessage: Not all three cert-manager Deployments (controller, webhook, cainjector) are available in cert-manager.
+        wait: 120s
+        script: |
+          for deploy in cert-manager cert-manager-webhook cert-manager-cainjector; do
+            [ "$(kubectl -n cert-manager get deployment "$deploy" -o jsonpath='{.status.availableReplicas}')" -ge 1 ]
+          done
+
+  - id: ca
+    title: Larkspur's internal CA
+    weight: 30
+    goal: |
+      Build Larkspur's internal certificate authority out of cert-manager resources:
+
+      - a CA certificate with the common name `Larkspur Internal CA`, issued by cert-manager itself, its key pair
+        kept in the Secret `larkspur-root-ca` in the namespace `cert-manager`;
+      - a `ClusterIssuer` named `larkspur-ca` that signs certificates for any namespace with that CA, and that
+        cert-manager reports ready.
+    hints:
+      - "A CA certificate has to be signed by something. cert-manager has an issuer type that signs a certificate with its own key, which is how a root CA starts."
+      - "Three resources: a self-signing issuer, a `Certificate` with `isCA: true` that it signs, and a `ClusterIssuer` of type `ca` that points at the Certificate's Secret. A ClusterIssuer reads that Secret from the namespace cert-manager runs in."
+      - "`kubectl explain certificate.spec` and `kubectl explain clusterissuer.spec.ca` show the fields. Check with `kubectl get clusterissuer,certificate -A`."
+    checks:
+      - id: root-ca
+        description: A Certificate with isCA and the common name Larkspur Internal CA keeps its key pair in cert-manager/larkspur-root-ca
+        failMessage: No Certificate in cert-manager with isCA true and common name "Larkspur Internal CA" writes the Secret larkspur-root-ca, or it is not ready.
+        wait: 60s
+        script: |
+          name=$(kubectl -n cert-manager get certificates -o json | jq -r '.items[] | select(.spec.secretName == "larkspur-root-ca" and .spec.isCA == true and .spec.commonName == "Larkspur Internal CA") | .metadata.name' | head -n1)
+          [ -n "$name" ]
+          [ "$(kubectl -n cert-manager get certificate "$name" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+          [ "$(kubectl -n cert-manager get secret larkspur-root-ca -o jsonpath='{.type}')" = kubernetes.io/tls ]
+      - id: ca-issuer
+        description: The ClusterIssuer larkspur-ca signs with the Secret larkspur-root-ca and is ready
+        failMessage: There is no ready ClusterIssuer larkspur-ca of type ca using the Secret larkspur-root-ca.
+        wait: 30s
+        script: |
+          [ "$(kubectl get clusterissuer larkspur-ca -o jsonpath='{.spec.ca.secretName}')" = larkspur-root-ca ]
+          [ "$(kubectl get clusterissuer larkspur-ca -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+
+  - id: storefront
+    title: The storefront's certificate, renewed on time
+    weight: 30
+    goal: |
+      In `shop`, have cert-manager issue a certificate for the storefront, signed by `larkspur-ca`:
+
+      - the Certificate is named `storefront-tls` and writes the Secret `storefront-tls`;
+      - it is valid for `storefront.shop.svc` and `storefront.shop.svc.cluster.local`;
+      - it lasts **30 days** and cert-manager renews it **10 days** before it expires.
+    hints:
+      - "A Certificate names its issuer in `issuerRef`. For a ClusterIssuer, the kind has to be given too."
+      - "The lifetime and the renewal point are two fields of the Certificate's spec, written as durations in hours. See `kubectl explain certificate.spec.duration`."
+      - "`duration: 720h` and `renewBefore: 240h`. `kubectl -n shop get certificate storefront-tls -o yaml` shows `notAfter` and `renewalTime` in the status once it is issued."
+    checks:
+      - id: made-by-operator
+        guard: true
+        description: The Secret storefront-tls, if it exists, was written by cert-manager for the Certificate storefront-tls
+        failMessage: The Secret storefront-tls was not written by cert-manager for the Certificate storefront-tls. Delete it and let the operator create it.
+        script: |
+          if kubectl -n shop get secret storefront-tls >/dev/null 2>&1; then
+            [ "$(kubectl -n shop get secret storefront-tls -o jsonpath='{.metadata.annotations.cert-manager\.io/certificate-name}')" = storefront-tls ]
+          fi
+      - id: issued-by-larkspur
+        description: storefront-tls is ready, for both names, and signed by the Larkspur CA
+        failMessage: The Certificate storefront-tls in shop is not ready, does not cover both storefront names, or is not signed by the ClusterIssuer larkspur-ca.
+        wait: 60s
+        script: |
+          c() { kubectl -n shop get certificate storefront-tls -o jsonpath="$1"; }
+          [ "$(c '{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+          [ "$(c '{.spec.issuerRef.kind}/{.spec.issuerRef.name}')" = ClusterIssuer/larkspur-ca ]
+          [ "$(c '{.spec.secretName}')" = storefront-tls ]
+          names=$(kubectl -n shop get certificate storefront-tls -o json | jq -r '.spec.dnsNames // [] | sort | join(" ")')
+          [ "$names" = "storefront.shop.svc storefront.shop.svc.cluster.local" ]
+          # The CA issuer puts the CA's own certificate in ca.crt: it must be Larkspur's root.
+          [ "$(kubectl -n shop get secret storefront-tls -o jsonpath='{.data.ca\.crt}')" = "$(kubectl -n cert-manager get secret larkspur-root-ca -o jsonpath='{.data.tls\.crt}')" ]
+      - id: lifetime
+        description: The issued certificate lasts 30 days and is renewed 10 days before it expires
+        failMessage: The certificate cert-manager issued for storefront-tls does not last 30 days, or its renewal is not planned 10 days before it expires.
+        wait: 30s
+        script: |
+          c() { kubectl -n shop get certificate storefront-tls -o jsonpath="$1"; }
+          before=$(date -d "$(c '{.status.notBefore}')" +%s)
+          after=$(date -d "$(c '{.status.notAfter}')" +%s)
+          renew=$(date -d "$(c '{.status.renewalTime}')" +%s)
+          # Within a minute either way: the operator may round to the second.
+          near() { [ "$1" -ge $(($2 - 60)) ] && [ "$1" -le $(($2 + 60)) ]; }
+          near $((after - before)) $((30 * 86400))
+          near $((after - renew)) $((10 * 86400))
+
+solutions:
+  - title: Values on the command line, a self-signed bootstrap issuer
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm repo update
+      helm install cert-manager larkspur/cert-manager --version v1.21.3 \
+        --namespace cert-manager --create-namespace --set crds.enabled=true
+      kubectl -n cert-manager wait deployment --all --for=condition=Available --timeout=180s
+      kubectl apply -f - <<'EOF'
+      apiVersion: cert-manager.io/v1
+      kind: ClusterIssuer
+      metadata:
+        name: selfsigned
+      spec:
+        selfSigned: {}
+      ---
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: larkspur-root-ca
+        namespace: cert-manager
+      spec:
+        isCA: true
+        commonName: Larkspur Internal CA
+        secretName: larkspur-root-ca
+        privateKey:
+          algorithm: ECDSA
+          size: 256
+        issuerRef:
+          name: selfsigned
+          kind: ClusterIssuer
+      ---
+      apiVersion: cert-manager.io/v1
+      kind: ClusterIssuer
+      metadata:
+        name: larkspur-ca
+      spec:
+        ca:
+          secretName: larkspur-root-ca
+      EOF
+      kubectl -n cert-manager wait certificate/larkspur-root-ca --for=condition=Ready --timeout=60s
+      kubectl wait clusterissuer/larkspur-ca --for=condition=Ready --timeout=60s
+      kubectl apply -f - <<'EOF'
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: storefront-tls
+        namespace: shop
+      spec:
+        secretName: storefront-tls
+        dnsNames:
+          - storefront.shop.svc
+          - storefront.shop.svc.cluster.local
+        duration: 720h
+        renewBefore: 240h
+        issuerRef:
+          name: larkspur-ca
+          kind: ClusterIssuer
+      EOF
+      kubectl -n shop wait certificate/storefront-tls --for=condition=Ready --timeout=60s
+  - title: A values file with upgrade --install, a namespaced bootstrap issuer
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm show values larkspur/cert-manager --version v1.21.3 | grep -n -A3 '^crds:'
+      printf 'crds:\n  enabled: true\n' > cert-manager-values.yaml
+      helm upgrade --install cert-manager larkspur/cert-manager --version v1.21.3 \
+        -n cert-manager --create-namespace -f cert-manager-values.yaml --wait
+      kubectl apply -f - <<'EOF'
+      apiVersion: cert-manager.io/v1
+      kind: Issuer
+      metadata:
+        name: bootstrap
+        namespace: cert-manager
+      spec:
+        selfSigned: {}
+      ---
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: root
+        namespace: cert-manager
+      spec:
+        isCA: true
+        commonName: Larkspur Internal CA
+        duration: 87600h
+        secretName: larkspur-root-ca
+        issuerRef:
+          name: bootstrap
+      EOF
+      kubectl -n cert-manager wait certificate/root --for=condition=Ready --timeout=60s
+      kubectl apply -f - <<'EOF'
+      apiVersion: cert-manager.io/v1
+      kind: ClusterIssuer
+      metadata:
+        name: larkspur-ca
+      spec:
+        ca:
+          secretName: larkspur-root-ca
+      ---
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: storefront-tls
+        namespace: shop
+      spec:
+        secretName: storefront-tls
+        commonName: storefront.shop.svc
+        dnsNames: [storefront.shop.svc.cluster.local, storefront.shop.svc]
+        duration: 720h0m0s
+        renewBefore: 240h0m0s
+        issuerRef:
+          group: cert-manager.io
+          kind: ClusterIssuer
+          name: larkspur-ca
+      EOF
+      kubectl -n shop wait certificate/storefront-tls --for=condition=Ready --timeout=90s
+
+wrong:
+  - title: The chart's defaults, which leave the CRDs out
+    fails: crds
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm install cert-manager larkspur/cert-manager --version v1.21.3 \
+        -n cert-manager --create-namespace --no-hooks
+  - title: A namespaced CA issuer in cert-manager instead of a ClusterIssuer
+    fails: ca-issuer
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm install cert-manager larkspur/cert-manager --version v1.21.3 \
+        -n cert-manager --create-namespace --set crds.enabled=true
+      kubectl apply -f - <<'EOF'
+      apiVersion: cert-manager.io/v1
+      kind: Issuer
+      metadata: { name: selfsigned, namespace: cert-manager }
+      spec: { selfSigned: {} }
+      ---
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata: { name: larkspur-root-ca, namespace: cert-manager }
+      spec:
+        isCA: true
+        commonName: Larkspur Internal CA
+        secretName: larkspur-root-ca
+        issuerRef: { name: selfsigned }
+      ---
+      apiVersion: cert-manager.io/v1
+      kind: Issuer
+      metadata: { name: larkspur-ca, namespace: cert-manager }
+      spec: { ca: { secretName: larkspur-root-ca } }
+      EOF
+  - title: The storefront certificate signed by the self-signed issuer, not the CA
+    fails: issued-by-larkspur
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm install cert-manager larkspur/cert-manager --version v1.21.3 \
+        -n cert-manager --create-namespace --set crds.enabled=true
+      kubectl apply -f - <<'EOF'
+      apiVersion: cert-manager.io/v1
+      kind: ClusterIssuer
+      metadata: { name: selfsigned }
+      spec: { selfSigned: {} }
+      ---
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata: { name: larkspur-root-ca, namespace: cert-manager }
+      spec:
+        isCA: true
+        commonName: Larkspur Internal CA
+        secretName: larkspur-root-ca
+        issuerRef: { name: selfsigned, kind: ClusterIssuer }
+      ---
+      apiVersion: cert-manager.io/v1
+      kind: ClusterIssuer
+      metadata: { name: larkspur-ca }
+      spec: { ca: { secretName: larkspur-root-ca } }
+      ---
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata: { name: storefront-tls, namespace: shop }
+      spec:
+        secretName: storefront-tls
+        dnsNames: [storefront.shop.svc, storefront.shop.svc.cluster.local]
+        duration: 720h
+        renewBefore: 240h
+        issuerRef: { name: selfsigned, kind: ClusterIssuer }
+      EOF
+  - title: cert-manager's default lifetime of 90 days
+    fails: lifetime
+    script: |
+      helm repo add larkspur http://k8s:30080
+      helm install cert-manager larkspur/cert-manager --version v1.21.3 \
+        -n cert-manager --create-namespace --set crds.enabled=true
+      kubectl apply -f - <<'EOF'
+      apiVersion: cert-manager.io/v1
+      kind: ClusterIssuer
+      metadata: { name: selfsigned }
+      spec: { selfSigned: {} }
+      ---
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata: { name: larkspur-root-ca, namespace: cert-manager }
+      spec:
+        isCA: true
+        commonName: Larkspur Internal CA
+        secretName: larkspur-root-ca
+        issuerRef: { name: selfsigned, kind: ClusterIssuer }
+      ---
+      apiVersion: cert-manager.io/v1
+      kind: ClusterIssuer
+      metadata: { name: larkspur-ca }
+      spec: { ca: { secretName: larkspur-root-ca } }
+      ---
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata: { name: storefront-tls, namespace: shop }
+      spec:
+        secretName: storefront-tls
+        dnsNames: [storefront.shop.svc, storefront.shop.svc.cluster.local]
+        issuerRef: { name: larkspur-ca, kind: ClusterIssuer }
+      EOF
