@@ -5,7 +5,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { stringify } from "yaml";
 import { clusterNodeNames, clusterSpecs, ClusterSpecSchema, clusterUnits, isBareCluster, compareFileOrder, ContentError, labColumns, labSolutions, loadContent, loadCurriculum, mockProblems, TEST_FIXTURES_DIR, type Curriculum, type LabInput } from "../src/index.ts";
 
-describe("content in the repository", () => {
+// Each test here loads every lesson, question, lab and mock in the repository (about 2 s each on a CI runner, and
+// growing with the course), so the 5 s default is too tight for the tests that load it twice.
+describe("content in the repository", { timeout: 30_000 }, () => {
   let curriculum: Curriculum;
   beforeAll(async () => {
     curriculum = await loadCurriculum();
