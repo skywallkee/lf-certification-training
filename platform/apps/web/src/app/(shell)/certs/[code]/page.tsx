@@ -23,9 +23,11 @@ import { getLastLesson, getLessonCompletion } from "@/server/lesson-progress";
 import { LessonStatusIcon, lessonStatusText } from "@/components/lesson-status";
 import { getReadiness, getReported, getStatusViews } from "@/server/progress";
 import { listLabs } from "@/server/labs";
+import { poolCerts } from "@/server/custom-mocks";
 import { listMocks } from "@/server/mocks";
 import { getStudyTime, getWorkMinutes } from "@/server/plan";
 import { listQuizMocks } from "@/server/quiz-mocks";
+import { practiseMocksEntry } from "@/lib/practise-mocks";
 import { getProfile, getUser } from "@/server/session";
 import { learnerToday } from "@/server/today";
 
@@ -53,10 +55,13 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
   // Course length: the sum of each lesson's estimated `minutes` (see lib/duration.ts), rounded to a readable figure.
   const courseMinutes = outline.reduce((n, sec) => n + sec.lessons.reduce((m, x) => m + x.lesson.minutes, 0), 0);
   const completion = user ? await getLessonCompletion(user.id) : new Map<string, never>();
-  const [labCount, mockCount] = await Promise.all([
+  const [labCount, mockCount, poolTasks] = await Promise.all([
     listLabs().then((ls) => ls.filter((l) => l.certCode === cert.code).length),
     Promise.all([listMocks(), listQuizMocks()]).then(([a, b]) => [...a, ...b].filter((m) => m.certCode === cert.code).length),
+    // Configurable mock exams draw from the cert's task pool; a pool alone means the cert has mock exams.
+    poolCerts().then((pools) => pools.get(cert.code) ?? 0),
   ]);
+  const mocksEntry = practiseMocksEntry(cert.code, mockCount, poolTasks);
   // For the booking form: how achievable an exam date is, from the work left and the learner's study time.
   const check = user
     ? await Promise.all([getStudyTime(user.id, today), getWorkMinutes(user.id, catalog, [cert.code], today)]).then(([time, minutes]) => ({ today, time, minutes }))
@@ -288,9 +293,7 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
                 {
                   href: `/mocks#cert-${cert.code}`,
                   Icon: Timer,
-                  label: mockCount > 0 ? `Mock exams (${mockCount})` : "Mock exams",
-                  hint: mockCount > 0 ? "Timed, like the real exam" : `No mock exams for ${cert.code} yet`,
-                  off: mockCount === 0,
+                  ...mocksEntry,
                 },
               ].map(({ href, Icon, label, hint, off }) => {
                 const body = (

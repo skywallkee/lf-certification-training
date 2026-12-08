@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { certStatusView, shownStatus } from "../src/lib/cert-status.ts";
+import { practiseMocksEntry } from "../src/lib/practise-mocks.ts";
 import { shortLessonTitle } from "../src/lib/lesson-title.ts";
 import { groupsFor, KUBESTRONAUT, parsePathView, PATH_GROUPS, pathViewOf } from "../src/lib/path.ts";
 
@@ -48,5 +49,23 @@ describe("the lesson title on the Continue button", () => {
   it("leaves a title with no colon whole", () => {
     expect(shortLessonTitle("Docker vs containerd")).toBe("Docker vs containerd");
     expect(shortLessonTitle("Services")).toBe("Services");
+  });
+});
+
+describe("the Mock exams entry on a cert page's Practise card", () => {
+  it("is greyed out only when the cert has neither fixed mocks nor a task pool", () => {
+    expect(practiseMocksEntry("CKS", 0, 0)).toEqual({ label: "Mock exams", hint: "No mock exams for CKS yet", off: true });
+  });
+
+  it("counts a task pool as one configurable mock exam, even with no fixed mocks", () => {
+    const entry = practiseMocksEntry("CKA", 0, 451);
+    expect(entry.off).toBe(false);
+    expect(entry.label).toBe("Mock exams (1)");
+    expect(entry.hint).toContain("451 tasks");
+  });
+
+  it("adds the configurable exam to the fixed mocks", () => {
+    expect(practiseMocksEntry("CKA", 3, 451).label).toBe("Mock exams (4)");
+    expect(practiseMocksEntry("CKAD", 2, 0)).toEqual({ label: "Mock exams (2)", hint: "Timed, like the real exam", off: false });
   });
 });
