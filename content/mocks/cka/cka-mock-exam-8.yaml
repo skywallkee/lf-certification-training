@@ -1,0 +1,871 @@
+# A predefined CKA mock exam of 15 original tasks, weighted like the CKA curriculum, with a suggested time per task.
+# c1: k3s, a control plane and two workers. c2: kubeadm, a control plane and node01 (kube-proxy crashes on a bad
+# configuration).
+id: cka-mock-exam-8
+title: CKA Mock Exam 8
+summary: '15 new exam-style tasks: StatefulSet canaries, preStop hooks, registry Secrets, Guaranteed pods,
+  ReadWriteOncePod, header routing, combined policy selectors, missing config keys, a crashing kube-proxy, token
+  kubeconfigs and Kustomize generators. 2 hours.'
+minutes: 120
+passPercent: 66
+clusters:
+  - name: c1
+    type: k3s
+    workers: 2
+  - name: c2
+    type: kubeadm
+    workers: 1
+competencies:
+  - cka/troubleshooting/troubleshoot-services-networking
+  - cka/servicing-networking/define-enforce-network-policies
+  - cka/servicing-networking/gateway-api-manage-ingress-traffic
+  - cka/storage/configure-volume-types-access-modes
+  - cka/workloads-scheduling/application-deployments-perform-rolling-update
+docs:
+  - title: 'Kubernetes docs: kubectl Quick Reference'
+    url: https://kubernetes.io/docs/reference/kubectl/quick-reference/
+images:
+  - nginx:1.28-alpine
+  - nginx:1.29-alpine
+  - busybox:1.37
+  # Traefik, with the Gateway API, for the HTTPRoute task.
+  - rancher/mirrored-library-traefik:3.7.19
+
+setup: |
+  set -e
+  k1="kubectl --context c1"
+  k2="kubectl --context c2"
+
+  # 1
+  $k1 create namespace kv
+  $k1 -n kv apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata: { name: kv-store }
+  spec:
+    clusterIP: None
+    selector: { app: kv-store }
+    ports: [{ port: 80 }]
+  ---
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata: { name: kv-store }
+  spec:
+    serviceName: kv-store
+    replicas: 3
+    selector: { matchLabels: { app: kv-store } }
+    template:
+      metadata: { labels: { app: kv-store } }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers: [{ name: kv, image: nginx:1.28-alpine }]
+  YAML
+  # 2
+  $k1 create namespace graceful
+  # 3
+  $k1 create namespace private
+  # 4
+  $k1 create namespace ledger
+  $k1 -n ledger apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: ledger-core }
+  spec:
+    selector: { matchLabels: { app: ledger-core } }
+    template:
+      metadata: { labels: { app: ledger-core } }
+      spec:
+        containers:
+          - name: core
+            image: nginx:1.29-alpine
+            resources:
+              requests: { cpu: 100m, memory: 64Mi }
+              limits: { cpu: 500m, memory: 256Mi }
+  YAML
+  # 5
+  $k1 create namespace locks
+  # 6
+  $k1 create namespace cart
+  $k1 -n cart create deployment cart --image=nginx:1.29-alpine --replicas=2
+  # 7
+  $k1 create namespace canary
+  for app in stable canary; do
+  $k1 -n canary apply -f - <<YAML
+  apiVersion: v1
+  kind: ConfigMap
+  metadata: { name: $app-echo }
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "track=$app\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: checkout-$app }
+  spec:
+    selector: { matchLabels: { app: checkout, track: $app } }
+    template:
+      metadata: { labels: { app: checkout, track: $app } }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts: [{ name: echo, mountPath: /etc/nginx/templates }]
+        volumes: [{ name: echo, configMap: { name: $app-echo } }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: checkout-$app }
+  spec:
+    selector: { app: checkout, track: $app }
+    ports: [{ port: 80 }]
+  YAML
+  done
+  $k1 -n canary apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata: { name: checkout-gw }
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes: { namespaces: { from: Same } }
+  YAML
+  # 8
+  $k1 create namespace treasury
+  $k1 create namespace finance
+  $k1 label namespace finance team=finance
+  $k1 create namespace marketing
+  $k1 -n treasury run ledger --image=nginx:1.29-alpine --labels=app=ledger
+  $k1 -n finance run auditor --image=nginx:1.29-alpine --labels=role=auditor
+  $k1 -n finance run clerk --image=nginx:1.29-alpine --labels=role=clerk
+  $k1 -n marketing run auditor --image=nginx:1.29-alpine --labels=role=auditor
+  # 9
+  $k1 create namespace dnsq
+  $k1 -n dnsq create deployment orders-api --image=nginx:1.29-alpine
+  $k1 -n dnsq expose deployment orders-api --port=80
+  $k1 -n dnsq run probe --image=nginx:1.29-alpine
+  # 10
+  $k1 create namespace ship
+  $k1 -n ship create configmap shipping-config --from-literal=carrier=larkspur-post --from-literal=REGION=eu-west
+  $k1 -n ship apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: shipper }
+  spec:
+    selector: { matchLabels: { app: shipper } }
+    template:
+      metadata: { labels: { app: shipper } }
+      spec:
+        containers:
+          - name: shipper
+            image: busybox:1.37
+            command: ["sh", "-c", "echo shipping with $CARRIER in $REGION; exec sleep 1d"]
+            env:
+              - { name: CARRIER, valueFrom: { configMapKeyRef: { name: shipping-config, key: CARRIER } } }
+              - { name: REGION, valueFrom: { configMapKeyRef: { name: shipping-config, key: REGION } } }
+  YAML
+  # 11
+  $k1 create namespace crm
+  $k1 -n crm run web --image=nginx:1.29-alpine --labels=app=web,tier=frontend
+  $k1 -n crm run crm-db --image=nginx:1.29-alpine --labels=app=crm-db
+  $k1 -n crm run intruder --image=nginx:1.29-alpine --labels=app=intruder
+  $k1 -n crm apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: db-allow-web }
+  spec:
+    podSelector: { matchLabels: { app: crm-db } }
+    policyTypes: [Ingress]
+    ingress:
+      - from: [{ podSelector: { matchLabels: { app: frontend } } }]
+        ports: [{ port: 80, protocol: TCP }]
+  YAML
+  # 14
+  $k1 create namespace kz-staging
+  # 15
+  $k1 create namespace ops
+  $k1 -n ops apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: gateway-proxy }
+  spec:
+    containers:
+      - name: proxy
+        image: nginx:1.29-alpine
+      - name: audit
+        image: busybox:1.37
+        command: ["sh", "-c", "i=0; while true; do i=$((i+1)); echo \"audit: request $i allowed\"; sleep 2; done"]
+  YAML
+
+  # c2, 12: kube-proxy gets a proxy mode that does not exist and restarts with it; then a new Service.
+  $k2 -n kube-system get configmap kube-proxy -o json \
+    | jq '.data["config.conf"] |= sub("\nmode: [^\n]*"; "\nmode: \"fastpath\"")' \
+    | $k2 replace -f - >/dev/null
+  $k2 -n kube-system get configmap kube-proxy -o jsonpath='{.data.config\.conf}' | grep -q 'mode: "fastpath"'
+  $k2 -n kube-system delete pod -l k8s-app=kube-proxy --wait=false
+  timeout 150 sh -c "until [ \"\$($k2 -n kube-system get ds kube-proxy -o jsonpath='{.status.numberReady}')\" = 0 ]; do sleep 3; done"
+  $k2 create namespace pricing
+  $k2 -n pricing create deployment pricing --image=nginx:1.29-alpine
+  $k2 -n pricing expose deployment pricing --port=8080 --target-port=80
+  $k2 -n pricing run client --image=nginx:1.29-alpine --overrides='{"spec":{"tolerations":[{"key":"node-role.kubernetes.io/control-plane","operator":"Exists","effect":"NoSchedule"}]}}'
+  # 13
+  $k2 create namespace ci
+
+  $k1 -n kv rollout status statefulset kv-store --timeout=150s
+  for ns in treasury finance marketing crm dnsq; do $k1 -n $ns wait --for=condition=Ready pod --all --timeout=120s; done
+  $k1 -n canary rollout status deployment checkout-stable --timeout=120s
+  $k1 -n canary rollout status deployment checkout-canary --timeout=120s
+  $k2 -n pricing rollout status deployment pricing --timeout=120s
+  $k2 -n pricing wait --for=condition=Ready pod/client --timeout=120s
+
+workstationSetup: |
+  mkdir -p ~/e8-14/base
+  cat > ~/e8-14/base/deployment.yaml <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: notifier }
+  spec:
+    selector: { matchLabels: { app: notifier } }
+    template:
+      metadata: { labels: { app: notifier } }
+      spec:
+        containers:
+          - name: notifier
+            image: busybox:1.37
+            command: ["sh", "-c", "echo sending to $CHANNEL; exec sleep 1d"]
+            envFrom: [{ configMapRef: { name: notifier-config } }]
+  YAML
+  printf '%s\n' 'resources:' '  - deployment.yaml' > ~/e8-14/base/kustomization.yaml
+
+solution: |
+  set -e
+  kubectl config use-context c1
+  # 1
+  kubectl -n kv patch statefulset kv-store -p '{"spec":{"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":2}}}}'
+  kubectl -n kv set image statefulset/kv-store kv=nginx:1.29-alpine
+  # 2
+  kubectl -n graceful apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: drainer }
+  spec:
+    terminationGracePeriodSeconds: 45
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        lifecycle:
+          preStop: { exec: { command: ["sh", "-c", "sleep 15; nginx -s quit"] } }
+  YAML
+  # 3
+  kubectl -n private create secret docker-registry larkspur-registry --docker-server=registry.larkspur.example --docker-username=robot --docker-password='s3cr3t-pull'
+  kubectl -n private patch serviceaccount default -p '{"imagePullSecrets":[{"name":"larkspur-registry"}]}'
+  # 4
+  kubectl -n ledger set resources deployment ledger-core --requests=cpu=500m,memory=256Mi --limits=cpu=500m,memory=256Mi
+  # 5
+  kubectl -n locks apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata: { name: exclusive-lock }
+  spec:
+    storageClassName: local-path
+    accessModes: [ReadWriteOncePod]
+    resources: { requests: { storage: 1Gi } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: lock-holder }
+  spec:
+    volumes: [{ name: lock, persistentVolumeClaim: { claimName: exclusive-lock } }]
+    containers:
+      - { name: holder, image: busybox:1.37, command: ["sleep", "1d"], volumeMounts: [{ name: lock, mountPath: /lock }] }
+  YAML
+  kubectl -n locks wait --for=condition=Ready pod/lock-holder --timeout=120s
+  kubectl -n locks apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: lock-waiter }
+  spec:
+    volumes: [{ name: lock, persistentVolumeClaim: { claimName: exclusive-lock } }]
+    containers:
+      - { name: waiter, image: busybox:1.37, command: ["sleep", "1d"], volumeMounts: [{ name: lock, mountPath: /lock }] }
+  YAML
+  # 6
+  kubectl -n cart apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata: { name: sticky-cart }
+  spec:
+    selector: { app: cart }
+    ports: [{ port: 80 }]
+    sessionAffinity: ClientIP
+    sessionAffinityConfig: { clientIP: { timeoutSeconds: 600 } }
+  YAML
+  # 7
+  kubectl -n canary apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata: { name: checkout-route }
+  spec:
+    parentRefs: [{ name: checkout-gw }]
+    hostnames: [checkout.larkspur.example]
+    rules:
+      - matches: [{ headers: [{ name: x-canary, value: always }] }]
+        backendRefs: [{ name: checkout-canary, port: 80 }]
+      - backendRefs: [{ name: checkout-stable, port: 80 }]
+  YAML
+  # 8
+  kubectl -n treasury apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: ledger-access }
+  spec:
+    podSelector: { matchLabels: { app: ledger } }
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - namespaceSelector: { matchLabels: { team: finance } }
+            podSelector: { matchLabels: { role: auditor } }
+        ports: [{ port: 80, protocol: TCP }]
+  YAML
+  # 9
+  ip=$(kubectl -n dnsq get pod probe -o jsonpath='{.status.podIP}')
+  printf 'service=orders-api.dnsq.svc.cluster.local\npod=%s.dnsq.pod.cluster.local\n' "$(echo "$ip" | tr . -)" > /opt/answers/e8-09.txt
+  # 10
+  kubectl -n ship patch configmap shipping-config -p '{"data":{"CARRIER":"larkspur-post"}}'
+  # 11
+  kubectl -n crm patch networkpolicy db-allow-web --type=json -p '[{"op":"replace","path":"/spec/ingress/0/from/0/podSelector/matchLabels","value":{"app":"web"}}]'
+  # 14
+  mkdir -p ~/e8-14/overlays/staging
+  cat > ~/e8-14/overlays/staging/kustomization.yaml <<'YAML'
+  resources:
+    - ../../base
+  namespace: kz-staging
+  configMapGenerator:
+    - name: notifier-config
+      literals: [CHANNEL=staging-alerts]
+  patches:
+    - target: { kind: Deployment, name: notifier }
+      patch: |
+        - op: add
+          path: /spec/template/spec/containers/0/resources
+          value: { limits: { memory: 128Mi } }
+  YAML
+  kubectl apply -k ~/e8-14/overlays/staging
+  # 15
+  for i in $(seq 1 10); do
+    kubectl -n ops logs gateway-proxy -c audit --timestamps > /opt/answers/e8-15.log
+    [ "$(wc -l < /opt/answers/e8-15.log)" -ge 3 ] && break
+    sleep 3
+  done
+
+  kubectl config use-context c2
+  # 12
+  kubectl -n kube-system get configmap kube-proxy -o json \
+    | jq '.data["config.conf"] |= sub("\nmode: [^\n]*"; "\nmode: \"iptables\"")' \
+    | kubectl replace -f -
+  kubectl -n kube-system delete pod -l k8s-app=kube-proxy
+  # 13
+  kubectl -n ci create serviceaccount ci-deployer
+  kubectl -n ci apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Secret
+  metadata:
+    name: ci-deployer-token
+    annotations: { kubernetes.io/service-account.name: ci-deployer }
+  type: kubernetes.io/service-account-token
+  YAML
+  kubectl -n ci create rolebinding ci-deployer-edit --clusterrole=edit --serviceaccount=ci:ci-deployer
+  timeout 60 sh -c 'until kubectl -n ci get secret ci-deployer-token -o jsonpath="{.data.token}" | grep -q .; do sleep 2; done'
+  token=$(kubectl -n ci get secret ci-deployer-token -o jsonpath='{.data.token}' | base64 -d)
+  server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+  mkdir -p ~/e8-13
+  kubectl config view --minify --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ~/e8-13/ca.crt
+  f=~/e8-13/ci.kubeconfig
+  kubectl --kubeconfig $f config set-cluster c2 --server="$server" --certificate-authority=$HOME/e8-13/ca.crt --embed-certs
+  kubectl --kubeconfig $f config set-credentials ci-deployer --token="$token"
+  kubectl --kubeconfig $f config set-context ci --cluster=c2 --user=ci-deployer --namespace=ci
+  kubectl --kubeconfig $f config use-context ci
+
+wrong:
+  - title: Namespace OR pod instead of both
+    fails: e8-08-ledger
+    script: |
+      kubectl config use-context c1
+      kubectl -n treasury apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: ledger-access }
+      spec:
+        podSelector: { matchLabels: { app: ledger } }
+        policyTypes: [Ingress]
+        ingress:
+          - from:
+              - namespaceSelector: { matchLabels: { team: finance } }
+              - podSelector: { matchLabels: { role: auditor } }
+            ports: [{ port: 80, protocol: TCP }]
+      YAML
+  - title: Every pod updated at once
+    fails: e8-01-canary
+    script: |
+      kubectl config use-context c1
+      kubectl -n kv set image statefulset/kv-store kv=nginx:1.29-alpine
+      kubectl -n kv rollout status statefulset kv-store --timeout=150s
+  - title: The config key renamed in the Deployment
+    fails: e8-10-deployment
+    script: |
+      kubectl config use-context c1
+      kubectl -n ship patch deployment shipper --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/env/0/valueFrom/configMapKeyRef/key","value":"carrier"}]'
+
+tasks:
+  - id: e8-01-statefulset-canary
+    title: A canary for one replica
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/application-deployments-perform-rolling-update
+    doc:
+      title: 'Kubernetes docs: StatefulSets, partitioned rolling updates'
+      url: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#partitions
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The StatefulSet `kv-store` in the namespace `kv` runs 3 pods of `nginx:1.28-alpine`. Roll out
+      `nginx:1.29-alpine` as a canary: only `kv-store-2` may get the new image, while `kv-store-0` and `kv-store-1`
+      keep running `nginx:1.28-alpine` until someone decides to continue. Do not delete pods yourself.
+    checks:
+      - id: e8-01-canary
+        description: only kv-store-2 runs nginx:1.29-alpine, held back by a partition
+        failMessage: kv-store does not use a rolling update with partition 2 and the new image, or a pod other than kv-store-2 runs nginx:1.29-alpine.
+        wait: 90s
+        script: |
+          kubectl -n kv get statefulset kv-store -o json | jq -e '.spec.updateStrategy.type == "RollingUpdate" and .spec.updateStrategy.rollingUpdate.partition == 2 and .spec.template.spec.containers[0].image == "nginx:1.29-alpine" and .status.readyReplicas == 3' >/dev/null
+          [ "$(kubectl -n kv get pod kv-store-2 -o jsonpath='{.spec.containers[0].image}')" = nginx:1.29-alpine ]
+          [ "$(kubectl -n kv get pod kv-store-0 -o jsonpath='{.spec.containers[0].image}')" = nginx:1.28-alpine ]
+          [ "$(kubectl -n kv get pod kv-store-1 -o jsonpath='{.spec.containers[0].image}')" = nginx:1.28-alpine ]
+
+  - id: e8-02-prestop
+    title: Finish the requests before stopping
+    cluster: c1
+    weight: 5
+    competency: cka/workloads-scheduling/primitives-used-create-robust-self
+    doc:
+      title: 'Kubernetes docs: Container Lifecycle Hooks'
+      url: https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `graceful`, create a pod `drainer` with a container `web` (`nginx:1.29-alpine`). When the pod
+      is asked to stop, the container must first run `sh -c "sleep 15; nginx -s quit"`, and Kubernetes must give the
+      pod `45` seconds in total before it kills it.
+    checks:
+      - id: e8-02-hook
+        description: drainer has the preStop hook and a 45 s grace period
+        failMessage: drainer in graceful does not have the preStop command and terminationGracePeriodSeconds 45.
+        wait: 60s
+        script: |
+          kubectl -n graceful get pod drainer -o json | jq -e '.spec.terminationGracePeriodSeconds == 45 and (.spec.containers[0].lifecycle.preStop.exec.command | join(" ") | test("sleep 15; nginx -s quit")) and .status.phase == "Running"' >/dev/null
+
+  - id: e8-03-pull-secret
+    title: Pulling from the private registry
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/configmaps-secrets-configure-applications
+    doc:
+      title: 'Kubernetes docs: Add ImagePullSecrets to a service account'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#add-imagepullsecrets-to-a-service-account
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Pods in the namespace `private` will pull images from `registry.larkspur.example` with the user `robot` and the
+      password `s3cr3t-pull`.
+
+      1. Create a registry credentials Secret `larkspur-registry` in `private` for them.
+      2. Make every new pod of the namespace that runs as the `default` ServiceAccount use it automatically, without
+         changing the pods.
+    checks:
+      - id: e8-03-secret
+        description: larkspur-registry holds the registry credentials
+        failMessage: larkspur-registry in private is not a dockerconfigjson Secret for registry.larkspur.example with the user robot.
+        script: |
+          kubectl -n private get secret larkspur-registry -o json | jq -e '.type == "kubernetes.io/dockerconfigjson" and (.data[".dockerconfigjson"] | @base64d | fromjson | .auths["registry.larkspur.example"] | .username == "robot" and .password == "s3cr3t-pull")' >/dev/null
+      - id: e8-03-default
+        description: new pods get the pull secret from the default ServiceAccount
+        failMessage: The ServiceAccount default in private does not add larkspur-registry to new pods.
+        script: |
+          kubectl -n private get serviceaccount default -o json | jq -e 'any(.imagePullSecrets[]?; .name == "larkspur-registry")' >/dev/null
+          kubectl -n private run e8-03-probe --image=busybox:1.37 --dry-run=server -o json | jq -e 'any(.spec.imagePullSecrets[]?; .name == "larkspur-registry")' >/dev/null
+
+  - id: e8-04-guaranteed
+    title: The last pod to be evicted
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: Pod Quality of Service Classes'
+      url: https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The pods of the Deployment `ledger-core` in the namespace `ledger` must be among the last the kubelet evicts
+      under memory pressure. Change the Deployment so that its pods get the `Guaranteed` QoS class, keeping its
+      current **limits** (`500m` CPU, `256Mi` memory).
+    checks:
+      - id: e8-04-qos
+        description: ledger-core pods are Guaranteed with 500m and 256Mi
+        failMessage: The pods of ledger-core are not of QoS class Guaranteed with requests and limits of 500m CPU and 256Mi memory.
+        wait: 90s
+        script: |
+          kubectl -n ledger get deployment ledger-core -o json | jq -e '.spec.template.spec.containers[0].resources | .limits.cpu == "500m" and .limits.memory == "256Mi" and (.requests.cpu // "500m") == "500m" and (.requests.memory // "256Mi") == "256Mi"' >/dev/null
+          kubectl -n ledger get pods -l app=ledger-core -o json | jq -e '[.items[] | select(.metadata.deletionTimestamp == null)] | length == 1 and all(.[]; .status.qosClass == "Guaranteed" and .status.containerStatuses[0].ready)' >/dev/null
+
+  - id: e8-05-rwop
+    title: A volume for exactly one pod
+    cluster: c1
+    weight: 7
+    competency: cka/storage/configure-volume-types-access-modes
+    doc:
+      title: 'Kubernetes docs: Persistent Volumes, access modes'
+      url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `locks`:
+
+      1. Create a PersistentVolumeClaim `exclusive-lock` of `1Gi` from the class `local-path` that only **one pod** in
+         the whole cluster can use at a time, even when two pods run on the same node.
+      2. Create a pod `lock-holder` (`busybox:1.37`, command `sleep 1d`) that mounts it at `/lock`.
+      3. Then create a second pod `lock-waiter`, the same but named differently, using the same claim. It must not
+         start while `lock-holder` runs.
+    checks:
+      - id: e8-05-claim
+        description: exclusive-lock is a ReadWriteOncePod claim used by lock-holder
+        failMessage: exclusive-lock in locks is not a bound ReadWriteOncePod claim, or lock-holder does not run with it.
+        wait: 90s
+        script: |
+          kubectl -n locks get pvc exclusive-lock -o json | jq -e '.spec.accessModes == ["ReadWriteOncePod"] and .spec.storageClassName == "local-path" and .status.phase == "Bound"' >/dev/null
+          kubectl -n locks get pod lock-holder -o json | jq -e '.status.phase == "Running" and any(.spec.volumes[]; .persistentVolumeClaim.claimName == "exclusive-lock")' >/dev/null
+      - id: e8-05-waiter
+        description: lock-waiter uses the claim and waits
+        failMessage: lock-waiter does not exist with the claim exclusive-lock, or it runs next to lock-holder.
+        script: |
+          kubectl -n locks get pod lock-waiter -o json | jq -e '.status.phase == "Pending" and any(.spec.volumes[]; .persistentVolumeClaim.claimName == "exclusive-lock")' >/dev/null
+
+  - id: e8-06-session-affinity
+    title: The same cart pod every time
+    cluster: c1
+    weight: 5
+    competency: cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+    doc:
+      title: 'Kubernetes docs: Service, session stickiness'
+      url: https://kubernetes.io/docs/reference/networking/virtual-ips/#session-affinity
+    body: |
+      Time: 5 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `cart`, create a ClusterIP Service `sticky-cart` on port `80` for the pods of the Deployment
+      `cart`, so that requests from the same client IP go to the same pod for up to `10` minutes.
+    checks:
+      - id: e8-06-affinity
+        description: sticky-cart keeps clients on one pod for 600 s
+        failMessage: Service sticky-cart in cart does not select the cart pods with sessionAffinity ClientIP and a 600 s timeout.
+        wait: 30s
+        script: |
+          kubectl -n cart get service sticky-cart -o json | jq -e '.spec.type == "ClusterIP" and .spec.sessionAffinity == "ClientIP" and .spec.sessionAffinityConfig.clientIP.timeoutSeconds == 600 and .spec.selector.app == "cart" and any(.spec.ports[]; .port == 80)' >/dev/null
+          [ "$(kubectl -n cart get endpointslices -l kubernetes.io/service-name=sticky-cart -o json | jq '[.items[].endpoints[]?] | length')" -eq 2 ]
+
+  - id: e8-07-header-route
+    title: Testers see the canary
+    cluster: c1
+    weight: 8
+    competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+    doc:
+      title: 'Gateway API docs: HTTP header matching'
+      url: https://gateway-api.sigs.k8s.io/guides/http-header-modifier/
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The namespace `canary` runs two versions of the checkout, behind the Services `checkout-stable` and
+      `checkout-canary` (both on port `80`), and a Gateway `checkout-gw` on port 80. Create an HTTPRoute
+      `checkout-route` for the host `checkout.larkspur.example` that sends requests carrying the header
+      `x-canary: always` to `checkout-canary`, and every other request to `checkout-stable`.
+
+      Test it with `curl -H 'Host: checkout.larkspur.example' -H 'x-canary: always' http://c1/`.
+    checks:
+      - id: e8-07-accepted
+        description: checkout-route is accepted by checkout-gw
+        failMessage: There is no HTTPRoute checkout-route in canary accepted by the Gateway checkout-gw.
+        wait: 30s
+        script: |
+          kubectl -n canary get httproute checkout-route -o jsonpath='{range .status.parents[*]}{.parentRef.name}={.conditions[?(@.type=="Accepted")].status}{"\n"}{end}' | grep -qx 'checkout-gw=True'
+      - id: e8-07-routing
+        description: the header selects the canary, everything else goes to stable
+        failMessage: Through the Gateway, requests with x-canary always do not reach the canary, or other requests do not reach stable.
+        wait: 30s
+        script: |
+          for i in 1 2 3; do
+            curl -s -m 5 -H 'Host: checkout.larkspur.example' -H 'x-canary: always' http://c1/ | grep -qx 'track=canary'
+            curl -s -m 5 -H 'Host: checkout.larkspur.example' http://c1/pay | grep -qx 'track=stable'
+          done
+          curl -s -m 5 -H 'Host: checkout.larkspur.example' -H 'x-canary: never' http://c1/ | grep -qx 'track=stable'
+
+  - id: e8-08-and-selector
+    title: Auditors of finance, and only them
+    cluster: c1
+    weight: 9
+    competency: cka/servicing-networking/define-enforce-network-policies
+    doc:
+      title: 'Kubernetes docs: Network Policies, behavior of to and from selectors'
+      url: https://kubernetes.io/docs/concepts/services-networking/network-policies/#behavior-of-to-and-from-selectors
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Create a NetworkPolicy `ledger-access` in the namespace `treasury` so that the pod `ledger` (label
+      `app: ledger`) accepts connections on TCP port `80` only from pods that are **both** labelled `role: auditor`
+      **and** in a namespace labelled `team: finance`. An auditor in another namespace, or another pod of a finance
+      namespace, is refused.
+    checks:
+      - id: e8-08-ledger
+        description: only finance auditors reach the ledger
+        failMessage: The auditor in finance cannot reach ledger, or the clerk in finance or the auditor in marketing still can.
+        wait: 30s
+        script: |
+          kubectl -n treasury get networkpolicy ledger-access >/dev/null
+          ip=$(kubectl -n treasury get pod ledger -o jsonpath='{.status.podIP}')
+          kubectl -n finance exec auditor -- wget -q -T 3 -O- "http://$ip" | grep -qi nginx
+          ! kubectl -n finance exec clerk -- wget -q -T 3 -O- "http://$ip" >/dev/null 2>&1
+          ! kubectl -n marketing exec auditor -- wget -q -T 3 -O- "http://$ip" >/dev/null 2>&1
+
+  - id: e8-09-dns-names
+    title: The names in the cluster DNS
+    cluster: c1
+    weight: 5
+    competency: cka/servicing-networking/coredns
+    doc:
+      title: 'Kubernetes docs: DNS for Services and Pods'
+      url: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Write to `/opt/answers/e8-09.txt` the fully qualified DNS names that the cluster's DNS answers for:
+
+      - the Service `orders-api` in the namespace `dnsq`;
+      - the pod `probe` in `dnsq`, by its IP address (the pod A record).
+
+      Use exactly this form, with the cluster domain `cluster.local`:
+
+      ```
+      service=<name>
+      pod=<name>
+      ```
+    checks:
+      - id: e8-09-answer
+        runIn: workstation
+        description: both names are right
+        failMessage: /opt/answers/e8-09.txt does not hold the Service name of orders-api and the pod A record name of probe.
+        script: |
+          export KUBECONFIG=/home/candidate/.kube/config
+          ip=$(kubectl --context c1 -n dnsq get pod probe -o jsonpath='{.status.podIP}')
+          f=$(tr -d ' \r' < /opt/answers/e8-09.txt | sed 's/\.$//')
+          echo "$f" | grep -qx 'service=orders-api\.dnsq\.svc\.cluster\.local'
+          echo "$f" | grep -qx "pod=$(echo "$ip" | tr . -)\.dnsq\.pod\.cluster\.local"
+
+  - id: e8-10-config-key
+    title: A container that cannot be configured
+    cluster: c1
+    weight: 6
+    competency: cka/troubleshooting/troubleshoot-clusters-nodes
+    doc:
+      title: 'Kubernetes docs: Configure a Pod to Use a ConfigMap'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-pod-configmap/
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The pod of the Deployment `shipper` in the namespace `ship` never starts its container. Find the cause and fix it
+      **in the ConfigMap** so that the container gets `CARRIER=larkspur-post`. Do not change the Deployment.
+    checks:
+      - id: e8-10-deployment
+        guard: true
+        description: the Deployment still reads the key CARRIER
+        failMessage: The Deployment shipper was changed; fix the ConfigMap instead.
+        script: |
+          kubectl -n ship get deployment shipper -o json | jq -e '.spec.template.spec.containers[0].env[0].valueFrom.configMapKeyRef == {"name": "shipping-config", "key": "CARRIER"}' >/dev/null
+      - id: e8-10-running
+        description: shipper runs with CARRIER=larkspur-post
+        failMessage: shipper does not run, or its container does not get CARRIER=larkspur-post.
+        wait: 90s
+        script: |
+          kubectl -n ship get configmap shipping-config -o json | jq -e '.data.CARRIER == "larkspur-post"' >/dev/null
+          kubectl -n ship get deployment shipper -o json | jq -e '.status.readyReplicas == 1' >/dev/null
+          pod=$(kubectl -n ship get pods -l app=shipper --field-selector status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+          [ "$(kubectl -n ship exec "$pod" -- printenv CARRIER)" = larkspur-post ]
+
+  - id: e8-11-wrong-policy
+    title: The web app lost its database
+    cluster: c1
+    weight: 7
+    competency: cka/troubleshooting/troubleshoot-services-networking
+    doc:
+      title: 'Kubernetes docs: Network Policies'
+      url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `crm`, the pod `web` can no longer reach the pod `crm-db` on port `80`, although a NetworkPolicy
+      was written to allow exactly that. Fix the **policy** so that `web` gets through while `crm-db` stays closed to
+      every other pod, such as `intruder`. Do not change any pod labels.
+    checks:
+      - id: e8-11-labels
+        guard: true
+        description: the pod labels are unchanged
+        failMessage: Pod labels in crm were changed; fix the policy instead.
+        script: |
+          [ "$(kubectl -n crm get pod web -o jsonpath='{.metadata.labels.app}/{.metadata.labels.tier}')" = web/frontend ]
+          [ "$(kubectl -n crm get pod intruder -o jsonpath='{.metadata.labels.app}')" = intruder ]
+      - id: e8-11-reach
+        description: web reaches crm-db and intruder does not
+        failMessage: The pod web cannot reach crm-db on port 80, or intruder still can.
+        wait: 30s
+        script: |
+          kubectl -n crm get networkpolicy db-allow-web >/dev/null
+          ip=$(kubectl -n crm get pod crm-db -o jsonpath='{.status.podIP}')
+          kubectl -n crm exec web -- wget -q -T 3 -O- "http://$ip" | grep -qi nginx
+          ! kubectl -n crm exec intruder -- wget -q -T 3 -O- "http://$ip" >/dev/null 2>&1
+
+  - id: e8-12-kube-proxy
+    title: New Services that go nowhere
+    cluster: c2
+    weight: 9
+    competency: cka/troubleshooting/troubleshoot-services-networking
+    doc:
+      title: 'Kubernetes docs: kube-proxy configuration'
+      url: https://kubernetes.io/docs/reference/config-api/kube-proxy-config.v1alpha1/
+    body: |
+      Time: 10 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      On `c2`, the new Service `pricing` in the namespace `pricing` does not answer on its ClusterIP and port `8080`,
+      although its pod is ready. Older Services still work. Find the cluster component that fails and repair it, so
+      that the pod `client` in `pricing` reaches `pricing` again.
+    checks:
+      - id: e8-12-proxy
+        description: kube-proxy runs on every node with a valid mode
+        failMessage: kube-proxy does not run on every node of c2, or its configuration still sets an unknown proxy mode.
+        wait: 90s
+        script: |
+          kubectl -n kube-system get configmap kube-proxy -o jsonpath='{.data.config\.conf}' | grep -E '^mode:' | grep -qE 'mode: *("?"?|"?iptables"?|"?nftables"?|"?ipvs"?) *$'
+          kubectl -n kube-system get ds kube-proxy -o json | jq -e '.status.desiredNumberScheduled == 2 and .status.numberReady == 2' >/dev/null
+      - id: e8-12-reach
+        description: client reaches the pricing ClusterIP
+        failMessage: The pod client cannot reach the Service pricing on port 8080.
+        wait: 60s
+        script: |
+          vip=$(kubectl -n pricing get service pricing -o jsonpath='{.spec.clusterIP}')
+          kubectl -n pricing exec client -- wget -q -T 3 -O- "http://$vip:8080" | grep -qi nginx
+
+  - id: e8-13-token-kubeconfig
+    title: A kubeconfig for the CI system
+    cluster: c2
+    weight: 8
+    competency: cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+    doc:
+      title: 'Kubernetes docs: Manually create a long-lived API token for a ServiceAccount'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#manually-create-an-api-token-for-a-serviceaccount
+    body: |
+      Time: 10 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      The CI system needs a kubeconfig file for `c2`:
+
+      1. In the namespace `ci`, create a ServiceAccount `ci-deployer`, and a **long-lived** token for it, stored in a
+         Secret `ci-deployer-token`.
+      2. Give it the built-in ClusterRole `edit` in `ci` only, with a RoleBinding `ci-deployer-edit`.
+      3. Write a kubeconfig `~/e8-13/ci.kubeconfig` on your terminal that logs in to `c2` with that token, with the
+         namespace `ci` in its current context and the cluster's CA certificate embedded.
+
+      `kubectl --kubeconfig ~/e8-13/ci.kubeconfig get pods` must work.
+    checks:
+      - id: e8-13-token
+        description: ci-deployer has a long-lived token Secret and edit in ci only
+        failMessage: There is no service-account-token Secret ci-deployer-token for ci-deployer, or the RoleBinding ci-deployer-edit does not give it edit in ci.
+        script: |
+          kubectl -n ci get secret ci-deployer-token -o json | jq -e '.type == "kubernetes.io/service-account-token" and .metadata.annotations["kubernetes.io/service-account.name"] == "ci-deployer" and (.data.token | length > 0)' >/dev/null
+          kubectl -n ci get rolebinding ci-deployer-edit -o json | jq -e '.roleRef.name == "edit" and any(.subjects[]; .kind == "ServiceAccount" and .name == "ci-deployer" and .namespace == "ci")' >/dev/null
+      - id: e8-13-kubeconfig
+        runIn: workstation
+        description: the kubeconfig logs in as ci-deployer with the Secret's token, in ci
+        failMessage: ~/e8-13/ci.kubeconfig does not log in to c2 as ci-deployer with the token from ci-deployer-token, with namespace ci and an embedded CA.
+        script: |
+          f=/home/candidate/e8-13/ci.kubeconfig
+          [ "$(kubectl --kubeconfig $f auth whoami -o jsonpath='{.status.userInfo.username}')" = system:serviceaccount:ci:ci-deployer ]
+          kubectl --kubeconfig $f get pods >/dev/null
+          [ "$(kubectl --kubeconfig $f config view --minify -o jsonpath='{.contexts[0].context.namespace}')" = ci ]
+          kubectl --kubeconfig $f config view --minify --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | grep -q .
+          [ "$(kubectl --kubeconfig $f auth can-i list secrets -n kube-system)" = no ]
+          want=$(kubectl --kubeconfig /home/candidate/.kube/config --context c2 -n ci get secret ci-deployer-token -o jsonpath='{.data.token}' | base64 -d)
+          [ "$(kubectl --kubeconfig $f config view --minify --raw -o jsonpath='{.users[0].user.token}')" = "$want" ]
+
+  - id: e8-14-kustomize-generator
+    title: Generated config for staging
+    cluster: c1
+    weight: 7
+    competency: cka/cluster-architecture-installation-configuration/helm-kustomize-install-cluster-components
+    doc:
+      title: 'Kubernetes docs: Kustomize, generating resources'
+      url: https://kubernetes.io/docs/tasks/manage-kubernetes-objects/kustomization/#generating-resources
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      `~/e8-14/base` holds a Kustomize base with the Deployment `notifier`, which loads the ConfigMap
+      `notifier-config`. Create an overlay in `~/e8-14/overlays/staging` that, without changing the base:
+
+      - puts everything in the namespace `kz-staging`;
+      - **generates** the ConfigMap `notifier-config` with `CHANNEL=staging-alerts` (so its name gets a content hash);
+      - gives the container a memory limit of `128Mi`.
+
+      Apply it to the cluster with Kustomize.
+    checks:
+      - id: e8-14-applied
+        description: notifier runs in kz-staging with a generated ConfigMap and a 128Mi limit
+        failMessage: notifier in kz-staging does not load a generated notifier-config-<hash> with CHANNEL=staging-alerts, has no 128Mi memory limit, or is not ready.
+        wait: 90s
+        script: |
+          cm=$(kubectl -n kz-staging get deployment notifier -o jsonpath='{.spec.template.spec.containers[0].envFrom[0].configMapRef.name}')
+          echo "$cm" | grep -qE '^notifier-config-[a-z0-9]{10}$'
+          [ "$(kubectl -n kz-staging get configmap "$cm" -o jsonpath='{.data.CHANNEL}')" = staging-alerts ]
+          kubectl -n kz-staging get deployment notifier -o json | jq -e '.spec.template.spec.containers[0].resources.limits.memory == "128Mi" and .status.readyReplicas == 1' >/dev/null
+      - id: e8-14-overlay
+        runIn: workstation
+        description: the overlay builds from the unchanged base
+        failMessage: ~/e8-14/overlays/staging does not build with kubectl kustomize, or the base was changed.
+        script: |
+          kubectl kustomize /home/candidate/e8-14/overlays/staging | grep -q 'namespace: kz-staging'
+          grep -q 'name: notifier-config' /home/candidate/e8-14/base/deployment.yaml
+          ! grep -q 'limits' /home/candidate/e8-14/base/deployment.yaml
+
+  - id: e8-15-container-logs
+    title: The audit trail of one container
+    cluster: c1
+    weight: 5
+    competency: cka/troubleshooting/manage-evaluate-container-output-streams
+    doc:
+      title: 'Kubernetes docs: kubectl logs'
+      url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_logs/
+    body: |
+      Time: 5 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The pod `gateway-proxy` in the namespace `ops` has two containers. Save the logs of its container `audit` only,
+      with a timestamp at the start of every line, to `/opt/answers/e8-15.log`.
+    checks:
+      - id: e8-15-logs
+        runIn: workstation
+        description: the file holds timestamped audit lines only
+        failMessage: /opt/answers/e8-15.log does not hold the timestamped logs of the container audit only.
+        script: |
+          f=/opt/answers/e8-15.log
+          [ "$(grep -cE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z audit: request [0-9]+ allowed$' $f)" -ge 3 ]
+          [ "$(grep -cvE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z audit: request [0-9]+ allowed$' $f)" -eq 0 ]
