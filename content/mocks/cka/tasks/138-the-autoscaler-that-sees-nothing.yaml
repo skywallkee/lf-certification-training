@@ -1,0 +1,65 @@
+format: task
+id: cka-mt-the-autoscaler-that-sees-nothing
+title: The autoscaler that sees nothing
+competency: cka/workloads-scheduling/configure-workload-autoscaling
+difficulty: difficult
+points: 7
+minutes: 8
+images: [nginx:1.29-alpine, rancher/mirrored-metrics-server:v0.9.0]
+doc:
+  title: "Kubernetes docs: HorizontalPodAutoscaler, configurable scaling behavior"
+  url: https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/#configurable-scaling-behavior
+setup: |
+  kubectl create namespace mt-gift-cards
+  kubectl -n mt-gift-cards create deployment gift-cards --image=nginx:1.29-alpine --replicas=2
+  kubectl -n mt-gift-cards autoscale deployment gift-cards --min=2 --max=6 --cpu=60%
+  kubectl -n mt-gift-cards rollout status deployment/gift-cards --timeout=150s
+  timeout 150 sh -c 'until kubectl -n mt-gift-cards top pods 2>/dev/null | grep -q gift-cards; do sleep 5; done'
+body: |
+  The HorizontalPodAutoscaler `gift-cards` in the namespace `mt-gift-cards` shows `<unknown>` as its CPU target
+  and never scales the Deployment `gift-cards`.
+
+  1. Make the autoscaler work. Each `gift-cards` container should **request** `50m` CPU and `32Mi` memory.
+  2. After a load peak the shop wants to keep the extra pods for a while: the HPA must wait **`120` seconds**
+     of lower load before it scales down (its scale-down stabilization window). Keep `2`-`6` replicas at `60%` CPU.
+hints:
+  - "`kubectl describe hpa` names the reason in its conditions."
+  - "CPU utilisation is a share of the CPU **request**; without a request there is nothing to divide by."
+  - "The window lives under `spec.behavior.scaleDown` of an `autoscaling/v2` HPA."
+checks:
+  - id: requests
+    description: The gift-cards containers request 50m CPU and 32Mi memory
+    failMessage: The Deployment gift-cards does not request 50m CPU and 32Mi memory, or its pods are not ready.
+    wait: 60s
+    script: |
+      kubectl -n mt-gift-cards get deployment gift-cards -o json | jq -e '.spec.template.spec.containers[0].resources.requests as $r
+        | ($r.cpu == "50m" or $r.cpu == "0.05") and $r.memory == "32Mi" and .status.updatedReplicas == .status.readyReplicas and .status.readyReplicas >= 2' >/dev/null
+  - id: active
+    description: The HPA reads the CPU utilisation
+    failMessage: The HPA gift-cards still cannot compute the CPU utilisation (ScalingActive is not True).
+    wait: 120s
+    script: |
+      kubectl -n mt-gift-cards get hpa gift-cards -o json | jq -e '[.status.conditions[]? | select(.type == "ScalingActive" and .status == "True")] | length == 1' >/dev/null
+      kubectl -n mt-gift-cards get hpa gift-cards -o json | jq -e '[.status.currentMetrics[]? | select(.resource.name == "cpu" and .resource.current.averageUtilization != null)] | length == 1' >/dev/null
+  - id: window
+    description: Scale-down waits 120 seconds, 2-6 replicas at 60% CPU
+    failMessage: The HPA gift-cards does not have a 120 second scale-down stabilization window with 2-6 replicas at 60% CPU.
+    script: |
+      kubectl -n mt-gift-cards get hpa.v2.autoscaling gift-cards -o json | jq -e '.spec.behavior.scaleDown.stabilizationWindowSeconds == 120
+        and .spec.minReplicas == 2 and .spec.maxReplicas == 6 and .spec.scaleTargetRef.name == "gift-cards"
+        and ([.spec.metrics[]? | select(.resource.name == "cpu" and .resource.target.averageUtilization == 60)] | length == 1)' >/dev/null
+solution: |
+  kubectl -n mt-gift-cards set resources deployment gift-cards --requests=cpu=50m,memory=32Mi
+  kubectl -n mt-gift-cards rollout status deployment/gift-cards --timeout=150s
+  kubectl -n mt-gift-cards patch hpa gift-cards --type=merge -p '{"spec":{"behavior":{"scaleDown":{"stabilizationWindowSeconds":120}}}}'
+wrong:
+  - title: The window is set, but the pods still request nothing
+    fails: requests
+    script: |
+      kubectl -n mt-gift-cards patch hpa gift-cards --type=merge -p '{"spec":{"behavior":{"scaleDown":{"stabilizationWindowSeconds":120}}}}'
+  - title: Requests set, but the window is on scale-up
+    fails: window
+    script: |
+      kubectl -n mt-gift-cards set resources deployment gift-cards --requests=cpu=50m,memory=32Mi
+      kubectl -n mt-gift-cards rollout status deployment/gift-cards --timeout=150s
+      kubectl -n mt-gift-cards patch hpa gift-cards --type=merge -p '{"spec":{"behavior":{"scaleUp":{"stabilizationWindowSeconds":120}}}}'

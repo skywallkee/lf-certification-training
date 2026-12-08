@@ -1,0 +1,70 @@
+format: task
+id: cka-mt-a-canary-for-one-ledger-replica
+title: Update only the last ledger replica
+competency: cka/workloads-scheduling/application-deployments-perform-rolling-update
+difficulty: difficult
+points: 7
+minutes: 8
+images: [nginx:1.28-alpine, nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: StatefulSet partitioned rolling updates"
+  url: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#partitions
+setup: |
+  kubectl create namespace mt-ledger-sts
+  kubectl -n mt-ledger-sts create service clusterip ledger --clusterip=None
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata:
+    name: ledger
+    namespace: mt-ledger-sts
+  spec:
+    serviceName: ledger
+    replicas: 3
+    podManagementPolicy: Parallel
+    selector:
+      matchLabels: { app: ledger }
+    template:
+      metadata:
+        labels: { app: ledger }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: ledger
+            image: nginx:1.28-alpine
+  YAML
+  kubectl -n mt-ledger-sts rollout status statefulset/ledger --timeout=150s
+body: |
+  The StatefulSet `ledger` in the namespace `mt-ledger-sts` runs 3 replicas of `nginx:1.28-alpine`.
+
+  Try `nginx:1.29-alpine` on **`ledger-2` only**: update the StatefulSet so that `ledger-2` runs
+  `nginx:1.29-alpine` while `ledger-0` and `ledger-1` keep running `nginx:1.28-alpine` and are **not** restarted.
+  Use the StatefulSet's update strategy for this; don't edit or delete the pods yourself.
+hints:
+  - "`spec.updateStrategy.rollingUpdate.partition`: only pods with an ordinal >= partition get the new template."
+checks:
+  - id: canary
+    description: ledger-2 runs 1.29, ledger-0 and ledger-1 still 1.28
+    failMessage: ledger-2 does not run nginx:1.29-alpine, or ledger-0 / ledger-1 do not run nginx:1.28-alpine.
+    wait: 90s
+    script: |
+      img() { kubectl -n mt-ledger-sts get pod "$1" -o jsonpath='{.spec.containers[0].image}{"/"}{.status.containerStatuses[0].ready}'; }
+      [ "$(img ledger-2)" = nginx:1.29-alpine/true ]
+      [ "$(img ledger-1)" = nginx:1.28-alpine/true ]
+      [ "$(img ledger-0)" = nginx:1.28-alpine/true ]
+  - id: partition
+    description: The StatefulSet holds the update at partition 2
+    failMessage: The StatefulSet ledger does not have the image nginx:1.29-alpine in its template with a rolling update partition of 2.
+    script: |
+      kubectl -n mt-ledger-sts get statefulset ledger -o json | jq -e '.spec.template.spec.containers[0].image == "nginx:1.29-alpine" and .spec.updateStrategy.type == "RollingUpdate" and .spec.updateStrategy.rollingUpdate.partition == 2 and .spec.replicas == 3' >/dev/null
+solution: |
+  kubectl -n mt-ledger-sts patch statefulset ledger -p '{"spec":{"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":2}}}}'
+  kubectl -n mt-ledger-sts set image statefulset/ledger ledger=nginx:1.29-alpine
+  kubectl -n mt-ledger-sts rollout status statefulset/ledger --timeout=150s
+wrong:
+  - title: Partition 1 updates two replicas
+    fails: canary
+    script: |
+      kubectl -n mt-ledger-sts patch statefulset ledger -p '{"spec":{"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":1}}}}'
+      kubectl -n mt-ledger-sts set image statefulset/ledger ledger=nginx:1.29-alpine
+      kubectl -n mt-ledger-sts rollout status statefulset/ledger --timeout=150s

@@ -1,0 +1,89 @@
+format: task
+id: cka-mt-a-sidecar-that-starts-first
+title: A log shipper that starts first and stops last
+competency: cka/workloads-scheduling/primitives-used-create-robust-self
+difficulty: normal
+points: 6
+minutes: 7
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Sidecar containers"
+  url: https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/
+setup: |
+  kubectl create namespace mt-returns-log
+body: |
+  In the namespace `mt-returns-log`, create a pod `returns-processor` with:
+
+  - a volume `logs` (`emptyDir`);
+  - a **native sidecar** container `log-shipper` (image `busybox:1.37`, command
+    `sh -c 'touch /logs/app.log; tail -F /logs/app.log'`) with `logs` at `/logs`, that starts **before** the main
+    container and keeps running alongside it;
+  - the main container `processor` (image `busybox:1.37`, command
+    `sh -c 'while true; do echo "return processed" >> /logs/app.log; sleep 5; done'`) with `logs` at `/logs`.
+hints:
+  - "A native sidecar is an init container with `restartPolicy: Always`."
+checks:
+  - id: sidecar
+    description: log-shipper is an init container with restartPolicy Always
+    failMessage: log-shipper is not an init container with restartPolicy Always in returns-processor.
+    script: |
+      kubectl -n mt-returns-log get pod returns-processor -o json | jq -e '([.spec.initContainers[]? | select(.name == "log-shipper" and .restartPolicy == "Always" and ([.volumeMounts[]? | select(.mountPath == "/logs")] | length == 1))] | length == 1)
+        and ([.spec.containers[] | select(.name == "processor")] | length == 1)' >/dev/null
+  - id: running
+    description: Both containers run and the shipper sees the log
+    failMessage: returns-processor is not running with both containers, or log-shipper does not print the processed returns.
+    wait: 60s
+    script: |
+      kubectl -n mt-returns-log get pod returns-processor -o json | jq -e '.status.phase == "Running" and ([.status.initContainerStatuses[]? | select(.name == "log-shipper" and .ready == true)] | length == 1)' >/dev/null
+      kubectl -n mt-returns-log logs returns-processor -c log-shipper | grep -q 'return processed'
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: returns-processor
+    namespace: mt-returns-log
+  spec:
+    terminationGracePeriodSeconds: 1
+    volumes:
+      - name: logs
+        emptyDir: {}
+    initContainers:
+      - name: log-shipper
+        image: busybox:1.37
+        restartPolicy: Always
+        command: ["sh", "-c", "touch /logs/app.log; tail -F /logs/app.log"]
+        volumeMounts: [{ name: logs, mountPath: /logs }]
+    containers:
+      - name: processor
+        image: busybox:1.37
+        command: ["sh", "-c", "while true; do echo 'return processed' >> /logs/app.log; sleep 5; done"]
+        volumeMounts: [{ name: logs, mountPath: /logs }]
+  YAML
+  kubectl -n mt-returns-log wait pod/returns-processor --for=condition=Ready --timeout=120s
+wrong:
+  - title: A second regular container
+    fails: sidecar
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: returns-processor
+        namespace: mt-returns-log
+      spec:
+        terminationGracePeriodSeconds: 1
+        volumes:
+          - name: logs
+            emptyDir: {}
+        containers:
+          - name: log-shipper
+            image: busybox:1.37
+            command: ["sh", "-c", "touch /logs/app.log; tail -F /logs/app.log"]
+            volumeMounts: [{ name: logs, mountPath: /logs }]
+          - name: processor
+            image: busybox:1.37
+            command: ["sh", "-c", "while true; do echo 'return processed' >> /logs/app.log; sleep 5; done"]
+            volumeMounts: [{ name: logs, mountPath: /logs }]
+      YAML
+      kubectl -n mt-returns-log wait pod/returns-processor --for=condition=Ready --timeout=120s

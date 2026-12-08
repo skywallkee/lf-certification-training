@@ -1,0 +1,79 @@
+format: task
+id: cka-mt-start-before-the-key-exists
+title: Start before the partner key exists
+competency: cka/workloads-scheduling/configmaps-secrets-configure-applications
+difficulty: difficult
+points: 6
+minutes: 7
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Optional Secrets"
+  url: https://kubernetes.io/docs/concepts/configuration/secret/#restriction-secret-must-exist
+setup: |
+  kubectl create namespace mt-partner-feed
+  kubectl -n mt-partner-feed create secret generic partner-keys --from-literal=feed-url=https://feeds.larkspur.example/v2
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: partner-feed
+    namespace: mt-partner-feed
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: partner-feed }
+    template:
+      metadata:
+        labels: { app: partner-feed }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: feed
+            image: busybox:1.37
+            command: [sh, -c, 'echo "feed $FEED_URL, key set: ${PARTNER_KEY:+yes}"; sleep 1d']
+            env:
+              - name: FEED_URL
+                valueFrom: { secretKeyRef: { name: partner-keys, key: feed-url } }
+              - name: PARTNER_KEY
+                valueFrom: { secretKeyRef: { name: partner-keys, key: api-key } }
+  YAML
+body: |
+  The pods of the Deployment `partner-feed` in the namespace `mt-partner-feed` never start. The partner sends
+  its `api-key` next week; until then the Secret `partner-keys` has only the key `feed-url`.
+
+  Make the pods start **now**, still taking `FEED_URL` and `PARTNER_KEY` from the Secret `partner-keys`, so that
+  `PARTNER_KEY` is simply empty until the key is added. Don't change the Secret, and `FEED_URL` must stay
+  required.
+hints:
+  - "`kubectl describe pod` shows CreateContainerConfigError and the missing key."
+  - "`secretKeyRef` has an `optional` field."
+checks:
+  - id: running
+    description: Both partner-feed pods run with the feed URL
+    failMessage: The Deployment partner-feed does not run 2 ready pods that print the feed URL.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-partner-feed get deployment partner-feed -o jsonpath='{.status.readyReplicas}/{.status.updatedReplicas}')" = 2/2 ]
+      kubectl -n mt-partner-feed logs deployment/partner-feed | grep -q 'feed https://feeds.larkspur.example/v2'
+  - id: optional
+    description: Only PARTNER_KEY is optional, both still from partner-keys
+    failMessage: PARTNER_KEY is not an optional reference to api-key in partner-keys, or FEED_URL is no longer a required reference to feed-url.
+    script: |
+      kubectl -n mt-partner-feed get deployment partner-feed -o json | jq -e '.spec.template.spec.containers[0].env as $e
+        | ([$e[] | select(.name == "PARTNER_KEY" and .valueFrom.secretKeyRef.name == "partner-keys" and .valueFrom.secretKeyRef.key == "api-key" and .valueFrom.secretKeyRef.optional == true)] | length == 1)
+        and ([$e[] | select(.name == "FEED_URL" and .valueFrom.secretKeyRef.name == "partner-keys" and .valueFrom.secretKeyRef.key == "feed-url" and (.valueFrom.secretKeyRef.optional // false) == false)] | length == 1)' >/dev/null
+  - id: secret
+    guard: true
+    description: The Secret is unchanged
+    failMessage: The Secret partner-keys was changed.
+    script: |
+      kubectl -n mt-partner-feed get secret partner-keys -o json | jq -e '.data | keys == ["feed-url"]' >/dev/null
+solution: |
+  kubectl -n mt-partner-feed patch deployment partner-feed --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/env/1/valueFrom/secretKeyRef/optional","value":true}]'
+  kubectl -n mt-partner-feed rollout status deployment/partner-feed --timeout=150s
+wrong:
+  - title: Both references made optional
+    fails: optional
+    script: |
+      kubectl -n mt-partner-feed patch deployment partner-feed --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/env/1/valueFrom/secretKeyRef/optional","value":true},{"op":"add","path":"/spec/template/spec/containers/0/env/0/valueFrom/secretKeyRef/optional","value":true}]'
+      kubectl -n mt-partner-feed rollout status deployment/partner-feed --timeout=150s

@@ -1,0 +1,63 @@
+format: task
+id: cka-mt-the-cache-follows-the-api
+title: The cache follows the pricing API
+competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+difficulty: difficult
+points: 7
+minutes: 8
+cluster: { type: k3s, workers: 1 }
+exclusive: true
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Inter-pod affinity and anti-affinity"
+  url: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#inter-pod-affinity-and-anti-affinity
+setup: |
+  kubectl create namespace mt-pricing
+  kubectl -n mt-pricing create deployment pricing-api --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-pricing patch deployment pricing-api -p '{"spec":{"template":{"spec":{"terminationGracePeriodSeconds":1,"nodeName":"{{node01}}"}}}}'
+  kubectl -n mt-pricing rollout status deployment/pricing-api --timeout=150s
+  kubectl -n mt-pricing create deployment price-cache --image=busybox:1.37 --replicas=0 -- sleep 1d
+  kubectl -n mt-pricing patch deployment price-cache -p '{"spec":{"template":{"spec":{"terminationGracePeriodSeconds":1}}}}'
+body: |
+  In the namespace `mt-pricing`, the pod of the Deployment `pricing-api` (label `app=pricing-api`) runs on one node
+  of the cluster. The Deployment `price-cache` should always run on **the same node** as `pricing-api`, wherever that is,
+  so that the API reads the cache locally.
+
+  Change `price-cache` so that its pods are **required** to land on a node that runs a `pricing-api` pod, then
+  scale it to `2` replicas. Don't name a node in `price-cache`.
+hints:
+  - "Pod affinity places pods relative to other pods; `topologyKey: kubernetes.io/hostname` means \"the same node\"."
+checks:
+  - id: colocated
+    description: 2 price-cache pods run on the node of pricing-api
+    failMessage: The Deployment price-cache does not have 2 ready pods on the node that runs pricing-api.
+    wait: 90s
+    script: |
+      node=$(kubectl -n mt-pricing get pods -l app=pricing-api -o jsonpath='{.items[0].spec.nodeName}')
+      [ "$(kubectl -n mt-pricing get deployment price-cache -o jsonpath='{.spec.replicas}/{.status.readyReplicas}')" = 2/2 ]
+      [ "$(kubectl -n mt-pricing get pods -l app=price-cache --field-selector=status.phase=Running -o json | jq --arg n "$node" '[.items[] | select(.metadata.deletionTimestamp == null and .spec.nodeName == $n)] | length')" = 2 ]
+  - id: affinity
+    description: price-cache requires pod affinity to pricing-api per hostname, with no node named
+    failMessage: price-cache does not use required pod affinity to app=pricing-api with topologyKey kubernetes.io/hostname, or it names a node.
+    script: |
+      kubectl -n mt-pricing get deployment price-cache -o json | jq -e '.spec.template.spec as $s
+        | $s.nodeName == null and ($s.nodeSelector // {} | to_entries | map(select(.key == "kubernetes.io/hostname")) | length == 0)
+        and ($s.affinity.nodeAffinity == null)
+        and ([$s.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[]? | select(.topologyKey == "kubernetes.io/hostname" and .labelSelector.matchLabels.app == "pricing-api")] | length == 1)' >/dev/null
+solution: |
+  kubectl -n mt-pricing patch deployment price-cache -p '{"spec":{"template":{"spec":{"affinity":{"podAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"labelSelector":{"matchLabels":{"app":"pricing-api"}},"topologyKey":"kubernetes.io/hostname"}]}}}}}}'
+  kubectl -n mt-pricing scale deployment price-cache --replicas=2
+  kubectl -n mt-pricing rollout status deployment/price-cache --timeout=150s
+wrong:
+  - title: Pinned to the node by name
+    fails: affinity
+    script: |
+      kubectl -n mt-pricing patch deployment price-cache -p '{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"{{node01}}"}}}}}'
+      kubectl -n mt-pricing scale deployment price-cache --replicas=2
+      kubectl -n mt-pricing rollout status deployment/price-cache --timeout=150s
+  - title: Preferred affinity only
+    fails: affinity
+    script: |
+      kubectl -n mt-pricing patch deployment price-cache -p '{"spec":{"template":{"spec":{"affinity":{"podAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":100,"podAffinityTerm":{"labelSelector":{"matchLabels":{"app":"pricing-api"}},"topologyKey":"kubernetes.io/hostname"}}]}}}}}}'
+      kubectl -n mt-pricing scale deployment price-cache --replicas=2
+      kubectl -n mt-pricing rollout status deployment/price-cache --timeout=150s

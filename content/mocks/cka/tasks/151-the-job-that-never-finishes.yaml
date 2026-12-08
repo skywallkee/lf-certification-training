@@ -1,0 +1,81 @@
+format: task
+id: cka-mt-the-job-that-never-finishes
+title: The export job that never finishes
+competency: cka/workloads-scheduling/primitives-used-create-robust-self
+difficulty: difficult
+points: 7
+minutes: 8
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Sidecar containers"
+  url: https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/
+setup: |
+  kubectl create namespace mt-order-export
+  kubectl apply -f - <<'YAML'
+  apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: order-export
+    namespace: mt-order-export
+  spec:
+    backoffLimit: 0
+    template:
+      spec:
+        restartPolicy: Never
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: export
+            image: busybox:1.37
+            command: [sh, -c, 'for i in 1 2 3; do echo "exported batch $i" >> /var/log/export/export.log; sleep 2; done']
+            volumeMounts: [{ name: logs, mountPath: /var/log/export }]
+          - name: log-shipper
+            image: busybox:1.37
+            command: [sh, -c, 'touch /var/log/export/export.log; tail -F /var/log/export/export.log']
+            volumeMounts: [{ name: logs, mountPath: /var/log/export }]
+        volumes:
+          - name: logs
+            emptyDir: {}
+  YAML
+body: |
+  The Job `order-export` in the namespace `mt-order-export` exports orders in a few seconds, but it never
+  completes: its pod keeps running because of the `log-shipper` container, which streams the export log.
+
+  Replace the Job with one of the same name that **completes** after the export, while `log-shipper` still
+  runs alongside `export` for the whole export and prints every exported batch. Don't change the commands
+  of the two containers.
+hints:
+  - "A Job is complete when its pod succeeds, and a pod succeeds when its regular containers have exited."
+  - "An init container with `restartPolicy: Always` is a native sidecar: it starts first and is stopped when the main containers end."
+checks:
+  - id: complete
+    description: order-export completes
+    failMessage: The Job order-export has not completed.
+    wait: 90s
+    script: |
+      kubectl -n mt-order-export get job order-export -o json | jq -e '[.status.conditions[]? | select(.type == "Complete" and .status == "True")] | length == 1' >/dev/null
+  - id: sidecar
+    description: log-shipper is a native sidecar and shipped every batch
+    failMessage: log-shipper is not a native sidecar (an init container with restartPolicy Always) that printed all 3 exported batches.
+    script: |
+      kubectl -n mt-order-export get job order-export -o json | jq -e '([.spec.template.spec.initContainers[]? | select(.name == "log-shipper" and .restartPolicy == "Always" and (.command | join(" ") | test("tail -F")))] | length == 1)
+        and ([.spec.template.spec.containers[] | select(.name == "export")] | length == 1) and ([.spec.template.spec.containers[] | select(.name == "log-shipper")] | length == 0)' >/dev/null
+      pod=$(kubectl -n mt-order-export get pods -l job-name=order-export --field-selector=status.phase=Succeeded -o jsonpath='{.items[0].metadata.name}')
+      [ "$(kubectl -n mt-order-export logs "$pod" -c log-shipper | grep -c 'exported batch')" = 3 ]
+solution: |
+  kubectl -n mt-order-export get job order-export -o json \
+    | jq 'del(.status, .metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.generation, .metadata.managedFields, .metadata.labels, .metadata.annotations, .spec.selector, .spec.template.metadata.labels)
+          | .spec.template.spec.initContainers = [(.spec.template.spec.containers[] | select(.name == "log-shipper") | .restartPolicy = "Always")]
+          | .spec.template.spec.containers = [.spec.template.spec.containers[] | select(.name == "export")]' > /tmp/order-export.json
+  kubectl -n mt-order-export delete job order-export
+  kubectl apply -f /tmp/order-export.json
+  kubectl -n mt-order-export wait job/order-export --for=condition=Complete --timeout=90s
+wrong:
+  - title: The log shipper was dropped
+    fails: sidecar
+    script: |
+      kubectl -n mt-order-export get job order-export -o json \
+        | jq 'del(.status, .metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.generation, .metadata.managedFields, .metadata.labels, .metadata.annotations, .spec.selector, .spec.template.metadata.labels)
+              | .spec.template.spec.containers = [.spec.template.spec.containers[] | select(.name == "export")]' > /tmp/order-export.json
+      kubectl -n mt-order-export delete job order-export
+      kubectl apply -f /tmp/order-export.json
+      kubectl -n mt-order-export wait job/order-export --for=condition=Complete --timeout=90s
