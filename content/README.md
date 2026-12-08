@@ -376,6 +376,10 @@ Things to know when writing checks:
 - `setup` runs in the grader and cannot reach the learner's files. Put the files a task starts from on the
   workstation with `workstationSetup` ([ADR 0036](../docs/adr/0036-workstation-files-charts-and-operators-for-labs.md)).
   It runs as `candidate` in `/home/candidate` once the terminal is up, so the learner owns what it writes.
+- **Testing from inside the cluster** (wget a Service, look up a name) in a check or a setup: use
+  `lab-probe -n <namespace> <pod-name> <image> [kubectl run flags] -- <command>`, which prints the command's output and
+  exits with its status. Don't use `kubectl run --rm -i` there: since v1.37 it often misses the output of a command
+  that finishes before kubectl attaches, and a last line without a newline never reaches the log.
 - **Helm labs** have no internet either. `lab-chart-repo` in `setup` publishes the charts baked into the lab tools
   image (`/opt/charts`) as a chart repository on NodePort 30080 of the cluster: the learner runs
   `helm repo add larkspur http://k8s:30080`. List `nginx:1.29-alpine` in `images`, it serves the repository. The

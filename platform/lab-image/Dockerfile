@@ -126,6 +126,7 @@ RUN useradd --create-home --shell /bin/bash candidate \
 RUN printf '%s\n' 'Host *' '  StrictHostKeyChecking no' '  UserKnownHostsFile /dev/null' '  LogLevel ERROR' > /etc/ssh/ssh_config.d/lfct.conf
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/lab-entrypoint
 COPY --chmod=0755 lab-chart-repo.sh /usr/local/bin/lab-chart-repo
+COPY --chmod=0755 lab-probe.sh /usr/local/bin/lab-probe
 COPY --chmod=0644 tmux.conf /etc/tmux.conf
 # Line editing keys (Home/End, Ctrl+Left/Right, Ctrl+Delete...) as a desktop terminal on Ubuntu has them.
 COPY --chmod=0644 inputrc /etc/inputrc
