@@ -3,7 +3,7 @@
 # and the app's own files: no npm, yarn, corepack, pnpm, tsx, compilers or dev dependencies, and no apk installs
 # (so builds need no Alpine package mirror). compose.yaml runs them with `init: true` for signal handling.
 #
-#   setup           runs migrations, the content ingest and the sample seed once (bundled to one file)
+#   setup           runs migrations and the content ingest once, and removes old sample data (bundled to one file)
 #   lab-controller  provisions lab sessions on the host's Docker, relays terminals, grades and sweeps (one file)
 #   web             the Next.js standalone server
 #
@@ -51,7 +51,7 @@ RUN addgroup -g 1000 -S node && adduser -u 1000 -S -G node -h /home/node -s /sbi
  && node --version
 ENV NODE_ENV=production
 
-# --- setup: migrations + ingest + seed, then exits ------------------------------------------------------------
+# --- setup: migrations + ingest + sample-data cleanup, then exits ------------------------------------------------------------
 # The bundle resolves content/ and the migration folders at their repository paths under /repo.
 FROM runtime AS setup
 WORKDIR /repo
@@ -59,6 +59,7 @@ COPY --chown=root:root content content
 COPY --from=build /repo/platform/packages/curriculum/drizzle platform/packages/curriculum/drizzle
 COPY --from=build /repo/platform/apps/web/drizzle platform/apps/web/drizzle
 COPY --from=build /repo/dist/bundles/setup.mjs platform/apps/web/dist/setup.mjs
+COPY --chown=root:root scripts/remove-sample-data.sql scripts/remove-sample-data.sql
 USER node
 CMD ["node", "platform/apps/web/dist/setup.mjs"]
 

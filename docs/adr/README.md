@@ -41,3 +41,4 @@ in the code. To change a decision, add a new record that supersedes the old one.
 | [0036](0036-workstation-files-charts-and-operators-for-labs.md) | Labs can put starting files on the workstation (`workstationSetup`), and Helm 4, a chart mirror and operator manifests are baked into the lab tools image | Accepted |
 | [0037](0037-bare-kubeadm-nodes-and-a-load-balancer.md) | Bare kubeadm nodes and an HAProxy load balancer, so labs can build a cluster from scratch and join more control plane nodes | Accepted |
 | [0038](0038-configurable-mock-exams-from-a-task-pool.md) | Configurable mock exams: a setup screen (time mode, difficulty, domain weights) and exams drawn per attempt from a pool of tasks | Accepted |
+| [0039](0039-no-sample-data-in-the-app.md) | No sample data in the app: sample learners, cohort and discussions become e2e fixtures, and a cleanup removes them from older databases | Accepted |

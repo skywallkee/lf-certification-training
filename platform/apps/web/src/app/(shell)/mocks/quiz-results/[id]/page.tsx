@@ -8,7 +8,6 @@ import { question as questionTable } from "@lfct/curriculum/db";
 import { DiscussLink } from "@/components/discussions/discuss-link";
 import { LocalTime } from "@/components/local-time";
 import { Markdown } from "@/components/markdown";
-import { SampleBadge } from "@/components/status-chip";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { getDb } from "@/db";
@@ -61,7 +60,6 @@ export default async function QuizMockResultsPage({ params }: { params: Promise<
       <header className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center gap-3">
           <h1 className="text-[30px] font-bold">{mock?.title ?? "Mock exam"}</h1>
-          {mock?.mock ? <SampleBadge /> : null}
         </div>
         <p className="text-sm text-muted-foreground">
           Multiple choice · started <LocalTime value={attempt.createdAt} />

@@ -1,7 +1,6 @@
 import type { Metadata } from "next";
 import { PracticeForm, type PracticeCert } from "@/components/forms/practice-form";
 import { PageHeader } from "@/components/page-header";
-import { SampleBadge } from "@/components/status-chip";
 import { en } from "@/messages/en";
 import { getCatalog } from "@/server/catalog";
 import { requireOnboarded } from "@/server/session";
@@ -28,14 +27,13 @@ export default async function PracticePage({ searchParams }: { searchParams: Pro
   const requested = sp.cert?.toUpperCase();
   const initialCert = certs.find((c) => c.code === requested)?.code ?? certs.find((c) => c.code === profile.focusCert)?.code ?? certs[0]!.code;
   const initialDomains = [sp.domains ?? []].flat();
-  const anySample = catalog.sampleQuestionCountByCert.size > 0;
   return (
     <>
       <PageHeader
         title="Practice quiz"
         lead={
           <span className="inline-flex flex-wrap items-center gap-2">
-            Pick a cert, the domains and how many questions. {anySample ? <SampleBadge /> : null}
+            Pick a cert, the domains and how many questions.
           </span>
         }
       />

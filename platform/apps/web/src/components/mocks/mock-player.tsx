@@ -17,7 +17,6 @@ import { TerminalPane } from "@/components/labs/terminal-pane";
 import { useCheckRun } from "@/components/labs/use-check-run";
 import { usePlayerState } from "@/components/labs/use-player-state";
 import { TabTitle } from "@/components/labs/tab-title";
-import { SampleBadge } from "@/components/status-chip";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -292,7 +291,6 @@ export function MockPlayer(props: MockPlayerProps) {
           >
             {examName}
           </span>
-          {props.mock ? <SampleBadge /> : null}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <ThemeToggle showLabel={false} />

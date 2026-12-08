@@ -7,7 +7,6 @@ import { poolCerts } from "@/server/custom-mocks";
 import { trendSummary } from "@lfct/labs";
 import { PageHeader } from "@/components/page-header";
 import { SessionStatus } from "@/components/labs/session-status";
-import { SampleBadge } from "@/components/status-chip";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { en } from "@/messages/en";
@@ -127,7 +126,6 @@ export default async function MocksPage({ searchParams }: { searchParams: Promis
                           <h3 className="text-base font-semibold">
                             <Link href={`/mocks/${m.id}`}>{m.title}</Link>
                           </h3>
-                          {m.mock ? <SampleBadge /> : null}
                         </div>
                         <p className="text-[15px] text-muted-foreground">{m.summary}</p>
                         <p className="text-sm">
@@ -212,7 +210,6 @@ function QuizMockCard({
       <div className="flex flex-wrap items-center gap-2">
         <ListChecks aria-hidden="true" className="size-4 text-primary" />
         <h3 className="text-base font-semibold">{mock.title}</h3>
-        {mock.mock ? <SampleBadge /> : null}
       </div>
       <p className="text-[15px] text-muted-foreground">{mock.summary}</p>
       <p className="text-sm">

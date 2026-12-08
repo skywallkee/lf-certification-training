@@ -5,7 +5,6 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { FieldHint, Input, Select } from "@/components/ui/field";
 import {
-  CheckboxField,
   CompetencyPicker,
   DocLinksField,
   Field,
@@ -46,7 +45,6 @@ function IdField({ value, onChange, isNew }: { value: string; onChange: (v: stri
   );
 }
 
-const SAMPLE_HINT = "Shows the Sample content label, for items that are not real study material yet. Switch it off once the item is ready for learners.";
 
 export function LessonForm({ value, onChange, certs, isNew }: FormProps) {
   const set = (patch: Obj) => onChange({ ...value, ...patch });
@@ -83,7 +81,6 @@ export function LessonForm({ value, onChange, certs, isNew }: FormProps) {
           onChange(video ? { ...rest, video } : rest);
         }}
       />
-      <CheckboxField label="Sample content" hint={SAMPLE_HINT} checked={value.mock === true} onChange={(mock) => set({ mock })} />
     </div>
   );
 }
@@ -153,7 +150,6 @@ export function QuestionForm({ value, onChange, certs, isNew }: FormProps) {
       {typeof value.knownIssue === "string" ? (
         <TextField label="Known issue" hint="While set, the question is left out of quizzes and listed in the flag queue. Clear it once fixed." value={value.knownIssue} onChange={(knownIssue) => set({ knownIssue: knownIssue || undefined })} />
       ) : null}
-      <CheckboxField label="Sample content" hint={SAMPLE_HINT} checked={value.mock === true} onChange={(mock) => set({ mock })} />
     </div>
   );
 }
@@ -479,7 +475,6 @@ export function LabForm({ value, onChange, certs, isNew, isMock }: FormProps & {
         </Button>
         {isMock ? <FieldHint>A mock exam has at least 4 tasks, no hints, and a competency per task.</FieldHint> : null}
       </section>
-      <CheckboxField label="Sample content" hint={SAMPLE_HINT} checked={value.mock === true} onChange={(mock) => set({ mock })} />
     </div>
   );
 }
@@ -533,7 +528,6 @@ export function QuizMockForm({ value, onChange, certs, isNew }: FormProps) {
       ) : (
         <FieldHint>If the bank holds fewer questions than asked, an attempt asks what there is, with the timer scaled to the same pace.</FieldHint>
       )}
-      <CheckboxField label="Sample content" hint={SAMPLE_HINT} checked={value.mock === true} onChange={(mock) => set({ mock })} />
     </div>
   );
 }

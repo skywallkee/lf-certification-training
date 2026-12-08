@@ -1,16 +1,15 @@
 import { lab, question as questionTable } from "@lfct/curriculum/db";
 import { eq } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
-import * as schema from "../src/db/schema.ts";
+import * as schema from "../../src/db/schema.ts";
 
 type Ids = Record<"new" | "mid" | "golden" | "admin", string>;
 
 /**
- * Sample discussions (ADR 0022), so the feature can be tried without writing posts first: a lesson thread with an
+ * Test fixture for the e2e suite only: discussions (ADR 0022) for the tests to read and moderate: a lesson thread with an
  * accepted answer and a spoiler, a question thread, a lab thread, a mock task thread and one reported post in the
  * moderation queue. Marked as sample text in the posts themselves. The question, lab and mock task threads are only
- * added when that item exists (the test fixtures have them; the real content may not yet). Development and test
- * databases only.
+ * added when that item exists (the test fixtures have them). The app itself never seeds these.
  */
 export async function seedDiscussions(db: NodePgDatabase<typeof schema>, ids: Ids, now = new Date()): Promise<number> {
   const at = (hoursAgo: number) => new Date(now.getTime() - hoursAgo * 3_600_000);

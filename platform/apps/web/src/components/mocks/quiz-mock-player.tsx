@@ -7,7 +7,6 @@ import { useCallback, useEffect, useRef, useState, useTransition, type ReactNode
 import { saveQuizDraftAction, submitQuizMockAction } from "@/app/actions/quiz-mocks";
 import { SessionTimer } from "@/components/labs/session-timer";
 import { TabTitle } from "@/components/labs/tab-title";
-import { SampleBadge } from "@/components/status-chip";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -136,7 +135,6 @@ export function QuizMockPlayer(props: {
           </Link>
           <span className="truncate text-sm font-semibold">{props.title}</span>
           <span className="rounded-full bg-primary-soft px-2 py-0.5 text-xs font-semibold text-primary">Multiple choice</span>
-          {props.mock ? <SampleBadge /> : null}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-xs text-muted-foreground" aria-live="polite">

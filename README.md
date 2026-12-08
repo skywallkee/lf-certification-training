@@ -33,7 +33,8 @@ session, all in Docker. You need Docker with Compose v2 and about 4 GB of free m
 docker compose up --build
 ```
 
-Then open http://localhost:4000 and sign in as one of the sample learners below. The first start builds
+Then open http://localhost:4000 and sign up. The app starts empty, with no accounts: put your email in `.env` as
+`ADMIN_EMAILS=you@example.com` before you sign up and your account becomes the admin. The first start builds
 the images (including the narrator's 120 MB voice model) and pulls k3s, so give it a few minutes; later starts take seconds. A lab boots in about
 10 to 30 seconds. Data is kept in the `pgdata` volume across restarts (`docker compose down -v` wipes it).
 Settings and their defaults are in [`.env.example`](.env.example); copy it to `.env` to change them.
@@ -121,7 +122,7 @@ DATABASE_URL=postgres://postgres:postgres@localhost:4432/postgres pnpm curriculu
 
 ### Web app
 
-LF Cert Trainer runs against a local Postgres with the curriculum, the lessons and four sample learners:
+LF Cert Trainer runs against a local Postgres with the curriculum and the lessons:
 
 ```sh
 docker run -d --name lfct-pg -e POSTGRES_PASSWORD=postgres -p 4432:5432 postgres:17
@@ -130,7 +131,6 @@ cp platform/apps/web/.env.example platform/apps/web/.env.local   # then set BETT
 export DATABASE_URL=postgres://postgres:postgres@localhost:4432/lfct
 pnpm --filter @lfct/web db:migrate   # app tables (auth, progress, review)
 pnpm curriculum:ingest               # curriculum, lessons, questions, labs and mock exams
-pnpm --filter @lfct/web db:seed      # sample learners
 pnpm --filter @lfct/web dev          # http://localhost:4000
 ```
 
@@ -151,18 +151,11 @@ solved and passes with its reference solution:
 pnpm --filter @lfct/lab-controller selftest            # all labs and mock exams, or name ids
 ```
 
-Sample learners all use the password `sample-password-123`:
-
-| Email | Stage |
-|-------|-------|
-| `new@example.com` | Just signed up, no answers yet |
-| `mid@example.com` | KCSA and CKAD passed, KCNA expiring, CKA booked, 10 days of CKA practice and a review queue |
-| `golden@example.com` | All 17 certs held, KCSA expiring |
-| `admin@example.com` | Admin: content editor (Admin > Content), analytics (Admin > Analytics), ingest runs, flag queue, coverage, users |
-
-The seed also adds a sample cohort of 30 learners at `@cohort.example.com` (no password, so nobody signs in as
-them) with six months of answers, labs and mock exams, so Admin > Analytics has something to show. An existing
-database gets the cohort on the next `docker compose up`; your own progress is kept.
+There are no sample accounts: sign up, and set `ADMIN_EMAILS` to your email first to be the admin. Older versions
+seeded sample learners (`new@`, `mid@`, `golden@` and `admin@example.com`), a sample cohort at `@cohort.example.com`
+and sample discussions. The setup job deletes them on its next start, and `scripts/remove-sample-data.sh` (or
+`scripts\remove-sample-data.ps1` on Windows) deletes them from a running stack right away. The end-to-end tests
+still create such learners in their own database (`platform/apps/web/e2e/fixtures/`).
 
 Sign-up works without a mail server: in development the verify page shows the emailed link, and with
 `SMTP_URL=smtp://localhost:4026` plus `docker compose up -d mailpit` the emails also land in the local inbox. End-to-end tests (Playwright with axe accessibility checks) build the app and reset a separate

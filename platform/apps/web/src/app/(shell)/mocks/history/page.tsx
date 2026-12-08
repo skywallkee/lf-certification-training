@@ -6,7 +6,6 @@ import { SessionStatus } from "@/components/labs/session-status";
 import { LocalTime } from "@/components/local-time";
 import { ScoreTrend, Sparkline } from "@/components/mocks/score-trend";
 import { PageHeader } from "@/components/page-header";
-import { SampleBadge } from "@/components/status-chip";
 import { Card, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 import { getCatalog } from "@/server/catalog";
@@ -81,7 +80,6 @@ export default async function MockHistoryPage() {
                   <CardTitle id={`trend-${mock.id}`}>
                     <Link href={href}>{mock.title}</Link>
                   </CardTitle>
-                  {mock.mock ? <SampleBadge /> : null}
                 </div>
                 <dl className="grid grid-cols-2 gap-4 sm:grid-cols-4">
                   <Stat label="Latest">

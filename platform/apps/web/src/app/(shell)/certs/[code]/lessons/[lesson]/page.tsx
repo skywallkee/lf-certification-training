@@ -14,7 +14,6 @@ import { LessonQuizCard } from "@/components/lesson-quiz-card";
 import { labsForLesson } from "@/server/labs";
 import { LessonProgressBar, LessonProgressProvider } from "@/components/lesson-progress";
 import { LessonVideo } from "@/components/lesson-video";
-import { SampleBadge } from "@/components/status-chip";
 import { Button } from "@/components/ui/button";
 import { getDb } from "@/db";
 import { competencyPath, getCatalog, lessonPath, lessonPlace, numberedTitle } from "@/server/catalog";
@@ -110,7 +109,6 @@ export default async function LessonPage({ params }: { params: Promise<Params> }
                 {number !== null ? <span className="sr-only">Lesson {number}: </span> : null}
                 {l.title}
               </h1>
-              {l.mock ? <SampleBadge /> : null}
             </div>
           </div>
           <p className="mb-4 max-w-[72ch] text-[15px] text-muted-foreground">

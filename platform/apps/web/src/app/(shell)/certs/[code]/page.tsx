@@ -5,7 +5,7 @@ import { CoverageBadge } from "@/components/coverage-badge";
 import { weakestDomain } from "@/components/domain-weight-bar";
 import { ExamStatusForm } from "@/components/forms/exam-status-form";
 import { setFocusAction } from "@/app/actions/study";
-import { SampleBadge, StatusChip } from "@/components/status-chip";
+import { StatusChip } from "@/components/status-chip";
 import { buttonVariants } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { formatCourseHours, formatMinutes } from "@/lib/duration";
@@ -45,8 +45,6 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
   const reported = user ? (await getReported(user.id)).get(cert.code) : undefined;
   const refs = certRefs(cert);
   const coverage = coverageOf(catalog, refs);
-  const certLessons = catalog.lessons.filter((l) => l.competencyRefs.some((r) => refs.includes(r)));
-  const anySample = certLessons.some((l) => l.mock) || (catalog.sampleQuestionCountByCert.get(cert.code) ?? 0) > 0;
   const weakest = readiness?.sufficient ? weakestDomain(readiness.domains) : undefined;
   const lower = cert.code.toLowerCase();
   // The course outline: numbered lessons grouped into collapsible sections (sections.yaml plus each lesson's `section`).
@@ -95,7 +93,6 @@ export default async function CertHomePage({ params }: { params: Promise<{ code:
             <span className="text-sm font-bold text-primary">{cert.code}</span>
             {view ? <StatusChip status={shownStatus(view, isFocus)} /> : null}
             {isFocus ? <span className="text-xs font-semibold uppercase tracking-wide text-primary">Your focus</span> : null}
-            {anySample ? <SampleBadge /> : null}
           </div>
           <h1 className="text-[30px] font-bold leading-tight">{cert.name}</h1>
           <p className="text-sm text-muted-foreground">

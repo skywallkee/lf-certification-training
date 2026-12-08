@@ -9,7 +9,6 @@ import { DiscussLink } from "@/components/discussions/discuss-link";
 import { FlagButton } from "@/components/item-tools";
 import { Markdown } from "@/components/markdown";
 import { QuestionCard } from "@/components/question-card";
-import { SampleBadge } from "@/components/status-chip";
 import { buttonVariants } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { getDb } from "@/db";
@@ -63,7 +62,7 @@ export default async function QuizPage({ params }: { params: Promise<{ id: strin
       <div className="order-last flex w-full max-w-md flex-col items-center gap-1.5 md:order-none md:w-auto md:flex-[1_1_280px]">
         <span className="flex flex-wrap items-center justify-center gap-2 text-[13px] text-muted-foreground">
           {title}
-          {domainLabel ? ` · ${domainLabel}` : ""} · {label} {questions.some((x) => x.mock) ? <SampleBadge /> : null}
+          {domainLabel ? ` · ${domainLabel}` : ""} · {label}
         </span>
         <Progress value={progress} label={label} className="h-1.5" />
       </div>

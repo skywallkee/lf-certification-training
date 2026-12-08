@@ -8,7 +8,6 @@ test("visitors can browse certs and read a lesson without an account", async ({ 
   await expect(page.getByRole("heading", { name: "Certifications", level: 1 })).toBeVisible();
   await page.getByRole("link", { name: /^CKA Certified Kubernetes Administrator/ }).click();
   await expect(page.getByRole("heading", { name: "Certified Kubernetes Administrator" })).toBeVisible();
-  await expect(page.getByText("Sample content").first()).toBeVisible();
 
   // Lessons come as a numbered course in collapsible sections; the first section starts open.
   const lessons = page.getByRole("region", { name: "Lessons" });

@@ -7,7 +7,6 @@ import { BookOpen, ListChecks, Loader2 } from "lucide-react";
 import type { PlayerState } from "@lfct/labs/player";
 import { taskStates, type CheckResult } from "@lfct/labs/status";
 import { checkLabAction, extendLabAction, finishLabAction, revealHintAction } from "@/app/actions/labs";
-import { SampleBadge } from "@/components/status-chip";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -180,7 +179,6 @@ export function LabPlayer(props: PlayerProps) {
           </Link>
           <span className="truncate text-sm font-semibold">{props.title}</span>
           <span className="text-[13px] text-muted-foreground">{props.certCode}</span>
-          {props.mock ? <SampleBadge /> : null}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <ThemeToggle showLabel={false} />

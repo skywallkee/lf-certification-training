@@ -507,9 +507,11 @@ echo "LAB_MAX_CLUSTERS=8" >> .env
 docker compose up -d --build
 ```
 
-Open http://localhost:4000. This is the laptop setup from the [README](../README.md): sample learners, the
-Mailpit inbox at http://localhost:4025 for emails, and the docs pane at `*.localhost`. It is only reachable from this PC.
-Use `SEED=never` in `.env` before the first start if you want it to begin empty. Add `COMPOSE_PROFILES=monitoring`
+Open http://localhost:4000. This is the laptop setup from the [README](../README.md): it starts empty (set
+`ADMIN_EMAILS` in `.env` to your email before you sign up, to be the admin), with the Mailpit inbox at
+http://localhost:4025 for emails and the docs pane at `*.localhost`. It is only reachable from this PC. Older versions
+seeded sample logins with a known password; the setup job deletes them on its next start, and
+`scripts\remove-sample-data.ps1` deletes them from a running stack right away. Add `COMPOSE_PROFILES=monitoring`
 for the status page at http://localhost:4090 and alerts ([Monitoring and alerts](#monitoring-and-alerts)); its
 memory and load checks measure Docker's WSL VM, not the whole PC.
 

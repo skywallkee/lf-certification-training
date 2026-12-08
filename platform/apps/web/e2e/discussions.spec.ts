@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { expectAccessible, query, signIn, signOut } from "./helpers";
 
-/** The CKA Course introduction lesson's page, where the seeded lesson discussion lives (scripts/seed-discussions.ts). */
+/** The CKA Course introduction lesson's page, where the seeded lesson discussion lives (e2e/fixtures/test-discussions.ts). */
 async function lessonPath(): Promise<string> {
   return "/certs/cka/lessons/cka-course-introduction";
 }

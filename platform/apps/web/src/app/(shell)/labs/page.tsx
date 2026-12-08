@@ -4,7 +4,6 @@ import { FlaskConical } from "lucide-react";
 import { PageHeader } from "@/components/page-header";
 import { QuotaMeter } from "@/components/labs/quota-meter";
 import { StartLab } from "@/components/labs/start-lab";
-import { SampleBadge } from "@/components/status-chip";
 import { buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { en } from "@/messages/en";
@@ -96,7 +95,6 @@ export default async function LabsPage() {
                         <h4 className="text-base font-semibold">
                           <Link href={`/labs/${lab.id}`}>{lab.title}</Link>
                         </h4>
-                        {lab.mock ? <SampleBadge /> : null}
                       </div>
                       <p className="text-[15px] text-muted-foreground">{lab.summary}</p>
                       <p className="text-sm">

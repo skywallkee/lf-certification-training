@@ -25,8 +25,10 @@ Lab, mock and quiz players are checked in their own flows.
   your own machine and must not be offered to other people. The cloud plan runs each lab in its own VM.
 - **The controller holds the Docker socket**, which is root on the host. Same reason; it is only reachable on
   127.0.0.1 and its API needs the bearer secret.
-- **Sample logins with a known password** (`admin@example.com` / `sample-password-123`) are seeded by default.
-  Use `SEED=never` for any stack other people can reach.
+- **Sample logins with a known password** (`admin@example.com` / `sample-password-123`) were seeded by default
+  before 2026-12-08. They are no longer seeded, the setup job deletes them from older databases, and
+  `scripts/remove-sample-data.sh` (`.ps1` on Windows) deletes them from a running stack. `ADMIN_EMAILS` no longer
+  defaults to `admin@example.com`.
 - **Docs pages share the `localhost` site.** The docs viewer serves kubernetes.io and helm.sh at
   `<site>.localhost:4001`; browsers may treat those as same-site with the app, so their scripts could send
   same-site requests to it. Server actions still check the Origin header, and the sites are the official docs.

@@ -187,7 +187,6 @@ export function QuickSearch({ className }: { className?: string }) {
                 >
                   <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                     {KIND_LABEL[r.kind]} · {r.cert}
-                    {r.mock ? " · Sample" : ""}
                   </span>
                   <span className="line-clamp-2 break-words text-[15px] font-medium text-foreground">
                     <Highlight text={r.title} tokens={tokens} />

@@ -6,7 +6,7 @@ import { deleteItemAction, restoreRevisionAction, revertToFileAction, setPublish
 import { startQuizMockAction } from "@/app/actions/quiz-mocks";
 import { ContentEditor } from "@/components/admin/content-editor";
 import { PageHeader } from "@/components/page-header";
-import { DraftBadge, SampleBadge } from "@/components/status-chip";
+import { DraftBadge } from "@/components/status-chip";
 import { Button } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { lessonPath } from "@/server/catalog";
@@ -85,7 +85,6 @@ export default async function EditItemPage({ params, searchParams }: { params: P
             <span className="font-mono text-sm">{id}</span>
             <span>· {meta.certCode}</span>
             {meta.published ? <span className="text-success">· Published</span> : <DraftBadge />}
-            {meta.mock ? <SampleBadge /> : null}
           </span>
         }
       />
