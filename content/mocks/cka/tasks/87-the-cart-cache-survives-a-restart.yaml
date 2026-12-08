@@ -1,0 +1,97 @@
+format: task
+id: cka-mt-the-cart-cache-survives-a-restart
+title: The cart cache survives a restart
+competency: cka/storage/manage-persistent-volumes-persistent-volume
+difficulty: normal
+points: 6
+minutes: 7
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+doc:
+  title: "Kubernetes docs: Configure a Pod to use a PersistentVolume for storage"
+  url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-persistent-volume-storage/
+setup: |
+  kubectl create namespace mt-carts
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: cart-cache
+    namespace: mt-carts
+  spec:
+    replicas: 1
+    strategy: { type: Recreate }
+    selector:
+      matchLabels: { app: cart-cache }
+    template:
+      metadata:
+        labels: { app: cart-cache }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: cache
+            image: busybox:1.37
+            command: ["sh", "-c", "[ -f /data/first-start ] || date > /data/first-start; sleep 1d"]
+            volumeMounts: [{ name: data, mountPath: /data }]
+        volumes:
+          - name: data
+            emptyDir: {}
+  YAML
+  kubectl -n mt-carts rollout status deployment/cart-cache --timeout=120s
+body: |
+  The Deployment `cart-cache` in the namespace `mt-carts` loses its data (`/data`) every time its pod is replaced.
+
+  Create a claim `cart-data` (`48Mi`, `ReadWriteOnce`, class `local-path`) and change the Deployment so that the
+  volume `data` uses it. Data written to `/data` must survive when the pod is deleted and recreated.
+hints:
+  - "Replace the `emptyDir` of the volume `data` with a `persistentVolumeClaim` source."
+checks:
+  - id: claim
+    description: The volume data uses the bound claim cart-data
+    failMessage: The Deployment cart-cache does not use the claim cart-data for its volume data, or the claim is not Bound.
+    wait: 60s
+    script: |
+      [ "$(kubectl -n mt-carts get deployment cart-cache -o jsonpath='{.spec.template.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}')" = cart-data ]
+      kubectl -n mt-carts get pvc cart-data -o json | jq -e '.spec.storageClassName == "local-path" and .spec.resources.requests.storage == "48Mi" and .status.phase == "Bound"' >/dev/null
+  - id: survives
+    description: A file in /data is still there after the pod is replaced
+    failMessage: A file written to /data was gone after the cart-cache pod was deleted and recreated.
+    wait: 30s
+    script: |
+      kubectl -n mt-carts rollout status deployment/cart-cache --timeout=60s >/dev/null
+      pod=$(kubectl -n mt-carts get pods -l app=cart-cache --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+      mark="survive-$$"
+      kubectl -n mt-carts exec "$pod" -- sh -c "echo $mark > /data/mt-probe"
+      kubectl -n mt-carts delete pod "$pod" --wait >/dev/null
+      kubectl -n mt-carts rollout status deployment/cart-cache --timeout=60s >/dev/null
+      timeout 60 sh -c 'until [ -n "$(kubectl -n mt-carts get pods -l app=cart-cache --field-selector=status.phase=Running -o name)" ]; do sleep 2; done'
+      pod=$(kubectl -n mt-carts get pods -l app=cart-cache --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+      [ "$(kubectl -n mt-carts exec "$pod" -- cat /data/mt-probe)" = "$mark" ]
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: cart-data
+    namespace: mt-carts
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: local-path
+    resources: { requests: { storage: 48Mi } }
+  YAML
+  kubectl -n mt-carts patch deployment cart-cache --type=json -p '[{"op":"replace","path":"/spec/template/spec/volumes/0","value":{"name":"data","persistentVolumeClaim":{"claimName":"cart-data"}}}]'
+  kubectl -n mt-carts rollout status deployment/cart-cache --timeout=150s
+wrong:
+  - title: The claim created but not used
+    fails: claim
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: cart-data
+        namespace: mt-carts
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources: { requests: { storage: 48Mi } }
+      YAML

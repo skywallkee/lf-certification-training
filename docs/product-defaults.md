@@ -22,7 +22,7 @@ named next to it.
 |---|---------|-------|
 | B1 | Exam mode, plus practice mode with a Check button per task | mock player |
 | B2 | Full 120-minute mock and 60-minute half mock | `content/mocks/` |
-| B3 | 2 exam and 2 practice attempts per cert per month, counted at Start | `MOCK_EXAMS_PER_MONTH`, `MOCK_PRACTICE_PER_MONTH` |
+| B3 | 5 mock exams a day per learner (exam and practice mode, any cert), counted at Start; admins change it for everyone or per user (unlimited, or N per day, week or month) | Admin > Users |
 | B4 | Start now on a prepare screen; timer starts when clusters are healthy; 15 minutes to begin | mock prepare screen |
 | B5 | Leaving the window is logged and shown only in results | mock results |
 | B6 | Custom mock exams (ADR 0038) start from the exam-like preset: 16 tasks, exam domain weights, normal difficulty, 120 minutes for the whole exam, no hints, new tasks first | `defaultMockConfig` |
@@ -33,7 +33,7 @@ named next to it.
 
 | # | Default | Where |
 |---|---------|-------|
-| C1 | 600 lab minutes per learner per month, 1 active lab per learner, 3 per machine (self-hosted: also 6 clusters in all); when full, a first-come, first-served waiting line | `LAB_MONTHLY_MINUTES`, `LAB_MAX_ACTIVE_SESSIONS`, `LAB_MAX_CLUSTERS` |
+| C1 | 300 lab minutes per learner per day (admins change it for everyone or per user in Admin > Users: unlimited, or N minutes per day, week or month), 1 active lab per learner, 3 per machine (self-hosted: also 6 clusters in all); when full, a first-come, first-served waiting line | Admin > Users, `LAB_MAX_ACTIVE_SESSIONS`, `LAB_MAX_CLUSTERS` |
 | C2 | One 15-minute extension, up to 3 hints, 10-minute boot timeout | `LAB_BOOT_TIMEOUT_SECONDS`, lab player |
 | C3 | Lesson labs (confirmed 2026-12-02, ADR 0031): the lab's minutes are a soft target and the session stays open for twice as long (20 minutes at least); hints are free and recorded; reference solutions are shown after the lab ends; one theme, Larkspur Outfitters; a capstone lab per course section | `labSessionMinutes` in `@lfct/labs`, `content/README.md` |
 

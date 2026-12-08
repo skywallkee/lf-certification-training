@@ -1,0 +1,100 @@
+format: task
+id: cka-mt-volumes-nobody-claims
+title: Clear out the volumes nobody claims any more
+competency: cka/storage/manage-persistent-volumes-persistent-volume
+difficulty: difficult
+points: 7
+minutes: 9
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Persistent Volumes, phase"
+  url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#phase
+setup: |
+  kubectl create namespace mt-depot
+  timeout 60 sh -c 'until kubectl -n mt-depot get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  for v in north south east west centre; do
+    kubectl apply -f - <<YAML
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: mt-depot-$v-pv
+    labels: { site: depot }
+  spec:
+    capacity: { storage: 40Mi }
+    accessModes: [ReadWriteOnce]
+    persistentVolumeReclaimPolicy: Retain
+    storageClassName: mt-depot
+    claimRef: { namespace: mt-depot, name: depot-$v }
+    hostPath: { path: /opt/mt-depot-$v, type: DirectoryOrCreate }
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: depot-$v
+    namespace: mt-depot
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: mt-depot
+    resources: { requests: { storage: 40Mi } }
+  YAML
+  done
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: mt-depot-spare-pv
+    labels: { site: depot }
+  spec:
+    capacity: { storage: 40Mi }
+    accessModes: [ReadWriteOnce]
+    persistentVolumeReclaimPolicy: Retain
+    storageClassName: mt-depot-spare
+    hostPath: { path: /opt/mt-depot-spare, type: DirectoryOrCreate }
+  YAML
+  for v in north south east west centre; do
+    timeout 60 sh -c "until [ \"\$(kubectl -n mt-depot get pvc depot-$v -o jsonpath='{.status.phase}')\" = Bound ]; do sleep 1; done"
+  done
+  kubectl -n mt-depot delete pvc depot-south depot-west --wait
+  for v in south west; do
+    timeout 60 sh -c "until [ \"\$(kubectl get pv mt-depot-$v-pv -o jsonpath='{.status.phase}')\" = Released ]; do sleep 1; done"
+  done
+body: |
+  The depot volumes carry the label `site=depot`. Some of their claims were deleted, and those volumes are now
+  `Released`: nobody can use them until someone cleans up.
+
+  1. Write a report to `~/mt-depot/released.txt`: one line per **Released** depot volume, sorted by volume name, in
+     the form `<volume> <namespace>/<claim it belonged to>`, for example `mt-depot-x-pv mt-depot/depot-x`.
+  2. Then delete exactly those Released volumes. Bound and Available volumes stay.
+hints:
+  - "A Released volume still has `spec.claimRef` with the old claim's namespace and name."
+  - "`kubectl get pv -l site=depot -o json | jq` can select `.status.phase == \"Released\"`."
+checks:
+  - id: report
+    runIn: workstation
+    description: released.txt names the two released volumes and their old claims
+    failMessage: ~/mt-depot/released.txt does not list exactly the Released depot volumes with their old claims, sorted, one per line.
+    script: |
+      printf 'mt-depot-south-pv mt-depot/depot-south\nmt-depot-west-pv mt-depot/depot-west\n' > /tmp/mt-want-released
+      sed 's/\r$//; s/[[:space:]]*$//; s/[[:space:]][[:space:]]*/ /g' /home/candidate/mt-depot/released.txt | sed '/^$/d' > /tmp/mt-got-released
+      cmp -s /tmp/mt-want-released /tmp/mt-got-released
+  - id: deleted
+    description: Only the Released volumes were deleted
+    failMessage: The Released depot volumes still exist, or a Bound or Available depot volume was deleted too.
+    wait: 30s
+    script: |
+      [ "$(kubectl get pv -l site=depot -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sort | tr '\n' ' ')" = 'mt-depot-centre-pv mt-depot-east-pv mt-depot-north-pv mt-depot-spare-pv ' ]
+solution: |
+  mkdir -p ~/mt-depot
+  kubectl get pv -l site=depot -o json \
+    | jq -r '.items[] | select(.status.phase == "Released") | "\(.metadata.name) \(.spec.claimRef.namespace)/\(.spec.claimRef.name)"' \
+    | sort > ~/mt-depot/released.txt
+  cut -d' ' -f1 ~/mt-depot/released.txt | xargs kubectl delete pv
+wrong:
+  - title: Every depot volume without a bound claim deleted, the spare one too
+    fails: deleted
+    script: |
+      mkdir -p ~/mt-depot
+      kubectl get pv -l site=depot -o json \
+        | jq -r '.items[] | select(.status.phase == "Released") | "\(.metadata.name) \(.spec.claimRef.namespace)/\(.spec.claimRef.name)"' \
+        | sort > ~/mt-depot/released.txt
+      kubectl get pv -l site=depot -o json | jq -r '.items[] | select(.status.phase != "Bound") | .metadata.name' | xargs kubectl delete pv

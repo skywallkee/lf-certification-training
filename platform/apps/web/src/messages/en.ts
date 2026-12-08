@@ -76,8 +76,8 @@ export const en = {
     title: "Labs",
     lead: "Hands-on tasks on a fresh Kubernetes cluster, graded check by check. Each lab runs on its own cluster that is deleted when you finish.",
     booting: "Starting your cluster. Read the task while you wait.",
-    quotaUsed: (month: string, reset: string, minutes: number) =>
-      `You've used your ${minutes} lab minutes for ${month}. They reset on ${reset}. Questions and lessons are still open.`,
+    quotaUsed: (when: string, reset: string, minutes: number) =>
+      `You've used your ${minutes} lab minutes for ${when}. They come back ${reset}. Questions and lessons are still open.`,
     capacity: (waiting: number) =>
       `Every lab slot on this server is in use${waiting > 0 ? ` and ${waiting} ${waiting === 1 ? "learner is" : "learners are"} waiting` : ""}. Join the line and your lab starts by itself when it is your turn.`,
     joinQueue: "Join the line",
@@ -115,9 +115,8 @@ export const en = {
     examModeHint: "No hints and no checking along the way. Graded when you submit or time runs out.",
     practiceMode: "Practice mode",
     practiceModeHint: "Same tasks and timer, plus a Check button per task. Kept apart from exam-mode results.",
-    left: (used: number, allowed: number) => `${Math.max(0, allowed - used)} of ${allowed} left this month`,
-    quota: (allowed: number, mode: string, reset: string) =>
-      `You've used your ${allowed} ${mode} attempts for this cert this month. They reset on ${reset}.`,
+    quota: (allowed: number, when: string, reset: string) =>
+      `You've used your ${allowed} mock ${allowed === 1 ? "exam" : "exams"} for ${when}. They come back ${reset}. Lessons, questions and labs are still open.`,
     capacity: (waiting: number) =>
       `Every environment slot on this server is in use${waiting > 0 ? ` and ${waiting} ${waiting === 1 ? "learner is" : "learners are"} waiting` : ""}. Join the line and your clusters start by themselves when it is your turn.`,
     controllerDown: "The lab controller is not running, so mock exams cannot start. Locally, start the whole stack with docker compose up.",

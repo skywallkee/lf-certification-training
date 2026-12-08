@@ -1,0 +1,141 @@
+format: task
+id: cka-mt-the-archive-goes-to-the-new-team
+title: The archive volume goes to the new team, and only to them
+competency: cka/storage/manage-persistent-volumes-persistent-volume
+difficulty: difficult
+points: 8
+minutes: 9
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Reserving a PersistentVolume"
+  url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#reserving-a-persistentvolume
+setup: |
+  kubectl create namespace mt-old-finance
+  kubectl create namespace mt-new-finance
+  kubectl create namespace mt-sandbox
+  timeout 60 sh -c 'until kubectl -n mt-old-finance get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: mt-finance-archive-pv
+  spec:
+    capacity: { storage: 120Mi }
+    accessModes: [ReadWriteOnce]
+    persistentVolumeReclaimPolicy: Retain
+    storageClassName: mt-archive
+    hostPath: { path: /opt/mt-finance-archive, type: DirectoryOrCreate }
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: archive
+    namespace: mt-old-finance
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: mt-archive
+    resources: { requests: { storage: 120Mi } }
+  ---
+  apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: seed
+    namespace: mt-old-finance
+  spec:
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: seed
+            image: busybox:1.37
+            command: ["sh", "-c", "echo 'FY2025 closed' > /a/ledger-2025.txt"]
+            volumeMounts: [{ name: a, mountPath: /a }]
+        volumes: [{ name: a, persistentVolumeClaim: { claimName: archive } }]
+  YAML
+  kubectl -n mt-old-finance wait job/seed --for=condition=Complete --timeout=120s
+  kubectl delete namespace mt-old-finance --wait --timeout=120s
+  timeout 60 sh -c 'until [ "$(kubectl get pv mt-finance-archive-pv -o jsonpath="{.status.phase}")" = Released ]; do sleep 1; done'
+  # A sandbox team keeps asking for any spare archive volume.
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: scratch-archive
+    namespace: mt-sandbox
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: mt-archive
+    resources: { requests: { storage: 100Mi } }
+  YAML
+body: |
+  The old finance namespace was deleted. Its archive volume `mt-finance-archive-pv` was kept (`Retain`) with the
+  2025 ledger on it, and is now `Released`.
+
+  Give it to the new finance team: create a claim `archive` in the namespace `mt-new-finance` (`120Mi`,
+  `ReadWriteOnce`, class `mt-archive`) and make sure it is bound to `mt-finance-archive-pv`.
+
+  Careful: the claim `scratch-archive` in `mt-sandbox` is waiting for any free `mt-archive` volume, and it must
+  **not** get this one. Do not delete or change `scratch-archive`, and keep the data on the volume.
+hints:
+  - "A volume whose `spec.claimRef` names a claim is reserved for that claim, even before the claim exists."
+  - "Replace the old reference in one step (namespace, name, no uid) rather than removing it."
+checks:
+  - id: bound
+    description: archive in mt-new-finance is bound to mt-finance-archive-pv
+    failMessage: The claim archive in mt-new-finance is not Bound to mt-finance-archive-pv.
+    wait: 30s
+    script: |
+      [ "$(kubectl -n mt-new-finance get pvc archive -o jsonpath='{.spec.volumeName}/{.status.phase}')" = mt-finance-archive-pv/Bound ]
+  - id: sandbox-untouched
+    guard: true
+    description: scratch-archive is still there and did not get the volume
+    failMessage: The claim scratch-archive in mt-sandbox was deleted, changed, or took the archive volume.
+    script: |
+      kubectl -n mt-sandbox get pvc scratch-archive -o json | jq -e '.spec.resources.requests.storage == "100Mi" and (.spec.volumeName // "") != "mt-finance-archive-pv"' >/dev/null
+  - id: data-kept
+    description: The 2025 ledger is still on the volume
+    failMessage: The volume no longer holds ledger-2025.txt.
+    script: |
+      n="mt-probe-$$"
+      trap 'kubectl -n mt-new-finance delete pod "$n" --ignore-not-found --wait=false >/dev/null 2>&1' EXIT
+      kubectl -n mt-new-finance apply -f - >/dev/null <<YAML
+      apiVersion: v1
+      kind: Pod
+      metadata: { name: $n }
+      spec:
+        terminationGracePeriodSeconds: 0
+        containers: [{ name: p, image: busybox:1.37, command: [sleep, "300"], volumeMounts: [{ name: v, mountPath: /a }] }]
+        volumes: [{ name: v, persistentVolumeClaim: { claimName: archive } }]
+      YAML
+      kubectl -n mt-new-finance wait pod "$n" --for=condition=Ready --timeout=60s >/dev/null
+      [ "$(kubectl -n mt-new-finance exec "$n" -- cat /a/ledger-2025.txt)" = 'FY2025 closed' ]
+solution: |
+  kubectl patch pv mt-finance-archive-pv --type=json -p '[{"op":"replace","path":"/spec/claimRef","value":{"apiVersion":"v1","kind":"PersistentVolumeClaim","namespace":"mt-new-finance","name":"archive"}}]'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: archive
+    namespace: mt-new-finance
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: mt-archive
+    resources: { requests: { storage: 120Mi } }
+  YAML
+wrong:
+  - title: The old reference removed, so the waiting sandbox claim takes the volume first
+    fails: sandbox-untouched
+    script: |
+      kubectl patch pv mt-finance-archive-pv --type=json -p '[{"op":"remove","path":"/spec/claimRef"}]'
+      timeout 60 sh -c 'until [ "$(kubectl -n mt-sandbox get pvc scratch-archive -o jsonpath="{.status.phase}")" = Bound ]; do sleep 1; done'
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: archive
+        namespace: mt-new-finance
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: mt-archive
+        resources: { requests: { storage: 120Mi } }
+      YAML

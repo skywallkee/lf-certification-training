@@ -1,0 +1,82 @@
+format: task
+id: cka-mt-the-queue-cleans-up-after-scaling
+title: The event queue cleans up its disks when it shrinks
+competency: cka/storage/implement-storage-classes-dynamic-volume
+difficulty: difficult
+points: 8
+minutes: 9
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+doc:
+  title: "Kubernetes docs: StatefulSets, PersistentVolumeClaim retention"
+  url: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#persistentvolumeclaim-retention
+setup: |
+  kubectl create namespace mt-events
+  kubectl -n mt-events create service clusterip event-queue --clusterip=None
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata:
+    name: event-queue
+    namespace: mt-events
+  spec:
+    serviceName: event-queue
+    replicas: 3
+    selector:
+      matchLabels: { app: event-queue }
+    template:
+      metadata:
+        labels: { app: event-queue }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: queue
+            image: busybox:1.37
+            command: ["sh", "-c", "hostname > /data/owner; sleep 1d"]
+            volumeMounts: [{ name: data, mountPath: /data }]
+    volumeClaimTemplates:
+      - metadata: { name: data }
+        spec:
+          accessModes: [ReadWriteOnce]
+          storageClassName: local-path
+          resources: { requests: { storage: 32Mi } }
+  YAML
+  kubectl -n mt-events rollout status statefulset/event-queue --timeout=240s
+  kubectl -n mt-events scale statefulset event-queue --replicas=1
+  kubectl -n mt-events wait pod/event-queue-2 pod/event-queue-1 --for=delete --timeout=120s
+  kubectl -n mt-events create configmap first-claim --from-literal=uid="$(kubectl -n mt-events get pvc data-event-queue-0 -o jsonpath='{.metadata.uid}')"
+body: |
+  The StatefulSet `event-queue` in the namespace `mt-events` was scaled from 3 replicas down to 1 last night, and the
+  claims of the removed replicas are still there.
+
+  1. Delete the claims left behind by the replicas that no longer exist. Keep the claim of `event-queue-0`.
+  2. Change the StatefulSet so that from now on Kubernetes **deletes** a replica's claim when the StatefulSet is
+     scaled down, but **keeps** all claims when the StatefulSet itself is deleted.
+hints:
+  - "`spec.persistentVolumeClaimRetentionPolicy` has `whenScaled` and `whenDeleted`."
+checks:
+  - id: policy
+    description: The StatefulSet deletes claims on scale-down and keeps them on deletion
+    failMessage: event-queue's persistentVolumeClaimRetentionPolicy is not whenScaled Delete and whenDeleted Retain.
+    script: |
+      kubectl -n mt-events get statefulset event-queue -o json | jq -e '.spec.persistentVolumeClaimRetentionPolicy == {"whenScaled":"Delete","whenDeleted":"Retain"}' >/dev/null
+  - id: leftovers
+    description: Only the claim of event-queue-0 remains
+    failMessage: The claims of event-queue-1 and event-queue-2 still exist, or the claim of event-queue-0 is gone.
+    wait: 30s
+    script: |
+      [ "$(kubectl -n mt-events get pvc -o name | sort | tr '\n' ' ')" = 'persistentvolumeclaim/data-event-queue-0 ' ]
+  - id: first-kept
+    guard: true
+    description: The claim of event-queue-0 is the original one
+    failMessage: The claim data-event-queue-0 was deleted or recreated. Its data had to stay.
+    script: |
+      [ "$(kubectl -n mt-events get pvc data-event-queue-0 -o jsonpath='{.metadata.uid}')" = "$(kubectl -n mt-events get configmap first-claim -o jsonpath='{.data.uid}')" ]
+solution: |
+  kubectl -n mt-events delete pvc data-event-queue-1 data-event-queue-2
+  kubectl -n mt-events patch statefulset event-queue -p '{"spec":{"persistentVolumeClaimRetentionPolicy":{"whenScaled":"Delete","whenDeleted":"Retain"}}}'
+wrong:
+  - title: The policy reversed
+    fails: policy
+    script: |
+      kubectl -n mt-events delete pvc data-event-queue-1 data-event-queue-2
+      kubectl -n mt-events patch statefulset event-queue -p '{"spec":{"persistentVolumeClaimRetentionPolicy":{"whenScaled":"Retain","whenDeleted":"Delete"}}}'

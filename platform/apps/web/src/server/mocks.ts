@@ -1,11 +1,11 @@
 import "server-only";
 import { and, desc, eq, gte, inArray, isNotNull, ne } from "drizzle-orm";
-import { domainScores, mockStartBlock, monthStart, type CheckResult, type GradedAttempt, type MockMode, type MockStartBlock } from "@lfct/labs";
+import { amountLeft, domainScores, mockStartBlock, nextPeriodStart, usageWindowStart, type CheckResult, type GradedAttempt, type MockStartBlock, type UsageLimit } from "@lfct/labs";
 import { lab as labTable } from "@lfct/curriculum/db";
 import { getDb } from "@/db";
 import { labCheckRun, labSession } from "@/db/schema";
-import { env } from "@/env";
 import { slotForLab, type Capacity, type LabRow, type LabUsage } from "./labs";
+import { getLimitFor } from "./limits";
 
 /** Published practical mock exams, by cert then length (full first). Tasks include checks: keep them on the server. */
 export async function listMocks(): Promise<LabRow[]> {
@@ -37,44 +37,39 @@ export async function getMock(id: string): Promise<LabRow | null> {
   return row ?? null;
 }
 
-export function mockAllowance(mode: MockMode): number {
-  return mode === "exam" ? env.mocks.examsPerMonth : env.mocks.practicePerMonth;
+export interface MockUsage {
+  /** The learner's mock exam limit (their own, or the site default). */
+  limit: UsageLimit;
+  /** Practical mock attempts (any cert, either mode) started in the limit's current period (this month when unlimited). */
+  used: number;
+  /** Attempts left in the current period; null when unlimited. */
+  left: number | null;
+  /** When the attempts come back; null when unlimited. */
+  resetsOn: Date | null;
 }
 
-/** Attempts per cert and mode this month that count: the ones the learner started (pressed Start). */
-export type MockAttemptsUsed = Map<string, Record<MockMode, number>>;
-
-export async function getMockAttemptsUsed(userId: string, now = new Date()): Promise<MockAttemptsUsed> {
+/** Attempts that count are the ones the learner started (pressed Start); failed boots and unstarted ones are free. */
+export async function getMockUsage(userId: string, now = new Date()): Promise<MockUsage> {
+  const { limit } = await getLimitFor(userId, "mock_exams");
   const rows = await getDb()
-    .select({ certCode: labSession.certCode, mode: labSession.mode })
+    .select({ mode: labSession.mode })
     .from(labSession)
-    .where(and(eq(labSession.userId, userId), isNotNull(labSession.startedAt), gte(labSession.startedAt, monthStart(now))));
-  const used: MockAttemptsUsed = new Map();
-  for (const r of rows) {
-    if (r.mode === "lab") continue;
-    const entry = used.get(r.certCode) ?? { exam: 0, practice: 0 };
-    entry[r.mode] += 1;
-    used.set(r.certCode, entry);
-  }
-  return used;
+    .where(and(eq(labSession.userId, userId), isNotNull(labSession.startedAt), gte(labSession.startedAt, usageWindowStart(limit, now))));
+  const used = rows.filter((r) => r.mode !== "lab").length;
+  return { limit, used, left: amountLeft(limit, used), resetsOn: limit.kind === "unlimited" ? null : nextPeriodStart(limit.period, now) };
 }
 
-export function usedFor(used: MockAttemptsUsed, cert: string, mode: MockMode): number {
-  return used.get(cert)?.[mode] ?? 0;
-}
-
-/** Why this learner cannot start this mock in this mode now, or null. */
+/** Why this learner cannot start this mock now, or null. Both modes share one allowance. */
 export function mockBlockFor(
   mock: Pick<LabRow, "certCode" | "capacityUnits">,
-  mode: MockMode,
-  used: MockAttemptsUsed,
+  mockUsage: MockUsage,
   usage: LabUsage,
   capacity: Capacity,
   now = new Date(),
 ): MockStartBlock | null {
   return mockStartBlock({
-    used: usedFor(used, mock.certCode, mode),
-    allowed: mockAllowance(mode),
+    used: mockUsage.used,
+    limit: mockUsage.limit,
     activeSessionId: usage.active?.id ?? null,
     slot: slotForLab(usage.userId, mock, capacity),
     controllerUp: capacity.controllerUp,

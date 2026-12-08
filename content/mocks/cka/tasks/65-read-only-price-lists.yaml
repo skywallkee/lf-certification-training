@@ -1,0 +1,126 @@
+format: task
+id: cka-mt-read-only-price-lists
+title: Price lists the shop may only read
+competency: cka/storage/configure-volume-types-access-modes
+difficulty: normal
+points: 5
+minutes: 6
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Persistent Volumes, access modes"
+  url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes
+setup: |
+  kubectl create namespace mt-prices
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: mt-price-lists-pv
+  spec:
+    capacity:
+      storage: 50Mi
+    accessModes: [ReadOnlyMany]
+    persistentVolumeReclaimPolicy: Retain
+    storageClassName: mt-price-lists
+    hostPath:
+      path: /opt/mt-price-lists
+      type: DirectoryOrCreate
+  YAML
+body: |
+  The PersistentVolume `mt-price-lists-pv` holds the price lists. In the namespace `mt-prices`:
+
+  1. Create a PersistentVolumeClaim `price-lists` that binds to it: `50Mi`, access mode `ReadOnlyMany`, class
+     `mt-price-lists`.
+  2. Create a pod `till` (image `busybox:1.37`, command `sleep 1d`) that mounts the claim at `/prices`,
+     **read-only**, so that the container cannot write there.
+hints:
+  - "The access mode of a claim says how the volume may be attached, it does not make a mount read-only."
+  - "`readOnly: true` goes on the volumeMount, or on the pod's `persistentVolumeClaim` volume source."
+checks:
+  - id: claim
+    description: price-lists is bound to mt-price-lists-pv as ReadOnlyMany
+    failMessage: The claim price-lists in mt-prices is not a ReadOnlyMany claim Bound to mt-price-lists-pv.
+    wait: 30s
+    script: |
+      kubectl -n mt-prices get pvc price-lists -o json | jq -e '.spec.accessModes == ["ReadOnlyMany"] and .spec.volumeName == "mt-price-lists-pv" and .status.phase == "Bound"' >/dev/null
+  - id: read-only
+    description: till mounts the claim at /prices and cannot write there
+    failMessage: The pod till does not run with the claim mounted at /prices, or it can still write to /prices.
+    wait: 60s
+    script: |
+      [ "$(kubectl -n mt-prices get pod till -o jsonpath='{.status.phase}')" = Running ]
+      kubectl -n mt-prices get pod till -o json | jq -e '[.spec.volumes[] | select(.persistentVolumeClaim.claimName == "price-lists") | .name] as $v | [.spec.containers[0].volumeMounts[] | select(.mountPath == "/prices" and (.name | IN($v[])))] | length == 1' >/dev/null
+      kubectl -n mt-prices exec till -- ls /prices >/dev/null
+      ! kubectl -n mt-prices exec till -- touch /prices/probe 2>/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: price-lists
+    namespace: mt-prices
+  spec:
+    accessModes: [ReadOnlyMany]
+    storageClassName: mt-price-lists
+    resources:
+      requests:
+        storage: 50Mi
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: till
+    namespace: mt-prices
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: till
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        volumeMounts:
+          - name: prices
+            mountPath: /prices
+            readOnly: true
+    volumes:
+      - name: prices
+        persistentVolumeClaim:
+          claimName: price-lists
+  YAML
+  kubectl -n mt-prices wait pod/till --for=condition=Ready --timeout=120s
+wrong:
+  - title: ReadOnlyMany claim, but a writable mount
+    fails: read-only
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: price-lists
+        namespace: mt-prices
+      spec:
+        accessModes: [ReadOnlyMany]
+        storageClassName: mt-price-lists
+        resources:
+          requests:
+            storage: 50Mi
+      ---
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: till
+        namespace: mt-prices
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: till
+            image: busybox:1.37
+            command: ["sleep", "1d"]
+            volumeMounts:
+              - name: prices
+                mountPath: /prices
+        volumes:
+          - name: prices
+            persistentVolumeClaim:
+              claimName: price-lists
+      YAML
+      kubectl -n mt-prices wait pod/till --for=condition=Ready --timeout=120s

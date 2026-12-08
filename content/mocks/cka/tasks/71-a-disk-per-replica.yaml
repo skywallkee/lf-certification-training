@@ -1,0 +1,117 @@
+format: task
+id: cka-mt-a-disk-per-replica
+title: A disk for each replica of the order queue
+competency: cka/storage/implement-storage-classes-dynamic-volume
+difficulty: normal
+points: 6
+minutes: 7
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+doc:
+  title: "Kubernetes docs: StatefulSets, stable storage"
+  url: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#stable-storage
+setup: |
+  kubectl create namespace mt-orders
+  kubectl -n mt-orders create service clusterip order-queue --clusterip=None
+body: |
+  In the namespace `mt-orders`, create a StatefulSet `order-queue` with `2` replicas behind the existing headless
+  Service `order-queue`:
+
+  - pods labelled `app=order-queue`, image `busybox:1.37`, command `sh -c 'hostname > /data/owner; sleep 1d'`;
+  - each replica gets **its own** claim named `data-order-queue-<n>`: `32Mi`, `ReadWriteOnce`, StorageClass
+    `local-path`, mounted at `/data`.
+hints:
+  - "`volumeClaimTemplates` makes one claim per replica, named `<template>-<statefulset>-<ordinal>`."
+checks:
+  - id: claims
+    description: Each replica has its own bound 32Mi claim
+    failMessage: The claims data-order-queue-0 and data-order-queue-1 are not both Bound 32Mi ReadWriteOnce local-path claims.
+    wait: 90s
+    script: |
+      for i in 0 1; do
+        kubectl -n mt-orders get pvc "data-order-queue-$i" -o json | jq -e '.spec.storageClassName == "local-path" and .spec.resources.requests.storage == "32Mi" and .spec.accessModes == ["ReadWriteOnce"] and .status.phase == "Bound"' >/dev/null
+      done
+  - id: replicas
+    description: Both replicas run and write to their own volume
+    failMessage: The StatefulSet order-queue does not have 2 ready replicas, each with its own name in /data/owner.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-orders get statefulset order-queue -o jsonpath='{.status.readyReplicas}/{.spec.serviceName}')" = 2/order-queue ]
+      for i in 0 1; do
+        [ "$(kubectl -n mt-orders exec "order-queue-$i" -- cat /data/owner)" = "order-queue-$i" ]
+        [ "$(kubectl -n mt-orders get pod "order-queue-$i" -o jsonpath='{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}')" = "data-order-queue-$i" ]
+      done
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata:
+    name: order-queue
+    namespace: mt-orders
+  spec:
+    serviceName: order-queue
+    replicas: 2
+    selector:
+      matchLabels: { app: order-queue }
+    template:
+      metadata:
+        labels: { app: order-queue }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: queue
+            image: busybox:1.37
+            command: ["sh", "-c", "hostname > /data/owner; sleep 1d"]
+            volumeMounts: [{ name: data, mountPath: /data }]
+    volumeClaimTemplates:
+      - metadata:
+          name: data
+        spec:
+          accessModes: [ReadWriteOnce]
+          storageClassName: local-path
+          resources:
+            requests:
+              storage: 32Mi
+  YAML
+  kubectl -n mt-orders rollout status statefulset/order-queue --timeout=180s
+wrong:
+  - title: One shared claim for both replicas
+    fails: claims
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: data-order-queue
+        namespace: mt-orders
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 32Mi
+      ---
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: order-queue
+        namespace: mt-orders
+      spec:
+        serviceName: order-queue
+        replicas: 2
+        selector:
+          matchLabels: { app: order-queue }
+        template:
+          metadata:
+            labels: { app: order-queue }
+          spec:
+            terminationGracePeriodSeconds: 1
+            containers:
+              - name: queue
+                image: busybox:1.37
+                command: ["sh", "-c", "hostname > /data/owner; sleep 1d"]
+                volumeMounts: [{ name: data, mountPath: /data }]
+            volumes:
+              - name: data
+                persistentVolumeClaim: { claimName: data-order-queue }
+      YAML
+      kubectl -n mt-orders rollout status statefulset/order-queue --timeout=180s

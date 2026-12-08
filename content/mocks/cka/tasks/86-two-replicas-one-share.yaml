@@ -1,0 +1,130 @@
+format: task
+id: cka-mt-two-replicas-one-share
+title: Two replicas, one shared upload folder
+competency: cka/storage/configure-volume-types-access-modes
+difficulty: normal
+points: 6
+minutes: 7
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Persistent Volumes, access modes"
+  url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes
+setup: |
+  kubectl create namespace mt-uploads
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: mt-uploads-pv
+  spec:
+    capacity: { storage: 200Mi }
+    accessModes: [ReadWriteMany]
+    storageClassName: mt-shared
+    hostPath: { path: /opt/mt-uploads, type: DirectoryOrCreate }
+  YAML
+body: |
+  The upload service runs two replicas that must see the same files. In the namespace `mt-uploads`:
+
+  1. Create a claim `uploads` for the volume `mt-uploads-pv` (class `mt-shared`, `200Mi`), with the access mode that
+     lets **many pods read and write** it at the same time.
+  2. Create a Deployment `upload-service` with `2` replicas (pods labelled `app=upload-service`, image
+     `busybox:1.37`, command `sh -c 'hostname > /uploads/$(hostname); sleep 1d'`) that mount the claim at `/uploads`.
+
+  Each replica must see the file the other one wrote.
+hints:
+  - "The claim's access modes must be offered by the volume to bind."
+checks:
+  - id: claim
+    description: uploads is a ReadWriteMany claim bound to mt-uploads-pv
+    failMessage: The claim uploads in mt-uploads is not a ReadWriteMany claim Bound to mt-uploads-pv.
+    wait: 30s
+    script: |
+      kubectl -n mt-uploads get pvc uploads -o json | jq -e '.spec.accessModes == ["ReadWriteMany"] and .spec.volumeName == "mt-uploads-pv" and .status.phase == "Bound"' >/dev/null
+  - id: shared
+    description: Both replicas see both files
+    failMessage: The Deployment upload-service does not have 2 ready replicas that both see each other's file in /uploads.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-uploads get deployment upload-service -o jsonpath='{.status.readyReplicas}')" = 2 ]
+      pods=$(kubectl -n mt-uploads get pods -l app=upload-service --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}')
+      [ "$(echo $pods | wc -w)" = 2 ]
+      for p in $pods; do
+        for q in $pods; do
+          kubectl -n mt-uploads exec "$p" -- test -f "/uploads/$q"
+        done
+      done
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: uploads
+    namespace: mt-uploads
+  spec:
+    accessModes: [ReadWriteMany]
+    storageClassName: mt-shared
+    resources: { requests: { storage: 200Mi } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: upload-service
+    namespace: mt-uploads
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: upload-service }
+    template:
+      metadata:
+        labels: { app: upload-service }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: uploads
+            image: busybox:1.37
+            command: ["sh", "-c", "hostname > /uploads/$(hostname); sleep 1d"]
+            volumeMounts: [{ name: uploads, mountPath: /uploads }]
+        volumes:
+          - name: uploads
+            persistentVolumeClaim: { claimName: uploads }
+  YAML
+  kubectl -n mt-uploads rollout status deployment/upload-service --timeout=150s
+wrong:
+  - title: An emptyDir per replica
+    fails: shared
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: uploads
+        namespace: mt-uploads
+      spec:
+        accessModes: [ReadWriteMany]
+        storageClassName: mt-shared
+        resources: { requests: { storage: 200Mi } }
+      ---
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: upload-service
+        namespace: mt-uploads
+      spec:
+        replicas: 2
+        selector:
+          matchLabels: { app: upload-service }
+        template:
+          metadata:
+            labels: { app: upload-service }
+          spec:
+            terminationGracePeriodSeconds: 1
+            containers:
+              - name: uploads
+                image: busybox:1.37
+                command: ["sh", "-c", "hostname > /uploads/$(hostname); sleep 1d"]
+                volumeMounts: [{ name: uploads, mountPath: /uploads }]
+            volumes:
+              - name: uploads
+                emptyDir: {}
+      YAML
+      kubectl -n mt-uploads rollout status deployment/upload-service --timeout=150s

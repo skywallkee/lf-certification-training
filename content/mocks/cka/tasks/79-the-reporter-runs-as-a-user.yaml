@@ -1,0 +1,99 @@
+format: task
+id: cka-mt-the-reporter-runs-as-a-user
+title: The reporter runs as a user and still writes
+competency: cka/storage/configure-volume-types-access-modes
+difficulty: normal
+points: 5
+minutes: 6
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Configure a security context, fsGroup"
+  url: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/#set-the-security-context-for-a-pod
+setup: |
+  kubectl create namespace mt-reporting
+  timeout 60 sh -c 'until kubectl -n mt-reporting get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: mt-reports-pv
+  spec:
+    capacity: { storage: 50Mi }
+    accessModes: [ReadWriteOnce]
+    storageClassName: mt-reports
+    hostPath: { path: /opt/mt-reports-data, type: DirectoryOrCreate }
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: reports
+    namespace: mt-reporting
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: mt-reports
+    resources: { requests: { storage: 50Mi } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: sales-reporter
+    namespace: mt-reporting
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: sales-reporter }
+    template:
+      metadata:
+        labels: { app: sales-reporter }
+      spec:
+        terminationGracePeriodSeconds: 1
+        securityContext:
+          runAsUser: 2000
+          runAsGroup: 2000
+        containers:
+          - name: reporter
+            image: busybox:1.37
+            command: ["sh", "-c", "mkdir -p /reports/daily && date > /reports/daily/latest && sleep 1d || exit 1"]
+            volumeMounts: [{ name: reports, mountPath: /reports }]
+        volumes:
+          - name: reports
+            persistentVolumeClaim: { claimName: reports }
+  YAML
+body: |
+  The Deployment `sales-reporter` in the namespace `mt-reporting` runs as user `2000` and keeps crashing: its volume
+  (the claim `reports`, a `hostPath` volume) belongs to `root`, so it cannot write there.
+
+  Add an **init container** `fix-permissions` (image `busybox:1.37`, running as root) that hands the volume to user and
+  group `2000` before the reporter starts. The container `reporter` must keep running as user `2000`, and the volume
+  stays the claim `reports`.
+hints:
+  - "`fsGroup` does not change the owner of `hostPath` volumes, so an init container has to `chown` it."
+  - "An init container can set its own `securityContext.runAsUser: 0`."
+checks:
+  - id: init
+    description: The init container fix-permissions runs as root with the volume mounted
+    failMessage: The Deployment sales-reporter has no init container fix-permissions that runs as root with the claim reports mounted.
+    script: |
+      kubectl -n mt-reporting get deployment sales-reporter -o json | jq -e '.spec.template.spec as $s
+        | [$s.volumes[] | select(.persistentVolumeClaim.claimName == "reports") | .name] as $v
+        | [$s.initContainers[]? | select(.name == "fix-permissions" and .securityContext.runAsUser == 0 and ([.volumeMounts[]? | select(.name | IN($v[]))] | length == 1))] | length == 1' >/dev/null
+  - id: writes
+    description: The reporter runs as user 2000 and wrote its report
+    failMessage: The sales-reporter pod is not running as user 2000, or has not written /reports/daily/latest.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-reporting get deployment sales-reporter -o jsonpath='{.status.readyReplicas}')" = 1 ]
+      pod=$(kubectl -n mt-reporting get pods -l app=sales-reporter --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+      [ "$(kubectl -n mt-reporting exec "$pod" -c reporter -- id -u)" = 2000 ]
+      kubectl -n mt-reporting exec "$pod" -c reporter -- test -s /reports/daily/latest
+solution: |
+  kubectl -n mt-reporting patch deployment sales-reporter --type=strategic -p '{"spec":{"template":{"spec":{"initContainers":[{
+    "name":"fix-permissions","image":"busybox:1.37","command":["chown","-R","2000:2000","/reports"],
+    "securityContext":{"runAsUser":0,"runAsGroup":0},"volumeMounts":[{"name":"reports","mountPath":"/reports"}]}]}}}}'
+  kubectl -n mt-reporting rollout status deployment/sales-reporter --timeout=150s
+wrong:
+  - title: The reporter runs as root instead
+    fails: writes
+    script: |
+      kubectl -n mt-reporting patch deployment sales-reporter -p '{"spec":{"template":{"spec":{"securityContext":{"runAsUser":0,"runAsGroup":0}}}}}'
+      kubectl -n mt-reporting rollout status deployment/sales-reporter --timeout=150s

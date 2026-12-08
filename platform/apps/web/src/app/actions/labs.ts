@@ -1,5 +1,6 @@
 "use server";
 
+import { periodWords } from "@/lib/limits";
 import { and, eq, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
@@ -117,7 +118,9 @@ export async function extendLabAction(sessionId: string): Promise<ExtendState> {
   if (session.mode !== "lab") return { ok: false, error: "Mock exams cannot be extended." };
   if (session.extended) return { ok: false, error: "You have already extended this lab once." };
   const remaining = Math.max(0, Math.ceil((session.expiresAt.getTime() - Date.now()) / 60_000));
-  if (usage.minutesLeft - remaining < EXTEND_MINUTES) return { ok: false, error: "Your lab minutes for this month do not cover an extension." };
+  if (usage.minutesLeft !== null && usage.minutesLeft - remaining < EXTEND_MINUTES) {
+    return { ok: false, error: `Your lab minutes for ${usage.limit.kind === "limited" ? periodWords(usage.limit.period) : "now"} do not cover an extension.` };
+  }
   const [row] = await getDb()
     .update(labSession)
     .set({ extended: true, expiresAt: sql`${labSession.expiresAt} + make_interval(mins => ${EXTEND_MINUTES})` })

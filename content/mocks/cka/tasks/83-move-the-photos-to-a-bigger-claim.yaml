@@ -1,0 +1,159 @@
+format: task
+id: cka-mt-move-the-photos-to-a-bigger-claim
+title: Move the photos to a bigger claim
+competency: cka/storage/manage-persistent-volumes-persistent-volume
+difficulty: normal
+points: 7
+minutes: 8
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+doc:
+  title: "Kubernetes docs: Jobs"
+  url: https://kubernetes.io/docs/concepts/workloads/controllers/job/
+setup: |
+  kubectl create namespace mt-photos
+  timeout 60 sh -c 'until kubectl -n mt-photos get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: photos-small
+    namespace: mt-photos
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: local-path
+    resources: { requests: { storage: 32Mi } }
+  ---
+  apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: seed-photos
+    namespace: mt-photos
+  spec:
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: seed
+            image: busybox:1.37
+            command: ["sh", "-c", "mkdir -p /photos/2026 && for i in 1 2 3 4 5; do echo photo-$i > /photos/2026/item-$i.jpg; done"]
+            volumeMounts: [{ name: p, mountPath: /photos }]
+        volumes:
+          - name: p
+            persistentVolumeClaim: { claimName: photos-small }
+  YAML
+  kubectl -n mt-photos wait job/seed-photos --for=condition=Complete --timeout=150s
+  kubectl -n mt-photos delete job seed-photos --wait
+body: |
+  The claim `photos-small` (32Mi) in the namespace `mt-photos` is too small, and its class cannot grow volumes.
+
+  1. Create a claim `photos-large`: `96Mi`, `ReadWriteOnce`, class `local-path`.
+  2. Copy **everything** on `photos-small` to `photos-large`, keeping the folder structure, with a Job `copy-photos`
+     (image `busybox:1.37`) that mounts both claims. The Job must complete.
+
+  Keep `photos-small` as it is, as a backup.
+hints:
+  - "One pod can mount two claims at two paths: `cp -a /from/. /to/` copies the contents, hidden files included."
+checks:
+  - id: claim
+    description: photos-large is a bound 96Mi claim
+    failMessage: The claim photos-large in mt-photos is not a Bound 96Mi ReadWriteOnce local-path claim.
+    wait: 60s
+    script: |
+      kubectl -n mt-photos get pvc photos-large -o json | jq -e '.spec.storageClassName == "local-path" and .spec.resources.requests.storage == "96Mi" and .status.phase == "Bound"' >/dev/null
+  - id: job
+    description: copy-photos completed and mounted both claims
+    failMessage: The Job copy-photos did not complete, or does not mount both photos-small and photos-large.
+    wait: 60s
+    script: |
+      kubectl -n mt-photos get job copy-photos -o json | jq -e '(.status.succeeded // 0) >= 1 and ([.spec.template.spec.volumes[].persistentVolumeClaim.claimName] | (index("photos-small") != null and index("photos-large") != null))' >/dev/null
+  - id: copied
+    description: photos-large holds the five photos in 2026/
+    failMessage: photos-large does not hold the five photos under 2026/.
+    script: |
+      n="mt-probe-$$"
+      trap 'kubectl -n mt-photos delete pod "$n" --ignore-not-found --wait=false >/dev/null 2>&1' EXIT
+      kubectl -n mt-photos apply -f - >/dev/null <<YAML
+      apiVersion: v1
+      kind: Pod
+      metadata: { name: $n }
+      spec:
+        terminationGracePeriodSeconds: 0
+        containers: [{ name: p, image: busybox:1.37, command: [sleep, "300"], volumeMounts: [{ name: v, mountPath: /p }] }]
+        volumes: [{ name: v, persistentVolumeClaim: { claimName: photos-large } }]
+      YAML
+      kubectl -n mt-photos wait pod "$n" --for=condition=Ready --timeout=60s >/dev/null
+      [ "$(kubectl -n mt-photos exec "$n" -- sh -c 'cat /p/2026/item-*.jpg | wc -l')" = 5 ]
+      [ "$(kubectl -n mt-photos exec "$n" -- cat /p/2026/item-3.jpg)" = photo-3 ]
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: photos-large
+    namespace: mt-photos
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: local-path
+    resources: { requests: { storage: 96Mi } }
+  ---
+  apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: copy-photos
+    namespace: mt-photos
+  spec:
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: copy
+            image: busybox:1.37
+            command: ["sh", "-c", "cp -a /from/. /to/"]
+            volumeMounts:
+              - { name: from, mountPath: /from }
+              - { name: to, mountPath: /to }
+        volumes:
+          - name: from
+            persistentVolumeClaim: { claimName: photos-small }
+          - name: to
+            persistentVolumeClaim: { claimName: photos-large }
+  YAML
+  kubectl -n mt-photos wait job/copy-photos --for=condition=Complete --timeout=150s
+wrong:
+  - title: Only the top-level files copied, not the folder
+    fails: copied
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: photos-large
+        namespace: mt-photos
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources: { requests: { storage: 96Mi } }
+      ---
+      apiVersion: batch/v1
+      kind: Job
+      metadata:
+        name: copy-photos
+        namespace: mt-photos
+      spec:
+        template:
+          spec:
+            restartPolicy: Never
+            containers:
+              - name: copy
+                image: busybox:1.37
+                command: ["sh", "-c", "cp /from/* /to/ 2>/dev/null; true"]
+                volumeMounts:
+                  - { name: from, mountPath: /from }
+                  - { name: to, mountPath: /to }
+            volumes:
+              - name: from
+                persistentVolumeClaim: { claimName: photos-small }
+              - name: to
+                persistentVolumeClaim: { claimName: photos-large }
+      YAML
+      kubectl -n mt-photos wait job/copy-photos --for=condition=Complete --timeout=150s
