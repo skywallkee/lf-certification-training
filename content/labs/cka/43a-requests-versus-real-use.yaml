@@ -1,0 +1,271 @@
+id: cka-top-requests-versus-real-use
+title: "Requests versus real use"
+summary: "Compare what pods ask for with what they use: find the pod that uses far more memory than it requests, give an autoscaler the numbers it needs, and size an oversized request down."
+lessons: [cka-monitor-cluster-components]
+competencies:
+  - cka/troubleshooting/monitor-cluster-application-resource-usage
+  - cka/workloads-scheduling/configure-workload-autoscaling
+type: fix
+level: 2
+minutes: 15
+# The metrics-server image switches metrics-server on for this lab's cluster.
+images: [nginx:1.29-alpine, busybox:1.37, rancher/mirrored-metrics-server:v0.9.1]
+docs:
+  - title: "kubectl reference: kubectl top"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_top/
+  - title: "Kubernetes docs: Resource Management for Pods and Containers"
+    url: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+  - title: "Kubernetes docs: Horizontal Pod Autoscaling"
+    url: https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/
+
+scenario: |
+  Larkspur's capacity review is due. The scheduler plans with what pods **request**, while Metrics Server reports
+  what they **use**, and the two have drifted apart in the namespaces `inventory` and `checkout`. Metrics Server is
+  installed. Put the numbers side by side and fix what the review found.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: inventory
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: checkout
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: importer
+    namespace: inventory
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: importer
+    template:
+      metadata:
+        labels:
+          app: importer
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: importer
+            image: busybox:1.37
+            command: ["sh", "-c", "dd if=/dev/zero of=/buffer/batch bs=1M count=120 2>/dev/null; sleep infinity"]
+            resources:
+              requests:
+                memory: 32Mi
+                cpu: 20m
+            volumeMounts:
+              - name: buffer
+                mountPath: /buffer
+        volumes:
+          - name: buffer
+            emptyDir:
+              medium: Memory
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: inventory
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: catalog
+    template:
+      metadata:
+        labels:
+          app: catalog
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            resources:
+              requests:
+                memory: 512Mi
+                cpu: 20m
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: pricing
+    namespace: inventory
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: pricing
+    template:
+      metadata:
+        labels:
+          app: pricing
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: pricing
+            image: busybox:1.37
+            command: ["sh", "-c", "dd if=/dev/zero of=/buffer/table bs=1M count=180 2>/dev/null; sleep infinity"]
+            resources:
+              requests:
+                memory: 256Mi
+                cpu: 20m
+            volumeMounts:
+              - name: buffer
+                mountPath: /buffer
+        volumes:
+          - name: buffer
+            emptyDir:
+              medium: Memory
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: payments
+    namespace: checkout
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: payments
+    template:
+      metadata:
+        labels:
+          app: payments
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: autoscaling/v2
+  kind: HorizontalPodAutoscaler
+  metadata:
+    name: payments
+    namespace: checkout
+  spec:
+    scaleTargetRef:
+      apiVersion: apps/v1
+      kind: Deployment
+      name: payments
+    minReplicas: 1
+    maxReplicas: 4
+    metrics:
+      - type: Resource
+        resource:
+          name: cpu
+          target:
+            type: Utilization
+            averageUtilization: 60
+
+# The clock starts once kubectl top shows the importer and pricing buffers filled.
+setup: |
+  kubectl -n inventory rollout status deployment/importer --timeout=120s
+  kubectl -n inventory rollout status deployment/catalog --timeout=120s
+  kubectl -n inventory rollout status deployment/pricing --timeout=120s
+  kubectl -n checkout rollout status deployment/payments --timeout=120s
+  timeout 170 sh -c '
+    until [ "$(kubectl -n inventory top pod -l app=importer --no-headers 2>/dev/null | awk "{print \$3}" | tr -d Mi)" -ge 100 ] 2>/dev/null \
+      && [ "$(kubectl -n inventory top pod -l app=pricing --no-headers 2>/dev/null | awk "{print \$3}" | tr -d Mi)" -ge 150 ] 2>/dev/null \
+      && kubectl -n inventory top pod --no-headers 2>/dev/null | grep -q "^catalog-"; do sleep 3; done'
+
+tasks:
+  - id: over
+    title: The pod that uses far more than it asks for
+    weight: 30
+    goal: |
+      In `inventory`, one pod uses more memory than its containers request, so the scheduler places it as if it
+      were small. Save the name of that pod, just the pod name, to `/opt/answers/over-request.txt`.
+    hints:
+      - "`kubectl top pod` shows what each pod uses now; the requests are in the pod spec."
+      - "`kubectl -n inventory get pods -o custom-columns=NAME:.metadata.name,MEM:.spec.containers[*].resources.requests.memory` lists the requests."
+      - "The pod with the most memory in use is not necessarily the one above its request: compare the two numbers for each pod."
+    checks:
+      - id: over-request
+        description: /opt/answers/over-request.txt names the pod that uses more memory than it requests
+        failMessage: The file is missing, or it does not hold the name of the pod in inventory whose memory use is above its request.
+        runIn: workstation
+        script: |
+          want=$(kubectl -n inventory get pod -l app=importer -o jsonpath='{.items[0].metadata.name}')
+          [ -n "$want" ]
+          [ "$(tr -d '[:space:]' < /opt/answers/over-request.txt)" = "$want" ]
+
+  - id: hpa
+    title: An autoscaler that shows a number
+    weight: 40
+    goal: |
+      `kubectl -n checkout get hpa payments` shows `<unknown>` for its CPU target, so it can never scale.
+      Make the HorizontalPodAutoscaler `payments` report the pods' current CPU utilization. Keep the autoscaler
+      as it is (60% of the request, 1 to 4 replicas); give each `payments` container a CPU request of `50m`.
+    hints:
+      - "`kubectl -n checkout describe hpa payments` says why it cannot compute a value."
+      - "Utilization is usage divided by the request. A container without a CPU request gives the autoscaler nothing to divide by."
+      - "`kubectl -n checkout set resources deployment payments --requests=cpu=50m`, then give the HPA a minute."
+    checks:
+      - id: request
+        description: The payments containers request 50m of CPU
+        failMessage: The containers of the payments Deployment do not request 50m of CPU.
+        script: |
+          [ "$(kubectl -n checkout get deployment payments -o jsonpath='{.spec.template.spec.containers[*].resources.requests.cpu}')" = 50m ]
+      - id: utilization
+        description: The HPA reports the current CPU utilization
+        failMessage: The HorizontalPodAutoscaler payments still shows no current CPU utilization.
+        wait: 120s
+        script: |
+          u=$(kubectl -n checkout get hpa payments -o jsonpath='{.status.currentMetrics[0].resource.current.averageUtilization}')
+          [ -n "$u" ]
+      - id: hpa-kept
+        guard: true
+        description: The autoscaler keeps its target and bounds
+        failMessage: The HorizontalPodAutoscaler payments no longer targets 60% CPU with 1 to 4 replicas.
+        script: |
+          [ "$(kubectl -n checkout get hpa payments -o jsonpath='{.spec.minReplicas} {.spec.maxReplicas} {.spec.metrics[0].resource.target.averageUtilization}')" = "1 4 60" ]
+
+  - id: size
+    title: Size the catalog down
+    weight: 30
+    goal: |
+      Each `catalog` pod in `inventory` requests `512Mi` of memory and uses a few. Lower the memory request of the
+      `catalog` Deployment's container to `32Mi`, with both replicas running the new setting.
+    hints:
+      - "`kubectl set resources` changes the requests of a Deployment's containers."
+      - "Changing the Pod template rolls out new pods: wait for `kubectl rollout status`."
+    checks:
+      - id: catalog-request
+        description: catalog requests 32Mi and both replicas run it
+        failMessage: The catalog Deployment does not request 32Mi of memory, or its two replicas have not rolled out with it yet.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n inventory get deployment catalog -o jsonpath='{.spec.template.spec.containers[0].resources.requests.memory}')" = 32Mi ]
+          [ "$(kubectl -n inventory get deployment catalog -o jsonpath='{.status.updatedReplicas} {.status.readyReplicas} {.status.replicas}')" = "2 2 2" ]
+
+solutions:
+  - title: kubectl top and kubectl set resources
+    script: |
+      for p in $(kubectl -n inventory get pods -o jsonpath='{.items[*].metadata.name}'); do
+        used=$(kubectl -n inventory top pod "$p" --no-headers | awk '{print $3}' | tr -d Mi)
+        req=$(kubectl -n inventory get pod "$p" -o jsonpath='{.spec.containers[0].resources.requests.memory}' | tr -d Mi)
+        if [ "$used" -gt "$req" ]; then echo "$p" > /opt/answers/over-request.txt; fi
+      done
+      kubectl -n checkout set resources deployment payments --requests=cpu=50m
+      kubectl -n inventory set resources deployment catalog --requests=memory=32Mi
+      kubectl -n inventory rollout status deployment/catalog --timeout=90s
+      kubectl -n checkout rollout status deployment/payments --timeout=90s
+
+wrong:
+  - title: The pod with the most memory, not the one above its request
+    fails: over-request
+    script: |
+      kubectl -n inventory get pod -l app=pricing -o jsonpath='{.items[0].metadata.name}' > /opt/answers/over-request.txt
+  - title: A CPU limit instead of a request
+    fails: request
+    script: |
+      kubectl -n checkout patch deployment payments --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/resources","value":{"limits":{"cpu":"50m"}}}]'
+  - title: Memory request on the wrong Deployment
+    fails: catalog-request
+    script: |
+      kubectl -n inventory set resources deployment pricing --requests=memory=32Mi

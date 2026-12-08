@@ -1,0 +1,93 @@
+format: task
+id: cka-mt-a-name-for-the-load-balancer
+title: A name for the load balancer in the API server certificate
+competency: cka/cluster-architecture-installation-configuration/implement-configure-highly-available-control
+difficulty: difficult
+points: 9
+minutes: 11
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: []
+doc:
+  title: "Kubernetes docs: Reconfiguring a kubeadm cluster, the API server certificate"
+  url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-reconfigure/
+docs:
+  - title: "Kubernetes docs: kubeadm init phase certs"
+    url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-init-phase/#cmd-phase-certs
+  - title: "Kubernetes docs: Creating Highly Available Clusters with kubeadm"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/high-availability/
+setup: |
+  kubectl get nodes >/dev/null
+body: |
+  Larkspur is putting a load balancer in front of the control plane. Clients will reach the API server as
+  `larkspur-api.internal` and as `10.250.0.10`. On `{{controlplane}}` (`ssh {{controlplane}}`, then `sudo`):
+
+  1. Make the **running** API server present a serving certificate that is valid for both, as well as for every
+     name and address it is valid for now.
+  2. Record both in the cluster's kubeadm configuration (the `kubeadm-config` ConfigMap in `kube-system`), so that
+     control plane nodes joined or certificates renewed later include them too.
+
+  Keep the cluster CA as it is.
+hints:
+  - "In the ClusterConfiguration, extra names for the API server certificate go under `apiServer.certSANs`."
+  - "kubeadm does not overwrite an existing certificate: move `apiserver.crt` and `apiserver.key` out of `/etc/kubernetes/pki/`, then run `kubeadm init phase certs apiserver --config <file>` with the edited ClusterConfiguration."
+  - "Restart the API server's static pod (stop its container with `crictl`) so it loads the new certificate."
+checks:
+  - id: served
+    description: The running API server's certificate covers the new name and address
+    failMessage: "The certificate the API server presents on port 6443 is not valid for larkspur-api.internal and 10.250.0.10, or it lost a name it had."
+    wait: 120s
+    script: |
+      san=$(echo | timeout 10 openssl s_client -connect {{controlplane}}:6443 2>/dev/null | openssl x509 -noout -ext subjectAltName)
+      echo "$san" | grep -q 'DNS:larkspur-api.internal'
+      echo "$san" | grep -q 'IP Address:10.250.0.10'
+      echo "$san" | grep -q 'DNS:kubernetes.default.svc'
+      kubectl --context {{cluster}} get --raw /readyz >/dev/null
+  - id: recorded
+    description: kubeadm-config lists both in apiServer.certSANs
+    failMessage: "The ClusterConfiguration in the kubeadm-config ConfigMap does not list larkspur-api.internal and 10.250.0.10 under apiServer.certSANs."
+    script: |
+      cc=$(kubectl --context {{cluster}} -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}')
+      sans=$(echo "$cc" | awk '/^apiServer:/{a=1;next} a&&/^[^ ]/{a=0} a' | awk '/^  certSANs:/{s=1;next} s&&/^  [^ -]/{s=0} s')
+      echo "$sans" | grep -Eq -- '- "?larkspur-api\.internal"?$'
+      echo "$sans" | grep -Eq -- '- "?10\.250\.0\.10"?$'
+  - id: ca
+    guard: true
+    description: The cluster CA is unchanged
+    failMessage: "The cluster CA changed. Only the API server certificate was to be issued again."
+    script: |
+      ssh {{controlplane}} 'cat /etc/kubernetes/pki/ca.crt' | cmp -s - <(kubectl --context {{cluster}} -n kube-system get configmap kube-root-ca.crt -o jsonpath='{.data.ca\.crt}')
+solution: |
+  mkdir -p ~/mt-lb && cd ~/mt-lb
+  kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > cc.yaml
+  grep -q '^  certSANs:' cc.yaml
+  sed -i '/^  certSANs:/a\  - larkspur-api.internal\n  - 10.250.0.10' cc.yaml
+  kubectl -n kube-system create configmap kubeadm-config --from-file=ClusterConfiguration=cc.yaml --dry-run=client -o yaml | kubectl replace -f -
+  ssh {{controlplane}} 'sudo tee /root/cc.yaml >/dev/null' < cc.yaml
+  ssh {{controlplane}} 'set -e
+    sudo mkdir -p /root/old-pki && sudo mv /etc/kubernetes/pki/apiserver.crt /etc/kubernetes/pki/apiserver.key /root/old-pki/
+    sudo kubeadm init phase certs apiserver --config /root/cc.yaml
+    sudo crictl stop $(sudo crictl ps -q --name kube-apiserver)'
+  sleep 10
+  timeout 120 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+wrong:
+  - title: A new certificate, configuration not recorded
+    fails: recorded
+    script: |
+      mkdir -p ~/mt-lb && cd ~/mt-lb
+      kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > cc.yaml
+      sed -i '/^  certSANs:/a\  - larkspur-api.internal\n  - 10.250.0.10' cc.yaml
+      ssh {{controlplane}} 'sudo tee /root/cc.yaml >/dev/null' < cc.yaml
+      ssh {{controlplane}} 'set -e
+        sudo mkdir -p /root/old-pki && sudo mv /etc/kubernetes/pki/apiserver.crt /etc/kubernetes/pki/apiserver.key /root/old-pki/
+        sudo kubeadm init phase certs apiserver --config /root/cc.yaml
+        sudo crictl stop $(sudo crictl ps -q --name kube-apiserver)'
+      sleep 10
+      timeout 120 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+  - title: Recorded only, the certificate not issued again
+    fails: served
+    script: |
+      mkdir -p ~/mt-lb && cd ~/mt-lb
+      kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > cc.yaml
+      sed -i '/^  certSANs:/a\  - larkspur-api.internal\n  - 10.250.0.10' cc.yaml
+      kubectl -n kube-system create configmap kubeadm-config --from-file=ClusterConfiguration=cc.yaml --dry-run=client -o yaml | kubectl replace -f -

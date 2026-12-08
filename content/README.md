@@ -363,10 +363,10 @@ Things to know when writing checks:
   for a moment, so wait for it before creating bare pods (see the CKNE fixture lab).
 
 - Clusters start without metrics-server, to boot faster. A lab that needs `kubectl top` or autoscaling on CPU lists
-  `rancher/mirrored-metrics-server:v0.9.0` in `images`: its cluster then runs the metrics-server that k3s ships.
+  `rancher/mirrored-metrics-server:v0.9.1` in `images`: its cluster then runs the metrics-server that k3s ships.
   Metrics take about a minute to appear, so wait for them in `setup` (`until kubectl top pod ...; do sleep 2; done`).
 - Clusters start without an ingress controller too. A lab about Ingress or Gateway API lists
-  `rancher/mirrored-library-traefik:3.7.15` in `images`: its cluster then runs the Traefik that k3s ships, set up so
+  `rancher/mirrored-library-traefik:3.7.19` in `images`: its cluster then runs the Traefik that k3s ships, set up so
   that the lessons' manifests work as written ([ADR 0032](../docs/adr/0032-traefik-for-ingress-and-gateway-labs.md)).
   It offers the IngressClasses `nginx` (understands the `nginx.ingress.kubernetes.io/` annotations such as
   `rewrite-target`) and `traefik`, and the GatewayClass `traefik` with no Gateway created. The node answers on ports
@@ -376,6 +376,10 @@ Things to know when writing checks:
 - `setup` runs in the grader and cannot reach the learner's files. Put the files a task starts from on the
   workstation with `workstationSetup` ([ADR 0036](../docs/adr/0036-workstation-files-charts-and-operators-for-labs.md)).
   It runs as `candidate` in `/home/candidate` once the terminal is up, so the learner owns what it writes.
+- **Testing from inside the cluster** (wget a Service, look up a name) in a check or a setup: use
+  `lab-probe -n <namespace> <pod-name> <image> [kubectl run flags] -- <command>`, which prints the command's output and
+  exits with its status. Don't use `kubectl run --rm -i` there: since v1.37 it often misses the output of a command
+  that finishes before kubectl attaches, and a last line without a newline never reaches the log.
 - **Helm labs** have no internet either. `lab-chart-repo` in `setup` publishes the charts baked into the lab tools
   image (`/opt/charts`) as a chart repository on NodePort 30080 of the cluster: the learner runs
   `helm repo add larkspur http://k8s:30080`. List `nginx:1.29-alpine` in `images`, it serves the repository. The
@@ -386,7 +390,7 @@ Things to know when writing checks:
   chart there, and its images to the lab's `images`. The grader and the workstation both have Helm 4.
 - **Operator labs** install from release manifests baked into the image under `/opt/operators` (today the RabbitMQ
   Cluster Operator 2.19.2, the last release with its image on Docker Hub). The operator and the images it starts go
-  in the lab's `images`, like any other; so does `rancher/mirrored-library-busybox:1.37.0` when it claims a
+  in the lab's `images`, like any other; so does `rancher/mirrored-library-busybox:1.38.0` when it claims a
   volume (the local-path provisioner's helper pod runs it).
 - **VerticalPodAutoscaler** objects need their CRDs, which no lab cluster has. The lab tools image carries them at
   `/opt/crds/vpa-crds.yaml` (VPA 1.8.1, the API only: no recommender or updater runs). Install them in `setup` with
@@ -415,7 +419,7 @@ clusters:
 | Nodes | `controlplane`, `node01`, `node02` (a cluster without workers keeps the older node name `<cluster>-node`) | `controlplane`, `node01`, `node02` |
 | Control plane taint | None: pods also land on `controlplane` | Tainted when the cluster has workers, as on a real cluster |
 | Node shell | None | `ssh node01` from the workstation as `candidate`, then `sudo -i` |
-| Kubernetes | v1.34 | v1.36, and everything for an upgrade to v1.37 is on the nodes |
+| Kubernetes | v1.37 | v1.36, and everything for an upgrade to v1.37 is on the nodes |
 | Boots in | About 15 seconds | About 40 seconds |
 | Capacity | 1, plus 1 for one or two workers | 2, plus 1 for one or two workers |
 

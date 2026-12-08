@@ -1,0 +1,89 @@
+format: task
+id: cka-mt-faster-failover-that-survives-upgrades
+title: Faster failover that survives upgrades
+competency: cka/cluster-architecture-installation-configuration/implement-configure-highly-available-control
+difficulty: difficult
+points: 9
+minutes: 11
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: []
+doc:
+  title: "Kubernetes docs: Customizing components with the kubeadm API"
+  url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/control-plane-flags/
+docs:
+  - title: "Kubernetes docs: Reconfiguring a kubeadm cluster"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-reconfigure/
+  - title: "Kubernetes docs: kube-controller-manager"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/
+setup: |
+  kubectl get nodes >/dev/null
+body: |
+  When a control plane node dies, its standby scheduler and controller manager wait for the old leases to
+  expire before they take over. Larkspur wants a faster failover. On `{{controlplane}}` (`ssh {{controlplane}}`,
+  then `sudo`), run **both** `kube-scheduler` and `kube-controller-manager` with these leader election settings:
+
+  | Setting | Value |
+  |---|---|
+  | lease duration | `20s` |
+  | renew deadline | `15s` |
+  | retry period | `3s` |
+
+  The running components must use them, and they must also be in the cluster's kubeadm configuration (the
+  `kubeadm-config` ConfigMap), so that `kubeadm upgrade` and new control plane nodes keep them.
+hints:
+  - "The flags are `--leader-elect-lease-duration`, `--leader-elect-renew-deadline` and `--leader-elect-retry-period`."
+  - "In ClusterConfiguration `kubeadm.k8s.io/v1beta4`, `controllerManager.extraArgs` and `scheduler.extraArgs` are lists of `name:` / `value:` pairs."
+  - "A lease records the duration its holder asked for in `spec.leaseDurationSeconds`."
+checks:
+  - id: running
+    description: Both leases are held with a 20 second duration
+    failMessage: "The kube-scheduler or kube-controller-manager lease is not held with a 20 second duration: the running component does not use the new settings."
+    wait: 120s
+    script: |
+      for l in kube-scheduler kube-controller-manager; do
+        [ "$(kubectl --context {{cluster}} -n kube-system get lease "$l" -o jsonpath='{.spec.leaseDurationSeconds}')" = 20 ]
+      done
+      m=$(ssh {{controlplane}} 'cat /etc/kubernetes/manifests/kube-scheduler.yaml /etc/kubernetes/manifests/kube-controller-manager.yaml')
+      [ "$(echo "$m" | grep -c -- '--leader-elect-renew-deadline=15s')" = 2 ]
+      [ "$(echo "$m" | grep -c -- '--leader-elect-retry-period=3s')" = 2 ]
+  - id: recorded
+    description: kubeadm-config holds the three settings for both components
+    failMessage: "The ClusterConfiguration in kubeadm-config does not hold the three leader election settings in the extraArgs of both controllerManager and scheduler."
+    script: |
+      cc=$(kubectl --context {{cluster}} -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}')
+      for c in controllerManager scheduler; do
+        b=$(echo "$cc" | awk -v k="^$c:" '$0 ~ k {a=1;next} a&&/^[^ ]/{a=0} a')
+        for kv in leader-elect-lease-duration=20s leader-elect-renew-deadline=15s leader-elect-retry-period=3s; do
+          echo "$b" | grep -A1 -E -- "- name: \"?${kv%%=*}\"?$" | grep -Eq "value: \"?${kv#*=}\"?$"
+        done
+      done
+solution: |
+  mkdir -p ~/mt-failover && cd ~/mt-failover
+  kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > cc.yaml
+  args='  extraArgs:\n  - name: leader-elect-lease-duration\n    value: 20s\n  - name: leader-elect-renew-deadline\n    value: 15s\n  - name: leader-elect-retry-period\n    value: 3s'
+  grep -qx 'controllerManager: {}' cc.yaml && grep -qx 'scheduler: {}' cc.yaml
+  sed -i "s/^controllerManager: {}\$/controllerManager:\n$args/; s/^scheduler: {}\$/scheduler:\n$args/" cc.yaml
+  kubectl -n kube-system create configmap kubeadm-config --from-file=ClusterConfiguration=cc.yaml --dry-run=client -o yaml | kubectl replace -f -
+  ssh {{controlplane}} 'set -e
+    for c in kube-scheduler kube-controller-manager; do
+      f=/etc/kubernetes/manifests/$c.yaml
+      sudo sed -i "s/^\(    - --leader-elect=true\)\$/\1\n    - --leader-elect-lease-duration=20s\n    - --leader-elect-renew-deadline=15s\n    - --leader-elect-retry-period=3s/" $f
+      sudo grep -q -- --leader-elect-retry-period=3s $f
+    done'
+  sleep 45
+wrong:
+  - title: Static pods changed, kubeadm-config not
+    fails: recorded
+    script: |
+      ssh {{controlplane}} 'set -e
+        for c in kube-scheduler kube-controller-manager; do
+          f=/etc/kubernetes/manifests/$c.yaml
+          sudo sed -i "s/^\(    - --leader-elect=true\)\$/\1\n    - --leader-elect-lease-duration=20s\n    - --leader-elect-renew-deadline=15s\n    - --leader-elect-retry-period=3s/" $f
+        done'
+      sleep 45
+  - title: Only the scheduler
+    fails: running
+    script: |
+      ssh {{controlplane}} 'sudo sed -i "s/^\(    - --leader-elect=true\)\$/\1\n    - --leader-elect-lease-duration=20s\n    - --leader-elect-renew-deadline=15s\n    - --leader-elect-retry-period=3s/" /etc/kubernetes/manifests/kube-scheduler.yaml'
+      sleep 45

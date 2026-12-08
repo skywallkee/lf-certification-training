@@ -13,14 +13,14 @@ ARG UBUNTU_VERSION=24.04
 # --- Downloads: fetch and checksum-verify the static binaries in a throwaway stage -------------------------------
 FROM ubuntu:${UBUNTU_VERSION} AS downloads
 ARG TARGETARCH=amd64
-ARG KUBECTL_VERSION=v1.34.13
+ARG KUBECTL_VERSION=v1.37.3
 ARG CHAINSAW_VERSION=v0.2.15
 ARG TTYD_VERSION=1.7.7
 ARG HELM_VERSION=v4.3.2
 # Third-party files the Helm and operator labs install offline (see "Charts and operators" below).
 ARG METRICS_SERVER_CHART_VERSION=3.14.0
 ARG METRICS_SERVER_CHART_SHA256=c2ca1185c01e6e7f53dd1b7d131f0c9b3fa50e003ed068b784563a1b5a3422a1
-# cert-manager for the operator lab that installs one from its chart. 1.21 supports Kubernetes 1.33 to 1.36; its
+# cert-manager for the operator lab that installs one from its chart. 1.21 (the newest release) lists Kubernetes 1.33 to 1.36 as tested; it runs on the 1.37 labs too. Its
 # images are on quay.io. The checksum is the digest in charts.jetstack.io/index.yaml.
 ARG CERT_MANAGER_CHART_VERSION=v1.21.3
 ARG CERT_MANAGER_CHART_SHA256=9ec67938b2981d8b333af61b3fcf53e26b4f6f5deb7ccda3de4ea116bb373a17
@@ -126,6 +126,7 @@ RUN useradd --create-home --shell /bin/bash candidate \
 RUN printf '%s\n' 'Host *' '  StrictHostKeyChecking no' '  UserKnownHostsFile /dev/null' '  LogLevel ERROR' > /etc/ssh/ssh_config.d/lfct.conf
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/lab-entrypoint
 COPY --chmod=0755 lab-chart-repo.sh /usr/local/bin/lab-chart-repo
+COPY --chmod=0755 lab-probe.sh /usr/local/bin/lab-probe
 COPY --chmod=0644 tmux.conf /etc/tmux.conf
 # Line editing keys (Home/End, Ctrl+Left/Right, Ctrl+Delete...) as a desktop terminal on Ubuntu has them.
 COPY --chmod=0644 inputrc /etc/inputrc

@@ -88,8 +88,26 @@ setup: |
   for pod in report-builder thumbnailer; do
     kubectl -n lab-state create configmap "$pod" --from-literal=uid="$(kubectl -n reports get pod "$pod" -o jsonpath='{.metadata.uid}')"
   done
-  # Last night's request: more CPU than the node has.
-  kubectl -n reports patch pod importer --subresource resize -p '{"spec":{"containers":[{"name":"importer","resources":{"requests":{"cpu":"500"},"limits":{"cpu":"600"}}}]}}'
+  # A nightly batch job holds all but 800m of the node's free CPU, so last night's request for the importer (1500m)
+  # fits the node but not what is free on it now. (A request above the node's allocatable CPU is refused outright
+  # by the API server on v1.37.)
+  milli() { case "$1" in *m) echo "${1%m}" ;; *) echo $(( $1 * 1000 )) ;; esac; }
+  alloc=$(milli "$(kubectl get nodes -o jsonpath='{.items[0].status.allocatable.cpu}')")
+  used=$(kubectl get pods -A -o json | jq '[.items[] | select(.status.phase != "Succeeded" and .status.phase != "Failed") | .spec.containers[].resources.requests.cpu // "0" | if endswith("m") then (.[:-1] | tonumber) else (tonumber * 1000) end] | add | floor')
+  hold=$(( alloc - used - 800 ))
+  [ "$hold" -gt 100 ]
+  kubectl create namespace batch >/dev/null
+  kubectl apply -f - >/dev/null <<YAML
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: nightly-reindex, namespace: batch }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - { name: reindex, image: busybox:1.37, command: ["sleep", "infinity"], resources: { requests: { cpu: "${hold}m" } } }
+  YAML
+  kubectl -n batch wait --for=condition=Ready pod/nightly-reindex --timeout=60s
+  kubectl -n reports patch pod importer --subresource resize -p '{"spec":{"containers":[{"name":"importer","resources":{"requests":{"cpu":"1500m"},"limits":{"cpu":"2"}}}]}}'
   timeout 60 sh -c 'until kubectl -n reports get pod importer -o jsonpath="{.status.conditions[?(@.type==\"PodResizePending\")].reason}" | grep -q .; do sleep 1; done'
 
 tasks:
@@ -170,7 +188,7 @@ tasks:
         failMessage: The file is missing, or it does not hold the reason from the pod's resize condition.
         runIn: workstation
         script: |
-          [ "$(tr -d '[:space:]' < /opt/answers/resize-reason.txt)" = Infeasible ]
+          [ "$(tr -d '[:space:]' < /opt/answers/resize-reason.txt)" = Deferred ]
 
 solutions:
   - title: Patches to the resize subresource

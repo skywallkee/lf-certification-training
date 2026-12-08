@@ -18,7 +18,7 @@ function required(name: string): string {
 /** Images the k3s version below needs at boot; loading them from the host cache makes boots fast and offline. */
 export const K3S_SYSTEM_IMAGES = [
   "rancher/mirrored-pause:3.10.2",
-  "rancher/mirrored-coredns-coredns:1.14.7",
+  "rancher/mirrored-coredns-coredns:1.15.0",
   "rancher/local-path-provisioner:v0.0.37",
 ];
 
@@ -26,15 +26,15 @@ export const K3S_SYSTEM_IMAGES = [
  * k3s ships metrics-server, and labs start without it to boot faster. A lab that lists this image in `images`
  * gets it (kubectl top, autoscaling on CPU). The tag is the one this k3s version deploys.
  */
-export const METRICS_SERVER_IMAGE = "rancher/mirrored-metrics-server:v0.9.0";
+export const METRICS_SERVER_IMAGE = "rancher/mirrored-metrics-server:v0.9.1";
 
 /**
  * k3s ships Traefik, and labs start without it to boot faster. A lab that lists this image in `images` gets it as
  * its ingress controller and Gateway API implementation. The tags are the ones this k3s version deploys.
  */
-export const TRAEFIK_IMAGE = "rancher/mirrored-library-traefik:3.7.15";
+export const TRAEFIK_IMAGE = "rancher/mirrored-library-traefik:3.7.19";
 /** What k3s needs besides Traefik itself: the job that installs its chart, and the pod that opens ports 80 and 443 on the node. */
-export const TRAEFIK_SUPPORT_IMAGES = ["rancher/klipper-helm:v0.13.3-build20261021", "rancher/klipper-lb:v0.4.17"];
+export const TRAEFIK_SUPPORT_IMAGES = ["rancher/klipper-helm:v0.14.0-build20261106", "rancher/klipper-lb:v0.4.18"];
 
 /** "kubernetes.io=4011,helm.sh=4012" -> [["kubernetes.io", 4011], ["helm.sh", 4012]] */
 export function parseDocsPorts(raw: string | undefined): [string, number][] {
@@ -81,7 +81,7 @@ export function loadConfig() {
     /** A session still booting after this long is marked failed and removed. */
     bootTimeoutSeconds: int("LAB_BOOT_TIMEOUT_SECONDS", 600),
     docker: {
-      k3sImage: process.env.LAB_K3S_IMAGE ?? "rancher/k3s:v1.34.13-k3s1",
+      k3sImage: process.env.LAB_K3S_IMAGE ?? "rancher/k3s:v1.37.3-k3s1",
       toolsImage: process.env.LAB_TOOLS_IMAGE ?? "lfct-lab-tools:local",
       /** The node image of kubeadm clusters, built from platform/kubeadm-node (docker compose build kubeadm-node). */
       kubeadmImage: process.env.LAB_KUBEADM_IMAGE ?? "lfct-kubeadm-node:local",

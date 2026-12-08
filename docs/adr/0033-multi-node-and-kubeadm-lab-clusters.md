@@ -41,9 +41,9 @@ with 8 cores and 16 GB of memory, and must start without relying on the internet
 
 - A kubeadm cluster with two workers boots in about 40 seconds and idles under 1 GB (2 GB is budgeted under load);
   it counts 3 of the home server's 6 units. A k3s cluster with two workers boots in under 20 seconds.
-- The kubeadm clusters run Kubernetes v1.36, the k3s clusters v1.34, and the workstation's `kubectl` is v1.34. That
-  is two minor versions behind a v1.36 API server, which works for what labs do; `kubectl` on a node always matches
-  its cluster. The versions are build arguments of the node image and must be tags that `kindest/node` publishes.
+- The kubeadm clusters run Kubernetes v1.36 (and upgrade to v1.37), the k3s clusters v1.37, and the workstation's
+  `kubectl` is v1.37, the version of the CKA curriculum (updated 2026-12-08 from v1.34). That stays inside kubectl's
+  one-minor skew for both kinds of cluster; `kubectl` on a node always matches its cluster. The versions are build arguments of the node image and must be tags that `kindest/node` publishes.
 - The upgrade differs from a real server in one line: the learner points apt at the next version's local folder
   instead of a `pkgs.k8s.io` URL. `kubeadm upgrade plan` may name a newer patch release than the repository holds
   when the node has internet; labs name the version to install.

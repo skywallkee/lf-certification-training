@@ -16,8 +16,8 @@ describe("qualifiedImage", () => {
 
 describe("k3sDisabledAddons", () => {
   it("starts clusters without metrics-server unless the lab lists its image", () => {
-    expect(k3sDisabledAddons(["nginx:1.29-alpine"])).toEqual(["traefik", "metrics-server"]);
-    expect(k3sDisabledAddons(["nginx:1.29-alpine", METRICS_SERVER_IMAGE])).toEqual(["traefik"]);
+    expect(k3sDisabledAddons(["nginx:1.29-alpine"])).toEqual(["traefik", "gateway-api-crd", "metrics-server"]);
+    expect(k3sDisabledAddons(["nginx:1.29-alpine", METRICS_SERVER_IMAGE])).toEqual(["traefik", "gateway-api-crd"]);
   });
 
   it("starts clusters without Traefik unless the lab lists its image", () => {
@@ -99,7 +99,7 @@ describe("kubeadm clusters", () => {
 describe("mirrorReference", () => {
   it("finds a Docker Hub image on a mirror of Docker Hub", () => {
     expect(mirrorReference("nginx:1.29-alpine", "mirror.gcr.io")).toBe("mirror.gcr.io/library/nginx:1.29-alpine");
-    expect(mirrorReference("rancher/k3s:v1.34.13-k3s1", "mirror.gcr.io")).toBe("mirror.gcr.io/rancher/k3s:v1.34.13-k3s1");
+    expect(mirrorReference("rancher/k3s:v1.37.3-k3s1", "mirror.gcr.io")).toBe("mirror.gcr.io/rancher/k3s:v1.37.3-k3s1");
     expect(mirrorReference("docker.io/library/busybox:1.37", "mirror.gcr.io")).toBe("mirror.gcr.io/library/busybox:1.37");
   });
 

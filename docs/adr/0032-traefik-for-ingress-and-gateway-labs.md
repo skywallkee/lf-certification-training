@@ -17,7 +17,7 @@ API definitions, and Traefik can act for Ingresses of the nginx class and unders
 
 ## Decision
 
-1. **A lab asks for the controller by listing its image.** A lab with `rancher/mirrored-library-traefik:3.7.15` in
+1. **A lab asks for the controller by listing its image.** A lab with `rancher/mirrored-library-traefik:3.7.19` in
    `images` gets a cluster where Traefik stays on, the same way a lab asks for metrics-server. The controller adds
    the two images k3s needs to install and expose it. All other labs start as before.
 2. **Traefik is set up to serve the lessons' manifests.** Before k3s starts, the controller writes one manifest
