@@ -7,7 +7,6 @@ import { CheckCircle2, XCircle } from "lucide-react";
 import { isActive } from "@lfct/labs";
 import { SessionStatus, durationLabel } from "@/components/labs/session-status";
 import { Markdown } from "@/components/markdown";
-import { SampleBadge } from "@/components/status-chip";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { getCatalog, lessonPath } from "@/server/catalog";
@@ -39,7 +38,6 @@ export default async function LabResultPage({ params }: { params: Promise<{ id: 
       <header className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center gap-3">
           <h1 className="text-[30px] font-bold">{lab?.title ?? session.labId}</h1>
-          {lab?.mock ? <SampleBadge /> : null}
           <SessionStatus status={session.status} />
         </div>
         <p className="text-sm text-muted-foreground">

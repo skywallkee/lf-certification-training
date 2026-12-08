@@ -4,18 +4,18 @@ import { hashPassword } from "better-auth/crypto";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import pg from "pg";
-import * as schema from "../src/db/schema.ts";
-import { addDays, addMonths, todayIn } from "../src/lib/dates.ts";
-import { nextReviewState, type ReviewState } from "../src/lib/review.ts";
-import { seedCohort } from "./seed-cohort.ts";
-import { seedDiscussions } from "./seed-discussions.ts";
+import * as schema from "../../src/db/schema.ts";
+import { addDays, addMonths, todayIn } from "../../src/lib/dates.ts";
+import { nextReviewState, type ReviewState } from "../../src/lib/review.ts";
+import { seedCohort } from "./test-cohort.ts";
+import { seedDiscussions } from "./test-discussions.ts";
 
 /**
- * Seeds the sample learners described in the spec, one per stage, so Today, Path and readiness can be
- * checked at each: a new user, a mid-path user (3 passed, 1 booked, 1 expiring) and a Golden user, plus an
- * admin, and the sample cohort behind the admin analytics page (seed-cohort.ts). Dates are relative to today so the
- * states stay true. Development and test databases only.
- * Run after migrations and the content ingest: pnpm --filter @lfct/web db:seed
+ * Test fixture for the e2e suite only (e2e/setup-db.ts): learners one per stage, so Today, the cert pages and
+ * readiness can be checked at each: a new user, a mid-path user (3 passed, 1 booked, 1 expiring) and a Golden user,
+ * plus an admin, the cohort behind the admin analytics page (test-cohort.ts) and a few discussions
+ * (test-discussions.ts). Dates are relative to today so the states stay true. The app itself never seeds these, and
+ * scripts/remove-sample-data.sql deletes them from databases seeded by older versions.
  */
 export const SAMPLE_PASSWORD = "sample-password-123";
 export const SAMPLE_USERS = {
@@ -44,7 +44,7 @@ function rng(seed: number) {
   };
 }
 
-/** Emails of the sample learners, so setup can tell whether they exist. */
+/** Emails of the test learners. */
 export const SAMPLE_EMAILS = Object.values(SAMPLE_USERS).map((u) => u.email);
 
 export async function seed(databaseUrl: string, opts: { today?: string; cohort?: boolean } = {}): Promise<void> {
@@ -193,17 +193,4 @@ export async function seed(databaseUrl: string, opts: { today?: string; cohort?:
   } finally {
     await pool.end();
   }
-}
-
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const url = process.env.DATABASE_URL;
-  if (!url) {
-    console.error("DATABASE_URL is not set");
-    process.exit(1);
-  }
-  if (process.env.NODE_ENV === "production" && !process.argv.includes("--force")) {
-    console.error("Refusing to seed sample learners with NODE_ENV=production.");
-    process.exit(1);
-  }
-  await seed(url);
 }

@@ -1,12 +1,12 @@
 /**
  * Resets the e2e database: drops everything, runs both migration sets, ingests the curriculum, the content and the
- * test fixtures (the old sample questions, labs and mock exams, which the tests run on), and seeds the sample
- * learners. Runs as part of the Playwright webServer command, before `next start`.
+ * test fixtures (the old sample questions, labs and mock exams, which the tests run on), and seeds the test
+ * learners (e2e/fixtures/). Runs as part of the Playwright webServer command, before `next start`.
  */
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import pg from "pg";
-import { seed } from "../scripts/seed.ts";
+import { seed } from "./fixtures/test-learners.ts";
 
 const url = process.env.DATABASE_URL;
 if (!url) throw new Error("DATABASE_URL is required");

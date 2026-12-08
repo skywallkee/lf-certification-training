@@ -5,7 +5,7 @@ import { Discussion } from "@/components/discussions/discussion";
 import { QuotaMeter } from "@/components/labs/quota-meter";
 import { StartLab, blockMessage } from "@/components/labs/start-lab";
 import { Markdown } from "@/components/markdown";
-import { DraftBadge, SampleBadge } from "@/components/status-chip";
+import { DraftBadge } from "@/components/status-chip";
 import { Card, CardTitle } from "@/components/ui/card";
 import { labFacts, LAB_TYPE_HINT, timeNote, clustersNote } from "@/lib/lab-facts";
 import { competencyPath, getCatalog, lessonPath, lessonPlace, numberedTitle } from "@/server/catalog";
@@ -39,7 +39,6 @@ export default async function LabPage({ params, searchParams }: { params: Promis
       <header className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center gap-3">
           <h1 className="text-[30px] font-bold">{lab.title}</h1>
-          {lab.mock ? <SampleBadge /> : null}
           {lab.published ? null : <DraftBadge />}
         </div>
         <p className="max-w-[72ch] text-[15px] text-muted-foreground">{lab.summary}</p>

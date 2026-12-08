@@ -3,7 +3,6 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { LessonStatusIcon, lessonStatusText } from "@/components/lesson-status";
 import { startQuizAction } from "@/app/actions/study";
-import { SampleBadge } from "@/components/status-chip";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { en } from "@/messages/en";
@@ -86,7 +85,6 @@ export default async function CompetencyPage({ params }: { params: Promise<Param
                     {l.minutes} min{lessonStatusText(completion.get(l.id)) ? ` · ${lessonStatusText(completion.get(l.id))}` : ""}
                   </span>
                 </span>
-                {l.mock ? <SampleBadge /> : null}
               </li>
             ))}
           </ul>
@@ -133,7 +131,6 @@ export default async function CompetencyPage({ params }: { params: Promise<Param
                 <span className="text-sm text-muted-foreground">
                   · Tier {l.tier} · {l.minutes} min
                 </span>
-                {l.mock ? <SampleBadge /> : null}
               </li>
             ))}
           </ul>

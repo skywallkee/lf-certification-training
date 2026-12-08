@@ -34,14 +34,3 @@ export function DraftBadge({ className }: { className?: string }) {
     </span>
   );
 }
-
-export function SampleBadge({ className }: { className?: string }) {
-  return (
-    <span
-      className={cn("inline-flex items-center rounded-full border border-warning px-2 py-0.5 text-xs font-semibold text-warning", className)}
-      title={en.sampleExplainer}
-    >
-      {en.sampleLabel}
-    </span>
-  );
-}

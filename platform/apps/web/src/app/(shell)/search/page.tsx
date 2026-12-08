@@ -2,7 +2,6 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { Highlight } from "@/components/highlight";
 import { PageHeader } from "@/components/page-header";
-import { SampleBadge } from "@/components/status-chip";
 import { Button } from "@/components/ui/button";
 import { Input, Label, Select } from "@/components/ui/field";
 import { isSearchKind, KIND_LABEL, KIND_PLURAL, SEARCH_KINDS, tokenize, type SearchKind } from "@/lib/search";
@@ -100,7 +99,7 @@ export default async function SearchPage({ searchParams }: { searchParams: Promi
                 {shown.map((r) => (
                   <li key={`${r.kind}-${r.href}-${r.title}`} className="flex min-w-0 flex-col gap-1 px-4 py-3 sm:px-5">
                     <span className="flex flex-wrap items-center gap-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                      {KIND_LABEL[r.kind]} · {r.cert} {r.mock ? <SampleBadge className="normal-case tracking-normal" /> : null}
+                      {KIND_LABEL[r.kind]} · {r.cert}
                     </span>
                     <Link href={r.href} className="break-words font-medium">
                       <Highlight text={r.title} tokens={tokens} />

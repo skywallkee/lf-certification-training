@@ -2,18 +2,18 @@ import { randomUUID } from "node:crypto";
 import { lab, lesson, question } from "@lfct/curriculum/db";
 import { eq, like } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
-import * as schema from "../src/db/schema.ts";
-import { addDays } from "../src/lib/dates.ts";
+import * as schema from "../../src/db/schema.ts";
+import { addDays } from "../../src/lib/dates.ts";
 
 /**
- * A cohort of sample learners for the admin analytics page: 30 accounts at @cohort.example.com who signed up over
+ * Test fixture for the e2e suite only: a cohort of learners for the admin analytics page: 30 accounts at @cohort.example.com who signed up over
  * the last six months and studied, ran labs and sat mock exams at different paces, some of them stopping along the
  * way. The numbers are made up but shaped like a real cohort: sign-ups grow, CKA Storage and Troubleshooting and
  * KCNA Container orchestration are the weak domains, two questions are missed by most, a few labs fail to boot or
  * get killed, and the three-cluster labs cost the most cluster minutes. Nobody can sign in as them (no password).
  *
  * Deterministic for a given `today`. Every row hangs off the cohort users, so re-seeding deletes and recreates them.
- * Development and test databases only.
+ * The app itself never seeds it.
  */
 export const COHORT_DOMAIN = "cohort.example.com";
 export const COHORT_SIZE = 30;

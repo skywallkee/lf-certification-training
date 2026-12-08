@@ -5,8 +5,6 @@
  */
 export const en = {
   appName: "LF Cert Trainer",
-  sampleLabel: "Sample content",
-  sampleExplainer: "This is mock content for building and testing the app, not study material.",
   nav: {
     main: "Main",
     today: "Today",

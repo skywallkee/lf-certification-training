@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { PageHeader } from "@/components/page-header";
-import { DraftBadge, SampleBadge } from "@/components/status-chip";
+import { DraftBadge } from "@/components/status-chip";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input, Label, Select } from "@/components/ui/field";
@@ -129,7 +129,6 @@ export default async function AdminContentPage({ searchParams }: { searchParams:
                       <span className="mt-0.5 flex flex-wrap items-center gap-2">
                         <span className="font-mono text-xs text-muted-foreground">{i.id}</span>
                         {i.published ? null : <DraftBadge />}
-                        {i.mock ? <SampleBadge /> : null}
                         {i.knownIssue ? <span className="text-xs font-semibold text-warning">Known issue</span> : null}
                       </span>
                     </td>

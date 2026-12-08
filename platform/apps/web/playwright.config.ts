@@ -2,7 +2,7 @@ import { defineConfig, devices } from "@playwright/test";
 
 /**
  * End-to-end tests against a production build (`next build` first) and a disposable Postgres database.
- * E2E_DATABASE_URL is wiped, migrated, loaded with content and seeded with the sample learners by e2e/setup-db.ts,
+ * E2E_DATABASE_URL is wiped, migrated, loaded with content and seeded with the test learners (e2e/fixtures/) by e2e/setup-db.ts,
  * which runs in the webServer command before the server starts. The lab controller starts second (Playwright starts
  * web servers in order) with LAB_PROVIDER=fake.
  */

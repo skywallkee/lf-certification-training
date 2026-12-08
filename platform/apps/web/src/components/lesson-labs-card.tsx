@@ -1,6 +1,5 @@
 import Link from "next/link";
 import { FlaskConical } from "lucide-react";
-import { SampleBadge } from "@/components/status-chip";
 import { labFacts } from "@/lib/lab-facts";
 import type { LabRow } from "@/server/labs";
 
@@ -33,7 +32,6 @@ export function LessonLabsCard({ lessonId, labs }: { lessonId: string; labs: Les
               <Link href={`/labs/${lab.id}`} className="font-semibold">
                 {lab.title}
               </Link>
-              {lab.mock ? <SampleBadge /> : null}
             </div>
             <p className="text-sm text-muted-foreground">{lab.summary}</p>
             <p className="text-sm">{labFacts(lab).join(" · ")}</p>
