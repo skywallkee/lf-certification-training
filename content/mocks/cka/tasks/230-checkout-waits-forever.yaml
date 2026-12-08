@@ -1,0 +1,69 @@
+format: task
+id: cka-mt-checkout-waits-forever
+title: The checkout waits forever for payments
+competency: cka/servicing-networking/connectivity-between-pods
+difficulty: difficult
+points: 6
+minutes: 7
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Init containers"
+  url: https://kubernetes.io/docs/concepts/workloads/pods/init-containers/
+setup: |
+  kubectl create namespace mt-checkout-init
+  kubectl create namespace mt-payments-gw
+  kubectl -n mt-payments-gw create deployment payments --image=nginx:1.29-alpine
+  kubectl -n mt-payments-gw create service clusterip payments --tcp=8443:80
+  kubectl -n mt-payments-gw rollout status deployment/payments --timeout=150s
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: checkout
+    namespace: mt-checkout-init
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: checkout }
+    template:
+      metadata:
+        labels: { app: checkout }
+      spec:
+        terminationGracePeriodSeconds: 1
+        initContainers:
+          - name: wait-for-payments
+            image: busybox:1.37
+            command: [sh, -c, 'until wget -qO /dev/null -T 2 http://payments:443; do echo waiting for payments; sleep 2; done']
+        containers:
+          - name: checkout
+            image: nginx:1.29-alpine
+  YAML
+body: |
+  The pod of the Deployment `checkout` in the namespace `mt-checkout-init` never gets past its init container `wait-for-payments`,
+  although the payments gateway (Service `payments` in the namespace `mt-payments-gw`) is up.
+
+  Fix the init container's command so that it waits for the **real** address of the payments Service, and `checkout`
+  starts. Keep the init container (it must still wait for payments, not be removed).
+hints:
+  - "`kubectl logs <pod> -c wait-for-payments`; then compare the name and port with `kubectl get svc -n mt-payments-gw`."
+checks:
+  - id: running
+    description: checkout runs
+    failMessage: "The Deployment checkout has no ready pod."
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-checkout-init get deployment checkout -o jsonpath='{.status.readyReplicas}')" = 1 ]
+  - id: init
+    description: The init container waits for payments on 8443
+    failMessage: "The init container wait-for-payments no longer waits for payments.mt-payments-gw on port 8443."
+    script: |
+      kubectl -n mt-checkout-init get deployment checkout -o json | jq -e '[.spec.template.spec.initContainers[]? | select(.name == "wait-for-payments") | .command | join(" ") | test("payments\\.mt-payments-gw(\\.svc(\\.cluster\\.local)?)?:8443")] == [true]' >/dev/null
+solution: |
+  kubectl -n mt-checkout-init patch deployment checkout --type=json -p '[{"op":"replace","path":"/spec/template/spec/initContainers/0/command/2","value":"until wget -qO /dev/null -T 2 http://payments.mt-payments-gw:8443; do echo waiting for payments; sleep 2; done"}]'
+  kubectl -n mt-checkout-init rollout status deployment/checkout --timeout=150s
+wrong:
+  - title: Init container removed
+    fails: init
+    script: |
+      kubectl -n mt-checkout-init patch deployment checkout --type=json -p '[{"op":"remove","path":"/spec/template/spec/initContainers"}]'
+      kubectl -n mt-checkout-init rollout status deployment/checkout --timeout=150s

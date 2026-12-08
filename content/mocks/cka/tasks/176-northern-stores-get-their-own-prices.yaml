@@ -1,0 +1,209 @@
+format: task
+id: cka-mt-northern-stores-get-their-own-prices
+title: Northern stores get their own prices
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: normal
+points: 6
+minutes: 6
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: HTTPRoute header matching"
+  url: https://gateway-api.sigs.k8s.io/reference/spec/#httpheadermatch
+setup: |
+  kubectl create namespace mt-region-pricing
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: pricing-echo
+    namespace: mt-region-pricing
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=pricing path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: pricing
+    namespace: mt-region-pricing
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: pricing }
+    template:
+      metadata:
+        labels: { app: pricing }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: pricing-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: pricing
+    namespace: mt-region-pricing
+  spec:
+    selector: { app: pricing }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: pricing-north-echo
+    namespace: mt-region-pricing
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=pricing-north path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: pricing-north
+    namespace: mt-region-pricing
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: pricing-north }
+    template:
+      metadata:
+        labels: { app: pricing-north }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: pricing-north-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: pricing-north
+    namespace: mt-region-pricing
+  spec:
+    selector: { app: pricing-north }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: pricing-gw
+    namespace: mt-region-pricing
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes:
+          namespaces:
+            from: Same
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: pricing
+    namespace: mt-region-pricing
+  spec:
+    parentRefs:
+      - name: pricing-gw
+    hostnames: [prices.larkspur.example]
+    rules:
+      - backendRefs:
+          - { name: pricing, port: 80 }
+  YAML
+  kubectl -n mt-region-pricing rollout status deployment/pricing --timeout=150s
+  kubectl -n mt-region-pricing rollout status deployment/pricing-north --timeout=150s
+  timeout 90 sh -c 'until curl -s -m 5 -H "Host: prices.larkspur.example" http://{{cluster}}/ | grep -q app=pricing; do sleep 2; done'
+body: |
+  The HTTPRoute `pricing` in the namespace `mt-region-pricing` sends all requests for `prices.larkspur.example` to the Service `pricing`.
+
+  Change the route so that requests carrying the header **`x-store-region: north`** go to the Service
+  `pricing-north` (port `80`) instead. All other requests still go to `pricing`.
+
+  Test with `curl -H 'Host: prices.larkspur.example' -H 'x-store-region: north' http://{{cluster}}/price/5`.
+hints:
+  - "A rule's `matches` can list `headers`."
+checks:
+  - id: north
+    description: Requests with x-store-region north reach pricing-north
+    failMessage: A request with the header x-store-region north does not reach pricing-north.
+    wait: 30s
+    script: |
+      curl -s -m 5 -H 'Host: prices.larkspur.example' -H 'x-store-region: north' http://{{cluster}}/price/5 | grep -qx 'app=pricing-north path=/price/5'
+  - id: others
+    description: Other requests still reach pricing
+    failMessage: Requests without the header (or with another region) no longer reach pricing.
+    wait: 30s
+    script: |
+      curl -s -m 5 -H 'Host: prices.larkspur.example' http://{{cluster}}/price/5 | grep -qx 'app=pricing path=/price/5'
+      curl -s -m 5 -H 'Host: prices.larkspur.example' -H 'x-store-region: south' http://{{cluster}}/price/5 | grep -qx 'app=pricing path=/price/5'
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: pricing
+    namespace: mt-region-pricing
+  spec:
+    parentRefs:
+      - name: pricing-gw
+    hostnames: [prices.larkspur.example]
+    rules:
+      - matches:
+          - headers:
+              - { name: x-store-region, value: north }
+        backendRefs:
+          - { name: pricing-north, port: 80 }
+      - backendRefs:
+          - { name: pricing, port: 80 }
+  YAML
+wrong:
+  - title: The header value with a capital letter
+    fails: north
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: pricing
+        namespace: mt-region-pricing
+      spec:
+        parentRefs:
+          - name: pricing-gw
+        hostnames: [prices.larkspur.example]
+        rules:
+          - matches:
+              - headers:
+                  - { name: x-store-region, value: North }
+            backendRefs:
+              - { name: pricing-north, port: 80 }
+          - backendRefs:
+              - { name: pricing, port: 80 }
+      YAML

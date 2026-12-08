@@ -1,0 +1,196 @@
+format: task
+id: cka-mt-plain-http-goes-to-https
+title: Plain HTTP goes to HTTPS
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: difficult
+points: 8
+minutes: 9
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: HTTP-to-HTTPS redirects"
+  url: https://gateway-api.sigs.k8s.io/guides/http-redirect-rewrite/#http-to-https-redirects
+setup: |
+  kubectl create namespace mt-secure-shop
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout /tmp/secure-shop-tls.key -out /tmp/secure-shop-tls.crt \
+    -subj "/CN=secure-shop.larkspur.example/O=Larkspur Outfitters" -addext "subjectAltName=DNS:secure-shop.larkspur.example" 2>/dev/null
+  kubectl -n mt-secure-shop create secret tls secure-shop-tls --cert=/tmp/secure-shop-tls.crt --key=/tmp/secure-shop-tls.key
+  rm -f /tmp/secure-shop-tls.key /tmp/secure-shop-tls.crt
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: secure-shop-echo
+    namespace: mt-secure-shop
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=secure-shop path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: secure-shop
+    namespace: mt-secure-shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: secure-shop }
+    template:
+      metadata:
+        labels: { app: secure-shop }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: secure-shop-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: secure-shop
+    namespace: mt-secure-shop
+  spec:
+    selector: { app: secure-shop }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: secure-gw
+    namespace: mt-secure-shop
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        hostname: secure-shop.larkspur.example
+        allowedRoutes:
+          namespaces:
+            from: Same
+      - name: https
+        protocol: HTTPS
+        port: 443
+        hostname: secure-shop.larkspur.example
+        tls:
+          mode: Terminate
+          certificateRefs:
+            - { kind: Secret, name: secure-shop-tls }
+        allowedRoutes:
+          namespaces:
+            from: Same
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: secure-shop
+    namespace: mt-secure-shop
+  spec:
+    parentRefs:
+      - name: secure-gw
+    hostnames: [secure-shop.larkspur.example]
+    rules:
+      - backendRefs:
+          - { name: secure-shop, port: 80 }
+  YAML
+  kubectl -n mt-secure-shop rollout status deployment/secure-shop --timeout=150s
+  timeout 90 sh -c 'until curl -s -m 5 -H "Host: secure-shop.larkspur.example" http://{{cluster}}/ | grep -q app=secure-shop; do sleep 2; done'
+body: |
+  The Gateway `secure-gw` in the namespace `mt-secure-shop` has two listeners for `secure-shop.larkspur.example`: `http` (port 80) and `https`
+  (port 443, TLS already set up). The HTTPRoute `secure-shop` attaches to both and serves the shop on both.
+
+  Change the routing so that:
+
+  - the shop is served **only over HTTPS** (listener `https`);
+  - every plain HTTP request gets a **`301`** redirect to the same address over `https`, through a second HTTPRoute
+    `secure-shop-redirect` that attaches to the `http` listener only.
+hints:
+  - "`sectionName` in a parentRef picks one listener."
+  - "The `RequestRedirect` filter can change the `scheme`."
+checks:
+  - id: redirect
+    description: HTTP answers with a 301 to https
+    failMessage: "A plain HTTP request is not redirected with 301 to https://secure-shop.larkspur.example."
+    wait: 45s
+    script: |
+      out=$(curl -s -m 5 -o /dev/null -w '%{http_code} %{redirect_url}' -H 'Host: secure-shop.larkspur.example' http://{{cluster}}/cart)
+      case "$out" in "301 https://secure-shop.larkspur.example"*) ;; *) exit 1 ;; esac
+  - id: https
+    description: HTTPS serves the shop
+    failMessage: "https://secure-shop.larkspur.example/cart does not reach the shop."
+    wait: 45s
+    script: |
+      curl -sk -m 5 --connect-to secure-shop.larkspur.example:443:{{cluster}}:443 https://secure-shop.larkspur.example/cart | grep -qx 'app=secure-shop path=/cart'
+  - id: sections
+    description: Each route has its listener
+    failMessage: "The route secure-shop is not attached to the https listener only, or secure-shop-redirect not to the http listener only."
+    script: |
+      kubectl -n mt-secure-shop get httproute secure-shop -o json | jq -e '[.spec.parentRefs[].sectionName] == ["https"]' >/dev/null
+      kubectl -n mt-secure-shop get httproute secure-shop-redirect -o json | jq -e '[.spec.parentRefs[].sectionName] == ["http"]' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: secure-shop
+    namespace: mt-secure-shop
+  spec:
+    parentRefs:
+      - name: secure-gw
+        sectionName: https
+    hostnames: [secure-shop.larkspur.example]
+    rules:
+      - backendRefs:
+          - { name: secure-shop, port: 80 }
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: secure-shop-redirect
+    namespace: mt-secure-shop
+  spec:
+    parentRefs:
+      - name: secure-gw
+        sectionName: http
+    hostnames: [secure-shop.larkspur.example]
+    rules:
+      - filters:
+          - type: RequestRedirect
+            requestRedirect:
+              scheme: https
+              statusCode: 301
+  YAML
+wrong:
+  - title: Redirect added, the shop route left on both
+    fails: sections
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: secure-shop-redirect
+        namespace: mt-secure-shop
+      spec:
+        parentRefs:
+          - name: secure-gw
+            sectionName: http
+        hostnames: [secure-shop.larkspur.example]
+        rules:
+          - filters:
+              - type: RequestRedirect
+                requestRedirect:
+                  scheme: https
+                  statusCode: 301
+      YAML

@@ -1,0 +1,143 @@
+format: task
+id: cka-mt-three-tiers-and-nothing-more
+title: Three tiers and nothing more
+competency: cka/servicing-networking/define-enforce-network-policies
+difficulty: difficult
+points: 9
+minutes: 10
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Network Policies"
+  url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+setup: |
+  kubectl create namespace mt-shop-tiers
+  kubectl create namespace mt-shop-visitors
+  timeout 60 sh -c 'until kubectl -n mt-shop-tiers get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  timeout 60 sh -c 'until kubectl -n mt-shop-visitors get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-shop-tiers run frontend --image=nginx:1.29-alpine --labels=tier=frontend
+  kubectl -n mt-shop-tiers expose pod frontend --port=80
+  kubectl -n mt-shop-tiers run api --image=nginx:1.29-alpine --labels=tier=api
+  kubectl -n mt-shop-tiers expose pod api --port=80
+  kubectl -n mt-shop-tiers run db --image=nginx:1.29-alpine --labels=tier=db
+  kubectl -n mt-shop-tiers expose pod db --port=80
+  kubectl -n mt-shop-visitors run visitor --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-shop-tiers wait --for=condition=Ready pod --all --timeout=120s
+  kubectl -n mt-shop-visitors wait --for=condition=Ready pod --all --timeout=120s
+body: |
+  The namespace `mt-shop-tiers` runs three pods, each behind a Service of the same name on port `80`: `frontend`, `api` and
+  `db` (labels `tier=frontend`, `tier=api`, `tier=db`). Lock it down with NetworkPolicies in `mt-shop-tiers` so that:
+
+  - by default, every pod of the namespace accepts **no** connections and opens **none**, except DNS lookups (port 53);
+  - `frontend` accepts connections on port 80 from **any** pod of **any** namespace;
+  - `frontend` may connect to `api` on port 80, and `api` to `db` on port 80;
+  - nothing else: `frontend` cannot reach `db`, outside pods cannot reach `api` or `db`, and `db` cannot open connections.
+
+  Test from the pod `visitor` in `mt-shop-visitors` and with `kubectl exec` into the tier pods (they have `wget`).
+hints:
+  - "A connection needs an egress allowance on the client side and an ingress allowance on the server side."
+  - "Policies add up: one default deny plus one policy per tier is a clean layout."
+checks:
+  - id: allowed
+    description: The intended paths work
+    failMessage: "One of visitor -> frontend, frontend -> api or api -> db does not work."
+    wait: 45s
+    script: |
+      kubectl -n mt-shop-visitors exec visitor -- wget -qO /dev/null -T 3 http://frontend.mt-shop-tiers
+      kubectl -n mt-shop-tiers exec frontend -- wget -qO /dev/null -T 3 http://api
+      kubectl -n mt-shop-tiers exec api -- wget -qO /dev/null -T 3 http://db
+  - id: blocked
+    description: Everything else is blocked
+    failMessage: "One of frontend -> db, visitor -> api, visitor -> db or db -> api still works."
+    wait: 45s
+    script: |
+      kubectl -n mt-shop-visitors exec visitor -- wget -qO /dev/null -T 3 http://frontend.mt-shop-tiers
+      if kubectl -n mt-shop-tiers exec frontend -- wget -qO /dev/null -T 3 http://db; then exit 1; fi
+      if kubectl -n mt-shop-visitors exec visitor -- wget -qO /dev/null -T 3 http://api.mt-shop-tiers; then exit 1; fi
+      if kubectl -n mt-shop-visitors exec visitor -- wget -qO /dev/null -T 3 http://db.mt-shop-tiers; then exit 1; fi
+      if kubectl -n mt-shop-tiers exec db -- wget -qO /dev/null -T 3 http://api; then exit 1; fi
+  - id: default
+    description: A default policy covers every pod both ways
+    failMessage: "No NetworkPolicy in mt-shop-tiers selects every pod for both Ingress and Egress."
+    script: |
+      kubectl -n mt-shop-tiers get networkpolicy -o json | jq -e '[.items[] | select(.spec.podSelector == {} and (.spec.policyTypes | index("Ingress")) and (.spec.policyTypes | index("Egress")))] | length >= 1' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: default-deny
+    namespace: mt-shop-tiers
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress, Egress]
+    egress:
+      - ports:
+          - { protocol: UDP, port: 53 }
+          - { protocol: TCP, port: 53 }
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: frontend
+    namespace: mt-shop-tiers
+  spec:
+    podSelector: { matchLabels: { tier: frontend } }
+    policyTypes: [Ingress, Egress]
+    ingress:
+      - from:
+          - namespaceSelector: {}
+        ports: [{ protocol: TCP, port: 80 }]
+    egress:
+      - to:
+          - podSelector: { matchLabels: { tier: api } }
+        ports: [{ protocol: TCP, port: 80 }]
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: api
+    namespace: mt-shop-tiers
+  spec:
+    podSelector: { matchLabels: { tier: api } }
+    policyTypes: [Ingress, Egress]
+    ingress:
+      - from:
+          - podSelector: { matchLabels: { tier: frontend } }
+        ports: [{ protocol: TCP, port: 80 }]
+    egress:
+      - to:
+          - podSelector: { matchLabels: { tier: db } }
+        ports: [{ protocol: TCP, port: 80 }]
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: db
+    namespace: mt-shop-tiers
+  spec:
+    podSelector: { matchLabels: { tier: db } }
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - podSelector: { matchLabels: { tier: api } }
+        ports: [{ protocol: TCP, port: 80 }]
+  YAML
+wrong:
+  - title: Only the default deny
+    fails: allowed
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: default-deny
+        namespace: mt-shop-tiers
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress, Egress]
+        egress:
+          - ports:
+              - { protocol: UDP, port: 53 }
+              - { protocol: TCP, port: 53 }
+
+      YAML

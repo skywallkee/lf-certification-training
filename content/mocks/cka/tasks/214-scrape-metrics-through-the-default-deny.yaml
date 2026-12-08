@@ -1,0 +1,136 @@
+format: task
+id: cka-mt-scrape-metrics-through-the-default-deny
+title: Scrape metrics through the default deny
+competency: cka/servicing-networking/define-enforce-network-policies
+difficulty: difficult
+points: 7
+minutes: 8
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Network Policies"
+  url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+setup: |
+  for ns in mt-metrics-apps mt-metrics-scraper mt-metrics-other; do kubectl create namespace $ns; done
+  timeout 60 sh -c 'until kubectl -n mt-metrics-apps get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  timeout 60 sh -c 'until kubectl -n mt-metrics-scraper get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  timeout 60 sh -c 'until kubectl -n mt-metrics-other get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: two-ports
+    namespace: mt-metrics-apps
+  data:
+    default.conf: |
+      server { listen 80;   location / { default_type text/plain; return 200 "app\n"; } }
+      server { listen 9113; location / { default_type text/plain; return 200 "metric 1\n"; } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: cart
+    namespace: mt-metrics-apps
+    labels: { app: cart }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        volumeMounts: [{ name: conf, mountPath: /etc/nginx/conf.d }]
+    volumes:
+      - name: conf
+        configMap: { name: two-ports }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: wishlist
+    namespace: mt-metrics-apps
+    labels: { app: wishlist }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        volumeMounts: [{ name: conf, mountPath: /etc/nginx/conf.d }]
+    volumes:
+      - name: conf
+        configMap: { name: two-ports }
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: default-deny-ingress
+    namespace: mt-metrics-apps
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress]
+  YAML
+  kubectl -n mt-metrics-scraper run scraper --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-metrics-other run scraper --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-metrics-apps wait --for=condition=Ready pod --all --timeout=120s
+  kubectl -n mt-metrics-scraper wait --for=condition=Ready pod --all --timeout=120s
+  kubectl -n mt-metrics-other wait --for=condition=Ready pod --all --timeout=120s
+body: |
+  Every pod in the namespace `mt-metrics-apps` serves its app on port `80` and metrics on port `9113`. The NetworkPolicy
+  `default-deny-ingress` blocks all incoming traffic there; keep it.
+
+  Add a NetworkPolicy `allow-metrics` in `mt-metrics-apps` so that pods of the namespace `mt-metrics-scraper` (and no other namespace) can
+  reach **port `9113` of every pod** in `mt-metrics-apps`, including pods created later, but **not port `80`**.
+  Test with the pods `scraper` in `mt-metrics-scraper` and `mt-metrics-other`, against the pods `cart` and `wishlist`.
+hints:
+  - "Policies only add allowances; a second policy cannot weaken or strengthen the default deny, only open more."
+checks:
+  - id: scrape
+    description: The scraper reaches 9113 on every pod
+    failMessage: "The scraper in mt-metrics-scraper cannot reach port 9113 of cart and wishlist."
+    wait: 45s
+    script: |
+      kubectl -n mt-metrics-scraper exec scraper -- wget -qO /dev/null -T 3 "http://$(kubectl -n mt-metrics-apps get pod cart -o jsonpath='{.status.podIP}'):9113"
+      kubectl -n mt-metrics-scraper exec scraper -- wget -qO /dev/null -T 3 "http://$(kubectl -n mt-metrics-apps get pod wishlist -o jsonpath='{.status.podIP}'):9113"
+  - id: app-port
+    description: Port 80 and other namespaces stay closed
+    failMessage: "Port 80 is reachable from mt-metrics-scraper, or port 9113 from mt-metrics-other."
+    wait: 45s
+    script: |
+      kubectl -n mt-metrics-scraper exec scraper -- wget -qO /dev/null -T 3 "http://$(kubectl -n mt-metrics-apps get pod cart -o jsonpath='{.status.podIP}'):9113"
+      if kubectl -n mt-metrics-scraper exec scraper -- wget -qO /dev/null -T 3 "http://$(kubectl -n mt-metrics-apps get pod cart -o jsonpath='{.status.podIP}')"; then exit 1; fi
+      if kubectl -n mt-metrics-other exec scraper -- wget -qO /dev/null -T 3 "http://$(kubectl -n mt-metrics-apps get pod wishlist -o jsonpath='{.status.podIP}'):9113"; then exit 1; fi
+  - id: kept
+    description: The default deny is kept
+    failMessage: "The NetworkPolicy default-deny-ingress was changed or deleted."
+    script: |
+      kubectl -n mt-metrics-apps get networkpolicy default-deny-ingress -o json | jq -e '.spec.podSelector == {} and ((.spec.ingress // []) | length == 0)' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: allow-metrics
+    namespace: mt-metrics-apps
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: mt-metrics-scraper } }
+        ports:
+          - { protocol: TCP, port: 9113 }
+  YAML
+wrong:
+  - title: No port in the rule
+    fails: app-port
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: allow-metrics
+        namespace: mt-metrics-apps
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress]
+        ingress:
+          - from:
+              - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: mt-metrics-scraper } }
+      YAML

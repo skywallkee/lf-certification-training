@@ -1,0 +1,157 @@
+format: task
+id: cka-mt-tell-the-backend-which-store
+title: Tell the backend which store is asking
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: normal
+points: 6
+minutes: 6
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: HTTP header modifiers"
+  url: https://gateway-api.sigs.k8s.io/guides/http-header-modifier/
+setup: |
+  kubectl create namespace mt-store-tag
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: stock-lookup-echo
+    namespace: mt-store-tag
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=stock-lookup path=$request_uri store=$http_x_larkspur_store\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: stock-lookup
+    namespace: mt-store-tag
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: stock-lookup }
+    template:
+      metadata:
+        labels: { app: stock-lookup }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: stock-lookup-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: stock-lookup
+    namespace: mt-store-tag
+  spec:
+    selector: { app: stock-lookup }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: tag-gw
+    namespace: mt-store-tag
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes:
+          namespaces:
+            from: Same
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: stock-lookup
+    namespace: mt-store-tag
+  spec:
+    parentRefs:
+      - name: tag-gw
+    hostnames: [store-tag.larkspur.example]
+    rules:
+      - backendRefs:
+          - { name: stock-lookup, port: 80 }
+  YAML
+  kubectl -n mt-store-tag rollout status deployment/stock-lookup --timeout=150s
+  timeout 90 sh -c 'until curl -s -m 5 -H "Host: store-tag.larkspur.example" http://{{cluster}}/ | grep -q app=stock-lookup; do sleep 2; done'
+body: |
+  The HTTPRoute `stock-lookup` in the namespace `mt-store-tag` sends `store-tag.larkspur.example` to the Service `stock-lookup`, which
+  prints the header `X-Larkspur-Store` it receives.
+
+  Change the route so that the Gateway **sets** the request header `X-Larkspur-Store: tallinn` on every request
+  it forwards, replacing any value a client sends. Don't change the app.
+hints:
+  - "The HTTPRoute filter `RequestHeaderModifier` can `set`, `add` or `remove` headers."
+checks:
+  - id: header
+    description: The backend receives X-Larkspur-Store tallinn
+    failMessage: "Requests through the route do not arrive with X-Larkspur-Store tallinn."
+    wait: 30s
+    script: |
+      curl -s -m 5 -H 'Host: store-tag.larkspur.example' http://{{cluster}}/sku/3 | grep -qx 'app=stock-lookup path=/sku/3 store=tallinn'
+  - id: replaces
+    description: A client value is replaced
+    failMessage: "A client that sends its own X-Larkspur-Store keeps it; the route must set the header, not add it."
+    wait: 30s
+    script: |
+      curl -s -m 5 -H 'Host: store-tag.larkspur.example' -H 'X-Larkspur-Store: riga' http://{{cluster}}/sku/3 | grep -qx 'app=stock-lookup path=/sku/3 store=tallinn'
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: stock-lookup
+    namespace: mt-store-tag
+  spec:
+    parentRefs:
+      - name: tag-gw
+    hostnames: [store-tag.larkspur.example]
+    rules:
+      - filters:
+          - type: RequestHeaderModifier
+            requestHeaderModifier:
+              set:
+                - { name: X-Larkspur-Store, value: tallinn }
+        backendRefs:
+          - { name: stock-lookup, port: 80 }
+  YAML
+wrong:
+  - title: add instead of set
+    fails: replaces
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: stock-lookup
+        namespace: mt-store-tag
+      spec:
+        parentRefs:
+          - name: tag-gw
+        hostnames: [store-tag.larkspur.example]
+        rules:
+          - filters:
+              - type: RequestHeaderModifier
+                requestHeaderModifier:
+                  add:
+                    - { name: X-Larkspur-Store, value: tallinn }
+            backendRefs:
+              - { name: stock-lookup, port: 80 }
+      YAML

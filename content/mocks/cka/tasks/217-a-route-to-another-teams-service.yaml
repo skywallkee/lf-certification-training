@@ -1,0 +1,150 @@
+format: task
+id: cka-mt-a-route-to-another-teams-service
+title: A route to another team's Service
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: difficult
+points: 7
+minutes: 8
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: Cross-namespace routing"
+  url: https://gateway-api.sigs.k8s.io/guides/multiple-ns/#cross-namespace-routing
+setup: |
+  kubectl create namespace mt-team-routes
+  kubectl create namespace mt-team-backends
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: gift-registry-echo
+    namespace: mt-team-backends
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=gift-registry path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: gift-registry
+    namespace: mt-team-backends
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: gift-registry }
+    template:
+      metadata:
+        labels: { app: gift-registry }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: gift-registry-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: gift-registry
+    namespace: mt-team-backends
+  spec:
+    selector: { app: gift-registry }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: routes-gw
+    namespace: mt-team-routes
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes:
+          namespaces:
+            from: Same
+  YAML
+  kubectl -n mt-team-backends rollout status deployment/gift-registry --timeout=150s
+body: |
+  The routing team keeps all HTTPRoutes in the namespace `mt-team-routes` (Gateway `routes-gw`). The gift registry team runs the
+  Service `gift-registry` (port `80`) in **their** namespace `mt-team-backends`.
+
+  Create an HTTPRoute `gift-registry` in `mt-team-routes` that sends `team-routes.larkspur.example` to the Service `gift-registry` in `mt-team-backends`, and
+  whatever the registry team must allow for it, limited to that Service and to routes from `mt-team-routes`.
+hints:
+  - "A backendRef can name a namespace; the target namespace must permit it."
+checks:
+  - id: reaches
+    description: The host reaches the registry
+    failMessage: "A request for team-routes.larkspur.example does not reach gift-registry."
+    wait: 45s
+    script: |
+      curl -s -m 5 -H 'Host: team-routes.larkspur.example' http://{{cluster}}/lists/9 | grep -qx 'app=gift-registry path=/lists/9'
+  - id: resolved
+    description: The route resolves its backend
+    failMessage: "The HTTPRoute gift-registry does not have ResolvedRefs True."
+    wait: 30s
+    script: |
+      kubectl -n mt-team-routes get httproute gift-registry -o json | jq -e '[.status.parents[]?.conditions[]? | select(.type == "ResolvedRefs" and .status == "True")] | length >= 1' >/dev/null
+  - id: grant
+    description: The grant is limited
+    failMessage: "The ReferenceGrant in mt-team-backends does not limit access to HTTPRoutes from mt-team-routes and the Service gift-registry."
+    script: |
+      kubectl -n mt-team-backends get referencegrants -o json | jq -e '[.items[] | select(([.spec.from[] | select(.kind == "HTTPRoute" and .namespace == "mt-team-routes")] | length >= 1) and (.spec.to | all(.kind == "Service" and .name == "gift-registry")))] | length >= 1' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: gift-registry
+    namespace: mt-team-routes
+  spec:
+    parentRefs:
+      - name: routes-gw
+    hostnames: [team-routes.larkspur.example]
+    rules:
+      - backendRefs:
+          - { name: gift-registry, namespace: mt-team-backends, port: 80 }
+  ---
+  apiVersion: gateway.networking.k8s.io/v1beta1
+  kind: ReferenceGrant
+  metadata:
+    name: routes-to-registry
+    namespace: mt-team-backends
+  spec:
+    from:
+      - { group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: mt-team-routes }
+    to:
+      - { group: "", kind: Service, name: gift-registry }
+  YAML
+wrong:
+  - title: No ReferenceGrant
+    fails: reaches
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: gift-registry
+        namespace: mt-team-routes
+      spec:
+        parentRefs:
+          - name: routes-gw
+        hostnames: [team-routes.larkspur.example]
+        rules:
+          - backendRefs:
+              - { name: gift-registry, namespace: mt-team-backends, port: 80 }
+      YAML

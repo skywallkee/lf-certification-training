@@ -1,0 +1,86 @@
+format: task
+id: cka-mt-the-quorum-that-cannot-find-itself
+title: The quorum that cannot find itself
+competency: cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+difficulty: difficult
+points: 7
+minutes: 8
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Service publishNotReadyAddresses"
+  url: https://kubernetes.io/docs/reference/kubernetes-api/service-resources/service-v1/#ServiceSpec
+setup: |
+  kubectl create namespace mt-quorum
+  timeout 60 sh -c 'until kubectl -n mt-quorum get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: quorum
+    namespace: mt-quorum
+  spec:
+    clusterIP: None
+    selector: { app: quorum }
+    ports: [{ port: 80 }]
+  ---
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata:
+    name: quorum
+    namespace: mt-quorum
+  spec:
+    serviceName: quorum
+    replicas: 3
+    podManagementPolicy: Parallel
+    selector:
+      matchLabels: { app: quorum }
+    template:
+      metadata:
+        labels: { app: quorum }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: node
+            image: busybox:1.37
+            command: [sh, -c, 'while true; do n=0; for i in 0 1 2; do nslookup quorum-$i.quorum.mt-quorum.svc.cluster.local >/dev/null 2>&1 && n=$((n+1)); done; [ $n = 3 ] && touch /tmp/ready || rm -f /tmp/ready; sleep 2; done']
+            readinessProbe:
+              exec: { command: [test, -f, /tmp/ready] }
+              periodSeconds: 2
+  YAML
+  timeout 120 sh -c 'until [ "$(kubectl -n mt-quorum get pods -l app=quorum --field-selector=status.phase=Running -o name | wc -l)" = 3 ]; do sleep 2; done'
+body: |
+  The StatefulSet `quorum` in the namespace `mt-quorum` runs 3 members. A member reports ready only once it can resolve
+  **all three** members by name (`quorum-0.quorum`, ...), through the headless Service `quorum`. None of them ever
+  becomes ready.
+
+  Fix the **Service** so that the members are found by name before they are ready. Keep the readiness probe as it is.
+hints:
+  - "A Service publishes DNS records only for ready endpoints, unless told otherwise."
+  - "`spec.publishNotReadyAddresses`"
+checks:
+  - id: ready
+    description: All 3 members are ready
+    failMessage: "The StatefulSet quorum does not have 3 ready pods."
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-quorum get statefulset quorum -o jsonpath='{.status.readyReplicas}')" = 3 ]
+  - id: service
+    description: The Service publishes not-ready members
+    failMessage: "The Service quorum does not publish not-ready addresses, or it is no longer headless."
+    script: |
+      kubectl -n mt-quorum get service quorum -o json | jq -e '.spec.publishNotReadyAddresses == true and .spec.clusterIP == "None"' >/dev/null
+  - id: probe
+    description: The probe is unchanged
+    failMessage: "The readiness probe of quorum was changed or removed."
+    script: |
+      kubectl -n mt-quorum get statefulset quorum -o json | jq -e '.spec.template.spec.containers[0].readinessProbe.exec.command == ["test","-f","/tmp/ready"]' >/dev/null
+solution: |
+  kubectl -n mt-quorum patch service quorum -p '{"spec":{"publishNotReadyAddresses":true}}'
+  kubectl -n mt-quorum rollout status statefulset/quorum --timeout=150s
+wrong:
+  - title: Probe removed instead
+    fails: probe
+    script: |
+      kubectl -n mt-quorum patch statefulset quorum --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/readinessProbe"}]'
+      kubectl -n mt-quorum delete pod -l app=quorum --wait=false
+      kubectl -n mt-quorum rollout status statefulset/quorum --timeout=150s

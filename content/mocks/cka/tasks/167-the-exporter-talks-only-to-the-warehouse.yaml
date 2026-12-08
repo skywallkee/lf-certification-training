@@ -1,0 +1,94 @@
+format: task
+id: cka-mt-the-exporter-talks-only-to-the-warehouse
+title: The exporter talks only to the warehouse
+competency: cka/servicing-networking/define-enforce-network-policies
+difficulty: normal
+points: 7
+minutes: 7
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Network Policies, egress"
+  url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+setup: |
+  kubectl create namespace mt-export-egress
+  kubectl create namespace mt-public-site
+  for ns in mt-export-egress mt-public-site; do timeout 60 sh -c "until kubectl -n $ns get serviceaccount default >/dev/null 2>&1; do sleep 1; done"; done
+  kubectl -n mt-export-egress run warehouse-api --image=nginx:1.29-alpine --labels=app=warehouse-api
+  kubectl -n mt-export-egress expose pod warehouse-api --port=80
+  kubectl -n mt-export-egress run exporter --image=busybox:1.37 --labels=app=exporter -- sleep 1d
+  kubectl -n mt-public-site run public-site --image=nginx:1.29-alpine --labels=app=public-site
+  kubectl -n mt-public-site expose pod public-site --port=80
+  kubectl -n mt-export-egress wait --for=condition=Ready pod --all --timeout=120s
+  kubectl -n mt-public-site wait --for=condition=Ready pod --all --timeout=120s
+body: |
+  In the namespace `mt-export-egress`, the pod `exporter` (label `app=exporter`) may only open connections to:
+
+  - the pod `warehouse-api` (label `app=warehouse-api`) in the same namespace, on TCP port `80`;
+  - the cluster DNS, on port `53` over UDP and TCP, so that it can still look up names.
+
+  Create a NetworkPolicy `exporter-egress` in `mt-export-egress` that enforces this. Other pods of the namespace
+  must not be affected.
+hints:
+  - "Once a pod is selected by an Egress policy, every connection it opens must be allowed by some rule, DNS included."
+checks:
+  - id: warehouse
+    description: exporter reaches warehouse-api by name
+    failMessage: exporter cannot reach http://warehouse-api (check that DNS is still allowed).
+    wait: 30s
+    script: |
+      kubectl -n mt-export-egress exec exporter -- wget -qO /dev/null -T 3 http://warehouse-api
+  - id: others
+    description: exporter cannot reach anything else
+    failMessage: exporter can still reach public-site in another namespace.
+    wait: 30s
+    script: |
+      ip=$(kubectl -n mt-public-site get service public-site -o jsonpath='{.spec.clusterIP}')
+      kubectl -n mt-export-egress exec exporter -- wget -qO /dev/null -T 3 http://warehouse-api
+      ! kubectl -n mt-export-egress exec exporter -- wget -qO /dev/null -T 3 "http://$ip"
+  - id: scope
+    description: The policy selects only the exporter for egress
+    failMessage: The NetworkPolicy exporter-egress does not select only app=exporter with an Egress policy.
+    script: |
+      kubectl -n mt-export-egress get networkpolicy exporter-egress -o json | jq -e '.spec.podSelector.matchLabels == {"app":"exporter"} and (.spec.policyTypes | index("Egress"))' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: exporter-egress
+    namespace: mt-export-egress
+  spec:
+    podSelector:
+      matchLabels: { app: exporter }
+    policyTypes: [Egress]
+    egress:
+      - to:
+          - podSelector:
+              matchLabels: { app: warehouse-api }
+        ports:
+          - { protocol: TCP, port: 80 }
+      - ports:
+          - { protocol: UDP, port: 53 }
+          - { protocol: TCP, port: 53 }
+  YAML
+wrong:
+  - title: DNS forgotten
+    fails: warehouse
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: exporter-egress
+        namespace: mt-export-egress
+      spec:
+        podSelector:
+          matchLabels: { app: exporter }
+        policyTypes: [Egress]
+        egress:
+          - to:
+              - podSelector:
+                  matchLabels: { app: warehouse-api }
+            ports:
+              - { protocol: TCP, port: 80 }
+      YAML

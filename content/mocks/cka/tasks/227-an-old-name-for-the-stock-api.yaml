@@ -1,0 +1,60 @@
+format: task
+id: cka-mt-an-old-name-for-the-stock-api
+title: An old name for the stock API
+competency: cka/servicing-networking/coredns
+difficulty: difficult
+points: 8
+minutes: 9
+cluster: { type: k3s }
+exclusive: true
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "CoreDNS docs: rewrite plugin"
+  url: https://coredns.io/plugins/rewrite/
+setup: |
+  kubectl create namespace mt-dns-rewrite
+  timeout 60 sh -c 'until kubectl -n mt-dns-rewrite get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-dns-rewrite run client --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-dns-rewrite wait --for=condition=Ready pod/client --timeout=120s
+  kubectl -n mt-dns-rewrite create deployment stock-api --image=nginx:1.29-alpine
+  kubectl -n mt-dns-rewrite expose deployment stock-api --port=80
+  kubectl -n mt-dns-rewrite rollout status deployment/stock-api --timeout=150s
+body: |
+  Old store software still calls the stock API as `stock.larkspur.internal`. In the cluster it is the Service `stock-api`
+  in the namespace `mt-dns-rewrite`.
+
+  Make the cluster DNS answer `stock.larkspur.internal` with the address of that Service, by rewriting the name inside
+  CoreDNS (not with a fixed IP address, which would break when the Service is recreated).
+  `kubectl -n mt-dns-rewrite exec client -- wget -qO- http://stock.larkspur.internal` must reach nginx.
+hints:
+  - "The `rewrite name <from> <to>` rule goes into the main server block, before `kubernetes`."
+checks:
+  - id: name
+    description: stock.larkspur.internal reaches the stock API
+    failMessage: "stock.larkspur.internal does not resolve to the stock-api Service from a pod."
+    wait: 120s
+    script: |
+      sip=$(kubectl -n mt-dns-rewrite get service stock-api -o jsonpath='{.spec.clusterIP}')
+      for i in $(seq 1 10); do
+        kubectl -n mt-dns-rewrite exec client -- nslookup stock.larkspur.internal 2>/dev/null | grep -A3 '^Name:' | grep -q "Address.*$sip" && break
+        [ $i = 10 ] && exit 1
+        sleep 3
+      done
+      kubectl -n mt-dns-rewrite exec client -- wget -qO- -T 3 http://stock.larkspur.internal | grep -q nginx
+  - id: no-fixed-ip
+    description: No fixed address
+    failMessage: "The CoreDNS configuration holds the stock-api Service IP as a fixed record."
+    script: |
+      sip=$(kubectl -n mt-dns-rewrite get service stock-api -o jsonpath='{.spec.clusterIP}')
+      if kubectl -n kube-system get configmap coredns -o json | jq -r '.data | to_entries[] | select(.key != "NodeHosts") | .value' | grep -qF "$sip"; then exit 1; fi
+solution: |
+  kubectl -n kube-system get configmap coredns -o json | jq '.data.Corefile |= sub("    kubernetes cluster.local"; "    rewrite name stock.larkspur.internal stock-api.mt-dns-rewrite.svc.cluster.local\n    kubernetes cluster.local")' | kubectl replace -f -
+  kubectl -n kube-system rollout restart deployment coredns
+  kubectl -n kube-system rollout status deployment coredns --timeout=120s
+wrong:
+  - title: Rewritten to the wrong namespace
+    fails: name
+    script: |
+      kubectl -n kube-system get configmap coredns -o json | jq '.data.Corefile |= sub("    kubernetes cluster.local"; "    rewrite name stock.larkspur.internal stock-api.default.svc.cluster.local\n    kubernetes cluster.local")' | kubectl replace -f -
+      kubectl -n kube-system rollout restart deployment coredns
+      kubectl -n kube-system rollout status deployment coredns --timeout=120s

@@ -1,0 +1,84 @@
+format: task
+id: cka-mt-the-service-that-finds-no-pods
+title: The loyalty Service that finds no pods
+competency: cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+difficulty: normal
+points: 5
+minutes: 6
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Debug Services"
+  url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
+setup: |
+  kubectl create namespace mt-loyalty
+  timeout 60 sh -c 'until kubectl -n mt-loyalty get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-loyalty create configmap loyalty-page --from-literal=index.html='app=loyalty'
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: loyalty
+    namespace: mt-loyalty
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: loyalty, tier: web }
+    template:
+      metadata:
+        labels: { app: loyalty, tier: web }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts: [{ name: page, mountPath: /usr/share/nginx/html }]
+        volumes:
+          - name: page
+            configMap: { name: loyalty-page }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: loyalty
+    namespace: mt-loyalty
+  spec:
+    selector: { app: loyalty, tier: frontend }
+    ports: [{ port: 80, targetPort: 8080 }]
+  YAML
+  kubectl -n mt-loyalty run client --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-loyalty rollout status deployment/loyalty --timeout=150s
+  kubectl -n mt-loyalty wait --for=condition=Ready pod/client --timeout=120s
+body: |
+  The Service `loyalty` in the namespace `mt-loyalty` should send traffic on port `80` to the pods of the
+  Deployment `loyalty`, but requests to `http://loyalty.mt-loyalty` fail.
+
+  Fix the **Service** (not the Deployment) so that it reaches both `loyalty` pods.
+hints:
+  - "`kubectl get endpointslices -n mt-loyalty` shows which pods a Service has found."
+  - "Compare the Service's selector with the pod labels, and its targetPort with the port nginx listens on."
+checks:
+  - id: endpoints
+    description: The Service has both loyalty pods as ready endpoints on port 80
+    failMessage: The Service loyalty does not have the 2 loyalty pods as ready endpoints on port 80.
+    wait: 30s
+    script: |
+      kubectl -n mt-loyalty get endpointslices -l kubernetes.io/service-name=loyalty -o json | jq -e '([.items[].endpoints[]? | select(.conditions.ready)] | length == 2) and ([.items[].ports[]?.port] | index(80))' >/dev/null
+  - id: reaches
+    description: http://loyalty.mt-loyalty answers
+    failMessage: http://loyalty.mt-loyalty does not answer with the loyalty page.
+    wait: 30s
+    script: |
+      kubectl -n mt-loyalty exec client -- wget -qO- -T 3 http://loyalty.mt-loyalty | grep -q 'app=loyalty'
+  - id: deployment
+    guard: true
+    description: The Deployment is unchanged
+    failMessage: The Deployment loyalty was changed; fix the Service instead.
+    script: |
+      kubectl -n mt-loyalty get deployment loyalty -o json | jq -e '.spec.template.metadata.labels == {"app":"loyalty","tier":"web"}' >/dev/null
+solution: |
+  kubectl -n mt-loyalty patch service loyalty --type=json -p '[{"op":"replace","path":"/spec/selector","value":{"app":"loyalty","tier":"web"}},{"op":"replace","path":"/spec/ports/0/targetPort","value":80}]'
+wrong:
+  - title: Only the selector fixed
+    fails: endpoints
+    script: |
+      kubectl -n mt-loyalty patch service loyalty --type=json -p '[{"op":"replace","path":"/spec/selector","value":{"app":"loyalty","tier":"web"}}]'

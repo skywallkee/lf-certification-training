@@ -1,0 +1,100 @@
+format: task
+id: cka-mt-each-node-asks-its-own-cache
+title: Each node asks its own cache
+competency: cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+difficulty: difficult
+points: 7
+minutes: 7
+cluster: { type: k3s, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Service internal traffic policy"
+  url: https://kubernetes.io/docs/concepts/services-networking/service-traffic-policy/
+setup: |
+  kubectl create namespace mt-node-cache
+  timeout 60 sh -c 'until kubectl -n mt-node-cache get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: cache-conf
+    namespace: mt-node-cache
+  data:
+    default.conf: |
+      server { listen 80; location / { default_type text/plain; return 200 "cache on $hostname\n"; } }
+  ---
+  apiVersion: apps/v1
+  kind: DaemonSet
+  metadata:
+    name: node-cache
+    namespace: mt-node-cache
+  spec:
+    selector:
+      matchLabels: { app: node-cache }
+    template:
+      metadata:
+        labels: { app: node-cache }
+      spec:
+        terminationGracePeriodSeconds: 1
+        tolerations: [{ operator: Exists }]
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts: [{ name: conf, mountPath: /etc/nginx/conf.d }]
+        volumes:
+          - name: conf
+            configMap: { name: cache-conf }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: node-cache
+    namespace: mt-node-cache
+  spec:
+    selector: { app: node-cache }
+    ports: [{ port: 80 }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: client-node01
+    namespace: mt-node-cache
+  spec:
+    terminationGracePeriodSeconds: 1
+    nodeName: {{node01}}
+    containers:
+      - { name: c, image: busybox:1.37, command: [sleep, 1d] }
+  YAML
+  kubectl -n mt-node-cache rollout status daemonset/node-cache --timeout=150s
+  kubectl -n mt-node-cache wait --for=condition=Ready pod/client-node01 --timeout=120s
+body: |
+  The DaemonSet `node-cache` in the namespace `mt-node-cache` runs one cache pod per node, behind the Service `node-cache`.
+  Pods should always use the cache **on their own node**, never one across the network.
+
+  Change the Service so that traffic from pods inside the cluster only goes to a `node-cache` endpoint on the same node
+  as the client. Test from the pod `client-node01`, which runs on `{{node01}}`.
+hints:
+  - "`spec.internalTrafficPolicy`"
+checks:
+  - id: policy
+    description: The Service keeps internal traffic on the node
+    failMessage: "The Service node-cache does not use internalTrafficPolicy Local."
+    script: |
+      [ "$(kubectl -n mt-node-cache get service node-cache -o jsonpath='{.spec.internalTrafficPolicy}')" = Local ]
+  - id: local
+    description: client-node01 always reaches the node01 cache
+    failMessage: "client-node01 reaches a cache pod on another node."
+    wait: 60s
+    script: |
+      pod=$(kubectl -n mt-node-cache get pods -l app=node-cache --field-selector=spec.nodeName={{node01}} -o jsonpath='{.items[0].metadata.name}')
+      out=$(kubectl -n mt-node-cache exec client-node01 -- sh -c 'for i in 1 2 3 4 5 6 7 8 9 10; do wget -qO- -T 2 http://node-cache; done')
+      [ "$(echo "$out" | grep -c "cache on")" = 10 ]
+      [ "$(echo "$out" | sort -u)" = "cache on $pod" ]
+solution: |
+  kubectl -n mt-node-cache patch service node-cache -p '{"spec":{"internalTrafficPolicy":"Local"}}'
+wrong:
+  - title: externalTrafficPolicy instead
+    fails: policy
+    script: |
+      kubectl -n mt-node-cache patch service node-cache -p '{"spec":{"type":"NodePort","externalTrafficPolicy":"Local"}}'

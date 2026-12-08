@@ -1,0 +1,164 @@
+format: task
+id: cka-mt-the-old-catalog-address-moves
+title: The old catalog address moves for good
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: normal
+points: 6
+minutes: 6
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: HTTP redirects and rewrites"
+  url: https://gateway-api.sigs.k8s.io/guides/http-redirect-rewrite/
+setup: |
+  kubectl create namespace mt-catalog-move
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: catalog-echo
+    namespace: mt-catalog-move
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=catalog path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: mt-catalog-move
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: catalog }
+    template:
+      metadata:
+        labels: { app: catalog }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: catalog-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: catalog
+    namespace: mt-catalog-move
+  spec:
+    selector: { app: catalog }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: catalog-gw
+    namespace: mt-catalog-move
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes:
+          namespaces:
+            from: Same
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: catalog
+    namespace: mt-catalog-move
+  spec:
+    parentRefs:
+      - name: catalog-gw
+    hostnames: [catalog-move.larkspur.example]
+    rules:
+      - backendRefs:
+          - { name: catalog, port: 80 }
+  YAML
+  kubectl -n mt-catalog-move rollout status deployment/catalog --timeout=150s
+  timeout 90 sh -c 'until curl -s -m 5 -H "Host: catalog-move.larkspur.example" http://{{cluster}}/ | grep -q app=catalog; do sleep 2; done'
+body: |
+  The catalog in the namespace `mt-catalog-move` moved from `/old-catalog` to `/catalog`. The HTTPRoute `catalog` sends
+  all of `catalog-move.larkspur.example` to the Service `catalog`.
+
+  Change the route so that a request for any path starting with `/old-catalog` gets a **permanent redirect
+  (`301`)** to `/catalog`. All other requests still reach the Service `catalog`.
+
+  Test with `curl -i -H 'Host: catalog-move.larkspur.example' http://{{cluster}}/old-catalog`.
+hints:
+  - "The `RequestRedirect` filter has `statusCode` and a `path` modifier."
+checks:
+  - id: redirect
+    description: /old-catalog redirects permanently to /catalog
+    failMessage: "A request for /old-catalog does not get a 301 redirect to /catalog."
+    wait: 30s
+    script: |
+      out=$(curl -s -m 5 -o /dev/null -w '%{http_code} %{redirect_url}' -H 'Host: catalog-move.larkspur.example' http://{{cluster}}/old-catalog/tents)
+      case "$out" in "301 "*/catalog) ;; *) exit 1 ;; esac
+  - id: rest
+    description: Other paths reach the catalog
+    failMessage: "Other paths no longer reach the catalog app."
+    wait: 30s
+    script: |
+      curl -s -m 5 -H 'Host: catalog-move.larkspur.example' http://{{cluster}}/catalog | grep -qx 'app=catalog path=/catalog'
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: catalog
+    namespace: mt-catalog-move
+  spec:
+    parentRefs:
+      - name: catalog-gw
+    hostnames: [catalog-move.larkspur.example]
+    rules:
+      - matches:
+          - path: { type: PathPrefix, value: /old-catalog }
+        filters:
+          - type: RequestRedirect
+            requestRedirect:
+              path: { type: ReplaceFullPath, replaceFullPath: /catalog }
+              statusCode: 301
+      - backendRefs:
+          - { name: catalog, port: 80 }
+  YAML
+wrong:
+  - title: A temporary redirect
+    fails: redirect
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: catalog
+        namespace: mt-catalog-move
+      spec:
+        parentRefs:
+          - name: catalog-gw
+        hostnames: [catalog-move.larkspur.example]
+        rules:
+          - matches:
+              - path: { type: PathPrefix, value: /old-catalog }
+            filters:
+              - type: RequestRedirect
+                requestRedirect:
+                  path: { type: ReplaceFullPath, replaceFullPath: /catalog }
+                  statusCode: 302
+          - backendRefs:
+              - { name: catalog, port: 80 }
+      YAML

@@ -1,0 +1,88 @@
+format: task
+id: cka-mt-the-auditor-by-address
+title: Let the auditor in by its address
+competency: cka/servicing-networking/define-enforce-network-policies
+difficulty: normal
+points: 6
+minutes: 6
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Network Policies, ipBlock"
+  url: https://kubernetes.io/docs/concepts/services-networking/network-policies/#networkpolicy-resource
+setup: |
+  kubectl create namespace mt-audit-trail
+  kubectl create namespace mt-audit-visitors
+  for ns in mt-audit-trail mt-audit-visitors; do timeout 60 sh -c "until kubectl -n $ns get serviceaccount default >/dev/null 2>&1; do sleep 1; done"; done
+  kubectl -n mt-audit-trail run audit-log --image=nginx:1.29-alpine --labels=app=audit-log
+  kubectl -n mt-audit-trail expose pod audit-log --port=80
+  kubectl -n mt-audit-visitors run auditor --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-audit-visitors run visitor --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-audit-trail wait --for=condition=Ready pod --all --timeout=120s
+  kubectl -n mt-audit-visitors wait --for=condition=Ready pod --all --timeout=120s
+body: |
+  The external auditor's machine has no Kubernetes labels, only an IP address. In this cluster it is played by the
+  pod `auditor` in the namespace `mt-audit-visitors`.
+
+  Create a NetworkPolicy `allow-auditor` in `mt-audit-trail` so that the pod `audit-log` (label `app=audit-log`)
+  accepts connections **only from the auditor's IP address** (a `/32` block), on port `80`. The pod `visitor`
+  must be refused.
+hints:
+  - "`kubectl get pod -o wide` shows the pod IP; an `ipBlock` takes a CIDR."
+checks:
+  - id: auditor
+    description: The auditor reaches audit-log
+    failMessage: The auditor cannot reach audit-log on port 80.
+    wait: 30s
+    script: |
+      kubectl -n mt-audit-visitors exec auditor -- wget -qO /dev/null -T 3 http://audit-log.mt-audit-trail
+  - id: visitor
+    description: The visitor is refused
+    failMessage: The visitor can reach audit-log.
+    wait: 30s
+    script: |
+      kubectl -n mt-audit-visitors exec auditor -- wget -qO /dev/null -T 3 http://audit-log.mt-audit-trail
+      ! kubectl -n mt-audit-visitors exec visitor -- wget -qO /dev/null -T 3 http://audit-log.mt-audit-trail
+  - id: ipblock
+    description: The policy uses the auditor's /32
+    failMessage: The NetworkPolicy allow-auditor does not allow the auditor's IP as an ipBlock /32 to app=audit-log.
+    script: |
+      ip=$(kubectl -n mt-audit-visitors get pod auditor -o jsonpath='{.status.podIP}')
+      kubectl -n mt-audit-trail get networkpolicy allow-auditor -o json | jq -e --arg c "$ip/32" '.spec.podSelector.matchLabels.app == "audit-log" and ([.spec.ingress[].from[]? | select(.ipBlock.cidr == $c)] | length == 1)' >/dev/null
+solution: |
+  ip=$(kubectl -n mt-audit-visitors get pod auditor -o jsonpath='{.status.podIP}')
+  kubectl apply -f - <<YAML
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: allow-auditor
+    namespace: mt-audit-trail
+  spec:
+    podSelector:
+      matchLabels: { app: audit-log }
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - ipBlock: { cidr: $ip/32 }
+        ports:
+          - { protocol: TCP, port: 80 }
+  YAML
+wrong:
+  - title: The whole pod network
+    fails: visitor
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: allow-auditor
+        namespace: mt-audit-trail
+      spec:
+        podSelector:
+          matchLabels: { app: audit-log }
+        policyTypes: [Ingress]
+        ingress:
+          - from:
+              - ipBlock: { cidr: 10.42.0.0/16 }
+            ports:
+              - { protocol: TCP, port: 80 }
+      YAML

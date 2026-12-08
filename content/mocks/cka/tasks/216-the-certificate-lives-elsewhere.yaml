@@ -1,0 +1,199 @@
+format: task
+id: cka-mt-the-certificate-lives-elsewhere
+title: The certificate lives in another namespace
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: difficult
+points: 8
+minutes: 9
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: ReferenceGrant"
+  url: https://gateway-api.sigs.k8s.io/api-types/referencegrant/
+setup: |
+  kubectl create namespace mt-loyalty-tls
+  kubectl create namespace mt-shared-certs
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout /tmp/loyalty-cert.key -out /tmp/loyalty-cert.crt \
+    -subj "/CN=loyalty-tls.larkspur.example/O=Larkspur Outfitters" -addext "subjectAltName=DNS:loyalty-tls.larkspur.example" 2>/dev/null
+  kubectl -n mt-shared-certs create secret tls loyalty-cert --cert=/tmp/loyalty-cert.crt --key=/tmp/loyalty-cert.key
+  rm -f /tmp/loyalty-cert.key /tmp/loyalty-cert.crt
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: loyalty-web-echo
+    namespace: mt-loyalty-tls
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=loyalty-web path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: loyalty-web
+    namespace: mt-loyalty-tls
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: loyalty-web }
+    template:
+      metadata:
+        labels: { app: loyalty-web }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: loyalty-web-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: loyalty-web
+    namespace: mt-loyalty-tls
+  spec:
+    selector: { app: loyalty-web }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: loyalty-gw
+    namespace: mt-loyalty-tls
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        hostname: loyalty-tls.larkspur.example
+        allowedRoutes:
+          namespaces:
+            from: Same
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: loyalty-web
+    namespace: mt-loyalty-tls
+  spec:
+    parentRefs:
+      - name: loyalty-gw
+    hostnames: [loyalty-tls.larkspur.example]
+    rules:
+      - backendRefs:
+          - { name: loyalty-web, port: 80 }
+  YAML
+  kubectl -n mt-loyalty-tls rollout status deployment/loyalty-web --timeout=150s
+  timeout 90 sh -c 'until curl -s -m 5 -H "Host: loyalty-tls.larkspur.example" http://{{cluster}}/ | grep -q app=loyalty-web; do sleep 2; done'
+body: |
+  The Gateway `loyalty-gw` in the namespace `mt-loyalty-tls` serves `loyalty-tls.larkspur.example` over plain HTTP. The security team keeps the
+  site's certificate in the Secret `loyalty-cert` in **their** namespace `mt-shared-certs`, and it must not be copied.
+
+  1. Add an HTTPS listener named `https` on port `443` for `loyalty-tls.larkspur.example` to `loyalty-gw`, terminating TLS with that Secret.
+  2. Allow the reference, granting access to **that one Secret only**, to Gateways of `mt-loyalty-tls` only.
+
+  Keep the HTTP listener. Test with `curl -k --connect-to loyalty-tls.larkspur.example:443:{{cluster}}:443 https://loyalty-tls.larkspur.example/`.
+hints:
+  - "A reference across namespaces needs a ReferenceGrant in the namespace of the target."
+  - "Check `kubectl describe gateway` for listener conditions such as RefNotPermitted."
+checks:
+  - id: https
+    description: The site answers over HTTPS
+    failMessage: "https://loyalty-tls.larkspur.example does not answer through loyalty-gw."
+    wait: 45s
+    script: |
+      curl -sk -m 5 --connect-to loyalty-tls.larkspur.example:443:{{cluster}}:443 https://loyalty-tls.larkspur.example/points | grep -qx 'app=loyalty-web path=/points'
+  - id: grant
+    description: The grant covers only that Secret
+    failMessage: "There is no ReferenceGrant in mt-shared-certs that lets Gateways from mt-loyalty-tls use exactly the Secret loyalty-cert."
+    script: |
+      kubectl -n mt-shared-certs get referencegrants -o json | jq -e '[.items[] | select(([.spec.from[] | select(.kind == "Gateway" and .namespace == "mt-loyalty-tls")] | length >= 1) and (.spec.to | all(.kind == "Secret" and .name == "loyalty-cert")))] | length >= 1' >/dev/null
+  - id: no-copy
+    description: The Secret was not copied
+    failMessage: "A copy of the certificate Secret exists in mt-loyalty-tls."
+    script: |
+      [ "$(kubectl -n mt-loyalty-tls get secrets --field-selector type=kubernetes.io/tls -o name | wc -l)" = 0 ]
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: loyalty-gw
+    namespace: mt-loyalty-tls
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        hostname: loyalty-tls.larkspur.example
+        allowedRoutes:
+          namespaces:
+            from: Same
+      - name: https
+        protocol: HTTPS
+        port: 443
+        hostname: loyalty-tls.larkspur.example
+        tls:
+          mode: Terminate
+          certificateRefs:
+            - { kind: Secret, name: loyalty-cert, namespace: mt-shared-certs }
+        allowedRoutes:
+          namespaces:
+            from: Same
+  ---
+  apiVersion: gateway.networking.k8s.io/v1beta1
+  kind: ReferenceGrant
+  metadata:
+    name: loyalty-gw-cert
+    namespace: mt-shared-certs
+  spec:
+    from:
+      - { group: gateway.networking.k8s.io, kind: Gateway, namespace: mt-loyalty-tls }
+    to:
+      - { group: "", kind: Secret, name: loyalty-cert }
+  YAML
+wrong:
+  - title: No ReferenceGrant
+    fails: https
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      metadata:
+        name: loyalty-gw
+        namespace: mt-loyalty-tls
+      spec:
+        gatewayClassName: traefik
+        listeners:
+          - name: http
+            protocol: HTTP
+            port: 80
+            hostname: loyalty-tls.larkspur.example
+            allowedRoutes:
+              namespaces:
+                from: Same
+          - name: https
+            protocol: HTTPS
+            port: 443
+            hostname: loyalty-tls.larkspur.example
+            tls:
+              mode: Terminate
+              certificateRefs:
+                - { kind: Secret, name: loyalty-cert, namespace: mt-shared-certs }
+            allowedRoutes:
+              namespaces:
+                from: Same
+      YAML
