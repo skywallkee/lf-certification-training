@@ -1,0 +1,201 @@
+format: task
+id: cka-mt-a-tenth-of-the-wishlist-traffic-to-beta
+title: A tenth of the wishlist traffic to the beta
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: normal
+points: 6
+minutes: 6
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: Traffic splitting"
+  url: https://gateway-api.sigs.k8s.io/guides/traffic-splitting/
+setup: |
+  kubectl create namespace mt-wishlist-beta
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: wishlist-echo
+    namespace: mt-wishlist-beta
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=wishlist path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: wishlist
+    namespace: mt-wishlist-beta
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: wishlist }
+    template:
+      metadata:
+        labels: { app: wishlist }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: wishlist-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: wishlist
+    namespace: mt-wishlist-beta
+  spec:
+    selector: { app: wishlist }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: wishlist-beta-echo
+    namespace: mt-wishlist-beta
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=wishlist-beta path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: wishlist-beta
+    namespace: mt-wishlist-beta
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: wishlist-beta }
+    template:
+      metadata:
+        labels: { app: wishlist-beta }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: wishlist-beta-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: wishlist-beta
+    namespace: mt-wishlist-beta
+  spec:
+    selector: { app: wishlist-beta }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: wish-gw
+    namespace: mt-wishlist-beta
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes:
+          namespaces:
+            from: Same
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: wishlist
+    namespace: mt-wishlist-beta
+  spec:
+    parentRefs:
+      - name: wish-gw
+    hostnames: [wishlist-beta.larkspur.example]
+    rules:
+      - backendRefs:
+          - { name: wishlist, port: 80 }
+  YAML
+  kubectl -n mt-wishlist-beta rollout status deployment/wishlist --timeout=150s
+  kubectl -n mt-wishlist-beta rollout status deployment/wishlist-beta --timeout=150s
+  timeout 90 sh -c 'until curl -s -m 5 -H "Host: wishlist-beta.larkspur.example" http://{{cluster}}/ | grep -q app=wishlist; do sleep 2; done'
+body: |
+  The HTTPRoute `wishlist` in the namespace `mt-wishlist-beta` sends all traffic for `wishlist-beta.larkspur.example` to the Service `wishlist`.
+
+  Change it so that about **10%** of the requests go to the Service `wishlist-beta` (port `80`) and **90%** to
+  `wishlist`, using backend weights.
+hints:
+  - "Each backendRef can have a `weight`; the share is its weight divided by the sum."
+checks:
+  - id: weights
+    description: The route splits 90 to 10
+    failMessage: "The HTTPRoute wishlist does not send weight 90 to wishlist and 10 to wishlist-beta (or the same ratio)."
+    script: |
+      kubectl -n mt-wishlist-beta get httproute wishlist -o json | jq -e '[.spec.rules[].backendRefs[]?] as $b
+        | ([$b[] | select(.name == "wishlist") | .weight // 1] | add) as $s | ([$b[] | select(.name == "wishlist-beta") | .weight // 1] | add) as $t
+        | $s != null and $t != null and ($s == $t * 9)' >/dev/null
+  - id: both
+    description: Both versions answer
+    failMessage: "Requests for wishlist-beta.larkspur.example do not reach both wishlist and wishlist-beta."
+    wait: 60s
+    script: |
+      out=$(for i in $(seq 1 60); do curl -s -m 3 -H 'Host: wishlist-beta.larkspur.example' http://{{cluster}}/; done)
+      echo "$out" | grep -qx 'app=wishlist path=/'
+      echo "$out" | grep -qx 'app=wishlist-beta path=/' 
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: wishlist
+    namespace: mt-wishlist-beta
+  spec:
+    parentRefs:
+      - name: wish-gw
+    hostnames: [wishlist-beta.larkspur.example]
+    rules:
+      - backendRefs:
+          - { name: wishlist, port: 80, weight: 90 }
+          - { name: wishlist-beta, port: 80, weight: 10 }
+  YAML
+wrong:
+  - title: Weights the wrong way round
+    fails: weights
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: wishlist
+        namespace: mt-wishlist-beta
+      spec:
+        parentRefs:
+          - name: wish-gw
+        hostnames: [wishlist-beta.larkspur.example]
+        rules:
+          - backendRefs:
+              - { name: wishlist, port: 80, weight: 10 }
+              - { name: wishlist-beta, port: 80, weight: 90 }
+      YAML

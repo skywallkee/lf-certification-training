@@ -1,0 +1,135 @@
+format: task
+id: cka-mt-the-shop-app-lives-under-shop
+title: The shop app lives under /shop
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: normal
+points: 6
+minutes: 6
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: HTTP redirects and rewrites"
+  url: https://gateway-api.sigs.k8s.io/guides/http-redirect-rewrite/#rewrites
+setup: |
+  kubectl create namespace mt-shop-prefix
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: shop-app-echo
+    namespace: mt-shop-prefix
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=shop-app path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: shop-app
+    namespace: mt-shop-prefix
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: shop-app }
+    template:
+      metadata:
+        labels: { app: shop-app }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: shop-app-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: shop-app
+    namespace: mt-shop-prefix
+  spec:
+    selector: { app: shop-app }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: prefix-gw
+    namespace: mt-shop-prefix
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes:
+          namespaces:
+            from: Same
+  YAML
+  kubectl -n mt-shop-prefix rollout status deployment/shop-app --timeout=150s
+body: |
+  The Service `shop-app` (port `80`) in the namespace `mt-shop-prefix` expects its paths from the root (`/tents`), but the
+  public address puts it under `/shop` (`shop-prefix.larkspur.example/shop/tents`).
+
+  Create an HTTPRoute `shop-app` in `mt-shop-prefix` on the Gateway `prefix-gw` for the host `shop-prefix.larkspur.example` that sends paths starting
+  with `/shop` to `shop-app`, **removing the `/shop` prefix** on the way: `/shop/tents` arrives as `/tents`.
+hints:
+  - "The `URLRewrite` filter can replace the matched prefix."
+checks:
+  - id: rewritten
+    description: /shop/tents arrives as /tents
+    failMessage: "A request for /shop/tents does not arrive at shop-app as /tents."
+    wait: 30s
+    script: |
+      curl -s -m 5 -H 'Host: shop-prefix.larkspur.example' http://{{cluster}}/shop/tents | grep -qx 'app=shop-app path=/tents'
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: shop-app
+    namespace: mt-shop-prefix
+  spec:
+    parentRefs:
+      - name: prefix-gw
+    hostnames: [shop-prefix.larkspur.example]
+    rules:
+      - matches:
+          - path: { type: PathPrefix, value: /shop }
+        filters:
+          - type: URLRewrite
+            urlRewrite:
+              path: { type: ReplacePrefixMatch, replacePrefixMatch: / }
+        backendRefs:
+          - { name: shop-app, port: 80 }
+  YAML
+wrong:
+  - title: No rewrite
+    fails: rewritten
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: shop-app
+        namespace: mt-shop-prefix
+      spec:
+        parentRefs:
+          - name: prefix-gw
+        hostnames: [shop-prefix.larkspur.example]
+        rules:
+          - matches:
+              - path: { type: PathPrefix, value: /shop }
+            backendRefs:
+              - { name: shop-app, port: 80 }
+      YAML

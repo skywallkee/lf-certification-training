@@ -1,0 +1,87 @@
+format: task
+id: cka-mt-the-basket-stays-on-one-pod
+title: The basket stays on one pod
+competency: cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+difficulty: normal
+points: 5
+minutes: 5
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Session affinity"
+  url: https://kubernetes.io/docs/reference/networking/virtual-ips/#session-affinity
+setup: |
+  kubectl create namespace mt-basket
+  timeout 60 sh -c 'until kubectl -n mt-basket get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: basket-conf
+    namespace: mt-basket
+  data:
+    default.conf: |
+      server { listen 80; location / { default_type text/plain; return 200 "basket on $hostname\n"; } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: basket
+    namespace: mt-basket
+  spec:
+    replicas: 3
+    selector:
+      matchLabels: { app: basket }
+    template:
+      metadata:
+        labels: { app: basket }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts: [{ name: conf, mountPath: /etc/nginx/conf.d }]
+        volumes:
+          - name: conf
+            configMap: { name: basket-conf }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: basket
+    namespace: mt-basket
+  spec:
+    selector: { app: basket }
+    ports: [{ port: 80 }]
+  YAML
+  kubectl -n mt-basket run client --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-basket rollout status deployment/basket --timeout=150s
+  kubectl -n mt-basket wait --for=condition=Ready pod/client --timeout=120s
+body: |
+  The basket service in the namespace `mt-basket` keeps the basket in the memory of a pod. Requests through the
+  Service `basket` are spread over its 3 pods, so customers lose their basket.
+
+  Change the Service `basket` so that all requests from one client go to the **same pod**, for up to **`30`
+  minutes** after the last request.
+hints:
+  - "`sessionAffinity: ClientIP` and `sessionAffinityConfig.clientIP.timeoutSeconds`."
+checks:
+  - id: affinity
+    description: The Service keeps a client on one pod for 30 minutes
+    failMessage: The Service basket does not use ClientIP session affinity with a 1800 second timeout.
+    script: |
+      kubectl -n mt-basket get service basket -o json | jq -e '.spec.sessionAffinity == "ClientIP" and .spec.sessionAffinityConfig.clientIP.timeoutSeconds == 1800' >/dev/null
+  - id: sticky
+    description: Ten requests from one client land on one pod
+    failMessage: Requests from one client still reach different basket pods.
+    wait: 30s
+    script: |
+      out=$(kubectl -n mt-basket exec client -- sh -c 'for i in 1 2 3 4 5 6 7 8 9 10; do wget -qO- -T 3 http://basket; done')
+      [ "$(echo "$out" | grep -c 'basket on')" = 10 ]
+      [ "$(echo "$out" | sort -u | wc -l)" = 1 ]
+solution: |
+  kubectl -n mt-basket patch service basket -p '{"spec":{"sessionAffinity":"ClientIP","sessionAffinityConfig":{"clientIP":{"timeoutSeconds":1800}}}}'
+wrong:
+  - title: Affinity for 30 seconds
+    fails: affinity
+    script: |
+      kubectl -n mt-basket patch service basket -p '{"spec":{"sessionAffinity":"ClientIP","sessionAffinityConfig":{"clientIP":{"timeoutSeconds":30}}}}'

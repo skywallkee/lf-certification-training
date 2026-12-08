@@ -1,0 +1,90 @@
+format: task
+id: cka-mt-the-invoice-client-is-cut-off
+title: The invoice client is cut off
+competency: cka/servicing-networking/define-enforce-network-policies
+difficulty: difficult
+points: 8
+minutes: 9
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Network Policies"
+  url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+setup: |
+  kubectl create namespace mt-invoices
+  kubectl create namespace mt-invoice-clients
+  kubectl label namespace mt-invoices team=finance
+  timeout 60 sh -c 'until kubectl -n mt-invoices get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  timeout 60 sh -c 'until kubectl -n mt-invoice-clients get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-invoices run invoices --image=nginx:1.29-alpine --labels=app=invoices
+  kubectl -n mt-invoices expose pod invoices --port=80
+  kubectl -n mt-invoice-clients run invoice-client --image=busybox:1.37 --labels=app=invoice-client -- sleep 1d
+  kubectl -n mt-invoice-clients run other-client --image=busybox:1.37 --labels=app=other-client -- sleep 1d
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: invoices-ingress
+    namespace: mt-invoices
+  spec:
+    podSelector: { matchLabels: { app: invoices } }
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: mt-invoice-clients } }
+            podSelector: { matchLabels: { app: invoicer } }
+        ports: [{ protocol: TCP, port: 8080 }]
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: client-egress
+    namespace: mt-invoice-clients
+  spec:
+    podSelector: {}
+    policyTypes: [Egress]
+    egress:
+      - ports:
+          - { protocol: UDP, port: 53 }
+          - { protocol: TCP, port: 53 }
+      - to:
+          - namespaceSelector: { matchLabels: { team: billing } }
+        ports: [{ protocol: TCP, port: 80 }]
+  YAML
+  kubectl -n mt-invoices wait --for=condition=Ready pod --all --timeout=120s
+  kubectl -n mt-invoice-clients wait --for=condition=Ready pod --all --timeout=120s
+body: |
+  The pod `invoice-client` in the namespace `mt-invoice-clients` must reach the Service `invoices` in `mt-invoices` on port `80`
+  (`http://invoices.mt-invoices`), but its requests time out. Two NetworkPolicies are involved, one in each namespace.
+
+  Fix the policies so that `invoice-client` gets through, while `other-client` (same namespace as `invoice-client`)
+  stays blocked. Change only the NetworkPolicies, not labels or pods, and keep both policies.
+hints:
+  - "Check both sides: the client's egress and the server's ingress, including the ports and the labels they select."
+checks:
+  - id: reaches
+    description: invoice-client reaches invoices
+    failMessage: "invoice-client cannot reach http://invoices.mt-invoices."
+    wait: 45s
+    script: |
+      kubectl -n mt-invoice-clients exec invoice-client -- wget -qO /dev/null -T 3 http://invoices.mt-invoices
+  - id: others
+    description: other-client stays blocked
+    failMessage: "other-client can reach invoices."
+    wait: 45s
+    script: |
+      kubectl -n mt-invoice-clients exec invoice-client -- wget -qO /dev/null -T 3 http://invoices.mt-invoices
+      if kubectl -n mt-invoice-clients exec other-client -- wget -qO /dev/null -T 3 http://invoices.mt-invoices; then exit 1; fi
+  - id: kept
+    description: Both policies still exist
+    failMessage: "A NetworkPolicy was deleted; fix them instead."
+    script: |
+      kubectl -n mt-invoices get networkpolicy invoices-ingress >/dev/null
+      kubectl -n mt-invoice-clients get networkpolicy client-egress >/dev/null
+solution: |
+  kubectl -n mt-invoices patch networkpolicy invoices-ingress --type=json -p '[{"op":"replace","path":"/spec/ingress/0/from/0/podSelector/matchLabels/app","value":"invoice-client"},{"op":"replace","path":"/spec/ingress/0/ports/0/port","value":80}]'
+  kubectl -n mt-invoice-clients patch networkpolicy client-egress --type=json -p '[{"op":"replace","path":"/spec/egress/1/to/0/namespaceSelector/matchLabels","value":{"team":"finance"}}]' 
+wrong:
+  - title: Only the server side fixed
+    fails: reaches
+    script: |
+      kubectl -n mt-invoices patch networkpolicy invoices-ingress --type=json -p '[{"op":"replace","path":"/spec/ingress/0/from/0/podSelector/matchLabels/app","value":"invoice-client"},{"op":"replace","path":"/spec/ingress/0/ports/0/port","value":80}]'

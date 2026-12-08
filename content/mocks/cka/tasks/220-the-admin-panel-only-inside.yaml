@@ -1,0 +1,215 @@
+format: task
+id: cka-mt-the-admin-panel-only-inside
+title: The admin panel only on the internal listener
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: difficult
+points: 7
+minutes: 8
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: Attaching to a specific listener"
+  url: https://gateway-api.sigs.k8s.io/api-types/httproute/#parentrefs
+setup: |
+  kubectl create namespace mt-two-doors
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: storefront-echo
+    namespace: mt-two-doors
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=storefront path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: mt-two-doors
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: storefront }
+    template:
+      metadata:
+        labels: { app: storefront }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: storefront-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: storefront
+    namespace: mt-two-doors
+  spec:
+    selector: { app: storefront }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: admin-panel-echo
+    namespace: mt-two-doors
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=admin-panel path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: admin-panel
+    namespace: mt-two-doors
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: admin-panel }
+    template:
+      metadata:
+        labels: { app: admin-panel }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: admin-panel-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: admin-panel
+    namespace: mt-two-doors
+  spec:
+    selector: { app: admin-panel }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: doors-gw
+    namespace: mt-two-doors
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: public
+        protocol: HTTP
+        port: 80
+        hostname: doors-public.larkspur.example
+        allowedRoutes:
+          namespaces:
+            from: Same
+      - name: internal
+        protocol: HTTP
+        port: 80
+        hostname: doors-internal.larkspur.example
+        allowedRoutes:
+          namespaces:
+            from: Same
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: storefront
+    namespace: mt-two-doors
+  spec:
+    parentRefs:
+      - name: doors-gw
+        sectionName: public
+    hostnames: [doors-public.larkspur.example]
+    rules:
+      - backendRefs:
+          - { name: storefront, port: 80 }
+  YAML
+  kubectl -n mt-two-doors rollout status deployment/storefront --timeout=150s
+  kubectl -n mt-two-doors rollout status deployment/admin-panel --timeout=150s
+body: |
+  The Gateway `doors-gw` in the namespace `mt-two-doors` has two HTTP listeners: `public` for `doors-public.larkspur.example` and `internal` for
+  `doors-internal.larkspur.example`.
+
+  Create an HTTPRoute `admin` in `mt-two-doors` that sends paths starting with `/admin` to the Service `admin-panel` (port `80`),
+  reachable **only through the `internal` listener**. The route must not list host names itself; it takes them from the
+  listener. `doors-public.larkspur.example/admin` must not reach the admin panel.
+hints:
+  - "A route without `hostnames` matches the host names of the listeners it attaches to."
+checks:
+  - id: internal
+    description: The internal host reaches the admin panel
+    failMessage: "doors-internal.larkspur.example/admin does not reach admin-panel."
+    wait: 45s
+    script: |
+      curl -s -m 5 -H 'Host: doors-internal.larkspur.example' http://{{cluster}}/admin/users | grep -qx 'app=admin-panel path=/admin/users'
+  - id: public
+    description: The public host does not
+    failMessage: "doors-public.larkspur.example/admin reaches the admin panel."
+    wait: 45s
+    script: |
+      curl -s -m 5 -H 'Host: doors-internal.larkspur.example' http://{{cluster}}/admin/users | grep -qx 'app=admin-panel path=/admin/users'
+      if curl -s -m 5 -H 'Host: doors-public.larkspur.example' http://{{cluster}}/admin/users | grep -q 'app=admin-panel'; then exit 1; fi
+  - id: no-hosts
+    description: The route names no hosts
+    failMessage: "The HTTPRoute admin lists host names or is not attached to the internal listener."
+    script: |
+      kubectl -n mt-two-doors get httproute admin -o json | jq -e '((.spec.hostnames // []) | length == 0) and [.spec.parentRefs[].sectionName] == ["internal"]' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: admin
+    namespace: mt-two-doors
+  spec:
+    parentRefs:
+      - name: doors-gw
+        sectionName: internal
+    rules:
+      - matches:
+          - path: { type: PathPrefix, value: /admin }
+        backendRefs:
+          - { name: admin-panel, port: 80 }
+  YAML
+wrong:
+  - title: Attached to the whole Gateway
+    fails: public
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: admin
+        namespace: mt-two-doors
+      spec:
+        parentRefs:
+          - name: doors-gw
+        rules:
+          - matches:
+              - path: { type: PathPrefix, value: /admin }
+            backendRefs:
+              - { name: admin-panel, port: 80 }
+      YAML

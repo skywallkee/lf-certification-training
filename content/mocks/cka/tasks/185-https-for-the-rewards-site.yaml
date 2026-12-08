@@ -1,0 +1,142 @@
+format: task
+id: cka-mt-https-for-the-rewards-site
+title: HTTPS for the rewards site
+competency: cka/servicing-networking/ingress-controllers-ingress-resources
+difficulty: normal
+points: 6
+minutes: 7
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Kubernetes docs: Ingress TLS"
+  url: https://kubernetes.io/docs/concepts/services-networking/ingress/#tls
+setup: |
+  kubectl create namespace mt-rewards-tls
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: rewards-echo
+    namespace: mt-rewards-tls
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=rewards path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: rewards
+    namespace: mt-rewards-tls
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: rewards }
+    template:
+      metadata:
+        labels: { app: rewards }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: rewards-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: rewards
+    namespace: mt-rewards-tls
+  spec:
+    selector: { app: rewards }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-rewards-tls rollout status deployment/rewards --timeout=150s
+workstationSetup: |
+  mkdir -p mt-rewards-tls
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout mt-rewards-tls/rewards.key -out mt-rewards-tls/rewards.crt \
+    -subj "/CN=rewards.larkspur.example/O=Larkspur Outfitters" -addext "subjectAltName=DNS:rewards.larkspur.example" 2>/dev/null
+body: |
+  The rewards site runs behind the Service `rewards` (port `80`) in the namespace `mt-rewards-tls`. A certificate and key for
+  `rewards.larkspur.example` are in `~/mt-rewards-tls/rewards.crt` and `~/mt-rewards-tls/rewards.key`.
+
+  1. Store them in a TLS Secret `rewards-tls` in `mt-rewards-tls`.
+  2. Create an Ingress `rewards` (IngressClass `nginx`) that serves `rewards.larkspur.example` over **HTTPS** with that Secret, sending
+     all paths to `rewards`.
+
+  Test with `curl -k --connect-to rewards.larkspur.example:443:{{cluster}}:443 https://rewards.larkspur.example/points`.
+hints:
+  - "`kubectl create secret tls --cert --key`"
+  - "The Ingress `tls` section names the hosts and the Secret."
+checks:
+  - id: secret
+    description: rewards-tls holds the certificate
+    failMessage: "The Secret rewards-tls is not a kubernetes.io/tls Secret with the certificate for rewards.larkspur.example."
+    script: |
+      [ "$(kubectl -n mt-rewards-tls get secret rewards-tls -o jsonpath='{.type}')" = kubernetes.io/tls ]
+      kubectl -n mt-rewards-tls get secret rewards-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -subject | grep -q 'rewards.larkspur.example' 
+  - id: https
+    description: The site answers over HTTPS with its certificate
+    failMessage: "https://rewards.larkspur.example does not answer through the Ingress with the rewards certificate."
+    wait: 30s
+    script: |
+      curl -sk -m 5 --connect-to rewards.larkspur.example:443:{{cluster}}:443 https://rewards.larkspur.example/points | grep -qx 'app=rewards path=/points'
+      curl -vsk -m 5 --connect-to rewards.larkspur.example:443:{{cluster}}:443 -o /dev/null https://rewards.larkspur.example/ 2>&1 | grep -i 'subject:' | grep -q 'CN=rewards.larkspur.example' 
+solution: |
+  kubectl -n mt-rewards-tls create secret tls rewards-tls --cert=$HOME/mt-rewards-tls/rewards.crt --key=$HOME/mt-rewards-tls/rewards.key
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata:
+    name: rewards
+    namespace: mt-rewards-tls
+  spec:
+    ingressClassName: nginx
+    tls:
+      - hosts: [rewards.larkspur.example]
+        secretName: rewards-tls
+    rules:
+      - host: rewards.larkspur.example
+        http:
+            paths:
+              - path: /
+                pathType: Prefix
+                backend:
+                  service:
+                    name: rewards
+                    port: { number: 80 }
+  YAML
+wrong:
+  - title: Ingress without tls
+    fails: https
+    script: |
+      kubectl -n mt-rewards-tls create secret tls rewards-tls --cert=$HOME/mt-rewards-tls/rewards.crt --key=$HOME/mt-rewards-tls/rewards.key
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: rewards
+        namespace: mt-rewards-tls
+      spec:
+        ingressClassName: nginx
+        rules:
+          - host: rewards.larkspur.example
+            http:
+                paths:
+                  - path: /
+                    pathType: Prefix
+                    backend:
+                      service:
+                        name: rewards
+                        port: { number: 80 }
+      YAML

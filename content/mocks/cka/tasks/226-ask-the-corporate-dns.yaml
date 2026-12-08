@@ -1,0 +1,116 @@
+format: task
+id: cka-mt-ask-the-corporate-dns
+title: Ask the corporate DNS for its zone
+competency: cka/servicing-networking/coredns
+difficulty: difficult
+points: 8
+minutes: 9
+cluster: { type: k3s }
+exclusive: true
+images: [busybox:1.37, rancher/mirrored-coredns-coredns:1.14.7]
+doc:
+  title: "Kubernetes docs: Customizing DNS Service"
+  url: https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/
+setup: |
+  kubectl create namespace mt-dns-corp
+  timeout 60 sh -c 'until kubectl -n mt-dns-corp get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-dns-corp run client --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-dns-corp wait --for=condition=Ready pod/client --timeout=120s
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: corp-dns
+    namespace: mt-dns-corp
+  data:
+    Corefile: |
+      corp.larkspur.internal:5353 {
+          hosts {
+            10.70.0.10 wiki.corp.larkspur.internal
+            10.70.0.11 tickets.corp.larkspur.internal
+          }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: corp-dns
+    namespace: mt-dns-corp
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: corp-dns }
+    template:
+      metadata:
+        labels: { app: corp-dns }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: dns
+            image: rancher/mirrored-coredns-coredns:1.14.7
+            args: [-conf, /etc/coredns/Corefile]
+            volumeMounts: [{ name: conf, mountPath: /etc/coredns }]
+        volumes:
+          - name: conf
+            configMap: { name: corp-dns }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: corp-dns
+    namespace: mt-dns-corp
+  spec:
+    selector: { app: corp-dns }
+    ports:
+      - { name: dns, port: 53, targetPort: 5353, protocol: UDP }
+      - { name: dns-tcp, port: 53, targetPort: 5353, protocol: TCP }
+  YAML
+  kubectl -n mt-dns-corp rollout status deployment/corp-dns --timeout=150s
+body: |
+  The corporate DNS server for the zone `corp.larkspur.internal` is reachable in this cluster as the Service `corp-dns`
+  in the namespace `mt-dns-corp` (UDP and TCP 53). Records in that zone change often and must always come from that server.
+
+  Configure CoreDNS so that every pod resolves names in `corp.larkspur.internal` by **forwarding** those queries to the
+  corporate DNS server. All other names keep working as before. Test with
+  `kubectl -n mt-dns-corp exec client -- nslookup wiki.corp.larkspur.internal`.
+hints:
+  - "A server block per zone: `corp.larkspur.internal:53 { forward . <IP> }`."
+  - "`forward` takes IP addresses, not Service names."
+checks:
+  - id: zone
+    description: Names of the corporate zone resolve
+    failMessage: "wiki and tickets in corp.larkspur.internal do not resolve through the corporate DNS."
+    wait: 120s
+    script: |
+      for i in $(seq 1 10); do
+        kubectl -n mt-dns-corp exec client -- nslookup wiki.corp.larkspur.internal 2>/dev/null | grep -A3 '^Name:' | grep -q "Address.*10.70.0.10" && break
+        [ $i = 10 ] && exit 1
+        sleep 3
+      done
+      for i in $(seq 1 10); do
+        kubectl -n mt-dns-corp exec client -- nslookup tickets.corp.larkspur.internal 2>/dev/null | grep -A3 '^Name:' | grep -q "Address.*10.70.0.11" && break
+        [ $i = 10 ] && exit 1
+        sleep 3
+      done
+  - id: cluster
+    description: Service names still resolve
+    failMessage: "Cluster Service names no longer resolve."
+    wait: 60s
+    script: |
+      for i in $(seq 1 10); do
+        kubectl -n mt-dns-corp exec client -- nslookup kubernetes.default.svc.cluster.local 2>/dev/null | grep -A3 '^Name:' | grep -q "Address.*10.43.0.1" && break
+        [ $i = 10 ] && exit 1
+        sleep 3
+      done
+solution: |
+  ip=$(kubectl -n mt-dns-corp get service corp-dns -o jsonpath='{.spec.clusterIP}')
+  kubectl -n kube-system get configmap coredns -o json | jq '.data.Corefile += "corp.larkspur.internal:53 {\n    forward . '"$ip"'\n}\n"' | kubectl replace -f -
+  kubectl -n kube-system rollout restart deployment coredns
+  kubectl -n kube-system rollout status deployment coredns --timeout=120s
+wrong:
+  - title: A copy of one record instead of forwarding
+    fails: zone
+    script: |
+      kubectl -n kube-system get configmap coredns -o json | jq '.data.Corefile += "corp.larkspur.internal:53 {\n    hosts {\n      10.70.0.10 wiki.corp.larkspur.internal\n    }\n}\n"' | kubectl replace -f -
+      kubectl -n kube-system rollout restart deployment coredns
+      kubectl -n kube-system rollout status deployment coredns --timeout=120s

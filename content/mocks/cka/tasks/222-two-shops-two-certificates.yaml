@@ -1,0 +1,216 @@
+format: task
+id: cka-mt-two-shops-two-certificates
+title: Two shops, two certificates
+competency: cka/servicing-networking/ingress-controllers-ingress-resources
+difficulty: difficult
+points: 7
+minutes: 8
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Kubernetes docs: Ingress TLS"
+  url: https://kubernetes.io/docs/concepts/services-networking/ingress/#tls
+setup: |
+  kubectl create namespace mt-two-certs
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout /tmp/camping-tls.key -out /tmp/camping-tls.crt \
+    -subj "/CN=camping.larkspur.example/O=Larkspur Outfitters" -addext "subjectAltName=DNS:camping.larkspur.example" 2>/dev/null
+  kubectl -n mt-two-certs create secret tls camping-tls --cert=/tmp/camping-tls.crt --key=/tmp/camping-tls.key
+  rm -f /tmp/camping-tls.key /tmp/camping-tls.crt
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout /tmp/climbing-tls.key -out /tmp/climbing-tls.crt \
+    -subj "/CN=climbing.larkspur.example/O=Larkspur Outfitters" -addext "subjectAltName=DNS:climbing.larkspur.example" 2>/dev/null
+  kubectl -n mt-two-certs create secret tls climbing-tls --cert=/tmp/climbing-tls.crt --key=/tmp/climbing-tls.key
+  rm -f /tmp/climbing-tls.key /tmp/climbing-tls.crt
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: camping-echo
+    namespace: mt-two-certs
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=camping path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: camping
+    namespace: mt-two-certs
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: camping }
+    template:
+      metadata:
+        labels: { app: camping }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: camping-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: camping
+    namespace: mt-two-certs
+  spec:
+    selector: { app: camping }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: climbing-echo
+    namespace: mt-two-certs
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=climbing path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: climbing
+    namespace: mt-two-certs
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: climbing }
+    template:
+      metadata:
+        labels: { app: climbing }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: climbing-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: climbing
+    namespace: mt-two-certs
+  spec:
+    selector: { app: climbing }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-two-certs rollout status deployment/camping --timeout=150s
+  kubectl -n mt-two-certs rollout status deployment/climbing --timeout=150s
+body: |
+  The namespace `mt-two-certs` runs the Services `camping` and `climbing` (port `80`) and has the TLS Secrets `camping-tls`
+  (for `camping.larkspur.example`) and `climbing-tls` (for `climbing.larkspur.example`).
+
+  Create **one** Ingress `shops` (IngressClass `nginx`) that serves both hosts over HTTPS, each with **its own**
+  certificate, `camping.larkspur.example` to `camping` and `climbing.larkspur.example` to `climbing`.
+hints:
+  - "The `tls` list can hold one entry per Secret, each with its hosts; the controller picks the certificate by SNI."
+checks:
+  - id: camping
+    description: camping answers with its certificate
+    failMessage: "https://camping.larkspur.example does not answer from camping with its own certificate."
+    wait: 45s
+    script: |
+      curl -sk -m 5 --connect-to camping.larkspur.example:443:{{cluster}}:443 https://camping.larkspur.example/tents | grep -qx 'app=camping path=/tents'
+      curl -vsk -m 5 --connect-to camping.larkspur.example:443:{{cluster}}:443 -o /dev/null https://camping.larkspur.example/ 2>&1 | grep -i 'subject:' | grep -q 'CN=camping.larkspur.example'
+  - id: climbing
+    description: climbing answers with its certificate
+    failMessage: "https://climbing.larkspur.example does not answer from climbing with its own certificate."
+    wait: 45s
+    script: |
+      curl -sk -m 5 --connect-to climbing.larkspur.example:443:{{cluster}}:443 https://climbing.larkspur.example/ropes | grep -qx 'app=climbing path=/ropes'
+      curl -vsk -m 5 --connect-to climbing.larkspur.example:443:{{cluster}}:443 -o /dev/null https://climbing.larkspur.example/ 2>&1 | grep -i 'subject:' | grep -q 'CN=climbing.larkspur.example'
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata:
+    name: shops
+    namespace: mt-two-certs
+  spec:
+    ingressClassName: nginx
+    tls:
+      - hosts: [camping.larkspur.example]
+        secretName: camping-tls
+      - hosts: [climbing.larkspur.example]
+        secretName: climbing-tls
+    rules:
+      - host: camping.larkspur.example
+        http:
+            paths:
+              - path: /
+                pathType: Prefix
+                backend:
+                  service:
+                    name: camping
+                    port: { number: 80 }
+      - host: climbing.larkspur.example
+        http:
+            paths:
+              - path: /
+                pathType: Prefix
+                backend:
+                  service:
+                    name: climbing
+                    port: { number: 80 }
+  YAML
+  YAML
+wrong:
+  - title: One certificate for both
+    fails: climbing
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: shops
+        namespace: mt-two-certs
+      spec:
+        ingressClassName: nginx
+        tls:
+          - hosts: [camping.larkspur.example, climbing.larkspur.example]
+            secretName: camping-tls
+        rules:
+          - host: camping.larkspur.example
+            http:
+                paths:
+                  - path: /
+                    pathType: Prefix
+                    backend:
+                      service:
+                        name: camping
+                        port: { number: 80 }
+          - host: climbing.larkspur.example
+            http:
+                paths:
+                  - path: /
+                    pathType: Prefix
+                    backend:
+                      service:
+                        name: climbing
+                        port: { number: 80 }
+      YAML
+      YAML

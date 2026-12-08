@@ -1,0 +1,94 @@
+format: task
+id: cka-mt-dns-only-from-the-cluster-dns
+title: DNS only from the cluster DNS
+competency: cka/servicing-networking/define-enforce-network-policies
+difficulty: difficult
+points: 7
+minutes: 8
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Network Policies"
+  url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+setup: |
+  kubectl create namespace mt-dns-locked
+  kubectl create namespace mt-dns-elsewhere
+  timeout 60 sh -c 'until kubectl -n mt-dns-locked get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  timeout 60 sh -c 'until kubectl -n mt-dns-elsewhere get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-dns-locked run worker --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-dns-locked run peer --image=nginx:1.29-alpine --labels=app=peer
+  kubectl -n mt-dns-locked expose pod peer --port=80
+  kubectl -n mt-dns-elsewhere run elsewhere --image=nginx:1.29-alpine --labels=app=elsewhere
+  kubectl -n mt-dns-elsewhere expose pod elsewhere --port=80
+  kubectl -n mt-dns-locked wait --for=condition=Ready pod --all --timeout=120s
+  kubectl -n mt-dns-elsewhere wait --for=condition=Ready pod --all --timeout=120s
+body: |
+  Pods of the namespace `mt-dns-locked` may open connections only:
+
+  - to other pods of `mt-dns-locked` (any port);
+  - for DNS (UDP and TCP `53`), and **only to the cluster DNS pods** (label `k8s-app=kube-dns` in `kube-system`), not
+    to any other DNS server.
+
+  Write this as **one** NetworkPolicy `egress-dns` in `mt-dns-locked`. Test with the pods `worker` and `peer`, and the Service
+  `elsewhere` in `mt-dns-elsewhere`, which must stay unreachable.
+hints:
+  - "The namespace label `kubernetes.io/metadata.name` is set on every namespace automatically."
+checks:
+  - id: works
+    description: Names resolve and peers answer
+    failMessage: "worker cannot resolve names or reach peer in its own namespace."
+    wait: 45s
+    script: |
+      kubectl -n mt-dns-locked exec worker -- wget -qO /dev/null -T 3 http://peer
+  - id: blocked
+    description: Other namespaces are blocked
+    failMessage: "worker can still reach elsewhere in another namespace."
+    wait: 45s
+    script: |
+      kubectl -n mt-dns-locked exec worker -- wget -qO /dev/null -T 3 http://peer
+      if kubectl -n mt-dns-locked exec worker -- wget -qO /dev/null -T 3 http://elsewhere.mt-dns-elsewhere; then exit 1; fi
+  - id: dns-target
+    description: DNS is allowed only to the kube-dns pods
+    failMessage: "The NetworkPolicy egress-dns allows port 53 to more than the kube-dns pods in kube-system."
+    script: |
+      kubectl -n mt-dns-locked get networkpolicy egress-dns -o json | jq -e '[.spec.egress[] | select([.ports[]?.port] | index(53))] as $d | ($d | length) >= 1
+        and ($d | all((.to // []) | length >= 1 and all(.namespaceSelector.matchLabels["kubernetes.io/metadata.name"] == "kube-system" and .podSelector.matchLabels["k8s-app"] == "kube-dns")))' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: egress-dns
+    namespace: mt-dns-locked
+  spec:
+    podSelector: {}
+    policyTypes: [Egress]
+    egress:
+      - to:
+          - podSelector: {}
+      - to:
+          - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+            podSelector: { matchLabels: { k8s-app: kube-dns } }
+        ports:
+          - { protocol: UDP, port: 53 }
+          - { protocol: TCP, port: 53 }
+  YAML
+wrong:
+  - title: Port 53 to anywhere
+    fails: dns-target
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: egress-dns
+        namespace: mt-dns-locked
+      spec:
+        podSelector: {}
+        policyTypes: [Egress]
+        egress:
+          - to:
+              - podSelector: {}
+          - ports:
+              - { protocol: UDP, port: 53 }
+              - { protocol: TCP, port: 53 }
+      YAML

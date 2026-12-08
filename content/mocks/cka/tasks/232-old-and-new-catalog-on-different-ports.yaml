@@ -1,0 +1,125 @@
+format: task
+id: cka-mt-old-and-new-catalog-on-different-ports
+title: Old and new catalog on different ports
+competency: cka/servicing-networking/connectivity-between-pods
+difficulty: difficult
+points: 8
+minutes: 9
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Service, named ports"
+  url: https://kubernetes.io/docs/concepts/services-networking/service/#field-spec-ports
+setup: |
+  kubectl create namespace mt-catalog-move2
+  timeout 60 sh -c 'until kubectl -n mt-catalog-move2 get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: catalog-new-conf
+    namespace: mt-catalog-move2
+  data:
+    default.conf: |
+      server { listen 8080; location / { default_type text/plain; return 200 "catalog new\n"; } }
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: catalog-old-conf
+    namespace: mt-catalog-move2
+  data:
+    default.conf: |
+      server { listen 80; location / { default_type text/plain; return 200 "catalog old\n"; } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog-old
+    namespace: mt-catalog-move2
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: catalog, version: old }
+    template:
+      metadata:
+        labels: { app: catalog, version: old }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts: [{ name: conf, mountPath: /etc/nginx/conf.d }]
+        volumes:
+          - name: conf
+            configMap: { name: catalog-old-conf }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog-new
+    namespace: mt-catalog-move2
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: catalog, version: new }
+    template:
+      metadata:
+        labels: { app: catalog, version: new }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts: [{ name: conf, mountPath: /etc/nginx/conf.d }]
+        volumes:
+          - name: conf
+            configMap: { name: catalog-new-conf }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: catalog
+    namespace: mt-catalog-move2
+  spec:
+    selector: { app: catalog }
+    ports: [{ port: 80, targetPort: 80 }]
+  YAML
+  kubectl -n mt-catalog-move2 run client --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-catalog-move2 rollout status deployment/catalog-old --timeout=150s
+  kubectl -n mt-catalog-move2 rollout status deployment/catalog-new --timeout=150s
+  kubectl -n mt-catalog-move2 wait --for=condition=Ready pod/client --timeout=120s
+body: |
+  The catalog in the namespace `mt-catalog-move2` is being migrated: the Deployment `catalog-old` serves on port `80`, the new
+  `catalog-new` on port `8080`. The Service `catalog` selects the pods of both (label `app=catalog`) but about half of
+  the requests to it fail.
+
+  Make **one** Service `catalog` (port `80`) reach the pods of both versions, each on its own port, without a second
+  Service and without changing what the apps listen on. All requests to `http://catalog` must succeed.
+hints:
+  - "A named `targetPort` is looked up in each pod separately."
+checks:
+  - id: all
+    description: Every request succeeds and both versions answer
+    failMessage: "Requests to http://catalog still fail, or do not reach both versions."
+    wait: 60s
+    script: |
+      out=$(kubectl -n mt-catalog-move2 exec client -- sh -c 'for i in $(seq 1 30); do wget -qO- -T 2 http://catalog || echo FAILED; done')
+      [ "$(echo "$out" | grep -c FAILED)" = 0 ]
+      echo "$out" | grep -qx 'catalog old'
+      echo "$out" | grep -qx 'catalog new' 
+  - id: named
+    description: The Service targets a named port
+    failMessage: "The Service catalog does not use a named targetPort."
+    script: |
+      kubectl -n mt-catalog-move2 get service catalog -o json | jq -e '[.spec.ports[] | select(.port == 80 and (.targetPort | type) == "string")] | length == 1' >/dev/null
+solution: |
+  kubectl -n mt-catalog-move2 patch deployment catalog-old --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/ports","value":[{"name":"http","containerPort":80}]}]'
+  kubectl -n mt-catalog-move2 patch deployment catalog-new --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/ports","value":[{"name":"http","containerPort":8080}]}]'
+  kubectl -n mt-catalog-move2 patch service catalog --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":"http"}]'
+  kubectl -n mt-catalog-move2 rollout status deployment/catalog-old --timeout=150s
+  kubectl -n mt-catalog-move2 rollout status deployment/catalog-new --timeout=150s
+wrong:
+  - title: Only the new port
+    fails: all
+    script: |
+      kubectl -n mt-catalog-move2 patch service catalog --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":8080}]' 

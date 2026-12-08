@@ -1,0 +1,67 @@
+format: task
+id: cka-mt-look-inside-the-secure-api
+title: Look inside the secure API
+competency: cka/servicing-networking/connectivity-between-pods
+difficulty: difficult
+points: 7
+minutes: 8
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Debugging with an ephemeral debug container"
+  url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/#ephemeral-container
+setup: |
+  kubectl create namespace mt-net-debug
+  timeout 60 sh -c 'until kubectl -n mt-net-debug get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  token=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  kubectl -n mt-net-debug create configmap secure-api-conf --from-literal=default.conf="server { listen 8457; location /token { default_type text/plain; return 200 \"$token\n\"; } }"
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: secure-api
+    namespace: mt-net-debug
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: api
+        image: nginx:1.29-alpine
+        volumeMounts: [{ name: conf, mountPath: /etc/nginx/conf.d }]
+    volumes:
+      - name: conf
+        configMap: { name: secure-api-conf }
+  YAML
+  kubectl -n mt-net-debug wait --for=condition=Ready pod/secure-api --timeout=120s
+workstationSetup: |
+  mkdir -p mt-net
+body: |
+  The pod `secure-api` in the namespace `mt-net-debug` serves a token on `http://localhost:8457/token`, reachable only from inside
+  the pod. Treat its container as having no shell and no tools: you may not `kubectl exec` into it.
+
+  Attach an **ephemeral debug container** named `netcheck` (image `busybox:1.37`) to `secure-api`, fetch the token from
+  inside the pod's network namespace, and write it to `~/mt-net/token.txt` (just the token).
+hints:
+  - "`kubectl debug -it <pod> --image=... --container=<name>`"
+  - "An ephemeral container shares the pod's network namespace, so `localhost` is the pod."
+checks:
+  - id: debug
+    description: netcheck was attached
+    failMessage: "The pod secure-api has no ephemeral container netcheck with busybox:1.37."
+    script: |
+      kubectl -n mt-net-debug get pod secure-api -o json | jq -e '[.spec.ephemeralContainers[]? | select(.name == "netcheck" and .image == "busybox:1.37")] | length == 1' >/dev/null
+  - id: token
+    runIn: workstation
+    description: token.txt holds the token
+    failMessage: "~/mt-net/token.txt does not hold the token served on localhost:8457."
+    script: |
+      t=$(kubectl --context {{cluster}} -n mt-net-debug get configmap secure-api-conf -o jsonpath='{.data.default\.conf}' | sed -n 's/.*return 200 "\([0-9a-f]*\).*/\1/p')
+      [ -n "$t" ]
+      [ "$(sed 's/\r$//' /home/candidate/mt-net/token.txt | sed '/^$/d')" = "$t" ]
+solution: |
+  kubectl -n mt-net-debug debug secure-api --image=busybox:1.37 --container=netcheck -- sleep 1d
+  timeout 60 sh -c 'until kubectl -n mt-net-debug get pod secure-api -o jsonpath="{.status.ephemeralContainerStatuses[0].state.running}" | grep -q .; do sleep 2; done'
+  kubectl -n mt-net-debug exec secure-api -c netcheck -- wget -qO- http://localhost:8457/token > ~/mt-net/token.txt
+wrong:
+  - title: Token fetched, no debug container
+    fails: debug
+    script: |
+      kubectl -n mt-net-debug exec secure-api -c api -- wget -qO- http://localhost:8457/token > ~/mt-net/token.txt

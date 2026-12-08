@@ -1,0 +1,148 @@
+format: task
+id: cka-mt-the-coupon-route-goes-nowhere
+title: The coupon route goes nowhere
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: difficult
+points: 7
+minutes: 8
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: HTTPRoute status"
+  url: https://gateway-api.sigs.k8s.io/api-types/httproute/#status
+setup: |
+  kubectl create namespace mt-route-fix
+  kubectl create namespace mt-route-fix-edge
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: coupons-echo
+    namespace: mt-route-fix
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=coupons path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: coupons
+    namespace: mt-route-fix
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: coupons }
+    template:
+      metadata:
+        labels: { app: coupons }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: coupons-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: coupons
+    namespace: mt-route-fix
+  spec:
+    selector: { app: coupons }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: edge-gw
+    namespace: mt-route-fix-edge
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes:
+          namespaces:
+            from: All
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: coupons
+    namespace: mt-route-fix
+  spec:
+    parentRefs:
+      - name: edge-gw
+    hostnames: [route-fix.larkspur.example]
+    rules:
+      - backendRefs:
+          - { name: coupons, port: 8080 }
+  YAML
+  kubectl -n mt-route-fix rollout status deployment/coupons --timeout=150s
+body: |
+  The HTTPRoute `coupons` in the namespace `mt-route-fix` should publish the Service `coupons` as `route-fix.larkspur.example` through the shared
+  Gateway `edge-gw` (namespace `mt-route-fix-edge`), but `curl -H 'Host: route-fix.larkspur.example' http://{{cluster}}/` gets nothing from the coupon app.
+
+  Find what is wrong with the route and fix the **route** (not the Gateway or the Service).
+hints:
+  - "`kubectl describe httproute coupons` shows the status per parent; `kubectl get svc coupons` shows the real port."
+checks:
+  - id: accepted
+    description: The route is accepted and resolved
+    failMessage: "The HTTPRoute coupons is not Accepted with ResolvedRefs by edge-gw."
+    wait: 45s
+    script: |
+      kubectl -n mt-route-fix get httproute coupons -o json | jq -e '[.status.parents[]? | select(.parentRef.name == "edge-gw") | .conditions[] | select((.type == "Accepted" or .type == "ResolvedRefs") and .status == "True")] | length == 2' >/dev/null
+  - id: reaches
+    description: The coupon app answers
+    failMessage: "route-fix.larkspur.example does not reach the coupon app."
+    wait: 45s
+    script: |
+      curl -s -m 5 -H 'Host: route-fix.larkspur.example' http://{{cluster}}/c/1 | grep -qx 'app=coupons path=/c/1'
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: coupons
+    namespace: mt-route-fix
+  spec:
+    parentRefs:
+      - name: edge-gw
+        namespace: mt-route-fix-edge
+    hostnames: [route-fix.larkspur.example]
+    rules:
+      - backendRefs:
+          - { name: coupons, port: 80 }
+  YAML
+wrong:
+  - title: Only the Gateway namespace fixed
+    fails: reaches
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: coupons
+        namespace: mt-route-fix
+      spec:
+        parentRefs:
+          - name: edge-gw
+            namespace: mt-route-fix-edge
+        hostnames: [route-fix.larkspur.example]
+        rules:
+          - backendRefs:
+              - { name: coupons, port: 8080 }
+      YAML

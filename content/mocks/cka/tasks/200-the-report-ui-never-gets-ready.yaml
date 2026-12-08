@@ -1,0 +1,67 @@
+format: task
+id: cka-mt-the-report-ui-never-gets-ready
+title: The report UI never gets ready
+competency: cka/servicing-networking/connectivity-between-pods
+difficulty: normal
+points: 5
+minutes: 5
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: DNS for Services and Pods"
+  url: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#namespaces-of-services
+setup: |
+  kubectl create namespace mt-net-report-ui
+  kubectl create namespace mt-net-reports
+  timeout 60 sh -c 'until kubectl -n mt-net-report-ui get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-net-reports create deployment reports-api --image=nginx:1.29-alpine
+  kubectl -n mt-net-reports expose deployment reports-api --port=8080 --target-port=80
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: report-ui
+    namespace: mt-net-report-ui
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: report-ui }
+    template:
+      metadata:
+        labels: { app: report-ui }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: ui
+            image: busybox:1.37
+            env:
+              - { name: BACKEND_URL, value: "http://reports-api:8080" }
+            command: [sh, -c, 'sleep 1d']
+            readinessProbe:
+              exec: { command: [sh, -c, 'wget -qO /dev/null -T 2 "$BACKEND_URL"'] }
+              periodSeconds: 3
+  YAML
+  kubectl -n mt-net-reports rollout status deployment/reports-api --timeout=150s
+body: |
+  The pod of the Deployment `report-ui` (namespace `mt-net-report-ui`) never becomes ready: its readiness probe fetches
+  `$BACKEND_URL`, which points at `http://reports-api:8080`. The Service `reports-api` (port `8080`) runs in the
+  namespace `mt-net-reports`.
+
+  Fix `BACKEND_URL` in the Deployment so that the pod becomes ready. Don't change the probe or the Service.
+hints:
+  - "A short Service name only resolves inside the client's own namespace."
+checks:
+  - id: ready
+    description: report-ui is ready with the right URL
+    failMessage: "The report-ui pod is not ready, or BACKEND_URL does not point at reports-api in mt-net-reports."
+    wait: 60s
+    script: |
+      [ "$(kubectl -n mt-net-report-ui get deployment report-ui -o jsonpath='{.status.readyReplicas}')" = 1 ]
+      kubectl -n mt-net-report-ui get deployment report-ui -o json | jq -e '.spec.template.spec.containers[0].env[] | select(.name == "BACKEND_URL") | .value | test("^http://reports-api\\.mt-net-reports(\\.svc(\\.cluster\\.local)?)?:8080/?$")' >/dev/null
+solution: |
+  kubectl -n mt-net-report-ui set env deployment/report-ui BACKEND_URL=http://reports-api.mt-net-reports:8080
+  kubectl -n mt-net-report-ui rollout status deployment/report-ui --timeout=150s
+wrong:
+  - title: Port 80
+    fails: ready
+    script: |
+      kubectl -n mt-net-report-ui set env deployment/report-ui BACKEND_URL=http://reports-api.mt-net-reports

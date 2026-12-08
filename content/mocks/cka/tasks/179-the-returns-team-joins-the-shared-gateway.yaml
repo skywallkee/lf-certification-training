@@ -1,0 +1,149 @@
+format: task
+id: cka-mt-the-returns-team-joins-the-shared-gateway
+title: The returns team joins the shared Gateway
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: normal
+points: 6
+minutes: 7
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: Cross-namespace routing"
+  url: https://gateway-api.sigs.k8s.io/guides/multiple-ns/
+setup: |
+  kubectl create namespace mt-shared-edge
+  kubectl create namespace mt-returns-team
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: returns-echo
+    namespace: mt-returns-team
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=returns path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: returns
+    namespace: mt-returns-team
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: returns }
+    template:
+      metadata:
+        labels: { app: returns }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: returns-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: returns
+    namespace: mt-returns-team
+  spec:
+    selector: { app: returns }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: shared-gw
+    namespace: mt-shared-edge
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes:
+          namespaces:
+            from: Selector
+            selector:
+              matchLabels: { edge-access: "true" }
+  YAML
+  kubectl -n mt-returns-team rollout status deployment/returns --timeout=150s
+body: |
+  The platform team runs the Gateway `shared-gw` in the namespace `mt-shared-edge`. It accepts routes only from namespaces
+  that the platform team has approved by a label (see its `allowedRoutes`).
+
+  The returns team runs the Service `returns` (port `80`) in the namespace `mt-returns-team`.
+
+  1. Approve `mt-returns-team` for `shared-gw`.
+  2. Create an HTTPRoute `returns` in `mt-returns-team` that attaches to `shared-gw` and sends the host `returns-team.larkspur.example` to `returns`.
+
+  Test with `curl -H 'Host: returns-team.larkspur.example' http://{{cluster}}/`.
+hints:
+  - "`kubectl get gateway shared-gw -n mt-shared-edge -o yaml` shows which namespaces may attach."
+  - "A parentRef to a Gateway in another namespace needs its `namespace`."
+checks:
+  - id: accepted
+    description: The route is accepted by shared-gw
+    failMessage: "The HTTPRoute returns in mt-returns-team is not accepted by shared-gw."
+    wait: 30s
+    script: |
+      kubectl -n mt-returns-team get httproute returns -o jsonpath='{range .status.parents[*]}{.parentRef.name}={.conditions[?(@.type=="Accepted")].status}{"\n"}{end}' | grep -qx 'shared-gw=True' 
+  - id: reaches
+    description: returns-team.larkspur.example reaches returns
+    failMessage: "A request for returns-team.larkspur.example does not reach the returns app."
+    wait: 30s
+    script: |
+      curl -s -m 5 -H 'Host: returns-team.larkspur.example' http://{{cluster}}/label/4 | grep -qx 'app=returns path=/label/4'
+  - id: gateway
+    description: shared-gw is unchanged
+    failMessage: "The Gateway shared-gw was changed; approve the namespace instead."
+    script: |
+      kubectl -n mt-shared-edge get gateway shared-gw -o json | jq -e '.spec.listeners[0].allowedRoutes.namespaces.from == "Selector"' >/dev/null
+solution: |
+  kubectl label namespace mt-returns-team edge-access=true
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: returns
+    namespace: mt-returns-team
+  spec:
+    parentRefs:
+      - name: shared-gw
+        namespace: mt-shared-edge
+    hostnames: [returns-team.larkspur.example]
+    rules:
+      - backendRefs:
+          - { name: returns, port: 80 }
+  YAML
+wrong:
+  - title: Route without the label
+    fails: accepted
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: returns
+        namespace: mt-returns-team
+      spec:
+        parentRefs:
+          - name: shared-gw
+            namespace: mt-shared-edge
+        hostnames: [returns-team.larkspur.example]
+        rules:
+          - backendRefs:
+              - { name: returns, port: 80 }
+      YAML

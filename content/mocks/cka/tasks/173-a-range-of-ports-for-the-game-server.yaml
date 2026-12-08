@@ -1,0 +1,113 @@
+format: task
+id: cka-mt-a-range-of-ports-for-the-game-server
+title: A range of ports for the loyalty game
+competency: cka/servicing-networking/define-enforce-network-policies
+difficulty: normal
+points: 6
+minutes: 6
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Targeting a range of ports"
+  url: https://kubernetes.io/docs/concepts/services-networking/network-policies/#targeting-a-range-of-ports
+setup: |
+  kubectl create namespace mt-loyalty-game
+  timeout 60 sh -c 'until kubectl -n mt-loyalty-game get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: game-conf
+    namespace: mt-loyalty-game
+  data:
+    default.conf: |
+      server { listen 8001; location / { default_type text/plain; return 200 "room 1\n"; } }
+      server { listen 8009; location / { default_type text/plain; return 200 "room 9\n"; } }
+      server { listen 8090; location / { default_type text/plain; return 200 "debug\n"; } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: game-server
+    namespace: mt-loyalty-game
+    labels: { app: game-server }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        volumeMounts: [{ name: conf, mountPath: /etc/nginx/conf.d }]
+    volumes:
+      - name: conf
+        configMap: { name: game-conf }
+  YAML
+  kubectl -n mt-loyalty-game run player --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-loyalty-game wait --for=condition=Ready pod --all --timeout=120s
+body: |
+  The pod `game-server` in the namespace `mt-loyalty-game` opens one TCP port per game room, somewhere between
+  `8000` and `8010`, and a debug port `8090`.
+
+  Create a NetworkPolicy `game-rooms` in `mt-loyalty-game` that lets any pod of the namespace reach `game-server`
+  on **TCP ports `8000` to `8010`** with a single port rule, and nothing else.
+hints:
+  - "A port rule can have `port` and `endPort`."
+checks:
+  - id: rooms
+    description: The rooms are reachable
+    failMessage: The player cannot reach game-server on ports 8001 and 8009.
+    wait: 30s
+    script: |
+      ip=$(kubectl -n mt-loyalty-game get pod game-server -o jsonpath='{.status.podIP}')
+      kubectl -n mt-loyalty-game exec player -- wget -qO /dev/null -T 3 "http://$ip:8001"
+      kubectl -n mt-loyalty-game exec player -- wget -qO /dev/null -T 3 "http://$ip:8009"
+  - id: debug
+    description: The debug port is closed
+    failMessage: The player can still reach the debug port 8090.
+    wait: 30s
+    script: |
+      ip=$(kubectl -n mt-loyalty-game get pod game-server -o jsonpath='{.status.podIP}')
+      kubectl -n mt-loyalty-game exec player -- wget -qO /dev/null -T 3 "http://$ip:8001"
+      ! kubectl -n mt-loyalty-game exec player -- wget -qO /dev/null -T 3 "http://$ip:8090"
+  - id: range
+    description: One rule with port 8000 and endPort 8010
+    failMessage: The NetworkPolicy game-rooms does not have a TCP port rule from 8000 to 8010 (endPort) for app=game-server.
+    script: |
+      kubectl -n mt-loyalty-game get networkpolicy game-rooms -o json | jq -e '.spec.podSelector.matchLabels.app == "game-server"
+        and ([.spec.ingress[].ports[]? | select(.port == 8000 and .endPort == 8010)] | length == 1)' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: game-rooms
+    namespace: mt-loyalty-game
+  spec:
+    podSelector:
+      matchLabels: { app: game-server }
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - podSelector: {}
+        ports:
+          - { protocol: TCP, port: 8000, endPort: 8010 }
+  YAML
+wrong:
+  - title: Only the two known rooms
+    fails: range
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: game-rooms
+        namespace: mt-loyalty-game
+      spec:
+        podSelector:
+          matchLabels: { app: game-server }
+        policyTypes: [Ingress]
+        ingress:
+          - from:
+              - podSelector: {}
+            ports:
+              - { protocol: TCP, port: 8001 }
+              - { protocol: TCP, port: 8009 }
+      YAML

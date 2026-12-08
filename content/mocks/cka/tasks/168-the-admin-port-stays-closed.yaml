@@ -1,0 +1,112 @@
+format: task
+id: cka-mt-the-admin-port-stays-closed
+title: The admin port stays closed
+competency: cka/servicing-networking/define-enforce-network-policies
+difficulty: normal
+points: 6
+minutes: 6
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Network Policies"
+  url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+setup: |
+  kubectl create namespace mt-gift-api
+  timeout 60 sh -c 'until kubectl -n mt-gift-api get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: gift-api-conf
+    namespace: mt-gift-api
+  data:
+    default.conf: |
+      server { listen 80;   location / { default_type text/plain; return 200 "gift api\n"; } }
+      server { listen 8080; location / { default_type text/plain; return 200 "gift admin\n"; } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: gift-api
+    namespace: mt-gift-api
+    labels: { app: gift-api }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        volumeMounts: [{ name: conf, mountPath: /etc/nginx/conf.d }]
+    volumes:
+      - name: conf
+        configMap: { name: gift-api-conf }
+  YAML
+  kubectl -n mt-gift-api run storefront --image=busybox:1.37 --labels=app=storefront -- sleep 1d
+  kubectl -n mt-gift-api run intruder --image=busybox:1.37 --labels=app=intruder -- sleep 1d
+  kubectl -n mt-gift-api wait --for=condition=Ready pod --all --timeout=120s
+body: |
+  The pod `gift-api` in the namespace `mt-gift-api` serves the API on port `80` and an admin page on port `8080`.
+
+  Create a NetworkPolicy `gift-api-ingress` in `mt-gift-api` so that `gift-api` accepts connections **only from
+  pods labelled `app=storefront`**, and from them **only on port `80`**. The admin port stays closed to everyone.
+  Test with the pods `storefront` and `intruder`, for example
+  `kubectl -n mt-gift-api exec storefront -- wget -qO- -T 3 http://<gift-api pod IP>:8080`.
+checks:
+  - id: storefront
+    description: storefront reaches the API on port 80
+    failMessage: storefront cannot reach gift-api on port 80.
+    wait: 30s
+    script: |
+      ip=$(kubectl -n mt-gift-api get pod gift-api -o jsonpath='{.status.podIP}')
+      kubectl -n mt-gift-api exec storefront -- wget -qO- -T 3 "http://$ip" | grep -q 'gift api'
+  - id: admin
+    description: Nobody reaches the admin port
+    failMessage: storefront can reach the admin port 8080 of gift-api.
+    wait: 30s
+    script: |
+      ip=$(kubectl -n mt-gift-api get pod gift-api -o jsonpath='{.status.podIP}')
+      kubectl -n mt-gift-api exec storefront -- wget -qO /dev/null -T 3 "http://$ip"
+      ! kubectl -n mt-gift-api exec storefront -- wget -qO /dev/null -T 3 "http://$ip:8080"
+  - id: intruder
+    description: Other pods are refused
+    failMessage: The pod intruder can reach gift-api on port 80.
+    wait: 30s
+    script: |
+      ip=$(kubectl -n mt-gift-api get pod gift-api -o jsonpath='{.status.podIP}')
+      kubectl -n mt-gift-api exec storefront -- wget -qO /dev/null -T 3 "http://$ip"
+      ! kubectl -n mt-gift-api exec intruder -- wget -qO /dev/null -T 3 "http://$ip"
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: gift-api-ingress
+    namespace: mt-gift-api
+  spec:
+    podSelector:
+      matchLabels: { app: gift-api }
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - podSelector:
+              matchLabels: { app: storefront }
+        ports:
+          - { protocol: TCP, port: 80 }
+  YAML
+wrong:
+  - title: No port in the rule
+    fails: admin
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: gift-api-ingress
+        namespace: mt-gift-api
+      spec:
+        podSelector:
+          matchLabels: { app: gift-api }
+        policyTypes: [Ingress]
+        ingress:
+          - from:
+              - podSelector:
+                  matchLabels: { app: storefront }
+      YAML

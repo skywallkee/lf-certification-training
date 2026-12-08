@@ -1,0 +1,195 @@
+format: task
+id: cka-mt-the-api-under-the-shop-address
+title: The API under the shop's address
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: normal
+points: 6
+minutes: 6
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: HTTP path matching"
+  url: https://gateway-api.sigs.k8s.io/guides/http-routing/
+setup: |
+  kubectl create namespace mt-shop-split
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: storefront-echo
+    namespace: mt-shop-split
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=storefront path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: mt-shop-split
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: storefront }
+    template:
+      metadata:
+        labels: { app: storefront }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: storefront-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: storefront
+    namespace: mt-shop-split
+  spec:
+    selector: { app: storefront }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: orders-api-echo
+    namespace: mt-shop-split
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=orders-api path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: orders-api
+    namespace: mt-shop-split
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: orders-api }
+    template:
+      metadata:
+        labels: { app: orders-api }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: orders-api-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: orders-api
+    namespace: mt-shop-split
+  spec:
+    selector: { app: orders-api }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: shop-gw
+    namespace: mt-shop-split
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes:
+          namespaces:
+            from: Same
+  YAML
+  kubectl -n mt-shop-split rollout status deployment/storefront --timeout=150s
+  kubectl -n mt-shop-split rollout status deployment/orders-api --timeout=150s
+body: |
+  The namespace `mt-shop-split` runs two apps, each behind a Service on port `80`: `storefront` and `orders-api`. The Gateway
+  `shop-gw` accepts HTTP on port 80.
+
+  Create an HTTPRoute `shop-split` in `mt-shop-split` for the host `shop-split.larkspur.example` on `shop-gw` that sends:
+
+  - every path that starts with **`/api`** (such as `/api/orders/7`) to `orders-api`;
+  - **everything else** to `storefront`.
+
+  Test with `curl -H 'Host: shop-split.larkspur.example' http://{{cluster}}/api/orders/7`.
+hints:
+  - "One route can have several rules; the most specific match wins."
+checks:
+  - id: api
+    description: /api paths reach orders-api
+    failMessage: A request for shop-split.larkspur.example/api/orders/7 does not reach orders-api.
+    wait: 30s
+    script: |
+      curl -s -m 5 -H 'Host: shop-split.larkspur.example' http://{{cluster}}/api/orders/7 | grep -qx 'app=orders-api path=/api/orders/7'
+  - id: rest
+    description: Other paths reach the storefront
+    failMessage: A request for shop-split.larkspur.example/tents/2 does not reach the storefront.
+    wait: 30s
+    script: |
+      curl -s -m 5 -H 'Host: shop-split.larkspur.example' http://{{cluster}}/tents/2 | grep -qx 'app=storefront path=/tents/2'
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: shop-split
+    namespace: mt-shop-split
+  spec:
+    parentRefs:
+      - name: shop-gw
+    hostnames: [shop-split.larkspur.example]
+    rules:
+      - matches:
+          - path: { type: PathPrefix, value: /api }
+        backendRefs:
+          - { name: orders-api, port: 80 }
+      - backendRefs:
+          - { name: storefront, port: 80 }
+  YAML
+wrong:
+  - title: An exact match for /api
+    fails: api
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: shop-split
+        namespace: mt-shop-split
+      spec:
+        parentRefs:
+          - name: shop-gw
+        hostnames: [shop-split.larkspur.example]
+        rules:
+          - matches:
+              - path: { type: Exact, value: /api }
+            backendRefs:
+              - { name: orders-api, port: 80 }
+          - backendRefs:
+              - { name: storefront, port: 80 }
+      YAML

@@ -1,0 +1,112 @@
+format: task
+id: cka-mt-a-service-for-the-old-till-server
+title: A Service for the old till server
+competency: cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+difficulty: normal
+points: 6
+minutes: 7
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Services without selectors"
+  url: https://kubernetes.io/docs/concepts/services-networking/service/#services-without-selectors
+setup: |
+  kubectl create namespace mt-old-tills
+  kubectl -n mt-old-tills create configmap till-page --from-literal=index.html='app=old-till-server'
+  timeout 60 sh -c 'until kubectl -n mt-old-tills get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: old-till-server
+    namespace: mt-old-tills
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        volumeMounts: [{ name: page, mountPath: /usr/share/nginx/html }]
+    volumes:
+      - name: page
+        configMap: { name: till-page }
+  YAML
+  kubectl -n mt-old-tills run client --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-old-tills wait --for=condition=Ready pod/old-till-server pod/client --timeout=120s
+workstationSetup: |
+  mkdir -p mt-old-tills
+body: |
+  The old till server is not managed by Kubernetes labels; it only has a fixed address. In this cluster it is
+  played by the pod `old-till-server` in the namespace `mt-old-tills`: treat it as a plain IP address on port `80`.
+
+  1. Create a Service `old-tills` in `mt-old-tills` on port `80` **without a selector**.
+  2. Point it at the IP address of `old-till-server`, port `80`, with an EndpointSlice you create yourself.
+
+  Write your EndpointSlice manifest to `~/mt-old-tills/endpointslice.yaml` as well.
+hints:
+  - "An EndpointSlice is tied to its Service by the label `kubernetes.io/service-name`."
+  - "Its port must have the same name as the Service port (no name on both is fine)."
+checks:
+  - id: service
+    description: old-tills is a Service without a selector
+    failMessage: The Service old-tills is missing, has a selector, or does not listen on port 80.
+    script: |
+      kubectl -n mt-old-tills get service old-tills -o json | jq -e '(.spec.selector // {} | length) == 0 and ([.spec.ports[] | select(.port == 80)] | length == 1)' >/dev/null
+  - id: reaches
+    description: old-tills reaches the old till server
+    failMessage: http://old-tills.mt-old-tills does not reach the old till server.
+    wait: 30s
+    script: |
+      ip=$(kubectl -n mt-old-tills get pod old-till-server -o jsonpath='{.status.podIP}')
+      kubectl -n mt-old-tills get endpointslices -l kubernetes.io/service-name=old-tills -o json | jq -e --arg ip "$ip" '[.items[].endpoints[]?.addresses[] | select(. == $ip)] | length >= 1' >/dev/null
+      kubectl -n mt-old-tills exec client -- wget -qO- -T 3 http://old-tills | grep -q 'app=old-till-server'
+  - id: file
+    runIn: workstation
+    description: The manifest was saved
+    failMessage: ~/mt-old-tills/endpointslice.yaml does not hold an EndpointSlice for the Service old-tills.
+    script: |
+      grep -q 'kind: *EndpointSlice' /home/candidate/mt-old-tills/endpointslice.yaml
+      grep -q 'kubernetes.io/service-name: *"\?old-tills' /home/candidate/mt-old-tills/endpointslice.yaml
+solution: |
+  kubectl -n mt-old-tills create service clusterip old-tills --tcp=80:80
+  kubectl -n mt-old-tills patch service old-tills --type=json -p '[{"op":"remove","path":"/spec/selector"}]'
+  ip=$(kubectl -n mt-old-tills get pod old-till-server -o jsonpath='{.status.podIP}')
+  cat > ~/mt-old-tills/endpointslice.yaml <<YAML
+  apiVersion: discovery.k8s.io/v1
+  kind: EndpointSlice
+  metadata:
+    name: old-tills-1
+    namespace: mt-old-tills
+    labels:
+      kubernetes.io/service-name: old-tills
+  addressType: IPv4
+  ports:
+    - name: 80-80
+      port: 80
+      protocol: TCP
+  endpoints:
+    - addresses: ["$ip"]
+  YAML
+  kubectl apply -f ~/mt-old-tills/endpointslice.yaml
+wrong:
+  - title: The EndpointSlice port has another name
+    fails: reaches
+    script: |
+      kubectl -n mt-old-tills create service clusterip old-tills --tcp=80:80
+      kubectl -n mt-old-tills patch service old-tills --type=json -p '[{"op":"remove","path":"/spec/selector"}]'
+      ip=$(kubectl -n mt-old-tills get pod old-till-server -o jsonpath='{.status.podIP}')
+      cat > ~/mt-old-tills/endpointslice.yaml <<YAML
+      apiVersion: discovery.k8s.io/v1
+      kind: EndpointSlice
+      metadata:
+        name: old-tills-1
+        namespace: mt-old-tills
+        labels:
+          kubernetes.io/service-name: old-tills
+      addressType: IPv4
+      ports:
+        - name: http
+          port: 80
+          protocol: TCP
+      endpoints:
+        - addresses: ["$ip"]
+      YAML
+      kubectl apply -f ~/mt-old-tills/endpointslice.yaml

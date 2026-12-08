@@ -1,0 +1,259 @@
+format: task
+id: cka-mt-writes-reads-and-previews
+title: Writes, reads and previews
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: difficult
+points: 7
+minutes: 8
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: HTTPRouteMatch"
+  url: https://gateway-api.sigs.k8s.io/reference/spec/#httproutematch
+setup: |
+  kubectl create namespace mt-orders-split
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: orders-read-echo
+    namespace: mt-orders-split
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=orders-read path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: orders-read
+    namespace: mt-orders-split
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: orders-read }
+    template:
+      metadata:
+        labels: { app: orders-read }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: orders-read-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: orders-read
+    namespace: mt-orders-split
+  spec:
+    selector: { app: orders-read }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: orders-write-echo
+    namespace: mt-orders-split
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=orders-write path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: orders-write
+    namespace: mt-orders-split
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: orders-write }
+    template:
+      metadata:
+        labels: { app: orders-write }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: orders-write-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: orders-write
+    namespace: mt-orders-split
+  spec:
+    selector: { app: orders-write }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: orders-preview-echo
+    namespace: mt-orders-split
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=orders-preview path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: orders-preview
+    namespace: mt-orders-split
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: orders-preview }
+    template:
+      metadata:
+        labels: { app: orders-preview }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: orders-preview-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: orders-preview
+    namespace: mt-orders-split
+  spec:
+    selector: { app: orders-preview }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: orders-gw
+    namespace: mt-orders-split
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes:
+          namespaces:
+            from: Same
+  YAML
+  kubectl -n mt-orders-split rollout status deployment/orders-read --timeout=150s
+  kubectl -n mt-orders-split rollout status deployment/orders-write --timeout=150s
+  kubectl -n mt-orders-split rollout status deployment/orders-preview --timeout=150s
+body: |
+  Create an HTTPRoute `orders` in the namespace `mt-orders-split` on the Gateway `orders-gw` for the host `orders-split.larkspur.example` that sends:
+
+  - every **`POST`** request to the Service `orders-write`;
+  - other requests with the query parameter **`preview=true`** to `orders-preview`;
+  - everything else to `orders-read`.
+
+  All three Services listen on port `80`.
+hints:
+  - "A match can test `method` and `queryParams`."
+checks:
+  - id: write
+    description: POST reaches orders-write
+    failMessage: "A POST request does not reach orders-write."
+    wait: 45s
+    script: |
+      curl -s -m 5 -X POST -H 'Host: orders-split.larkspur.example' http://{{cluster}}/orders | grep -qx 'app=orders-write path=/orders'
+  - id: preview
+    description: preview=true reaches orders-preview
+    failMessage: "A GET with preview=true does not reach orders-preview."
+    wait: 45s
+    script: |
+      curl -s -m 5 -H 'Host: orders-split.larkspur.example' 'http://{{cluster}}/orders?preview=true' | grep -qx 'app=orders-preview path=/orders?preview=true'
+  - id: read
+    description: Other GETs reach orders-read
+    failMessage: "A plain GET does not reach orders-read."
+    wait: 45s
+    script: |
+      curl -s -m 5 -H 'Host: orders-split.larkspur.example' http://{{cluster}}/orders/4 | grep -qx 'app=orders-read path=/orders/4'
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: orders
+    namespace: mt-orders-split
+  spec:
+    parentRefs:
+      - name: orders-gw
+    hostnames: [orders-split.larkspur.example]
+    rules:
+      - matches:
+          - method: POST
+        backendRefs:
+          - { name: orders-write, port: 80 }
+      - matches:
+          - queryParams:
+              - { name: preview, value: "true" }
+        backendRefs:
+          - { name: orders-preview, port: 80 }
+      - backendRefs:
+          - { name: orders-read, port: 80 }
+  YAML
+wrong:
+  - title: PUT instead of POST
+    fails: write
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: orders
+        namespace: mt-orders-split
+      spec:
+        parentRefs:
+          - name: orders-gw
+        hostnames: [orders-split.larkspur.example]
+        rules:
+          - matches:
+              - method: PUT
+            backendRefs:
+              - { name: orders-write, port: 80 }
+          - matches:
+              - queryParams:
+                  - { name: preview, value: "true" }
+            backendRefs:
+              - { name: orders-preview, port: 80 }
+          - backendRefs:
+              - { name: orders-read, port: 80 }
+      YAML

@@ -1,0 +1,143 @@
+format: task
+id: cka-mt-a-gateway-for-the-menu
+title: A Gateway for the digital menu
+competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+difficulty: normal
+points: 6
+minutes: 6
+images: [nginx:1.29-alpine, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: Gateway"
+  url: https://gateway-api.sigs.k8s.io/api-types/gateway/
+setup: |
+  kubectl create namespace mt-menu-gw
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: menu-echo
+    namespace: mt-menu-gw
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=menu path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: menu
+    namespace: mt-menu-gw
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: menu }
+    template:
+      metadata:
+        labels: { app: menu }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: menu-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: menu
+    namespace: mt-menu-gw
+  spec:
+    selector: { app: menu }
+    ports:
+      - port: 80
+        targetPort: 80
+  ---
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: menu
+    namespace: mt-menu-gw
+  spec:
+    parentRefs:
+      - name: menu-gw
+    hostnames: [menu.larkspur.example]
+    rules:
+      - backendRefs:
+          - { name: menu, port: 80 }
+  YAML
+  kubectl -n mt-menu-gw rollout status deployment/menu --timeout=150s
+body: |
+  The namespace `mt-menu-gw` has an HTTPRoute `menu` that refers to a Gateway `menu-gw`, which does not exist yet.
+
+  Create the Gateway `menu-gw` in `mt-menu-gw`:
+
+  - GatewayClass `traefik`;
+  - one listener named `http`, protocol `HTTP`, port `80`, only for the host name **`menu.larkspur.example`**;
+  - it accepts routes from its own namespace only.
+
+  Then check that `curl -H 'Host: menu.larkspur.example' http://{{cluster}}/` reaches the menu.
+hints:
+  - "`kubectl get gatewayclass` lists the classes."
+checks:
+  - id: gateway
+    description: menu-gw has the listener asked for
+    failMessage: "The Gateway menu-gw does not have one HTTP listener http on port 80 for menu.larkspur.example from the same namespace, or it is not accepted."
+    wait: 30s
+    script: |
+      kubectl -n mt-menu-gw get gateway menu-gw -o json | jq -e '.spec.gatewayClassName == "traefik" and (.spec.listeners | length == 1)
+        and (.spec.listeners[0] | .name == "http" and .protocol == "HTTP" and .port == 80 and .hostname == "menu.larkspur.example" and ((.allowedRoutes.namespaces.from // "Same") == "Same"))
+        and ([.status.conditions[]? | select(.type == "Accepted" and .status == "True")] | length == 1)' >/dev/null
+  - id: reaches
+    description: The menu answers through the Gateway
+    failMessage: "A request for menu.larkspur.example does not reach the menu."
+    wait: 30s
+    script: |
+      curl -s -m 5 -H 'Host: menu.larkspur.example' http://{{cluster}}/today | grep -qx 'app=menu path=/today'
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: menu-gw
+    namespace: mt-menu-gw
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        hostname: menu.larkspur.example
+        allowedRoutes:
+          namespaces:
+            from: Same
+  YAML
+wrong:
+  - title: A wildcard host name
+    fails: gateway
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      metadata:
+        name: menu-gw
+        namespace: mt-menu-gw
+      spec:
+        gatewayClassName: traefik
+        listeners:
+          - name: http
+            protocol: HTTP
+            port: 80
+            hostname: "*.larkspur.example"
+            allowedRoutes:
+              namespaces:
+                from: Same
+      YAML

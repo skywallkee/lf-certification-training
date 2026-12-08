@@ -1,0 +1,104 @@
+format: task
+id: cka-mt-web-and-metrics-on-one-service
+title: Web and metrics on one Service
+competency: cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+difficulty: normal
+points: 5
+minutes: 5
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Multi-port Services"
+  url: https://kubernetes.io/docs/concepts/services-networking/service/#multi-port-services
+setup: |
+  kubectl create namespace mt-coupons
+  timeout 60 sh -c 'until kubectl -n mt-coupons get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: coupons-conf
+    namespace: mt-coupons
+  data:
+    default.conf: |
+      server { listen 80;   location / { default_type text/plain; return 200 "coupons web\n"; } }
+      server { listen 9113; location / { default_type text/plain; return 200 "coupons_issued_total 42\n"; } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: coupons
+    namespace: mt-coupons
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: coupons }
+    template:
+      metadata:
+        labels: { app: coupons }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts: [{ name: conf, mountPath: /etc/nginx/conf.d }]
+        volumes:
+          - name: conf
+            configMap: { name: coupons-conf }
+  YAML
+  kubectl -n mt-coupons run client --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-coupons rollout status deployment/coupons --timeout=150s
+  kubectl -n mt-coupons wait --for=condition=Ready pod/client --timeout=120s
+body: |
+  The pods of the Deployment `coupons` (namespace `mt-coupons`) serve the shop on port `80` and their metrics on
+  port `9113`.
+
+  Create **one** Service `coupons` in `mt-coupons` with two ports:
+
+  - a port named `http`: port `80` to the pods' port `80`;
+  - a port named `metrics`: port `9100` to the pods' port `9113`.
+hints:
+  - "A Service with more than one port must name every port."
+checks:
+  - id: ports
+    description: coupons has the ports http 80->80 and metrics 9100->9113
+    failMessage: The Service coupons does not have the ports http (80 to 80) and metrics (9100 to 9113), selecting app=coupons.
+    script: |
+      kubectl -n mt-coupons get service coupons -o json | jq -e '.spec.selector == {"app":"coupons"}
+        and ([.spec.ports[] | select(.name == "http" and .port == 80 and (.targetPort | tostring) == "80")] | length == 1)
+        and ([.spec.ports[] | select(.name == "metrics" and .port == 9100 and (.targetPort | tostring) == "9113")] | length == 1)' >/dev/null
+  - id: reaches
+    description: Both ports answer
+    failMessage: coupons.mt-coupons does not answer the shop on port 80 and the metrics on port 9100.
+    wait: 30s
+    script: |
+      kubectl -n mt-coupons exec client -- wget -qO- -T 3 http://coupons | grep -q 'coupons web'
+      kubectl -n mt-coupons exec client -- wget -qO- -T 3 http://coupons:9100 | grep -q coupons_issued_total
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: coupons
+    namespace: mt-coupons
+  spec:
+    selector: { app: coupons }
+    ports:
+      - { name: http, port: 80, targetPort: 80 }
+      - { name: metrics, port: 9100, targetPort: 9113 }
+  YAML
+wrong:
+  - title: Metrics port to 9100 on the pod
+    fails: ports
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: coupons
+        namespace: mt-coupons
+      spec:
+        selector: { app: coupons }
+        ports:
+          - { name: http, port: 80, targetPort: 80 }
+          - { name: metrics, port: 9100, targetPort: 9100 }
+      YAML
