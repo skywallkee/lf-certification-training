@@ -109,6 +109,9 @@ export const en = {
   mocks: {
     title: "Mock exams",
     lead: "Timed mock exams in the format of each real exam. Hands-on certs run on up to three clusters with only the official docs (exam mode gives no feedback until the end; practice mode adds a Check button per task). Knowledge certs get a timed multiple-choice exam.",
+    predefinedTitle: "Predefined exams",
+    predefinedLead: "Fixed mock exams: always the same tasks, clusters and time, so you can retake one and compare your scores.",
+    predefinedEmpty: "No predefined exams yet. They appear here as they are written.",
     examMode: "Exam mode",
     examModeHint: "No hints and no checking along the way. Graded when you submit or time runs out.",
     practiceMode: "Practice mode",

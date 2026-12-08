@@ -9,6 +9,9 @@ test("a learner takes a mock exam in practice mode: prepare, start, check a task
   await page.goto("/mocks");
   await expect(page.getByRole("heading", { name: "Mock exams", level: 1 })).toBeVisible();
   await expectAccessible(page, "Mock catalogue");
+  // Fixed mocks of a cert sit under its "Predefined exams" heading, below the build-your-own card.
+  const predefined = page.getByRole("list", { name: "Predefined exams" }).first();
+  await expect(predefined.getByRole("link", { name: "Sample CKA mock exam (half, 1 hour)" })).toBeVisible();
 
   await page.goto(`/mocks/${MOCK}`);
   await expectAccessible(page, "Mock detail");
