@@ -374,6 +374,8 @@ export class DockerProvider implements LabProvider {
           `[ "$(${kc} kubectl get nodes -o name 2>/dev/null | wc -l)" -ge ${nodeNames.length} ] && ${kc} kubectl wait --for=condition=Ready nodes --all --timeout=5s >/dev/null 2>&1 && [ -z "$(${kc} kubectl get nodes -o jsonpath='{.items[*].spec.taints[*].key}' 2>/dev/null | tr ' ' '\\n' | grep '^node\\.kubernetes\\.io/')" ]`,
           180_000,
           nodeNames.length > 1 ? `the nodes of ${name} did not all become Ready` : `the node of ${name} did not become Ready`,
+          "grader",
+          `${kc} kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}: {.status.conditions[?(@.type=="Ready")].status} {.status.conditions[?(@.type=="Ready")].message} taints={.spec.taints[*].key}; {end}' 2>&1`,
         );
         if (spec.type === "kubeadm") {
           // The cluster's DNS and the default service account, which a lab's first pods need.
@@ -604,6 +606,7 @@ export class DockerProvider implements LabProvider {
     timeoutMs: number,
     message: string,
     where: "grader" | "workstation" = "grader",
+    detail?: string,
   ): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
@@ -611,7 +614,9 @@ export class DockerProvider implements LabProvider {
       if (result.exitCode === 0) return;
       await sleep(500);
     }
-    throw new Error(message);
+    // What the cluster looked like when the wait gave up, so a failed boot says why.
+    const seen = detail ? (await this.exec(sessionId, resources, where, detail, { timeoutMs: 15_000 }).catch(() => ({ exitCode: 1, output: "" }))).output.trim() : "";
+    throw new Error(seen ? `${message} (${seen.slice(-800)})` : message);
   }
 
   /**
