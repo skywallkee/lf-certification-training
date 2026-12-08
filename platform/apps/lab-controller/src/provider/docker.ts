@@ -802,10 +802,15 @@ export function describeClusters(specs: Pick<ClusterSpec, "type">[]): string {
   return parts.join(" and ");
 }
 
-/** The k3s add-ons a lab's clusters start without: Traefik and metrics-server each stay on only for a lab that lists its image. */
+/**
+ * The k3s add-ons a lab's clusters start without: Traefik and metrics-server each stay on only for a lab that lists its
+ * image. Since k3s v1.37 the Gateway API CRDs come from an add-on of their own (a Helm chart, so it leaves a Helm release
+ * and needs the klipper-helm image); it goes with Traefik, so a lab without Traefik starts with no Gateway API CRDs and
+ * no Helm release, as before.
+ */
 export function k3sDisabledAddons(labImages: string[]): string[] {
   return [
-    ...(labImages.includes(TRAEFIK_IMAGE) ? [] : ["traefik"]),
+    ...(labImages.includes(TRAEFIK_IMAGE) ? [] : ["traefik", "gateway-api-crd"]),
     ...(labImages.includes(METRICS_SERVER_IMAGE) ? [] : ["metrics-server"]),
   ];
 }

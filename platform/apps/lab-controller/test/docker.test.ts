@@ -16,8 +16,8 @@ describe("qualifiedImage", () => {
 
 describe("k3sDisabledAddons", () => {
   it("starts clusters without metrics-server unless the lab lists its image", () => {
-    expect(k3sDisabledAddons(["nginx:1.29-alpine"])).toEqual(["traefik", "metrics-server"]);
-    expect(k3sDisabledAddons(["nginx:1.29-alpine", METRICS_SERVER_IMAGE])).toEqual(["traefik"]);
+    expect(k3sDisabledAddons(["nginx:1.29-alpine"])).toEqual(["traefik", "gateway-api-crd", "metrics-server"]);
+    expect(k3sDisabledAddons(["nginx:1.29-alpine", METRICS_SERVER_IMAGE])).toEqual(["traefik", "gateway-api-crd"]);
   });
 
   it("starts clusters without Traefik unless the lab lists its image", () => {
