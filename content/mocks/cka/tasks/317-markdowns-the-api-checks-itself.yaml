@@ -1,0 +1,200 @@
+format: task
+id: cka-mt-markdowns-the-api-checks-itself
+title: Markdowns the API checks itself
+competency: cka/cluster-architecture-installation-configuration/crds-install-configure-operators
+difficulty: difficult
+points: 8
+minutes: 10
+images: []
+doc:
+  title: "Kubernetes docs: Validation rules"
+  url: https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/#validation-rules
+setup: |
+  kubectl create namespace mt-crd-markdowns
+body: |
+  Price markdowns are entered by hand and keep breaking the pricing job. Create a namespaced CRD for the kind
+  `Markdown` (plural `markdowns`, group `pricing.mt-larkspur.example`, version `v1`) whose schema makes the API server reject bad input:
+
+  - `spec.category` is required and must be one of `shoes`, `coats`, `accessories`;
+  - `spec.minPercent` and `spec.maxPercent` are required integers from 0 to 90;
+  - `spec.minPercent` must not be greater than `spec.maxPercent` (a validation rule on `spec`);
+  - `spec.rounding` is an optional string that defaults to `nearest-euro` when it is left out.
+
+  Then create the Markdown `winter-coats` in `mt-crd-markdowns` with category `coats`, minPercent `10`, maxPercent `30`.
+hints:
+  - "Defaults go in the schema (`default:`); rules that compare two fields use `x-kubernetes-validations` with a CEL `rule`."
+  - "Test with `kubectl apply --dry-run=server`."
+checks:
+  - id: object
+    description: winter-coats exists with the default rounding
+    failMessage: "The Markdown winter-coats in mt-crd-markdowns is missing, has other values, or did not get rounding nearest-euro."
+    script: |
+      kubectl -n mt-crd-markdowns get markdowns.pricing.mt-larkspur.example winter-coats -o json | jq -e '.spec.category == "coats" and .spec.minPercent == 10 and .spec.maxPercent == 30 and .spec.rounding == "nearest-euro"' >/dev/null
+  - id: enum
+    description: unknown categories and out-of-range values are refused
+    failMessage: "The API accepts a Markdown with an unknown category or a percent above 90."
+    script: |
+      set +e
+      kubectl apply --dry-run=server -o json -f - >/dev/null <<'YAML' || exit 1
+      apiVersion: pricing.mt-larkspur.example/v1
+      kind: Markdown
+      metadata:
+        name: mt-check-ok
+        namespace: mt-crd-markdowns
+      spec:
+        category: shoes
+        minPercent: 5
+        maxPercent: 20
+      YAML
+      kubectl apply --dry-run=server -o json -f - >/dev/null 2>&1 <<'YAML' && exit 1
+      apiVersion: pricing.mt-larkspur.example/v1
+      kind: Markdown
+      metadata:
+        name: mt-check-bad
+        namespace: mt-crd-markdowns
+      spec:
+        category: food
+        minPercent: 5
+        maxPercent: 20
+      YAML
+      kubectl apply --dry-run=server -o json -f - >/dev/null 2>&1 <<'YAML' && exit 1
+      apiVersion: pricing.mt-larkspur.example/v1
+      kind: Markdown
+      metadata:
+        name: mt-check-big
+        namespace: mt-crd-markdowns
+      spec:
+        category: shoes
+        minPercent: 5
+        maxPercent: 95
+      YAML
+      kubectl apply --dry-run=server -o json -f - >/dev/null 2>&1 <<'YAML' && exit 1
+      apiVersion: pricing.mt-larkspur.example/v1
+      kind: Markdown
+      metadata:
+        name: mt-check-req
+        namespace: mt-crd-markdowns
+      spec:
+        category: shoes
+      YAML
+      exit 0
+  - id: cel
+    description: min above max is refused
+    failMessage: "The API accepts a Markdown whose minPercent is above maxPercent."
+    script: |
+      set +e
+      kubectl apply --dry-run=server -o json -f - >/dev/null <<'YAML' || exit 1
+      apiVersion: pricing.mt-larkspur.example/v1
+      kind: Markdown
+      metadata:
+        name: mt-check-ok
+        namespace: mt-crd-markdowns
+      spec:
+        category: shoes
+        minPercent: 5
+        maxPercent: 20
+      YAML
+      kubectl apply --dry-run=server -o json -f - >/dev/null 2>&1 <<'YAML' && exit 1
+      apiVersion: pricing.mt-larkspur.example/v1
+      kind: Markdown
+      metadata:
+        name: mt-check-cel
+        namespace: mt-crd-markdowns
+      spec:
+        category: shoes
+        minPercent: 40
+        maxPercent: 20
+      YAML
+      exit 0
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: apiextensions.k8s.io/v1
+  kind: CustomResourceDefinition
+  metadata:
+    name: markdowns.pricing.mt-larkspur.example
+  spec:
+    group: pricing.mt-larkspur.example
+    scope: Namespaced
+    names: { plural: markdowns, singular: markdown, kind: Markdown }
+    versions:
+      - name: v1
+        served: true
+        storage: true
+        schema:
+          openAPIV3Schema:
+            type: object
+            properties:
+              spec:
+                type: object
+                required: [category, minPercent, maxPercent]
+                x-kubernetes-validations:
+                  - rule: "self.minPercent <= self.maxPercent"
+                    message: minPercent must not be above maxPercent
+                properties:
+                  category:
+                    type: string
+                    enum: [shoes, coats, accessories]
+                  minPercent: { type: integer, minimum: 0, maximum: 90 }
+                  maxPercent: { type: integer, minimum: 0, maximum: 90 }
+                  rounding:
+                    type: string
+                    default: nearest-euro
+  YAML
+  kubectl wait --for=condition=Established crd/markdowns.pricing.mt-larkspur.example --timeout=60s
+  kubectl apply -f - <<'YAML'
+  apiVersion: pricing.mt-larkspur.example/v1
+  kind: Markdown
+  metadata:
+    name: winter-coats
+    namespace: mt-crd-markdowns
+  spec:
+    category: coats
+    minPercent: 10
+    maxPercent: 30
+  YAML
+wrong:
+  - title: No cross-field rule
+    fails: cel
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: markdowns.pricing.mt-larkspur.example
+      spec:
+        group: pricing.mt-larkspur.example
+        scope: Namespaced
+        names: { plural: markdowns, singular: markdown, kind: Markdown }
+        versions:
+          - name: v1
+            served: true
+            storage: true
+            schema:
+              openAPIV3Schema:
+                type: object
+                properties:
+                  spec:
+                    type: object
+                    required: [category, minPercent, maxPercent]
+                    properties:
+                      category:
+                        type: string
+                        enum: [shoes, coats, accessories]
+                      minPercent: { type: integer, minimum: 0, maximum: 90 }
+                      maxPercent: { type: integer, minimum: 0, maximum: 90 }
+                      rounding:
+                        type: string
+                        default: nearest-euro
+      YAML
+      kubectl wait --for=condition=Established crd/markdowns.pricing.mt-larkspur.example --timeout=60s
+      kubectl apply -f - <<'YAML'
+      apiVersion: pricing.mt-larkspur.example/v1
+      kind: Markdown
+      metadata:
+        name: winter-coats
+        namespace: mt-crd-markdowns
+      spec:
+        category: coats
+        minPercent: 10
+        maxPercent: 30
+      YAML

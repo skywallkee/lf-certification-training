@@ -1,0 +1,127 @@
+format: task
+id: cka-mt-a-nightly-etcd-backup-the-cluster-runs
+title: A nightly etcd backup the cluster runs itself
+competency: cka/cluster-architecture-installation-configuration/implement-configure-highly-available-control
+difficulty: difficult
+points: 9
+minutes: 12
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: []
+doc:
+  title: "Kubernetes docs: Operating etcd clusters for Kubernetes"
+  url: https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/#backing-up-an-etcd-cluster
+setup: |
+  kubectl get nodes >/dev/null
+body: |
+  Nobody should have to log in at night to back up etcd. Create a CronJob `mt-etcd-backup` in `kube-system` that runs
+  every night at **02:15** on the control plane node `{{controlplane}}` and saves an etcd snapshot to `/var/backups/etcd/etcd-latest.db`
+  on that node.
+
+  - Use the same image as the cluster's etcd pod (it contains `etcdctl`) and etcd's own certificates from
+    `/etc/kubernetes/pki/etcd` on the node.
+  - Then start one run right away as the Job `mt-etcd-backup-now`, created from the CronJob, and make sure it succeeds.
+hints:
+  - "The pod needs `hostNetwork: true` to reach etcd on 127.0.0.1:2379, plus a node selector and a toleration for the control plane."
+  - "The etcd image has no shell: give `etcdctl` and its arguments as the `command` list."
+  - "`kubectl create job --from=cronjob/...`"
+checks:
+  - id: cron
+    description: the CronJob is set up
+    failMessage: "The CronJob mt-etcd-backup in kube-system does not run at 02:15 with the etcd image on the control plane."
+    script: |
+      img=$(kubectl -n kube-system get pods -l component=etcd -o jsonpath='{.items[0].spec.containers[0].image}')
+      kubectl -n kube-system get cronjob mt-etcd-backup -o json | jq -e --arg img "$img" '(.spec.schedule | split(" ") | .[0:2]) == ["15", "2"] and .spec.jobTemplate.spec.template.spec.containers[0].image == $img' >/dev/null
+  - id: ran
+    description: the first backup exists
+    failMessage: "The Job mt-etcd-backup-now did not succeed, or /var/backups/etcd/etcd-latest.db on {{controlplane}} is not a valid snapshot."
+    wait: 120s
+    script: |
+      kubectl -n kube-system get job mt-etcd-backup-now -o json | jq -e '.status.succeeded == 1 and (.metadata.ownerReferences // [] | any(.kind == "CronJob" and .name == "mt-etcd-backup") or (.metadata.annotations["cronjob.kubernetes.io/instantiate"] == "manual"))' >/dev/null
+      ssh {{controlplane}} 'etcdutl snapshot status /var/backups/etcd/etcd-latest.db -w json' | jq -e '.totalKey > 100' >/dev/null
+solution: |
+  img=$(kubectl -n kube-system get pods -l component=etcd -o jsonpath='{.items[0].spec.containers[0].image}')
+  kubectl apply -f - <<YAML
+  apiVersion: batch/v1
+  kind: CronJob
+  metadata:
+    name: mt-etcd-backup
+    namespace: kube-system
+  spec:
+    schedule: "15 2 * * *"
+    jobTemplate:
+      spec:
+        backoffLimit: 1
+        template:
+          spec:
+            restartPolicy: Never
+            hostNetwork: true
+            nodeSelector: { node-role.kubernetes.io/control-plane: "" }
+            tolerations: [{ key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule }]
+            containers:
+              - name: backup
+                image: $img
+                command:
+                  - etcdctl
+                  - --endpoints=https://127.0.0.1:2379
+                  - --cacert=/pki/ca.crt
+                  - --cert=/pki/server.crt
+                  - --key=/pki/server.key
+                  - snapshot
+                  - save
+                  - /backup/etcd-latest.db
+                volumeMounts:
+                  - { name: pki, mountPath: /pki, readOnly: true }
+                  - { name: backup, mountPath: /backup }
+            volumes:
+              - name: pki
+                hostPath: { path: /etc/kubernetes/pki/etcd, type: Directory }
+              - name: backup
+                hostPath: { path: /var/backups/etcd, type: DirectoryOrCreate }
+  YAML
+  kubectl -n kube-system create job mt-etcd-backup-now --from=cronjob/mt-etcd-backup
+  kubectl -n kube-system wait --for=condition=Complete job/mt-etcd-backup-now --timeout=120s
+wrong:
+  - title: Runs on any node
+    fails: ran
+    script: |
+      img=$(kubectl -n kube-system get pods -l component=etcd -o jsonpath='{.items[0].spec.containers[0].image}')
+      kubectl apply -f - <<YAML
+      apiVersion: batch/v1
+      kind: CronJob
+      metadata:
+        name: mt-etcd-backup
+        namespace: kube-system
+      spec:
+        schedule: "15 2 * * *"
+        jobTemplate:
+          spec:
+            backoffLimit: 1
+            template:
+              spec:
+                restartPolicy: Never
+                hostNetwork: true
+                nodeSelector: { kubernetes.io/hostname: {{node01}} }
+                tolerations: [{ key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule }]
+                containers:
+                  - name: backup
+                    image: $img
+                    command:
+                      - etcdctl
+                      - --endpoints=https://127.0.0.1:2379
+                      - --cacert=/pki/ca.crt
+                      - --cert=/pki/server.crt
+                      - --key=/pki/server.key
+                      - snapshot
+                      - save
+                      - /backup/etcd-latest.db
+                    volumeMounts:
+                      - { name: pki, mountPath: /pki, readOnly: true }
+                      - { name: backup, mountPath: /backup }
+                volumes:
+                  - name: pki
+                    hostPath: { path: /etc/kubernetes/pki/etcd, type: Directory }
+                  - name: backup
+                    hostPath: { path: /var/backups/etcd, type: DirectoryOrCreate }
+      YAML
+      kubectl -n kube-system create job mt-etcd-backup-now --from=cronjob/mt-etcd-backup

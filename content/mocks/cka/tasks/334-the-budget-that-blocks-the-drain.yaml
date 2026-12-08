@@ -1,0 +1,59 @@
+format: task
+id: cka-mt-the-budget-that-blocks-the-drain
+title: The budget that blocks the drain
+competency: cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+difficulty: difficult
+points: 8
+minutes: 10
+cluster: { type: k3s, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Safely Drain a Node"
+  url: https://kubernetes.io/docs/tasks/administer-cluster/safely-drain-node/
+setup: |
+  kubectl create namespace mt-pdb-drain
+  kubectl -n mt-pdb-drain create deployment till-sync --image=nginx:1.29-alpine --replicas=2
+  kubectl -n mt-pdb-drain patch deployment till-sync -p '{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"{{node01}}"}}}}}'
+  kubectl -n mt-pdb-drain rollout status deployment/till-sync --timeout=150s
+  kubectl -n mt-pdb-drain patch deployment till-sync --type=json -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector"}]'
+  kubectl -n mt-pdb-drain rollout status deployment/till-sync --timeout=150s
+  kubectl -n mt-pdb-drain create poddisruptionbudget till-sync --selector=app=till-sync --min-available=2
+body: |
+  `{{node01}}` must be drained for a kernel update, but `kubectl drain` hangs: the PodDisruptionBudget `till-sync` in `mt-pdb-drain`
+  requires 2 available pods of `till-sync`, which has only 2 replicas.
+
+  Drain `{{node01}}` completely (DaemonSet pods may stay). The PodDisruptionBudget must stay as it is (finance requires two
+  running till-sync pods at all times), and `till-sync` must never drop below 2 available pods.
+hints:
+  - "A budget of 2 out of 2 allows no eviction. Give the Deployment room first, then drain."
+checks:
+  - id: drained
+    description: The node {{node01}} is drained
+    failMessage: "The node {{node01}} is not cordoned, or till-sync pods still run on it."
+    wait: 90s
+    script: |
+      [ "$(kubectl get node {{node01}} -o jsonpath='{.spec.unschedulable}')" = true ]
+      kubectl -n mt-pdb-drain get pods -l app=till-sync -o json | jq -e '[.items[] | select(.metadata.deletionTimestamp == null and .spec.nodeName == "{{node01}}")] | length == 0' >/dev/null
+  - id: budget
+    description: the budget is unchanged
+    failMessage: "The PodDisruptionBudget till-sync no longer requires minAvailable 2 for app=till-sync."
+    script: |
+      kubectl -n mt-pdb-drain get pdb till-sync -o json | jq -e '.spec.minAvailable == 2 and .spec.selector.matchLabels.app == "till-sync"' >/dev/null
+  - id: available
+    description: till-sync stays available
+    failMessage: "The Deployment till-sync has fewer than 2 ready pods."
+    wait: 60s
+    script: |
+      kubectl -n mt-pdb-drain get deployment till-sync -o json | jq -e '.status.readyReplicas >= 2' >/dev/null
+solution: |
+  kubectl cordon {{node01}}
+  kubectl -n mt-pdb-drain scale deployment till-sync --replicas=3
+  kubectl -n mt-pdb-drain rollout status deployment/till-sync --timeout=120s
+  kubectl drain {{node01}} --ignore-daemonsets --delete-emptydir-data --timeout=150s
+wrong:
+  - title: Budget deleted
+    fails: budget
+    script: |
+      kubectl -n mt-pdb-drain delete pdb till-sync
+      kubectl drain {{node01}} --ignore-daemonsets --delete-emptydir-data --timeout=150s

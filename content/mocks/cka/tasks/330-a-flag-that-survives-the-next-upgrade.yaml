@@ -1,0 +1,55 @@
+format: task
+id: cka-mt-a-flag-that-survives-the-next-upgrade
+title: A flag that survives the next upgrade
+competency: cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+difficulty: difficult
+points: 8
+minutes: 10
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: []
+doc:
+  title: "Kubernetes docs: Reconfiguring a kubeadm cluster"
+  url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-reconfigure/
+setup: |
+  kubectl get nodes >/dev/null
+body: |
+  Events in this cluster vanish after one hour; the support team needs **2 hours**. Set the API server flag
+  `--event-ttl=2h` on `{{controlplane}}` so that it is active now **and** survives the next `kubeadm upgrade`, which regenerates the
+  static pod manifests from the configuration kubeadm keeps in the cluster. The API server must stay healthy.
+hints:
+  - "kubeadm keeps its ClusterConfiguration in the ConfigMap `kubeadm-config` (`kube-system`); in v1beta4, `apiServer.extraArgs` is a list of `name`/`value` pairs."
+  - "The running API server reads `/etc/kubernetes/manifests/kube-apiserver.yaml`."
+checks:
+  - id: now
+    description: the API server runs with --event-ttl=2h
+    failMessage: "The API server manifest on {{controlplane}} does not set --event-ttl=2h, or the API server is not healthy."
+    wait: 120s
+    script: |
+      ssh {{controlplane}} 'cat /etc/kubernetes/manifests/kube-apiserver.yaml' | grep -q -- '--event-ttl=2h'
+      kubectl -n kube-system get pods -l component=kube-apiserver -o json | jq -e 'any(.items[].spec.containers[0].command[]; . == "--event-ttl=2h")' >/dev/null
+      kubectl get --raw /readyz >/dev/null
+  - id: kept
+    description: kubeadm keeps the flag
+    failMessage: "The kubeadm ClusterConfiguration in kubeadm-config does not carry event-ttl 2h in apiServer.extraArgs."
+    script: |
+      kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > /tmp/mt-kcfg
+      grep -A1 -E 'name: "?event-ttl"?' /tmp/mt-kcfg | grep -qE 'value: "?2h"?' || grep -qE 'event-ttl: "?2h"?' /tmp/mt-kcfg
+solution: |
+  kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' | sed 's/^apiServer: {}$/apiServer:/' > /tmp/cc.yaml
+  if awk '/^apiServer:/{a=1;next} a&&/^[^ ]/{a=0} a&&/^  extraArgs:/{f=1} END{exit !f}' /tmp/cc.yaml; then
+    awk '{print} /^apiServer:/{a=1;next} a&&/^[^ ]/{a=0} a&&/^  extraArgs:/{print "  - name: event-ttl\n    value: 2h"; a=0}' /tmp/cc.yaml > /tmp/cc2.yaml
+  else
+    awk '{print} /^apiServer:/{print "  extraArgs:\n  - name: event-ttl\n    value: 2h"}' /tmp/cc.yaml > /tmp/cc2.yaml
+  fi
+  kubectl -n kube-system create configmap kubeadm-config --from-file=ClusterConfiguration=/tmp/cc2.yaml --dry-run=client -o yaml | kubectl apply -f -
+  ssh {{controlplane}} 'sudo sed -i "s#    - --etcd-servers=#    - --event-ttl=2h\n    - --etcd-servers=#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  sleep 20
+  timeout 180 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done' 
+wrong:
+  - title: Manifest only
+    fails: kept
+    script: |
+      ssh {{controlplane}} 'sudo sed -i "s#    - --etcd-servers=#    - --event-ttl=2h\n    - --etcd-servers=#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+      sleep 20
+      timeout 180 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done' 

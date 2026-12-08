@@ -1,0 +1,83 @@
+format: task
+id: cka-mt-a-build-robot-signed-by-hand
+title: A build robot signed by hand
+competency: cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+difficulty: difficult
+points: 9
+minutes: 12
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Certificates (openssl)"
+  url: https://kubernetes.io/docs/tasks/administer-cluster/certificates/#openssl
+setup: |
+  kubectl create namespace mt-ci
+  kubectl -n mt-ci create deployment builder --image=nginx:1.29-alpine
+workstationSetup: |
+  mkdir -p mt-kc
+body: |
+  The old build robot can't use CertificateSigningRequests. Sign its certificate directly with the cluster CA on `{{controlplane}}`:
+
+  1. Create a key and a client certificate for the user `mt-ci-robot` in the group `mt-builders`, signed by the cluster
+     CA (`/etc/kubernetes/pki/ca.crt` and `ca.key`), valid for 30 days.
+  2. Write a standalone kubeconfig `~/mt-kc/ci-robot.conf` (certificates embedded) that reaches this cluster as
+     `mt-ci-robot`.
+  3. Give the group `mt-builders` the built-in `edit` ClusterRole in `mt-ci` only (RoleBinding `builders-edit`).
+hints:
+  - "`openssl x509 -req -in robot.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 30`"
+  - "Build the kubeconfig with `kubectl config --kubeconfig ~/mt-kc/ci-robot.conf set-cluster/set-credentials/set-context/use-context`."
+checks:
+  - id: login
+    runIn: workstation
+    description: the kubeconfig logs in as mt-ci-robot
+    failMessage: "~/mt-kc/ci-robot.conf does not reach the cluster as mt-ci-robot in the group mt-builders."
+    script: |
+      kubectl --kubeconfig /home/candidate/mt-kc/ci-robot.conf auth whoami -o json --request-timeout=10s | jq -e '.status.userInfo.username == "mt-ci-robot" and (.status.userInfo.groups | index("mt-builders"))' >/dev/null
+  - id: access
+    runIn: workstation
+    description: the robot edits only mt-ci
+    failMessage: "mt-ci-robot cannot change Deployments in mt-ci through the group, or can elsewhere."
+    script: |
+      kubectl --kubeconfig /home/candidate/mt-kc/ci-robot.conf -n mt-ci get deployment builder -o name --request-timeout=10s >/dev/null
+      [ "$(kubectl --kubeconfig /home/candidate/mt-kc/ci-robot.conf auth can-i update deployments -n mt-ci)" = yes ]
+      [ "$(kubectl --kubeconfig /home/candidate/mt-kc/ci-robot.conf auth can-i update deployments -n default || true)" = no ]
+  - id: days
+    runIn: workstation
+    description: the certificate lasts about 30 days
+    failMessage: "The client certificate in ~/mt-kc/ci-robot.conf is not valid for about 30 days."
+    script: |
+      kubectl --kubeconfig /home/candidate/mt-kc/ci-robot.conf config view --raw -o jsonpath='{.users[0].user.client-certificate-data}' | base64 -d > /tmp/mt-robot.crt
+      s=$(date -d "$(openssl x509 -noout -startdate -in /tmp/mt-robot.crt | cut -d= -f2)" +%s)
+      e=$(date -d "$(openssl x509 -noout -enddate -in /tmp/mt-robot.crt | cut -d= -f2)" +%s)
+      d=$(( (e - s) / 86400 ))
+      [ "$d" -ge 29 ] && [ "$d" -le 31 ]
+solution: |
+  mkdir -p ~/mt-kc && cd ~/mt-kc
+  openssl req -new -newkey rsa:2048 -nodes -keyout robot.key -subj "/CN=mt-ci-robot/O=mt-builders" -out robot.csr 2>/dev/null
+  scp robot.csr {{controlplane}}:/tmp/robot.csr
+  ssh {{controlplane}} 'sudo openssl x509 -req -in /tmp/robot.csr -CA /etc/kubernetes/pki/ca.crt -CAkey /etc/kubernetes/pki/ca.key -CAcreateserial -out /tmp/robot.crt -days 30 2>/dev/null && sudo cat /tmp/robot.crt' > robot.crt
+  ssh {{controlplane}} 'sudo cat /etc/kubernetes/pki/ca.crt' > ca.crt
+  server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+  k="kubectl config --kubeconfig ci-robot.conf"
+  $k set-cluster lab --server="$server" --certificate-authority=ca.crt --embed-certs
+  $k set-credentials mt-ci-robot --client-certificate=robot.crt --client-key=robot.key --embed-certs
+  $k set-context robot --cluster=lab --user=mt-ci-robot
+  $k use-context robot
+  kubectl -n mt-ci create rolebinding builders-edit --clusterrole=edit --group=mt-builders
+wrong:
+  - title: Bound cluster-wide
+    fails: access
+    script: |
+      mkdir -p ~/mt-kc && cd ~/mt-kc
+      openssl req -new -newkey rsa:2048 -nodes -keyout robot.key -subj "/CN=mt-ci-robot/O=mt-builders" -out robot.csr 2>/dev/null
+      scp robot.csr {{controlplane}}:/tmp/robot.csr
+      ssh {{controlplane}} 'sudo openssl x509 -req -in /tmp/robot.csr -CA /etc/kubernetes/pki/ca.crt -CAkey /etc/kubernetes/pki/ca.key -CAcreateserial -out /tmp/robot.crt -days 30 2>/dev/null && sudo cat /tmp/robot.crt' > robot.crt
+      ssh {{controlplane}} 'sudo cat /etc/kubernetes/pki/ca.crt' > ca.crt
+      server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+      k="kubectl config --kubeconfig ci-robot.conf"
+      $k set-cluster lab --server="$server" --certificate-authority=ca.crt --embed-certs
+      $k set-credentials mt-ci-robot --client-certificate=robot.crt --client-key=robot.key --embed-certs
+      $k set-context robot --cluster=lab --user=mt-ci-robot
+      $k use-context robot
+      kubectl create clusterrolebinding builders-edit --clusterrole=edit --group=mt-builders

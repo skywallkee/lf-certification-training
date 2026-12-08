@@ -1,0 +1,108 @@
+format: task
+id: cka-mt-the-runtime-class-picks-the-node
+title: The runtime class picks the node
+competency: cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+difficulty: difficult
+points: 8
+minutes: 9
+cluster: { type: k3s, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Runtime Class scheduling"
+  url: https://kubernetes.io/docs/concepts/containers/runtime-class/#scheduling
+setup: |
+  kubectl create namespace mt-rtc-fast
+  kubectl label node {{node01}} larkspur.example/runtime=fast
+  kubectl taint node {{node01}} larkspur.example/runtime=fast:NoSchedule
+body: |
+  Only `{{node01}}` has the tuned runtime (it is labelled and tainted `larkspur.example/runtime=fast`). Teams should get it by
+  naming a runtime class, without knowing about nodes.
+
+  1. Create a RuntimeClass `mt-fast-runtime` (handler `runc`) that by itself sends its pods to the labelled node and lets
+     them tolerate its taint.
+  2. In `mt-rtc-fast`, create a Deployment `price-engine` with 3 replicas of `nginx:1.29-alpine` that uses the class. The
+     Deployment itself must not set a node selector, affinity or tolerations.
+hints:
+  - "The RuntimeClass `scheduling` field holds a `nodeSelector` and `tolerations`; admission merges them into each pod."
+checks:
+  - id: placed
+    description: all 3 pods run on {{node01}}
+    failMessage: "The 3 pods of price-engine are not all running on {{node01}}."
+    wait: 90s
+    script: |
+      kubectl -n mt-rtc-fast get pods -l app=price-engine -o json | jq -e '[.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running" and .spec.nodeName == "{{node01}}")] | length == 3' >/dev/null
+  - id: clean
+    description: the scheduling comes from the class
+    failMessage: "The Deployment price-engine sets its own node selector, affinity or tolerations, or does not use mt-fast-runtime."
+    script: |
+      kubectl -n mt-rtc-fast get deployment price-engine -o json | jq -e '.spec.template.spec.runtimeClassName == "mt-fast-runtime" and .spec.template.spec.nodeSelector == null and .spec.template.spec.affinity == null and .spec.template.spec.tolerations == null' >/dev/null
+      kubectl get runtimeclass mt-fast-runtime -o json | jq -e '.scheduling.nodeSelector["larkspur.example/runtime"] == "fast"' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: node.k8s.io/v1
+  kind: RuntimeClass
+  metadata:
+    name: mt-fast-runtime
+  handler: runc
+  scheduling:
+    nodeSelector:
+      larkspur.example/runtime: fast
+    tolerations:
+      - key: larkspur.example/runtime
+        operator: Equal
+        value: fast
+        effect: NoSchedule
+  YAML
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: price-engine
+    namespace: mt-rtc-fast
+  spec:
+    replicas: 3
+    selector:
+      matchLabels: { app: price-engine }
+    template:
+      metadata:
+        labels: { app: price-engine }
+      spec:
+        runtimeClassName: mt-fast-runtime
+        containers:
+          - name: engine
+            image: nginx:1.29-alpine
+  YAML
+  kubectl -n mt-rtc-fast rollout status deployment/price-engine --timeout=120s
+wrong:
+  - title: Node selector in the Deployment
+    fails: clean
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: node.k8s.io/v1
+      kind: RuntimeClass
+      metadata:
+        name: mt-fast-runtime
+      handler: runc
+      YAML
+      kubectl apply -f - <<'YAML'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: price-engine
+        namespace: mt-rtc-fast
+      spec:
+        replicas: 3
+        selector:
+          matchLabels: { app: price-engine }
+        template:
+          metadata:
+            labels: { app: price-engine }
+          spec:
+            runtimeClassName: mt-fast-runtime
+            nodeSelector: { larkspur.example/runtime: fast }
+            tolerations: [{ key: larkspur.example/runtime, operator: Exists }]
+            containers:
+              - name: engine
+                image: nginx:1.29-alpine
+      YAML

@@ -1,0 +1,79 @@
+format: task
+id: cka-mt-a-certificate-for-lina
+title: A certificate for Lina
+competency: cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+difficulty: difficult
+points: 8
+minutes: 10
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Issue a certificate for a Kubernetes API client using a CertificateSigningRequest"
+  url: https://kubernetes.io/docs/tasks/tls/certificate-issue-client-csr/
+setup: |
+  kubectl create namespace mt-csr-lina
+  kubectl -n mt-csr-lina create deployment catalog --image=nginx:1.29-alpine
+workstationSetup: |
+  true
+body: |
+  The developer Lina joins the catalog team. Give her a client certificate signed by the cluster:
+
+  1. On your terminal, create a private key and a certificate signing request for the user `lina` in the group
+     `mt-catalog-devs`, and submit it to the cluster as the CertificateSigningRequest `mt-lina` (signer
+     `kubernetes.io/kube-apiserver-client`). Approve it.
+  2. Add the user `lina` with the signed certificate and key to your kubeconfig `~/.kube/config`, and a context `lina`
+     that uses it against the cluster of the context `{{cluster}}`.
+  3. Allow the **group** `mt-catalog-devs` to `get`, `list` and `watch` pods and Deployments in `mt-csr-lina` (Role and
+     RoleBinding `catalog-devs`).
+
+  With the context `lina`, `kubectl -n mt-csr-lina get deployments` must work; deleting must not.
+hints:
+  - "`openssl req -new -key lina.key -subj '/CN=lina/O=mt-catalog-devs'`"
+  - "The CSR's `spec.request` is the base64 of the PEM request; `kubectl certificate approve`."
+  - "`kubectl config set-credentials lina --client-certificate=... --client-key=... --embed-certs`"
+checks:
+  - id: csr
+    description: mt-lina is approved for lina in mt-catalog-devs
+    failMessage: "The CertificateSigningRequest mt-lina is missing, not approved and issued, or not for CN lina, O mt-catalog-devs."
+    script: |
+      kubectl get csr mt-lina -o json | jq -e '.spec.signerName == "kubernetes.io/kube-apiserver-client" and any(.status.conditions[]?; .type == "Approved") and (.status.certificate // "") != ""' >/dev/null
+      kubectl get csr mt-lina -o jsonpath='{.status.certificate}' | base64 -d | openssl x509 -noout -subject | grep -E 'O ?= ?mt-catalog-devs' | grep -qE 'CN ?= ?lina' 
+  - id: works
+    runIn: workstation
+    description: the lina context can list Deployments
+    failMessage: "With the context lina from ~/.kube/config, listing Deployments in mt-csr-lina fails."
+    script: |
+      kubectl --kubeconfig /home/candidate/.kube/config --context lina -n mt-csr-lina get deployments --request-timeout=10s -o name | grep -q catalog
+      [ "$(kubectl --kubeconfig /home/candidate/.kube/config --context lina auth whoami -o jsonpath='{.status.userInfo.username}')" = lina ]
+  - id: limits
+    description: lina cannot delete
+    failMessage: "The group mt-catalog-devs can delete Deployments or pods in mt-csr-lina."
+    script: |
+      [ "$(kubectl auth can-i list deployments.apps -n mt-csr-lina --as=lina --as-group=mt-catalog-devs)" = yes ]
+      [ "$(kubectl auth can-i delete deployments.apps -n mt-csr-lina --as=lina --as-group=mt-catalog-devs || true)" = no ]
+solution: |
+  mkdir -p ~/mt-lina && cd ~/mt-lina
+  openssl genrsa -out lina.key 2048
+  openssl req -new -key lina.key -subj "/CN=lina/O=mt-catalog-devs" -out lina.csr
+  kubectl apply -f - <<YAML
+  apiVersion: certificates.k8s.io/v1
+  kind: CertificateSigningRequest
+  metadata:
+    name: mt-lina
+  spec:
+    request: $(base64 -w0 lina.csr)
+    signerName: kubernetes.io/kube-apiserver-client
+    usages: [client auth]
+  YAML
+  kubectl certificate approve mt-lina
+  timeout 60 sh -c 'until [ -n "$(kubectl get csr mt-lina -o jsonpath={.status.certificate})" ]; do sleep 2; done'
+  kubectl get csr mt-lina -o jsonpath='{.status.certificate}' | base64 -d > lina.crt
+  kubectl config set-credentials lina --client-certificate=lina.crt --client-key=lina.key --embed-certs
+  kubectl config set-context lina --cluster="$(kubectl config view -o jsonpath='{.contexts[?(@.name=="{{cluster}}")].context.cluster}')" --user=lina
+  kubectl -n mt-csr-lina create role catalog-devs --verb=get,list,watch --resource=pods,deployments
+  kubectl -n mt-csr-lina create rolebinding catalog-devs --role=catalog-devs --group=mt-catalog-devs
+wrong:
+  - title: Delete allowed too
+    fails: limits
+    script: |
+      kubectl -n mt-csr-lina create role catalog-devs --verb=get,list,watch,delete --resource=pods,deployments
+      kubectl -n mt-csr-lina create rolebinding catalog-devs --role=catalog-devs --group=mt-catalog-devs
