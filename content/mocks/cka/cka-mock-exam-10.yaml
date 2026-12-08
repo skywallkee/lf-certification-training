@@ -1,0 +1,816 @@
+# A predefined CKA mock exam of 15 original tasks, weighted like the CKA curriculum, with a suggested time per task.
+# c1: k3s, a control plane and two workers, with Traefik and metrics-server. c2: kubeadm v1.36, a control plane and
+# node01, for a control plane upgrade to v1.37.
+id: cka-mock-exam-10
+title: CKA Mock Exam 10
+summary: '15 new exam-style tasks: debug containers, HPA behavior, TLS Secrets, worker-only DaemonSets, a released
+  volume, subPath, Ingress paths, named ports, CoreDNS rewrites, a too-broad Service, a failed Job and a control plane
+  upgrade. 2 hours.'
+minutes: 120
+passPercent: 66
+clusters:
+  - name: c1
+    type: k3s
+    workers: 2
+  - name: c2
+    type: kubeadm
+    workers: 1
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+  - cka/troubleshooting/troubleshoot-services-networking
+  - cka/servicing-networking/ingress-controllers-ingress-resources
+  - cka/storage/manage-persistent-volumes-persistent-volume
+  - cka/workloads-scheduling/configure-workload-autoscaling
+docs:
+  - title: 'Kubernetes docs: kubectl Quick Reference'
+    url: https://kubernetes.io/docs/reference/kubectl/quick-reference/
+  - title: 'Kubernetes docs: Upgrading kubeadm clusters'
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-upgrade/
+images:
+  - nginx:1.29-alpine
+  - busybox:1.37
+  # Traefik for the Ingress task, metrics-server for the HorizontalPodAutoscaler.
+  - rancher/mirrored-library-traefik:3.7.19
+  - rancher/mirrored-metrics-server:v0.9.1
+
+setup: |
+  set -e
+  k1="kubectl --context c1"
+
+  # 1
+  $k1 create namespace debugging
+  $k1 -n debugging run minimal-api --image=nginx:1.29-alpine --overrides='{"spec":{"containers":[{"name":"api","image":"nginx:1.29-alpine"}]}}'
+  # 2
+  $k1 create namespace autoscale
+  $k1 -n autoscale create deployment quote-api --image=nginx:1.29-alpine --replicas=2
+  $k1 -n autoscale set resources deployment quote-api --requests=cpu=100m
+  # 3
+  $k1 create namespace secure-edge
+  # 4
+  $k1 create namespace logging
+  # 5: a retained volume whose old claim was deleted.
+  $k1 create namespace invoices
+  $k1 apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata: { name: invoice-archive }
+  spec:
+    capacity: { storage: 1Gi }
+    accessModes: [ReadWriteOnce]
+    storageClassName: ""
+    persistentVolumeReclaimPolicy: Retain
+    hostPath: { path: /srv/invoices, type: DirectoryOrCreate }
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata: { name: invoices-old, namespace: invoices }
+  spec:
+    storageClassName: ""
+    volumeName: invoice-archive
+    accessModes: [ReadWriteOnce]
+    resources: { requests: { storage: 1Gi } }
+  YAML
+  timeout 60 sh -c "until [ \"\$($k1 -n invoices get pvc invoices-old -o jsonpath='{.status.phase}')\" = Bound ]; do sleep 2; done"
+  $k1 -n invoices create configmap archive-id --from-literal=uid="$($k1 get pv invoice-archive -o jsonpath='{.metadata.uid}')"
+  $k1 -n invoices delete pvc invoices-old
+  timeout 60 sh -c "until [ \"\$($k1 get pv invoice-archive -o jsonpath='{.status.phase}')\" = Released ]; do sleep 2; done"
+  # 6
+  $k1 create namespace sites
+  # 7
+  $k1 create namespace docs
+  for app in docs-v1 docs-v2; do
+  $k1 -n docs apply -f - <<YAML
+  apiVersion: v1
+  kind: ConfigMap
+  metadata: { name: $app-echo }
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=$app path=\$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: $app }
+  spec:
+    selector: { matchLabels: { app: $app } }
+    template:
+      metadata: { labels: { app: $app } }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts: [{ name: echo, mountPath: /etc/nginx/templates }]
+        volumes: [{ name: echo, configMap: { name: $app-echo } }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: $app }
+  spec:
+    selector: { app: $app }
+    ports: [{ port: 80 }]
+  YAML
+  done
+  # 8
+  $k1 create namespace named
+  $k1 -n named apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: api, labels: { app: api } }
+  spec:
+    containers:
+      - name: api
+        image: nginx:1.29-alpine
+        ports: [{ name: http-api, containerPort: 80 }]
+  YAML
+  $k1 -n named run client --image=nginx:1.29-alpine --labels=app=client
+  $k1 -n named run stranger --image=nginx:1.29-alpine --labels=app=stranger
+  # 9
+  $k1 create namespace data
+  $k1 -n data create deployment postgres --image=nginx:1.29-alpine
+  $k1 -n data expose deployment postgres --port=5432 --target-port=80
+  $k1 -n data run dns-client --image=nginx:1.29-alpine
+  # 10
+  $k1 create namespace checkout
+  $k1 -n checkout apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: checkout-v1 }
+  spec:
+    replicas: 2
+    selector: { matchLabels: { app: checkout, version: v1 } }
+    template:
+      metadata: { labels: { app: checkout, version: v1 } }
+      spec:
+        containers: [{ name: web, image: nginx:1.29-alpine }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: checkout-v2 }
+  spec:
+    replicas: 2
+    selector: { matchLabels: { app: checkout, version: v2 } }
+    template:
+      metadata: { labels: { app: checkout, version: v2 } }
+      spec:
+        containers: [{ name: web, image: busybox:1.37, command: ["sleep", "1d"] }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: checkout }
+  spec:
+    selector: { app: checkout }
+    ports: [{ port: 80 }]
+  YAML
+  # 11
+  $k1 create namespace migrations
+  $k1 -n migrations apply -f - <<'YAML'
+  apiVersion: batch/v1
+  kind: Job
+  metadata: { name: migrate }
+  spec:
+    backoffLimit: 1
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: migrate
+            image: busybox:1.37
+            command: ["sh", "-c", "if [ -z \"$DB_HOST\" ]; then echo 'DB_HOST missing, nothing migrated'; exit 3; fi; echo migrated schema on $DB_HOST"]
+  YAML
+  # 13
+  $k1 create namespace hosts
+  # 15: one pod that keeps crashing.
+  $k1 create namespace noisy
+  $k1 -n noisy run flapper --image=busybox:1.37 -- sh -c 'sleep 3; exit 1'
+  $k1 -n noisy run steady --image=busybox:1.37 -- sleep 1d
+
+  $k1 -n debugging wait --for=condition=Ready pod/minimal-api --timeout=120s
+  $k1 -n named wait --for=condition=Ready pod --all --timeout=120s
+  $k1 -n data wait --for=condition=Ready pod/dns-client --timeout=120s
+  $k1 -n docs rollout status deployment docs-v1 --timeout=120s
+  $k1 -n docs rollout status deployment docs-v2 --timeout=120s
+  $k1 -n checkout rollout status deployment checkout-v1 --timeout=120s
+
+workstationSetup: |
+  mkdir -p ~/e10-03
+  openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout ~/e10-03/tls.key -out ~/e10-03/tls.crt \
+    -subj '/CN=shop.larkspur.example' 2>/dev/null
+
+solution: |
+  set -e
+  kubectl config use-context c1
+  # 1
+  kubectl -n debugging debug minimal-api -c debugger --image=busybox:1.37 --target=api -- sleep 1d
+  timeout 90 sh -c 'until kubectl -n debugging get pod minimal-api -o jsonpath="{.status.ephemeralContainerStatuses[0].state.running}" | grep -q .; do sleep 2; done'
+  kubectl -n debugging exec minimal-api -c debugger -- ps > /opt/answers/e10-01.txt
+  # 2
+  kubectl -n autoscale apply -f - <<'YAML'
+  apiVersion: autoscaling/v2
+  kind: HorizontalPodAutoscaler
+  metadata: { name: quote-api }
+  spec:
+    scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: quote-api }
+    minReplicas: 2
+    maxReplicas: 6
+    metrics:
+      - type: Resource
+        resource: { name: cpu, target: { type: Utilization, averageUtilization: 70 } }
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies: [{ type: Pods, value: 1, periodSeconds: 60 }]
+  YAML
+  # 3
+  kubectl -n secure-edge create secret tls shop-tls --cert=$HOME/e10-03/tls.crt --key=$HOME/e10-03/tls.key
+  kubectl -n secure-edge apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: tls-check }
+  spec:
+    volumes: [{ name: tls, secret: { secretName: shop-tls } }]
+    containers:
+      - name: check
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        volumeMounts: [{ name: tls, mountPath: /etc/tls, readOnly: true }]
+  YAML
+  # 4
+  kubectl -n logging apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: DaemonSet
+  metadata: { name: log-agent }
+  spec:
+    selector: { matchLabels: { app: log-agent } }
+    updateStrategy: { type: RollingUpdate, rollingUpdate: { maxUnavailable: 1 } }
+    template:
+      metadata: { labels: { app: log-agent } }
+      spec:
+        affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions: [{ key: node-role.kubernetes.io/control-plane, operator: DoesNotExist }]
+        containers: [{ name: agent, image: busybox:1.37, command: ["sleep", "1d"] }]
+  YAML
+  # 5
+  kubectl patch pv invoice-archive --type=json -p '[{"op":"remove","path":"/spec/claimRef"}]'
+  kubectl -n invoices apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata: { name: invoices-current }
+  spec:
+    storageClassName: ""
+    volumeName: invoice-archive
+    accessModes: [ReadWriteOnce]
+    resources: { requests: { storage: 1Gi } }
+  YAML
+  # 6
+  kubectl -n sites apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata: { name: sites-data }
+  spec:
+    storageClassName: local-path
+    accessModes: [ReadWriteOnce]
+    resources: { requests: { storage: 1Gi } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: multisite }
+  spec:
+    volumes: [{ name: data, persistentVolumeClaim: { claimName: sites-data } }]
+    containers:
+      - { name: blog, image: busybox:1.37, command: ["sleep", "1d"], volumeMounts: [{ name: data, mountPath: /content, subPath: blog }] }
+      - { name: shop, image: busybox:1.37, command: ["sleep", "1d"], volumeMounts: [{ name: data, mountPath: /content, subPath: shop }] }
+  YAML
+  # 7
+  kubectl -n docs apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata: { name: docs }
+  spec:
+    ingressClassName: traefik
+    rules:
+      - host: docs.larkspur.example
+        http:
+          paths:
+            - { path: /v1, pathType: Prefix, backend: { service: { name: docs-v1, port: { number: 80 } } } }
+            - { path: /v2, pathType: Prefix, backend: { service: { name: docs-v2, port: { number: 80 } } } }
+  YAML
+  # 8
+  kubectl -n named apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: api-by-name }
+  spec:
+    podSelector: { matchLabels: { app: api } }
+    policyTypes: [Ingress]
+    ingress:
+      - from: [{ podSelector: { matchLabels: { app: client } } }]
+        ports: [{ port: http-api, protocol: TCP }]
+  YAML
+  # 9
+  kubectl -n kube-system get configmap coredns -o json \
+    | jq '.data.Corefile |= sub("(?<i> *)kubernetes cluster.local"; "\(.i)rewrite name db.larkspur.internal postgres.data.svc.cluster.local\n\(.i)kubernetes cluster.local")' \
+    | kubectl replace -f -
+  # 10
+  kubectl -n checkout patch service checkout -p '{"spec":{"selector":{"app":"checkout","version":"v1"}}}'
+  # 11
+  kubectl -n migrations get job migrate -o json \
+    | jq 'del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.labels, .status, .spec.selector, .spec.template.metadata.labels)
+      | .spec.template.spec.containers[0].env = [{"name": "DB_HOST", "value": "db.migrations.svc"}]' > /tmp/migrate.json
+  kubectl -n migrations delete job migrate
+  kubectl -n migrations apply -f /tmp/migrate.json
+  # 13
+  kubectl -n hosts apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: legacy-client }
+  spec:
+    hostAliases:
+      - ip: 10.20.30.40
+        hostnames: [ledger.legacy.internal, ledger]
+    containers: [{ name: client, image: busybox:1.37, command: ["sleep", "1d"] }]
+  YAML
+  # 14
+  kubectl apply -f - <<'YAML'
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRole
+  metadata: { name: log-reader }
+  rules:
+    - apiGroups: [""]
+      resources: [pods]
+      verbs: [get, list]
+    - apiGroups: [""]
+      resources: [pods/log]
+      verbs: [get]
+  YAML
+  kubectl create clusterrolebinding log-readers --clusterrole=log-reader --group=log-readers
+  # 15
+  kubectl get pods -A -o json | jq -r '[.items[] | {n: "\(.metadata.namespace)/\(.metadata.name)", r: ([.status.containerStatuses[]?.restartCount] | add // 0)}] | max_by(.r) | .n' > /opt/answers/e10-15.txt
+
+  kubectl config use-context c2
+  # 12
+  ssh c2-controlplane 'sudo sed -i "s#/v1.36/#/v1.37/#" /etc/apt/sources.list.d/kubernetes.list && sudo apt-get update -q && sudo apt-mark unhold kubeadm && sudo apt-get install -y -q kubeadm=1.37.0-1.1 && sudo apt-mark hold kubeadm'
+  ssh c2-controlplane 'sudo kubeadm upgrade plan --ignore-preflight-errors=SystemVerification && sudo kubeadm upgrade apply v1.37.0 -y --ignore-preflight-errors=SystemVerification'
+  kubectl drain c2-controlplane --ignore-daemonsets --delete-emptydir-data --timeout=180s
+  ssh c2-controlplane 'sudo apt-mark unhold kubelet kubectl && sudo apt-get install -y -q kubelet=1.37.0-1.1 kubectl=1.37.0-1.1 && sudo apt-mark hold kubelet kubectl && sudo systemctl daemon-reload && sudo systemctl restart kubelet'
+  timeout 300 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+  timeout 120 sh -c 'until kubectl uncordon c2-controlplane; do sleep 5; done'
+
+wrong:
+  - title: The Service still sends traffic to both versions
+    fails: e10-10-selector
+    script: |
+      kubectl config use-context c1
+      kubectl -n checkout scale deployment checkout-v2 --replicas=0
+  - title: The policy names the port by number on a different port
+    fails: e10-08-named
+    script: |
+      kubectl config use-context c1
+      kubectl -n named apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: api-by-name }
+      spec:
+        podSelector: { matchLabels: { app: api } }
+        policyTypes: [Ingress]
+        ingress:
+          - from: [{ podSelector: { matchLabels: { app: client } } }]
+            ports: [{ port: 8080, protocol: TCP }]
+      YAML
+  - title: Only kubeadm upgraded, the kubelet left behind
+    fails: e10-12-kubelet
+    script: |
+      ssh c2-controlplane 'sudo sed -i "s#/v1.36/#/v1.37/#" /etc/apt/sources.list.d/kubernetes.list && sudo apt-get update -q && sudo apt-get install -y -q --allow-change-held-packages kubeadm=1.37.0-1.1'
+      ssh c2-controlplane 'sudo kubeadm upgrade apply v1.37.0 -y --ignore-preflight-errors=SystemVerification'
+
+tasks:
+  - id: e10-01-debug-container
+    title: Look inside without a shell
+    cluster: c1
+    weight: 7
+    competency: cka/troubleshooting/troubleshoot-clusters-nodes
+    doc:
+      title: 'Kubernetes docs: Debugging with an ephemeral debug container'
+      url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/#ephemeral-container
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Treat the pod `minimal-api` in the namespace `debugging` as if its image had no tools. Without restarting or
+      recreating it, add an **ephemeral** container `debugger` (`busybox:1.37`) to it that shares the process namespace
+      of the container `api`. From `debugger`, save the process list (`ps`) to `/opt/answers/e10-01.txt`. It must show
+      the nginx processes of `api`.
+    checks:
+      - id: e10-01-ephemeral
+        description: minimal-api has the ephemeral container debugger targeting api, never restarted
+        failMessage: minimal-api in debugging has no ephemeral container debugger of busybox:1.37 targeting api, or the pod was recreated or restarted.
+        script: |
+          kubectl -n debugging get pod minimal-api -o json | jq -e 'any(.spec.ephemeralContainers[]?; .name == "debugger" and .image == "busybox:1.37" and .targetContainerName == "api") and .status.containerStatuses[0].restartCount == 0' >/dev/null
+      - id: e10-01-answer
+        runIn: workstation
+        description: the process list shows nginx
+        failMessage: /opt/answers/e10-01.txt does not show the nginx master process of the container api.
+        script: |
+          grep -q 'nginx: master process' /opt/answers/e10-01.txt
+
+  - id: e10-02-hpa-behavior
+    title: Scale down slowly
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/configure-workload-autoscaling
+    doc:
+      title: 'Kubernetes docs: HorizontalPodAutoscaler, configurable scaling behavior'
+      url: https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/#configurable-scaling-behavior
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Create a HorizontalPodAutoscaler `quote-api` in the namespace `autoscale` for the Deployment `quote-api`:
+
+      - between `2` and `6` replicas, aiming at `70%` average CPU utilization;
+      - when scaling down, it waits until the recommendation has been stable for `5` minutes, and then removes at
+        most `1` pod per minute.
+    checks:
+      - id: e10-02-hpa
+        description: quote-api scales 2 to 6 on 70% CPU with the slow scale-down
+        failMessage: The HPA quote-api does not target the Deployment quote-api with 2 to 6 replicas, 70% CPU, a 300 s scale-down window and at most 1 pod per 60 s.
+        script: |
+          kubectl -n autoscale get hpa quote-api -o json | jq -e '.spec.scaleTargetRef.kind == "Deployment" and .spec.scaleTargetRef.name == "quote-api" and .spec.minReplicas == 2 and .spec.maxReplicas == 6
+            and any(.spec.metrics[]; .type == "Resource" and .resource.name == "cpu" and .resource.target.averageUtilization == 70)
+            and .spec.behavior.scaleDown.stabilizationWindowSeconds == 300
+            and any(.spec.behavior.scaleDown.policies[]; .type == "Pods" and .value == 1 and .periodSeconds == 60)' >/dev/null
+      - id: e10-02-active
+        description: the HPA reads the CPU metrics
+        failMessage: The HPA quote-api cannot read CPU metrics of quote-api yet.
+        wait: 120s
+        script: |
+          kubectl -n autoscale get hpa quote-api -o json | jq -e 'any(.status.conditions[]?; .type == "ScalingActive" and .status == "True")' >/dev/null
+
+  - id: e10-03-tls-secret
+    title: A certificate for the shop
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/configmaps-secrets-configure-applications
+    doc:
+      title: 'Kubernetes docs: Secrets, TLS Secrets'
+      url: https://kubernetes.io/docs/concepts/configuration/secret/#tls-secrets
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      `~/e10-03` on your terminal holds a certificate (`tls.crt`) and its key (`tls.key`) for `shop.larkspur.example`.
+
+      1. Store them in the namespace `secure-edge` as a Secret `shop-tls` of the **TLS** type.
+      2. Create a pod `tls-check` (`busybox:1.37`, command `sleep 1d`) that mounts the Secret read-only at
+         `/etc/tls`.
+    checks:
+      - id: e10-03-secret
+        runIn: workstation
+        description: shop-tls is a TLS Secret holding the given files
+        failMessage: shop-tls in secure-edge is not a kubernetes.io/tls Secret holding ~/e10-03/tls.crt and tls.key.
+        script: |
+          export KUBECONFIG=/home/candidate/.kube/config
+          s=$(kubectl --context c1 -n secure-edge get secret shop-tls -o json)
+          [ "$(echo "$s" | jq -r .type)" = kubernetes.io/tls ]
+          echo "$s" | jq -r '.data["tls.crt"]' | base64 -d | cmp -s - /home/candidate/e10-03/tls.crt
+          echo "$s" | jq -r '.data["tls.key"]' | base64 -d | cmp -s - /home/candidate/e10-03/tls.key
+      - id: e10-03-pod
+        description: tls-check sees the certificate and key at /etc/tls
+        failMessage: tls-check does not mount shop-tls read-only at /etc/tls.
+        wait: 60s
+        script: |
+          kubectl -n secure-edge get pod tls-check -o json | jq -e '(.spec.volumes[] | select(.secret.secretName == "shop-tls") | .name) as $v | any(.spec.containers[0].volumeMounts[]; .name == $v and .mountPath == "/etc/tls" and .readOnly == true)' >/dev/null
+          kubectl -n secure-edge exec tls-check -- grep -q 'BEGIN CERTIFICATE' /etc/tls/tls.crt
+          kubectl -n secure-edge exec tls-check -- test -s /etc/tls/tls.key
+
+  - id: e10-04-daemonset-workers
+    title: An agent on every worker
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/primitives-used-create-robust-self
+    doc:
+      title: 'Kubernetes docs: DaemonSet, running pods on select nodes'
+      url: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/#running-pods-on-select-nodes
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `logging`, create a DaemonSet `log-agent` (`busybox:1.37`, command `sleep 1d`, pod label
+      `app: log-agent`) that runs one pod on every node **except** control plane nodes, by excluding nodes that have
+      the label `node-role.kubernetes.io/control-plane`, whatever its value. Updates replace at most `1` pod at a time.
+    checks:
+      - id: e10-04-workers
+        description: log-agent runs on both workers and not on the control plane
+        failMessage: log-agent does not run one ready pod on each worker, runs on c1-controlplane, or does not exclude nodes with the control-plane label.
+        wait: 90s
+        script: |
+          kubectl -n logging get ds log-agent -o json | jq -e '.status.desiredNumberScheduled == 2 and .status.numberReady == 2
+            and (.spec.updateStrategy.rollingUpdate.maxUnavailable | tostring) == "1"
+            and any(.spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[]?.matchExpressions[]?; .key == "node-role.kubernetes.io/control-plane" and .operator == "DoesNotExist")' >/dev/null
+          [ "$(kubectl -n logging get pods -l app=log-agent -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort | tr '\n' ' ')" = "c1-node01 c1-node02 " ]
+
+  - id: e10-05-released-volume
+    title: The archive volume, back in use
+    cluster: c1
+    weight: 8
+    competency: cka/storage/manage-persistent-volumes-persistent-volume
+    doc:
+      title: 'Kubernetes docs: Persistent Volumes, Retain'
+      url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#retain
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The PersistentVolume `invoice-archive` keeps the invoices. Its old claim was deleted, so it is `Released` and no
+      claim can bind to it. Without deleting or recreating the volume, make it bindable again and bind it to a new
+      PersistentVolumeClaim `invoices-current` (`1Gi`, `ReadWriteOnce`, no StorageClass) in the namespace `invoices`.
+    checks:
+      - id: e10-05-bound
+        description: the same invoice-archive is bound to invoices-current
+        failMessage: invoices-current in invoices is not bound to invoice-archive, or the volume was deleted and recreated.
+        wait: 60s
+        script: |
+          [ "$(kubectl get pv invoice-archive -o jsonpath='{.metadata.uid}')" = "$(kubectl -n invoices get configmap archive-id -o jsonpath='{.data.uid}')" ]
+          kubectl get pv invoice-archive -o json | jq -e '.status.phase == "Bound" and .spec.claimRef.name == "invoices-current" and .spec.claimRef.namespace == "invoices" and .spec.persistentVolumeReclaimPolicy == "Retain"' >/dev/null
+          [ "$(kubectl -n invoices get pvc invoices-current -o jsonpath='{.status.phase}')" = Bound ]
+
+  - id: e10-06-subpath
+    title: Two sites on one volume
+    cluster: c1
+    weight: 6
+    competency: cka/storage/configure-volume-types-access-modes
+    doc:
+      title: 'Kubernetes docs: Volumes, using subPath'
+      url: https://kubernetes.io/docs/concepts/storage/volumes/#using-subpath
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `sites`, create a PersistentVolumeClaim `sites-data` (`1Gi`, `ReadWriteOnce`, class
+      `local-path`) and a pod `multisite` with two `busybox:1.37` containers (command `sleep 1d`), `blog` and `shop`.
+      Both mount the claim at `/content`, but `blog` sees only the folder `blog` of the volume and `shop` only the folder
+      `shop`.
+    checks:
+      - id: e10-06-subpath
+        description: blog and shop mount their own folder of sites-data
+        failMessage: multisite does not mount sites-data at /content with subPath blog in blog and subPath shop in shop.
+        wait: 90s
+        script: |
+          kubectl -n sites get pod multisite -o json | jq -e '.status.phase == "Running"
+            and (.spec.volumes[] | select(.persistentVolumeClaim.claimName == "sites-data") | .name) as $v
+            | any(.spec.containers[] | select(.name == "blog") | .volumeMounts[]; .name == $v and .mountPath == "/content" and .subPath == "blog")
+            and any(.spec.containers[] | select(.name == "shop") | .volumeMounts[]; .name == $v and .mountPath == "/content" and .subPath == "shop")' >/dev/null
+      - id: e10-06-separate
+        description: a file of the blog is not visible to the shop
+        failMessage: Files written by blog under /content are visible to shop.
+        wait: 30s
+        script: |
+          kubectl -n sites exec multisite -c blog -- sh -c 'echo post > /content/e10-06-probe'
+          ! kubectl -n sites exec multisite -c shop -- test -e /content/e10-06-probe
+
+  - id: e10-07-ingress
+    title: Two doc versions under one host
+    cluster: c1
+    weight: 8
+    competency: cka/servicing-networking/ingress-controllers-ingress-resources
+    doc:
+      title: 'Kubernetes docs: Ingress'
+      url: https://kubernetes.io/docs/concepts/services-networking/ingress/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The namespace `docs` serves two versions of the docs through the Services `docs-v1` and `docs-v2` (port `80`).
+      Create an Ingress `docs` there for the cluster's Ingress controller (class `traefik`) and the host
+      `docs.larkspur.example` that sends paths starting with `/v1` to `docs-v1` and paths starting with `/v2` to
+      `docs-v2`.
+
+      Test it with `curl -H 'Host: docs.larkspur.example' http://c1/v2/install`.
+    checks:
+      - id: e10-07-routing
+        description: /v1 and /v2 reach their Services through the controller
+        failMessage: Through the Ingress controller, docs.larkspur.example/v1/... does not reach docs-v1, or /v2/... does not reach docs-v2.
+        wait: 60s
+        script: |
+          kubectl -n docs get ingress docs -o json | jq -e '.spec.ingressClassName == "traefik"' >/dev/null
+          curl -s -m 5 -H 'Host: docs.larkspur.example' http://c1/v1/intro | grep -qx 'app=docs-v1 path=/v1/intro'
+          curl -s -m 5 -H 'Host: docs.larkspur.example' http://c1/v2/install | grep -qx 'app=docs-v2 path=/v2/install'
+
+  - id: e10-08-named-port
+    title: A policy that follows the port's name
+    cluster: c1
+    weight: 7
+    competency: cka/servicing-networking/define-enforce-network-policies
+    doc:
+      title: 'Kubernetes docs: Network Policies'
+      url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The pod `api` in the namespace `named` serves on a container port named `http-api`. Create a NetworkPolicy
+      `api-by-name` in `named` so that `api` accepts connections only from pods labelled `app: client`, and only on
+      that port, **referring to it by its name** so that the policy keeps working if the number changes.
+    checks:
+      - id: e10-08-named
+        description: client reaches api through the named port and stranger does not
+        failMessage: The policy does not allow app=client on the port named http-api, client cannot reach api, or stranger still can.
+        wait: 30s
+        script: |
+          kubectl -n named get networkpolicy api-by-name -o json | jq -e 'any(.spec.ingress[].ports[]?; .port == "http-api")' >/dev/null
+          ip=$(kubectl -n named get pod api -o jsonpath='{.status.podIP}')
+          kubectl -n named exec client -- wget -q -T 3 -O- "http://$ip" | grep -qi nginx
+          ! kubectl -n named exec stranger -- wget -q -T 3 -O- "http://$ip" >/dev/null 2>&1
+
+  - id: e10-09-dns-rewrite
+    title: An old name for the database
+    cluster: c1
+    weight: 6
+    competency: cka/servicing-networking/coredns
+    doc:
+      title: 'CoreDNS docs: rewrite'
+      url: https://coredns.io/plugins/rewrite/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Old apps still look up the database as `db.larkspur.internal`. Configure the cluster's CoreDNS so that this name
+      answers with the address of the Service `postgres` in the namespace `data`, by rewriting the name, without
+      hard-coding any IP. The pod `dns-client` in `data` has `nslookup`.
+    checks:
+      - id: e10-09-rewrite
+        description: db.larkspur.internal resolves to the postgres Service
+        failMessage: db.larkspur.internal does not resolve to the ClusterIP of postgres in data, or the CoreDNS config does not rewrite the name.
+        wait: 120s
+        script: |
+          kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}' | grep -qE 'rewrite .*db\.larkspur\.internal +postgres\.data\.svc\.cluster\.local'
+          vip=$(kubectl -n data get service postgres -o jsonpath='{.spec.clusterIP}')
+          kubectl -n data exec dns-client -- nslookup db.larkspur.internal | grep -q "$vip"
+          kubectl -n data exec dns-client -- nslookup kubernetes.default.svc.cluster.local >/dev/null
+
+  - id: e10-10-broad-service
+    title: Half of the checkouts fail
+    cluster: c1
+    weight: 7
+    competency: cka/troubleshooting/troubleshoot-services-networking
+    doc:
+      title: 'Kubernetes docs: Debug Services'
+      url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      About half of the requests to the Service `checkout` in the namespace `checkout` fail. Only version `v1` of the
+      checkout serves web traffic; `v2` is a worker that must keep running. Fix the **Service** so that it sends
+      traffic only to the `v1` pods. Do not change the Deployments.
+    checks:
+      - id: e10-10-v2
+        guard: true
+        description: checkout-v2 still runs 2 pods
+        failMessage: checkout-v2 was changed or scaled down; fix the Service instead.
+        script: |
+          kubectl -n checkout get deployment checkout-v2 -o json | jq -e '.spec.replicas == 2' >/dev/null
+      - id: e10-10-selector
+        description: checkout sends traffic only to the v1 pods
+        failMessage: The Service checkout still selects pods other than checkout-v1, or does not reach its 2 pods.
+        wait: 30s
+        script: |
+          want=$(kubectl -n checkout get pods -l app=checkout,version=v1 -o jsonpath='{range .items[*]}{.status.podIP}{"\n"}{end}' | sort)
+          got=$(kubectl -n checkout get endpointslices -l kubernetes.io/service-name=checkout -o json | jq -r '.items[].endpoints[]?.addresses[]' | sort)
+          [ -n "$want" ] && [ "$got" = "$want" ]
+          [ "$(echo "$want" | wc -l)" -eq 2 ]
+          [ "$(kubectl -n checkout get deployment checkout-v2 -o jsonpath='{.status.readyReplicas}')" = 2 ]
+
+  - id: e10-11-failed-job
+    title: A migration that gave up
+    cluster: c1
+    weight: 6
+    competency: cka/troubleshooting/manage-evaluate-container-output-streams
+    doc:
+      title: 'Kubernetes docs: Jobs'
+      url: https://kubernetes.io/docs/concepts/workloads/controllers/job/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The Job `migrate` in the namespace `migrations` has failed. Find out from its pods why, and run it again as a Job
+      named `migrate` that completes, with the database host `db.migrations.svc`. Keep its command as it is.
+    checks:
+      - id: e10-11-complete
+        description: migrate completed against db.migrations.svc
+        failMessage: The Job migrate in migrations has not completed with DB_HOST=db.migrations.svc, or its command was changed.
+        wait: 90s
+        script: |
+          kubectl -n migrations get job migrate -o json | jq -e '.status.succeeded == 1
+            and any(.spec.template.spec.containers[0].env[]?; .name == "DB_HOST" and .value == "db.migrations.svc")
+            and (.spec.template.spec.containers[0].command | join(" ") | test("DB_HOST missing"))' >/dev/null
+          kubectl -n migrations logs job/migrate | grep -q 'migrated schema on db.migrations.svc'
+
+  - id: e10-12-upgrade
+    title: The control plane to v1.37
+    cluster: c2
+    weight: 10
+    competency: cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+    doc:
+      title: 'Kubernetes docs: Upgrading kubeadm clusters'
+      url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-upgrade/
+    body: |
+      Time: 14 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      Upgrade the control plane node `c2-controlplane` from `v1.36.4` to `v1.37.0` with kubeadm (`ssh c2-controlplane`,
+      then `sudo -i`): the control plane components, then the node's kubelet and kubectl. Leave `c2-node01` on
+      `v1.36.4`.
+
+      - The packages come from a local apt repository with one folder per minor version
+        (`/etc/apt/sources.list.d/kubernetes.list`); the version is `1.37.0-1.1`.
+      - The nodes are containers, so `kubeadm upgrade plan` and `kubeadm upgrade apply` need the extra flag
+        `--ignore-preflight-errors=SystemVerification`.
+      - Drain the node before its kubelet is upgraded, and make it schedulable again afterwards.
+    checks:
+      - id: e10-12-control-plane
+        description: the API server, controller manager and scheduler run v1.37.0
+        failMessage: The control plane components of c2 do not all run v1.37.0.
+        wait: 120s
+        script: |
+          [ "$(kubectl version -o json | jq -r '.serverVersion.gitVersion')" = v1.37.0 ]
+          for component in kube-apiserver kube-controller-manager kube-scheduler; do
+            kubectl -n kube-system get pod "$component-c2-controlplane" -o jsonpath='{.spec.containers[0].image} {.status.phase}' | grep -Eq ':v1\.37\.0 Running$'
+          done
+      - id: e10-12-kubelet
+        description: the kubelet of c2-controlplane runs v1.37.0, Ready and schedulable, and node01 stays on v1.36.4
+        failMessage: The kubelet on c2-controlplane does not report v1.37.0, the node is not Ready or still cordoned, or c2-node01 was upgraded too.
+        wait: 120s
+        script: |
+          [ "$(kubectl get node c2-controlplane -o json | jq -c '[.status.nodeInfo.kubeletVersion, (.status.conditions[] | select(.type == "Ready") | .status), (.spec.unschedulable // false)]')" = '["v1.37.0","True",false]' ]
+          [ "$(kubectl get node c2-node01 -o jsonpath='{.status.nodeInfo.kubeletVersion}')" = v1.36.4 ]
+          ssh c2-controlplane 'kubectl version --client -o json' | jq -e '.clientVersion.gitVersion == "v1.37.0"' >/dev/null
+
+  - id: e10-13-host-aliases
+    title: A name only one pod knows
+    cluster: c1
+    weight: 5
+    competency: cka/servicing-networking/connectivity-between-pods
+    doc:
+      title: 'Kubernetes docs: Adding entries to Pod /etc/hosts with HostAliases'
+      url: https://kubernetes.io/docs/tasks/network/customize-hosts-file-for-pods/
+    body: |
+      Time: 5 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `hosts`, create a pod `legacy-client` (`busybox:1.37`, command `sleep 1d`) in which the names
+      `ledger.legacy.internal` and `ledger` resolve to `10.20.30.40` through the pod's own hosts file, without
+      changing the cluster DNS.
+    checks:
+      - id: e10-13-hosts
+        description: the pod's /etc/hosts maps both names to 10.20.30.40
+        failMessage: legacy-client does not have a hostAliases entry for ledger.legacy.internal and ledger on 10.20.30.40.
+        wait: 60s
+        script: |
+          kubectl -n hosts get pod legacy-client -o json | jq -e 'any(.spec.hostAliases[]?; .ip == "10.20.30.40" and (.hostnames | index("ledger.legacy.internal")) and (.hostnames | index("ledger")))' >/dev/null
+          kubectl -n hosts exec legacy-client -- grep -E '^10\.20\.30\.40\s' /etc/hosts | grep -q 'ledger.legacy.internal'
+
+  - id: e10-14-log-readers
+    title: Logs for the support team
+    cluster: c1
+    weight: 6
+    competency: cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+    doc:
+      title: 'Kubernetes docs: RBAC, referring to resources'
+      url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The group `log-readers` must be able to list pods and read their logs in **every** namespace, and nothing else.
+      Create a ClusterRole `log-reader` and a ClusterRoleBinding `log-readers` for it.
+    checks:
+      - id: e10-14-logs
+        description: log-readers list pods and read logs everywhere, and nothing more
+        failMessage: The group log-readers cannot list pods and get their logs in every namespace, or can do more.
+        script: |
+          as="--as=lee --as-group=log-readers"
+          [ "$(kubectl auth can-i list pods -A $as)" = yes ]
+          [ "$(kubectl auth can-i get pods --subresource=log -n kube-system $as)" = yes ]
+          [ "$(kubectl auth can-i get pods --subresource=log -n noisy $as)" = yes ]
+          [ "$(kubectl auth can-i delete pods -n noisy $as)" = no ]
+          [ "$(kubectl auth can-i create pods --subresource=exec -n noisy $as)" = no ]
+          [ "$(kubectl auth can-i get secrets -n noisy $as)" = no ]
+          kubectl get clusterrolebinding log-readers -o json | jq -e '.roleRef.name == "log-reader" and any(.subjects[]; .kind == "Group" and .name == "log-readers")' >/dev/null
+
+  - id: e10-15-restarts
+    title: The pod that restarts the most
+    cluster: c1
+    weight: 5
+    competency: cka/troubleshooting/monitor-cluster-application-resource-usage
+    doc:
+      title: 'Kubernetes docs: kubectl Quick Reference, viewing and finding resources'
+      url: https://kubernetes.io/docs/reference/kubectl/quick-reference/#viewing-and-finding-resources
+    body: |
+      Time: 5 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Find the pod of `c1`, in any namespace, whose containers have restarted the most times, and write it to
+      `/opt/answers/e10-15.txt` as `<namespace>/<pod name>`.
+    checks:
+      - id: e10-15-answer
+        runIn: workstation
+        description: the answer names the pod with the most restarts
+        failMessage: /opt/answers/e10-15.txt does not name the pod with the most container restarts as namespace/name.
+        script: |
+          export KUBECONFIG=/home/candidate/.kube/config
+          want=$(kubectl --context c1 get pods -A -o json | jq -r '[.items[] | {n: "\(.metadata.namespace)/\(.metadata.name)", r: ([.status.containerStatuses[]?.restartCount] | add // 0)}] | max_by(.r) | .n')
+          [ "$(tr -d ' \r\n' < /opt/answers/e10-15.txt)" = "$want" ]
