@@ -1,0 +1,977 @@
+# A predefined CKA mock exam from the user's own 15 questions, with the time they gave each one. Lab details were
+# adapted to our clusters: "worker-2" is c1-node02, the RWX StorageClass fast-rwx is statically provisioned (a
+# hostPath backend described in ~/q5/backend.txt), the audit log is switched on by the setup, and tasks that named no
+# object (the Job, the audit answers) got a name or an answer file.
+#
+# c1: k3s, a control plane and two workers. c2: kubeadm, a control plane and node01 (its kubelet is stopped).
+id: cka-mock-exam-2
+title: CKA Mock Exam 2
+summary: '15 exam-style tasks across troubleshooting, RBAC, storage, network policies, autoscaling, Ingress,
+  StatefulSets, quotas, Pod Security and audit logs, on a k3s and a kubeadm cluster. 2 hours.'
+minutes: 120
+passPercent: 66
+clusters:
+  - name: c1
+    type: k3s
+    workers: 2
+  - name: c2
+    type: kubeadm
+    workers: 1
+competencies:
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+  - cka/servicing-networking/define-enforce-network-policies
+  - cka/storage/implement-storage-classes-dynamic-volume
+  - cka/workloads-scheduling/configure-workload-autoscaling
+  - cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+docs:
+  - title: 'Kubernetes docs: kubectl Quick Reference'
+    url: https://kubernetes.io/docs/reference/kubectl/quick-reference/
+  - title: 'Kubernetes docs: Auditing'
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/
+images:
+  - nginx:1.29-alpine
+  - busybox:1.37
+  - rancher/mirrored-metrics-server:v0.9.0
+
+setup: |
+  set -e
+  k1="kubectl --context c1"
+  k2="kubectl --context c2"
+
+  # Q1: the app reads /etc/app/app.env, but the ConfigMap holds another key with the wrong host.
+  $k1 create namespace prod
+  $k1 -n prod create configmap payments-config --from-literal=application.env=DB_HOST=localhost
+  $k1 -n prod apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: payments-api }
+  spec:
+    selector: { matchLabels: { app: payments-api } }
+    template:
+      metadata: { labels: { app: payments-api } }
+      spec:
+        volumes: [{ name: config, configMap: { name: payments-config } }]
+        containers:
+          - name: api
+            image: busybox:1.37
+            command: ["sh", "-c", "if ! grep -qx 'DB_HOST=postgres.prod.svc.cluster.local' /etc/app/app.env 2>/dev/null; then echo 'FATAL: /etc/app/app.env must set DB_HOST=postgres.prod.svc.cluster.local' >&2; exit 1; fi; echo 'payments-api started'; exec sleep 1d"]
+            readinessProbe: { exec: { command: ["test", "-f", "/etc/app/app.env"] }, periodSeconds: 5 }
+            volumeMounts: [{ name: config, mountPath: /etc/app }]
+  YAML
+
+  # Q2: the Service selects a label no pod has.
+  $k1 create namespace dev
+  $k1 -n dev create deployment web --image=nginx:1.29-alpine --replicas=2
+  $k1 -n dev expose deployment web --port=80
+  $k1 -n dev set selector service web app=web-frontend
+
+  # Q3, Q4.
+  $k1 create namespace staging
+  $k1 create namespace inventory
+  $k1 -n inventory create deployment catalog --image=nginx:1.29-alpine --replicas=0
+  $k1 cordon c1-controlplane c1-node01
+  $k1 -n inventory scale deployment catalog --replicas=2
+  $k1 -n inventory apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: orders-db, labels: { app: orders-db, role: critical } }
+  spec:
+    nodeName: c1-node02
+    volumes: [{ name: data, emptyDir: {} }]
+    containers:
+      - name: db
+        image: nginx:1.29-alpine
+        volumeMounts: [{ name: data, mountPath: /var/lib/orders }]
+  ---
+  apiVersion: apps/v1
+  kind: DaemonSet
+  metadata: { name: node-logger }
+  spec:
+    selector: { matchLabels: { app: node-logger } }
+    template:
+      metadata: { labels: { app: node-logger } }
+      spec:
+        containers: [{ name: logger, image: busybox:1.37, command: ["sleep", "1d"] }]
+  YAML
+  $k1 -n inventory rollout status deployment/catalog --timeout=120s
+  $k1 uncordon c1-controlplane c1-node01
+  $k1 -n inventory wait --for=condition=Ready pod/orders-db --timeout=120s
+  $k1 -n inventory annotate pod orders-db mock.lfct/original-uid="$($k1 -n inventory get pod orders-db -o jsonpath='{.metadata.uid}')"
+
+  # Q5: an RWX class without a provisioner; the backend for a static volume is described on the workstation.
+  $k1 create namespace data
+  $k1 apply -f - <<'YAML'
+  apiVersion: storage.k8s.io/v1
+  kind: StorageClass
+  metadata: { name: fast-rwx }
+  provisioner: kubernetes.io/no-provisioner
+  volumeBindingMode: Immediate
+  YAML
+  $k1 -n data create deployment db-app --image=nginx:1.29-alpine --replicas=2
+
+  # Q6: three tiers, each nginx on its own port, plus a pod to test from and one outside the namespace.
+  $k1 create namespace shop
+  $k1 create namespace outside
+  for spec in frontend:80 backend:8080 database:5432; do
+    app=${spec%%:*} port=${spec##*:}
+  $k1 -n shop apply -f - <<YAML
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: $app, labels: { app: $app } }
+  spec:
+    containers:
+      - name: server
+        image: nginx:1.29-alpine
+        command: ["sh", "-c", "printf 'server { listen $port; return 200 \"$app\\\\n\"; }\\n' > /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'"]
+  YAML
+  done
+  $k1 -n shop run tester --image=nginx:1.29-alpine --labels=app=tester
+  $k1 -n outside run visitor --image=nginx:1.29-alpine --labels=app=visitor
+
+  # Q7.
+  $k1 -n prod create deployment web-app --image=nginx:1.29-alpine --replicas=2
+  $k1 -n prod set resources deployment web-app --requests=cpu=50m
+
+  # Q8: the back end and its TLS secret.
+  $k1 create namespace apps
+  $k1 -n apps create deployment api-server --image=nginx:1.29-alpine
+  $k1 -n apps expose deployment api-server --port=80
+  tmp=$(mktemp -d)
+  openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=api.example.com" -keyout "$tmp/tls.key" -out "$tmp/tls.crt" 2>/dev/null
+  $k1 -n apps create secret tls api-tls-cert --cert="$tmp/tls.crt" --key="$tmp/tls.key"
+  rm -rf "$tmp"
+
+  # Q9 to Q15.
+  for ns in db team-a restricted ops batch; do $k1 create namespace "$ns"; done
+
+  # c2, Q14: switch the API server's audit log on, then let a service account read a ConfigMap.
+  ssh c2-controlplane 'bash -s' <<'SH'
+  set -e
+  mkdir -p /etc/kubernetes/audit /var/log/kubernetes/audit
+  cat > /etc/kubernetes/audit/policy.yaml <<'POLICY'
+  apiVersion: audit.k8s.io/v1
+  kind: Policy
+  omitStages: [RequestReceived]
+  rules:
+    - level: None
+      userGroups: ["system:nodes"]
+    - level: None
+      users: ["system:kube-controller-manager", "system:kube-scheduler", "system:apiserver", "system:kube-proxy"]
+    - level: Metadata
+      namespaces: ["default"]
+      resources: [{ group: "", resources: ["configmaps"] }]
+    - level: None
+  POLICY
+  m=/etc/kubernetes/manifests/kube-apiserver.yaml
+  cp "$m" /root/kube-apiserver.yaml.orig
+  sed -i '/^    - kube-apiserver$/a\    - --audit-policy-file=/etc/kubernetes/audit/policy.yaml\n    - --audit-log-path=/var/log/kubernetes/audit/audit.log\n    - --audit-log-maxbackup=2' "$m"
+  sed -i '/^    volumeMounts:$/a\    - mountPath: /etc/kubernetes/audit\n      name: audit-policy\n      readOnly: true\n    - mountPath: /var/log/kubernetes/audit\n      name: audit-log' "$m"
+  sed -i '/^  volumes:$/a\  - hostPath:\n      path: /etc/kubernetes/audit\n      type: DirectoryOrCreate\n    name: audit-policy\n  - hostPath:\n      path: /var/log/kubernetes/audit\n      type: DirectoryOrCreate\n    name: audit-log' "$m"
+  grep -q audit-log-path "$m"
+  SH
+  sleep 15
+  timeout 150 sh -c "until [ \"\$($k2 get --raw /readyz 2>/dev/null)\" = ok ] && ssh c2-controlplane 'test -s /var/log/kubernetes/audit/audit.log || test -e /var/log/kubernetes/audit/audit.log'; do sleep 3; done"
+  $k2 -n default create configmap db-credentials --from-literal=host=postgres --from-literal=user=app
+  $k2 -n default create configmap feature-flags --from-literal=beta=false
+  $k2 -n default create serviceaccount ci-bot
+  $k2 -n default create role configmap-reader --verb=get --resource=configmaps
+  $k2 -n default create rolebinding ci-bot --role=configmap-reader --serviceaccount=default:ci-bot
+  server=$($k2 config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+  token=$($k2 -n default create token ci-bot)
+  sleep 2
+  curl -sk -o /dev/null -H "Authorization: Bearer $token" "$server/api/v1/namespaces/default/configmaps/db-credentials"
+  timeout 30 sh -c "until ssh c2-controlplane 'grep -q system:serviceaccount:default:ci-bot /var/log/kubernetes/audit/audit.log'; do sleep 2; done"
+
+  # Q13: the kubelet on node01 is stopped.
+  ssh c2-node01 'systemctl stop kubelet'
+  timeout 120 sh -c "until $k2 get node c2-node01 -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}' | grep -qv True; do sleep 3; done"
+
+  $k1 -n shop wait --for=condition=Ready pod --all --timeout=120s
+  $k1 -n outside wait --for=condition=Ready pod --all --timeout=120s
+  $k1 -n dev rollout status deployment/web --timeout=120s
+
+workstationSetup: |
+  mkdir -p ~/q5
+  cat > ~/q5/backend.txt <<'TXT'
+  StorageClass fast-rwx has no provisioner: volumes for it are provisioned statically.
+  Backend for the data namespace: a shared directory on the nodes.
+    type:     hostPath
+    path:     /srv/shared/data
+    capacity: 5Gi
+    access:   ReadWriteMany
+  TXT
+
+solution: |
+  set -e
+  kubectl config use-context c1
+  # Q1
+  kubectl -n prod create configmap payments-config --from-literal=app.env=DB_HOST=postgres.prod.svc.cluster.local --dry-run=client -o yaml | kubectl replace -f -
+  kubectl -n prod rollout restart deployment payments-api
+  kubectl -n prod rollout status deployment payments-api --timeout=120s
+  # Q2
+  kubectl -n dev set selector service web app=web
+  # Q3
+  kubectl -n staging create role staging-reader --verb=list --resource=pods,deployments.apps
+  kubectl -n staging create rolebinding staging-reader --role=staging-reader --user=dev-user
+  # Q4
+  kubectl cordon c1-node02
+  kubectl -n inventory delete pod -l app=catalog --field-selector spec.nodeName=c1-node02
+  kubectl -n inventory rollout status deployment catalog --timeout=120s
+  printf '%s\n' 'offline-now: no' 'reason: orders-db still runs on the node with its only data copy in local storage; back its data up or move it to another node before shutting the node down' > /opt/answers/q4-maintenance.txt
+  # Q5
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata: { name: data-rwx-pv }
+  spec:
+    storageClassName: fast-rwx
+    capacity: { storage: 5Gi }
+    accessModes: [ReadWriteMany]
+    hostPath: { path: /srv/shared/data, type: DirectoryOrCreate }
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata: { name: db-app-data, namespace: data }
+  spec:
+    storageClassName: fast-rwx
+    accessModes: [ReadWriteMany]
+    resources: { requests: { storage: 5Gi } }
+  YAML
+  kubectl -n data patch deployment db-app --type=json -p '[
+    {"op":"add","path":"/spec/template/spec/volumes","value":[{"name":"data","persistentVolumeClaim":{"claimName":"db-app-data"}}]},
+    {"op":"add","path":"/spec/template/spec/containers/0/volumeMounts","value":[{"name":"data","mountPath":"/data"}]}]'
+  # Q6
+  kubectl -n shop apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: default-deny-ingress }
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress]
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: frontend-http }
+  spec:
+    podSelector: { matchLabels: { app: frontend } }
+    policyTypes: [Ingress]
+    ingress:
+      - from: [{ podSelector: {} }]
+        ports: [{ port: 80, protocol: TCP }]
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: backend-from-frontend }
+  spec:
+    podSelector: { matchLabels: { app: backend } }
+    policyTypes: [Ingress]
+    ingress:
+      - from: [{ podSelector: { matchLabels: { app: frontend } } }]
+        ports: [{ port: 8080, protocol: TCP }]
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: database-from-backend }
+  spec:
+    podSelector: { matchLabels: { app: database } }
+    policyTypes: [Ingress]
+    ingress:
+      - from: [{ podSelector: { matchLabels: { app: backend } } }]
+        ports: [{ port: 5432, protocol: TCP }]
+  YAML
+  # Q7
+  kubectl -n prod autoscale deployment web-app --cpu=60% --min=2 --max=8
+  # Q8
+  kubectl -n apps create ingress api-server --rule="api.example.com/api*=api-server:80,tls=api-tls-cert" --rule="api.example.com/health*=api-server:80,tls=api-tls-cert"
+  # Q9
+  kubectl -n db apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata: { name: redis-cluster }
+  spec:
+    clusterIP: None
+    selector: { app: redis-cluster }
+    ports: [{ port: 6379 }]
+  ---
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata: { name: redis-cluster }
+  spec:
+    serviceName: redis-cluster
+    replicas: 3
+    selector: { matchLabels: { app: redis-cluster } }
+    template:
+      metadata: { labels: { app: redis-cluster } }
+      spec:
+        containers:
+          - name: redis
+            image: nginx:1.29-alpine
+            volumeMounts: [{ name: data, mountPath: /data }]
+    volumeClaimTemplates:
+      - metadata: { name: data }
+        spec:
+          accessModes: [ReadWriteOnce]
+          resources: { requests: { storage: 10Gi } }
+  YAML
+  # Q10
+  kubectl -n team-a create quota team-a-quota --hard=requests.cpu=4,requests.memory=8Gi
+  kubectl -n team-a apply -f - <<'YAML'
+  apiVersion: v1
+  kind: LimitRange
+  metadata: { name: minimum-requests }
+  spec:
+    limits:
+      - type: Container
+        min: { cpu: 100m, memory: 128Mi }
+        defaultRequest: { cpu: 100m, memory: 128Mi }
+  YAML
+  kubectl -n team-a run too-big --image=nginx:1.29-alpine --overrides='{"spec":{"containers":[{"name":"too-big","image":"nginx:1.29-alpine","resources":{"requests":{"cpu":"5","memory":"9Gi"}}}]}}' > /opt/answers/q10-rejected.txt 2>&1 || true
+  # Q11
+  kubectl label namespace restricted pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/audit=baseline --overwrite
+  # Q12
+  kubectl -n ops apply -f - <<'YAML'
+  apiVersion: batch/v1
+  kind: CronJob
+  metadata: { name: db-cleanup }
+  spec:
+    schedule: "*/5 * * * *"
+    concurrencyPolicy: Forbid
+    jobTemplate:
+      spec:
+        backoffLimit: 2
+        template:
+          spec:
+            restartPolicy: OnFailure
+            containers:
+              - name: cleanup
+                image: busybox:1.37
+                command: ["sh", "-c", "echo cleanup; date"]
+  YAML
+  kubectl -n ops create job db-cleanup-manual --from=cronjob/db-cleanup
+  # Q15
+  kubectl -n batch apply -f - <<'YAML'
+  apiVersion: batch/v1
+  kind: Job
+  metadata: { name: date-printer }
+  spec:
+    completions: 3
+    parallelism: 1
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: date
+            image: busybox:1.37
+            command: ["sh", "-c", "date; sleep 2"]
+  YAML
+
+  kubectl config use-context c2
+  # Q13
+  ssh c2-node01 'sudo systemctl enable --now kubelet'
+  # Q14
+  line=$(ssh c2-controlplane 'sudo cat /var/log/kubernetes/audit/audit.log' | jq -c 'select(.objectRef.resource == "configmaps" and .objectRef.name == "db-credentials" and (.user.username | startswith("system:serviceaccount:")))' | head -n 1)
+  echo "$line" | jq -r '"user: \(.user.username)", "configmap: \(.objectRef.name)", "success: \(if .responseStatus.code < 300 then "yes" else "no" end) (\(.responseStatus.code))", "time: \(.requestReceivedTimestamp)"' > /opt/answers/q14-audit.txt
+
+wrong:
+  - title: The Deployment's command edited instead of the configuration
+    fails: q1-intact
+    script: |
+      kubectl config use-context c1
+      kubectl -n prod patch deployment payments-api --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/command","value":["sh","-c","echo started; exec sleep 1d"]}]'
+  - title: Drained with --force, which evicts the database pod
+    fails: q4-db
+    script: |
+      kubectl config use-context c1
+      kubectl drain c1-node02 --ignore-daemonsets --delete-emptydir-data --force --timeout=90s
+      echo 'offline-now: yes' > /opt/answers/q4-maintenance.txt
+  - title: Only the frontend policy, nothing denies the rest
+    fails: q6-denied
+    script: |
+      kubectl config use-context c1
+      kubectl -n shop apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: frontend-http }
+      spec:
+        podSelector: { matchLabels: { app: frontend } }
+        policyTypes: [Ingress]
+        ingress:
+          - from: [{ podSelector: {} }]
+            ports: [{ port: 80, protocol: TCP }]
+      YAML
+
+tasks:
+  - id: q01-crashloop
+    title: Fix a CrashLoopBackOff Deployment
+    cluster: c1
+    weight: 6
+    competency: cka/troubleshooting/troubleshoot-clusters-nodes
+    doc:
+      title: 'Kubernetes docs: Configure a Pod to Use a ConfigMap'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-pod-configmap/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The deployment `payments-api` in namespace `prod` is stuck in `CrashLoopBackOff`. Investigate the pod and
+      identify the root cause. Then fix the configuration so the application starts successfully.
+
+      1. The application expects a configuration file at `/etc/app/app.env`
+      2. The file content must include the setting `DB_HOST=postgres.prod.svc.cluster.local`
+      3. The pod should start and become Ready without manual container restarts
+
+      The deployment manifest already exists. You only need to fix the configuration.
+    checks:
+      - id: q1-intact
+        guard: true
+        description: the Deployment still runs its own command and mounts payments-config at /etc/app
+        failMessage: The Deployment payments-api was changed instead of its configuration.
+        script: |
+          kubectl -n prod get deployment payments-api -o json | jq -e '.spec.template.spec
+            | (.containers[0].command | join(" ") | test("DB_HOST=postgres.prod.svc.cluster.local"))
+            and any(.volumes[]; .name == "config" and .configMap.name == "payments-config")
+            and any(.containers[0].volumeMounts[]; .name == "config" and .mountPath == "/etc/app")' >/dev/null
+      - id: q1-config
+        description: payments-config provides app.env with the right DB_HOST
+        failMessage: The ConfigMap payments-config has no key app.env with the line DB_HOST=postgres.prod.svc.cluster.local.
+        script: |
+          kubectl -n prod get configmap payments-config -o json | jq -r '.data["app.env"] // ""' | grep -qx 'DB_HOST=postgres.prod.svc.cluster.local'
+      - id: q1-ready
+        description: payments-api is Ready
+        failMessage: Deployment payments-api in prod has no ready pod.
+        wait: 120s
+        script: |
+          kubectl -n prod get deployment payments-api -o json | jq -e '(.status.readyReplicas // 0) >= 1 and (.status.unavailableReplicas // 0) == 0' >/dev/null
+
+  - id: q02-selector
+    title: Service selector mismatch
+    cluster: c1
+    weight: 7
+    competency: cka/troubleshooting/troubleshoot-services-networking
+    doc:
+      title: 'Kubernetes docs: Debug Services'
+      url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The application `web` in namespace `dev` is not reachable through its Service even though the Deployment exists
+      and the Pods are Running.
+
+      1. Inspect the Service and Deployment labels
+      2. Identify why the Service has no endpoints
+      3. Fix the selector mismatch
+      4. Verify the Service resolves traffic to the pod successfully
+
+      Use `kubectl get endpoints`, `kubectl describe svc`, and `kubectl get pods -o wide` to confirm the fix.
+    checks:
+      - id: q2-labels
+        guard: true
+        description: the Deployment and its pods keep the label app=web
+        failMessage: The Deployment web or its pods lost the label app=web; fix the Service instead.
+        script: |
+          kubectl -n dev get deployment web -o json | jq -e '.spec.template.metadata.labels.app == "web"' >/dev/null
+      - id: q2-endpoints
+        description: the Service web sends traffic to both web pods
+        failMessage: The Service web in dev does not have the two web pods as endpoints, or does not answer.
+        wait: 30s
+        script: |
+          [ "$(kubectl -n dev get svc web -o jsonpath='{.spec.selector.app}')" = web ]
+          [ "$(kubectl -n dev get endpointslices -l kubernetes.io/service-name=web -o json | jq '[.items[].endpoints[]? | select(.conditions.ready)] | length')" = 2 ]
+          pod=$(kubectl -n dev get pods -l app=web -o jsonpath='{.items[0].metadata.name}')
+          kubectl -n dev exec "$pod" -- wget -q -T 3 -O- http://web.dev.svc.cluster.local | grep -qi nginx
+
+  - id: q03-rbac
+    title: Namespace-scoped RBAC
+    cluster: c1
+    weight: 5
+    competency: cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+    doc:
+      title: 'Kubernetes docs: Using RBAC Authorization'
+      url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      A junior engineer needs permission to list Pods and Deployments only in the `staging` namespace. They must not
+      be able to view resources in other namespaces. Create:
+
+      1. A `Role` named `staging-reader`
+      2. A `RoleBinding` that grants the user `dev-user` access in `staging`
+
+      Verify with `kubectl auth can-i list pods --namespace staging --as dev-user` and
+      `kubectl auth can-i list pods --namespace default --as dev-user`.
+    checks:
+      - id: q3-role
+        description: the Role staging-reader is bound to dev-user in staging
+        failMessage: There is no Role staging-reader in staging bound to the user dev-user.
+        script: |
+          kubectl -n staging get role staging-reader >/dev/null
+          kubectl -n staging get rolebindings -o json | jq -e 'any(.items[]; .roleRef.kind == "Role" and .roleRef.name == "staging-reader" and any(.subjects[]?; .kind == "User" and .name == "dev-user"))' >/dev/null
+      - id: q3-access
+        description: dev-user lists pods and deployments in staging only
+        failMessage: dev-user cannot list pods or deployments in staging, or can do it elsewhere or do more.
+        script: |
+          [ "$(kubectl auth can-i list pods -n staging --as dev-user)" = yes ]
+          [ "$(kubectl auth can-i list deployments.apps -n staging --as dev-user)" = yes ]
+          [ "$(kubectl auth can-i list pods -n default --as dev-user)" = no ]
+          [ "$(kubectl auth can-i list deployments.apps -n default --as dev-user)" = no ]
+          [ "$(kubectl auth can-i delete pods -n staging --as dev-user)" = no ]
+
+  - id: q04-maintenance
+    title: Prepare a node for maintenance
+    cluster: c1
+    weight: 6
+    competency: cka/troubleshooting/troubleshoot-clusters-nodes
+    doc:
+      title: 'Kubernetes docs: Safely Drain a Node'
+      url: https://kubernetes.io/docs/tasks/administer-cluster/safely-drain-node/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Node `c1-node02` needs maintenance. There are multiple pods on the node, including one critical database pod,
+      `orders-db` in namespace `inventory`, whose only data copy is on local storage and must not be evicted or
+      interrupted.
+
+      1. Mark the node unschedulable
+      2. Evict or move the non-critical workloads safely (the Deployment `catalog` in `inventory`; DaemonSet pods may
+         stay)
+      3. Ensure the database pod is not evicted
+      4. Identify whether the node can safely be taken offline now, and state what must happen before it can be shut
+         down. Write it to `/opt/answers/q4-maintenance.txt` in this form:
+
+      ```
+      offline-now: <yes or no>
+      reason: <what must happen first>
+      ```
+    checks:
+      - id: q4-cordoned
+        description: c1-node02 is unschedulable and catalog runs elsewhere
+        failMessage: c1-node02 is still schedulable, a catalog pod still runs on it, or catalog does not have 2 ready pods.
+        wait: 60s
+        script: |
+          [ "$(kubectl get node c1-node02 -o jsonpath='{.spec.unschedulable}')" = true ]
+          [ -z "$(kubectl -n inventory get pods -l app=catalog --field-selector spec.nodeName=c1-node02 -o name)" ]
+          kubectl -n inventory get deployment catalog -o json | jq -e '.status.readyReplicas == 2' >/dev/null
+      - id: q4-db
+        description: orders-db was never evicted or restarted
+        failMessage: The pod orders-db was evicted, recreated or restarted.
+        script: |
+          kubectl -n inventory get pod orders-db -o json | jq -e '.metadata.uid == .metadata.annotations["mock.lfct/original-uid"] and .status.phase == "Running" and .spec.nodeName == "c1-node02" and .status.containerStatuses[0].restartCount == 0' >/dev/null
+      - id: q4-answer
+        runIn: workstation
+        description: the answer says the node cannot go offline yet
+        failMessage: /opt/answers/q4-maintenance.txt does not say offline-now no with a reason.
+        script: |
+          grep -qiE '^offline-now: *no *$' /opt/answers/q4-maintenance.txt
+          grep -qiE '^reason: *.{10,}' /opt/answers/q4-maintenance.txt
+
+  - id: q05-rwx-storage
+    title: Persistent storage with a StorageClass
+    cluster: c1
+    weight: 7
+    competency: cka/storage/implement-storage-classes-dynamic-volume
+    doc:
+      title: 'Kubernetes docs: Persistent Volumes'
+      url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      An application in namespace `data` needs a persistent volume of 5Gi that can be mounted by multiple pods at the
+      same time. The lab provides an RWX-capable StorageClass named `fast-rwx`; the backend details are in
+      `~/q5/backend.txt` on your terminal.
+
+      1. Inspect the provided `fast-rwx` StorageClass and determine whether dynamic provisioning is available
+      2. Create a `PersistentVolumeClaim` named `db-app-data` of 5Gi using that class
+      3. Create a `PersistentVolume` only if the lab requires static provisioning and supplies backend details
+      4. Update the Deployment `db-app` to mount the volume at `/data`
+
+      Access mode must allow multiple pods to read and write concurrently, and the application must start
+      successfully with the mounted volume.
+    checks:
+      - id: q5-claim
+        description: db-app-data is a bound 5Gi ReadWriteMany claim of class fast-rwx
+        failMessage: PersistentVolumeClaim db-app-data in data is not a bound 5Gi ReadWriteMany claim of class fast-rwx.
+        wait: 30s
+        script: |
+          kubectl -n data get pvc db-app-data -o json | jq -e '.status.phase == "Bound" and .spec.storageClassName == "fast-rwx" and .spec.accessModes == ["ReadWriteMany"] and .spec.resources.requests.storage == "5Gi"' >/dev/null
+          pv=$(kubectl -n data get pvc db-app-data -o jsonpath='{.spec.volumeName}')
+          kubectl get pv "$pv" -o json | jq -e '.spec.hostPath.path == "/srv/shared/data" and (.spec.accessModes | index("ReadWriteMany")) != null' >/dev/null
+      - id: q5-mounted
+        description: db-app mounts the claim at /data and its pods are ready
+        failMessage: Deployment db-app does not mount db-app-data at /data, or its pods are not ready.
+        wait: 90s
+        script: |
+          kubectl -n data get deployment db-app -o json | jq -e '
+            .status.readyReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0
+            and (.spec.template.spec.volumes[]? | select(.persistentVolumeClaim.claimName == "db-app-data") | .name) as $v
+            | any(.spec.template.spec.containers[0].volumeMounts[]?; .name == $v and .mountPath == "/data")' >/dev/null
+
+  - id: q06-network-policies
+    title: Restrict network traffic in a namespace
+    cluster: c1
+    weight: 8
+    competency: cka/servicing-networking/define-enforce-network-policies
+    doc:
+      title: 'Kubernetes docs: Network Policies'
+      url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The namespace `shop` currently allows unrestricted communication between all Pods. The pods `frontend`
+      (`app=frontend`, port 80), `backend` (`app=backend`, port 8080) and `database` (`app=database`, port 5432) run
+      there. Implement NetworkPolicies so that:
+
+      1. Pods labeled `app=frontend` can receive HTTP traffic on port 80 from Pods in the `shop` namespace
+      2. Pods labeled `app=backend` accept traffic from `app=frontend` only on port 8080
+      3. Pods labeled `app=database` accept traffic from `app=backend` only on port 5432
+      4. No other ingress should be allowed
+
+      Test the policies using a pod from the same namespace where needed (the pod `tester` is there for that).
+    checks:
+      - id: q6-allowed
+        description: the three allowed paths work
+        failMessage: A pod in shop cannot reach frontend on 80, frontend cannot reach backend on 8080, or backend cannot reach database on 5432.
+        wait: 30s
+        script: |
+          ip() { kubectl -n shop get pod "$1" -o jsonpath='{.status.podIP}'; }
+          kubectl -n shop exec tester -- wget -q -T 3 -O- "http://$(ip frontend):80" | grep -q frontend
+          kubectl -n shop exec frontend -- wget -q -T 3 -O- "http://$(ip backend):8080" | grep -q backend
+          kubectl -n shop exec backend -- wget -q -T 3 -O- "http://$(ip database):5432" | grep -q database
+      - id: q6-denied
+        description: every other ingress is refused
+        failMessage: Some other traffic still gets in, for example from tester to backend or database, from frontend to database, or from outside shop to frontend.
+        wait: 30s
+        script: |
+          ip() { kubectl -n shop get pod "$1" -o jsonpath='{.status.podIP}'; }
+          kubectl -n shop exec tester -- wget -q -T 3 -O- "http://$(ip frontend):80" | grep -q frontend
+          ! kubectl -n shop exec tester -- wget -q -T 3 -O- "http://$(ip backend):8080" >/dev/null 2>&1
+          ! kubectl -n shop exec tester -- wget -q -T 3 -O- "http://$(ip database):5432" >/dev/null 2>&1
+          ! kubectl -n shop exec frontend -- wget -q -T 3 -O- "http://$(ip database):5432" >/dev/null 2>&1
+          ! kubectl -n outside exec visitor -- wget -q -T 3 -O- "http://$(ip frontend):80" >/dev/null 2>&1
+
+  - id: q07-hpa
+    title: Horizontal Pod Autoscaler
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/configure-workload-autoscaling
+    doc:
+      title: 'Kubernetes docs: Horizontal Pod Autoscaling'
+      url: https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The deployment `web-app` in namespace `prod` currently runs with 2 replicas. Create a
+      `HorizontalPodAutoscaler` that:
+
+      1. Maintains an average CPU utilization of 60%
+      2. Keeps the minimum replicas at 2
+      3. Keeps the maximum replicas at 8
+
+      Verify the HPA is created and can scale the deployment based on CPU usage.
+    checks:
+      - id: q7-hpa
+        description: an autoscaler keeps web-app at 60 percent CPU with 2 to 8 replicas
+        failMessage: There is no HorizontalPodAutoscaler in prod for web-app with 60 percent average CPU, at least 2 and at most 8 replicas.
+        script: |
+          kubectl -n prod get hpa -o json | jq -e 'any(.items[]; .spec.scaleTargetRef.kind == "Deployment" and .spec.scaleTargetRef.name == "web-app"
+            and .spec.minReplicas == 2 and .spec.maxReplicas == 8
+            and any(.spec.metrics[]?; .type == "Resource" and .resource.name == "cpu" and .resource.target.averageUtilization == 60))' >/dev/null
+
+  - id: q08-ingress
+    title: Ingress with TLS and host routing
+    cluster: c1
+    weight: 6
+    competency: cka/servicing-networking/ingress-controllers-ingress-resources
+    doc:
+      title: 'Kubernetes docs: Ingress'
+      url: https://kubernetes.io/docs/concepts/services-networking/ingress/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The service `api-server` in namespace `apps` must be exposed through an Ingress resource named `api-server`.
+      Create an Ingress that:
+
+      1. Uses hostname `api.example.com`
+      2. Serves TLS using the secret `api-tls-cert`
+      3. Routes `/api` to service `api-server` on port 80
+      4. Routes `/health` to the same backend
+
+      The TLS secret already exists. Assume the Ingress controller is installed.
+    checks:
+      - id: q8-ingress
+        description: api-server routes /api and /health of api.example.com with TLS
+        failMessage: Ingress api-server in apps does not route /api and /health of api.example.com to api-server:80, or does not use the TLS secret api-tls-cert for that host.
+        script: |
+          kubectl -n apps get ingress api-server -o json | jq -e '
+            any(.spec.tls[]?; .secretName == "api-tls-cert" and ((.hosts // []) | index("api.example.com")) != null)
+            and ([.spec.rules[]? | select(.host == "api.example.com") | .http.paths[]
+                  | select(.backend.service.name == "api-server" and .backend.service.port.number == 80) | .path] as $p
+                 | ($p | index("/api")) != null and ($p | index("/health")) != null)' >/dev/null
+
+  - id: q09-statefulset
+    title: StatefulSet with stable identity
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/primitives-used-create-robust-self
+    doc:
+      title: 'Kubernetes docs: StatefulSets'
+      url: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Deploy a StatefulSet named `redis-cluster` in namespace `db` (use the image `nginx:1.29-alpine` as a stand-in
+      for Redis):
+
+      1. 3 replicas
+      2. Each pod gets a stable network identity such as `redis-cluster-0.redis-cluster.db.svc.cluster.local`
+      3. Pods use a headless Service named `redis-cluster`
+      4. Each pod has a 10Gi PVC mounted at `/data` (the cluster's default StorageClass provisions them)
+
+      Verify that the pods come up in order and that each has its own persistent volume.
+    checks:
+      - id: q9-sts
+        description: redis-cluster runs 3 ready pods behind the headless Service redis-cluster
+        failMessage: StatefulSet redis-cluster in db does not have 3 ready pods, or does not use the headless Service redis-cluster.
+        wait: 120s
+        script: |
+          kubectl -n db get statefulset redis-cluster -o json | jq -e '.spec.replicas == 3 and .status.readyReplicas == 3 and .spec.serviceName == "redis-cluster"' >/dev/null
+          [ "$(kubectl -n db get service redis-cluster -o jsonpath='{.spec.clusterIP}')" = None ]
+          kubectl -n db exec redis-cluster-0 -- nslookup redis-cluster-1.redis-cluster.db.svc.cluster.local >/dev/null
+      - id: q9-volumes
+        description: each pod has its own bound 10Gi claim at /data
+        failMessage: The pods of redis-cluster do not each mount their own bound 10Gi claim at /data.
+        script: |
+          kubectl -n db get statefulset redis-cluster -o json | jq -e '
+            any(.spec.volumeClaimTemplates[]; .spec.resources.requests.storage == "10Gi") as $size
+            | $size and ([.spec.volumeClaimTemplates[].metadata.name] as $n | any(.spec.template.spec.containers[0].volumeMounts[]; .mountPath == "/data" and (.name | IN($n[]))))' >/dev/null
+          for i in 0 1 2; do
+            claim=$(kubectl -n db get pod "redis-cluster-$i" -o json | jq -r '.spec.volumes[] | select(.persistentVolumeClaim) | .persistentVolumeClaim.claimName')
+            [ "$(kubectl -n db get pvc "$claim" -o jsonpath='{.status.phase}')" = Bound ]
+          done
+
+  - id: q10-quota
+    title: Resource quotas and admission control
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: Resource Quotas'
+      url: https://kubernetes.io/docs/concepts/policy/resource-quotas/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The namespace `team-a` is overcommitting resources. Create:
+
+      1. A `ResourceQuota` that limits total requested CPU to 4 cores and requested memory to 8Gi
+      2. A `LimitRange` that ensures all containers request at least 100m CPU and 128Mi memory
+      3. A check showing that a pod requesting 5 CPU and 9Gi memory is rejected by quota admission: try to create
+         one and save the error message to `/opt/answers/q10-rejected.txt`
+    checks:
+      - id: q10-quota
+        description: the quota caps requests at 4 CPU and 8Gi memory
+        failMessage: No ResourceQuota in team-a limits requests.cpu to 4 and requests.memory to 8Gi.
+        script: |
+          kubectl -n team-a get resourcequota -o json | jq -e 'any(.items[]; (.spec.hard["requests.cpu"] == "4" or .spec.hard.cpu == "4") and (.spec.hard["requests.memory"] == "8Gi" or .spec.hard.memory == "8Gi"))' >/dev/null
+      - id: q10-limits
+        description: containers request at least 100m CPU and 128Mi memory
+        failMessage: No LimitRange in team-a makes containers request at least 100m CPU and 128Mi memory.
+        script: |
+          kubectl -n team-a get limitrange -o json | jq -e 'any(.items[].spec.limits[]; .type == "Container" and ((.min.cpu == "100m" and .min.memory == "128Mi") or (.defaultRequest.cpu == "100m" and .defaultRequest.memory == "128Mi")))' >/dev/null
+          cat <<'YAML' | ! kubectl -n team-a apply --dry-run=server -f - >/dev/null 2>&1
+          apiVersion: v1
+          kind: Pod
+          metadata: { name: probe-too-big }
+          spec:
+            containers:
+              - name: c
+                image: nginx:1.29-alpine
+                resources: { requests: { cpu: "5", memory: 9Gi } }
+          YAML
+      - id: q10-proof
+        runIn: workstation
+        description: the rejection message is saved
+        failMessage: /opt/answers/q10-rejected.txt does not hold the quota's rejection message.
+        script: |
+          grep -qiE 'exceeded quota|forbidden' /opt/answers/q10-rejected.txt
+
+  - id: q11-psa
+    title: Pod Security Admission
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: Enforce Pod Security Standards with Namespace Labels'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/enforce-standards-namespace-labels/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The namespace `restricted` must enforce a secure baseline for workloads. Configure Pod Security Admission so
+      that:
+
+      1. `enforce` mode is set to `restricted`
+      2. `audit` mode is set to `baseline`
+      3. A pod with `securityContext.privileged: true` is rejected
+
+      Use a test pod to validate that the admission policy is working.
+    checks:
+      - id: q11-labels
+        description: restricted enforces restricted and audits baseline
+        failMessage: The namespace restricted does not carry enforce=restricted and audit=baseline Pod Security labels.
+        script: |
+          kubectl get namespace restricted -o json | jq -e '.metadata.labels["pod-security.kubernetes.io/enforce"] == "restricted" and .metadata.labels["pod-security.kubernetes.io/audit"] == "baseline"' >/dev/null
+      - id: q11-rejects
+        description: a privileged pod is rejected
+        failMessage: A privileged pod is still admitted in restricted.
+        script: |
+          cat <<'YAML' | ! kubectl -n restricted apply --dry-run=server -f - >/dev/null 2>&1
+          apiVersion: v1
+          kind: Pod
+          metadata: { name: probe-privileged }
+          spec:
+            containers:
+              - name: c
+                image: nginx:1.29-alpine
+                securityContext: { privileged: true }
+          YAML
+
+  - id: q12-cronjob
+    title: CronJob scheduling and retry behavior
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/primitives-used-create-robust-self
+    doc:
+      title: 'Kubernetes docs: CronJob'
+      url: https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The cluster needs a CronJob that runs a database cleanup job every 5 minutes. The job should be reliable but
+      should not keep retrying forever. Create a CronJob named `db-cleanup` in namespace `ops` with:
+
+      1. Schedule: `*/5 * * * *`
+      2. Container image: `busybox:1.37`
+      3. Command: `sh -c 'echo cleanup; date'`
+      4. `backoffLimit: 2`
+      5. `concurrencyPolicy: Forbid`
+
+      Trigger the job manually once and verify it completes successfully.
+    checks:
+      - id: q12-spec
+        description: db-cleanup has the schedule, image, command, back-off limit and concurrency policy
+        failMessage: CronJob db-cleanup in ops misses the schedule, image, command, backoffLimit 2 or concurrencyPolicy Forbid.
+        script: |
+          kubectl -n ops get cronjob db-cleanup -o json | jq -e '
+            .spec.schedule == "*/5 * * * *" and .spec.concurrencyPolicy == "Forbid"
+            and .spec.jobTemplate.spec.backoffLimit == 2
+            and .spec.jobTemplate.spec.template.spec.containers[0].image == "busybox:1.37"
+            and ((.spec.jobTemplate.spec.template.spec.containers[0].command // []) + (.spec.jobTemplate.spec.template.spec.containers[0].args // []) | join(" ") | test("echo cleanup; ?date"))' >/dev/null
+      - id: q12-ran
+        description: a Job made from db-cleanup by hand completed
+        failMessage: No Job created from the CronJob db-cleanup completed in ops.
+        wait: 60s
+        script: |
+          kubectl -n ops get jobs -o json | jq -e 'any(.items[]; .metadata.annotations["cronjob.kubernetes.io/instantiate"] == "manual" and (.status.succeeded // 0) >= 1)' >/dev/null
+
+  - id: q13-node-not-ready
+    title: Diagnose a node that is not Ready
+    cluster: c2
+    weight: 9
+    competency: cka/troubleshooting/troubleshoot-clusters-nodes
+    doc:
+      title: 'Kubernetes docs: Troubleshooting Clusters'
+      url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+    body: |
+      Time: 11 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      The kubelet was deliberately stopped on one worker node, which is now marked `NotReady`. Identify the cause and
+      restore the node (`ssh <node>`, then `sudo -i`). Investigate:
+
+      1. `kubectl get nodes`
+      2. `kubectl describe node <node-name>`
+      3. `journalctl` or kubelet logs
+      4. The actual issue preventing the node from reporting ready
+
+      Start kubelet on the affected worker and confirm the node becomes `Ready` again.
+    checks:
+      - id: q13-ready
+        description: c2-node01 is Ready with its kubelet running and enabled
+        failMessage: c2-node01 is not Ready, or its kubelet does not run or is not enabled.
+        wait: 120s
+        script: |
+          kubectl get node c2-node01 -o json | jq -e 'any(.status.conditions[]; .type == "Ready" and .status == "True")' >/dev/null
+          ssh c2-node01 'systemctl is-active --quiet kubelet && systemctl is-enabled --quiet kubelet'
+
+  - id: q14-audit-log
+    title: API server audit log review
+    cluster: c2
+    weight: 7
+    competency: cka/troubleshooting/troubleshoot-cluster-components
+    doc:
+      title: 'Kubernetes docs: Auditing'
+      url: https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/
+    body: |
+      Time: 9 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      You suspect unauthorized access to ConfigMaps in the `default` namespace by a service account. Investigate the
+      audit logs on `c2-controlplane` to determine:
+
+      1. Which user or service account accessed the ConfigMaps
+      2. Which ConfigMap was targeted
+      3. Whether the access was successful
+      4. When the access occurred
+
+      You may need to inspect the API server configuration, audit policy, and log output. Write your findings to
+      `/opt/answers/q14-audit.txt` in this form (time as in the log, for example `2026-01-31T09:15:02.123456Z`):
+
+      ```
+      user: <username>
+      configmap: <name>
+      success: <yes or no>
+      time: <when>
+      ```
+    checks:
+      - id: q14-answer
+        runIn: workstation
+        description: the findings name the service account, the ConfigMap, the result and the time
+        failMessage: /opt/answers/q14-audit.txt has a wrong or missing user, configmap, success or time line.
+        script: |
+          f=/opt/answers/q14-audit.txt
+          val() { sed -n "s/^$1: *//p" "$f" | head -n 1; }
+          ev=$(ssh c2-controlplane 'sudo cat /var/log/kubernetes/audit/audit.log' | jq -c 'select(.objectRef.resource == "configmaps" and .objectRef.name == "db-credentials" and .user.username == "system:serviceaccount:default:ci-bot")' | head -n 1)
+          [ -n "$ev" ]
+          [ "$(val user | tr -d ' ')" = system:serviceaccount:default:ci-bot ]
+          [ "$(val configmap | tr -d ' ')" = db-credentials ]
+          val success | grep -qiE '^(yes|true|success)'
+          want=$(echo "$ev" | jq -r .requestReceivedTimestamp | cut -c1-16)
+          val time | tr ' ' T | grep -qF "$want"
+
+  - id: q15-job
+    title: Job completion and failure handling
+    cluster: c1
+    weight: 5
+    competency: cka/workloads-scheduling/primitives-used-create-robust-self
+    doc:
+      title: 'Kubernetes docs: Jobs'
+      url: https://kubernetes.io/docs/concepts/workloads/controllers/job/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Create a Job named `date-printer` in namespace `batch` configured for three successful completions:
+
+      1. Runs a container using `busybox:1.37`
+      2. Executes a script that prints the current date and exits successfully after a short delay
+      3. Uses `restartPolicy: Never`
+      4. Uses `completions: 3` and `parallelism: 1`
+
+      Verify that the Job completes and all three task Pods succeed.
+    checks:
+      - id: q15-spec
+        description: date-printer runs busybox three times, one at a time, without restarts
+        failMessage: Job date-printer in batch does not use busybox:1.37 with completions 3, parallelism 1 and restartPolicy Never.
+        script: |
+          kubectl -n batch get job date-printer -o json | jq -e '.spec.completions == 3 and .spec.parallelism == 1 and .spec.template.spec.restartPolicy == "Never" and .spec.template.spec.containers[0].image == "busybox:1.37"' >/dev/null
+      - id: q15-done
+        description: all three pods of date-printer succeeded
+        failMessage: Job date-printer has not completed with 3 succeeded pods.
+        wait: 90s
+        script: |
+          kubectl -n batch get job date-printer -o json | jq -e '.status.succeeded == 3' >/dev/null
+          [ "$(kubectl -n batch logs job/date-printer | grep -cE '[0-9]{2}:[0-9]{2}:[0-9]{2}')" -ge 1 ]

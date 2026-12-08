@@ -1,0 +1,924 @@
+# A predefined CKA mock exam from the user's own 15 questions, with the time they gave each one. Lab details were
+# adapted to our clusters: the API server of c2 has an audit log (set up here, with one noisy service account), the
+# StorageClass fast-ssd uses the k3s local-path provisioner, tasks that only asked to verify or explain write a short
+# answer file, and objects the questions did not name got a name.
+#
+# c1: k3s, a control plane (tainted here, as in kubeadm) and two workers. c2: kubeadm, a control plane and node01.
+id: cka-mock-exam-3
+title: CKA Mock Exam 3
+summary: '15 exam-style tasks across DNS, rollbacks, Secrets, DaemonSets, API server and certificate maintenance,
+  priorities, NodePorts, CronJobs, disruption budgets, CRDs, Pod Security, storage and quotas. 2 hours.'
+minutes: 120
+passPercent: 66
+clusters:
+  - name: c1
+    type: k3s
+    workers: 2
+  - name: c2
+    type: kubeadm
+    workers: 1
+competencies:
+  - cka/servicing-networking/coredns
+  - cka/workloads-scheduling/application-deployments-perform-rolling-update
+  - cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+  - cka/troubleshooting/troubleshoot-cluster-components
+  - cka/storage/implement-storage-classes-dynamic-volume
+docs:
+  - title: 'Kubernetes docs: kubectl Quick Reference'
+    url: https://kubernetes.io/docs/reference/kubectl/quick-reference/
+  - title: 'Kubernetes docs: Certificate Management with kubeadm'
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/
+images:
+  - nginx:1.28-alpine
+  - nginx:1.29-alpine
+  - busybox:1.37
+
+setup: |
+  set -e
+  k1="kubectl --context c1"
+  k2="kubectl --context c2"
+  $k1 taint node c1-controlplane node-role.kubernetes.io/control-plane=:NoSchedule --overwrite
+
+  # Q1: web-ui listens on 3000, but its Service selects a label no pod has.
+  $k1 create namespace frontend
+  $k1 create namespace backend
+  $k1 -n frontend apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: web-ui }
+  spec:
+    selector: { matchLabels: { app: web-ui } }
+    template:
+      metadata: { labels: { app: web-ui } }
+      spec:
+        containers:
+          - name: ui
+            image: nginx:1.29-alpine
+            command: ["sh", "-c", "sed -i 's/listen  *80;/listen 3000;/' /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'"]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: web-ui }
+  spec:
+    selector: { app: web-iu }
+    ports: [{ port: 3000, targetPort: 3000, protocol: TCP }]
+  YAML
+  $k1 -n backend create deployment orders --image=nginx:1.29-alpine
+
+  # Q2: revision 1 works, revision 2 has a broken image.
+  $k1 create namespace prod
+  $k1 -n prod create deployment payment-service --image=nginx:1.28-alpine --replicas=2
+  $k1 -n prod rollout status deployment payment-service --timeout=120s
+  $k1 -n prod set image deployment/payment-service nginx=nginx:1.28-alpnie
+
+  # Q3, Q6, Q11: apps.
+  $k1 create namespace apps
+  $k1 -n apps create deployment app-deploy --image=nginx:1.29-alpine
+  $k1 -n apps create configmap catalog-config --from-literal=catalog.conf='currency=EUR'
+  $k1 -n apps apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: catalog }
+  spec:
+    replicas: 2
+    selector: { matchLabels: { app: catalog } }
+    template:
+      metadata: { labels: { app: catalog } }
+      spec:
+        volumes: [{ name: config, configMap: { name: catalog-config } }]
+        containers:
+          - name: catalog
+            image: nginx:1.29-alpine
+            volumeMounts: [{ name: config, mountPath: /etc/catalog }]
+  YAML
+  $k1 -n apps rollout status deployment catalog --timeout=120s
+  $k1 -n apps create configmap catalog-config --from-literal=catalog.conf='currency=EUR
+  tax-mode=inclusive' --dry-run=client -o yaml | $k1 replace -f -
+  $k1 -n apps create deployment web --image=nginx:1.29-alpine --replicas=10
+
+  # Q4: the DaemonSet misses the control plane.
+  $k1 create namespace monitoring
+  $k1 -n monitoring apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: DaemonSet
+  metadata: { name: monitoring-agent }
+  spec:
+    selector: { matchLabels: { app: monitoring-agent } }
+    template:
+      metadata: { labels: { app: monitoring-agent } }
+      spec:
+        nodeSelector: { kubernetes.io/os: linux }
+        containers: [{ name: agent, image: busybox:1.37, command: ["sleep", "1d"] }]
+  YAML
+
+  # Q7, Q8, Q9.
+  $k1 create namespace scheduling
+  $k1 create namespace legacy
+  $k1 -n legacy apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: legacy }
+  spec:
+    replicas: 2
+    selector: { matchLabels: { app: legacy } }
+    template:
+      metadata: { labels: { app: legacy } }
+      spec:
+        containers:
+          - name: app
+            image: nginx:1.29-alpine
+            command: ["sh", "-c", "printf 'server { listen 3000; return 200 \"legacy\\\\n\"; }\\n' > /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'"]
+  YAML
+  $k1 create namespace ops
+
+  # Q12: a CRD, served as v1alpha1.
+  $k1 apply -f - <<'YAML'
+  apiVersion: apiextensions.k8s.io/v1
+  kind: CustomResourceDefinition
+  metadata: { name: databases.example.com }
+  spec:
+    group: example.com
+    scope: Namespaced
+    names: { plural: databases, singular: database, kind: Database, shortNames: [db] }
+    versions:
+      - name: v1alpha1
+        served: true
+        storage: true
+        schema:
+          openAPIV3Schema:
+            type: object
+            properties:
+              spec:
+                type: object
+                properties:
+                  engine: { type: string }
+                  sizeGi: { type: integer }
+  YAML
+  $k1 create namespace catalogue
+
+  # Q14: an SSD class served by the k3s local-path provisioner.
+  $k1 create namespace storage
+  $k1 apply -f - <<'YAML'
+  apiVersion: storage.k8s.io/v1
+  kind: StorageClass
+  metadata: { name: fast-ssd, labels: { media: ssd } }
+  provisioner: rancher.io/local-path
+  volumeBindingMode: WaitForFirstConsumer
+  reclaimPolicy: Delete
+  YAML
+
+  # c2, Q5: an audit log, and a service account that keeps failing to list Secrets.
+  ssh c2-controlplane 'bash -s' <<'SH'
+  set -e
+  mkdir -p /etc/kubernetes/audit /var/log/kubernetes/audit
+  cat > /etc/kubernetes/audit/policy.yaml <<'POLICY'
+  apiVersion: audit.k8s.io/v1
+  kind: Policy
+  omitStages: [RequestReceived]
+  rules:
+    - level: None
+      userGroups: ["system:nodes"]
+    - level: None
+      users: ["system:kube-controller-manager", "system:kube-scheduler", "system:apiserver", "system:kube-proxy"]
+    - level: None
+      nonResourceURLs: ["/healthz*", "/readyz*", "/livez*", "/version"]
+    - level: Metadata
+  POLICY
+  m=/etc/kubernetes/manifests/kube-apiserver.yaml
+  sed -i '/^    - kube-apiserver$/a\    - --audit-policy-file=/etc/kubernetes/audit/policy.yaml\n    - --audit-log-path=/var/log/kubernetes/audit/audit.log\n    - --audit-log-maxbackup=2' "$m"
+  sed -i '/^    volumeMounts:$/a\    - mountPath: /etc/kubernetes/audit\n      name: audit-policy\n      readOnly: true\n    - mountPath: /var/log/kubernetes/audit\n      name: audit-log' "$m"
+  sed -i '/^  volumes:$/a\  - hostPath:\n      path: /etc/kubernetes/audit\n      type: DirectoryOrCreate\n    name: audit-policy\n  - hostPath:\n      path: /var/log/kubernetes/audit\n      type: DirectoryOrCreate\n    name: audit-log' "$m"
+  grep -q audit-log-path "$m"
+  SH
+  sleep 15
+  timeout 150 sh -c "until [ \"\$($k2 get --raw /readyz 2>/dev/null)\" = ok ] && ssh c2-controlplane 'test -e /var/log/kubernetes/audit/audit.log'; do sleep 3; done"
+  $k2 -n default create serviceaccount metrics-scraper
+  server=$($k2 config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+  token=$($k2 -n default create token metrics-scraper)
+  for i in $(seq 1 40); do curl -sk -o /dev/null -H "Authorization: Bearer $token" "$server/api/v1/secrets"; done
+  timeout 30 sh -c "until ssh c2-controlplane 'grep -q system:serviceaccount:default:metrics-scraper /var/log/kubernetes/audit/audit.log'; do sleep 2; done"
+  ssh c2-controlplane 'md5sum < /etc/kubernetes/manifests/kube-apiserver.yaml > /root/.q5-apiserver.md5; date -u +%s > /root/.q10-start'
+  sleep 2
+
+  $k1 -n frontend rollout status deployment web-ui --timeout=120s
+  $k1 -n apps rollout status deployment web --timeout=120s
+  $k1 -n legacy rollout status deployment legacy --timeout=120s
+
+workstationSetup: |
+  mkdir -p ~/q12
+  cat > ~/q12/database.yaml <<'YAML'
+  apiVersion: example.com/v1alpha1
+  kind: Database
+  metadata:
+    name: orders-db
+    namespace: catalogue
+  spec:
+    engine: postgres
+    sizeGi: 20
+  YAML
+
+solution: |
+  set -e
+  kubectl config use-context c1
+  # Q1
+  printf '%s\n' 'fqdn: web-ui.frontend.svc.cluster.local' 'short: web-ui.frontend' 'cause: the Service has no endpoints because its selector app=web-iu matches no pod (the pods are app=web-ui)' > /opt/answers/q1-dns.txt
+  # Q2
+  kubectl -n prod rollout undo deployment payment-service --to-revision=1
+  kubectl -n prod rollout status deployment payment-service --timeout=120s
+  # Q3
+  kubectl -n apps create secret generic db-creds --from-literal=username=dbuser --from-literal=password=secret123 --from-literal=database=appdb
+  kubectl -n apps patch deployment app-deploy --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/env","value":[
+    {"name":"DB_USERNAME","valueFrom":{"secretKeyRef":{"name":"db-creds","key":"username"}}},
+    {"name":"DB_PASSWORD","valueFrom":{"secretKeyRef":{"name":"db-creds","key":"password"}}},
+    {"name":"DB_DATABASE","valueFrom":{"secretKeyRef":{"name":"db-creds","key":"database"}}}]}]'
+  # Q4
+  kubectl -n monitoring patch daemonset monitoring-agent --type=json -p '[{"op":"add","path":"/spec/template/spec/tolerations","value":[{"key":"node-role.kubernetes.io/control-plane","operator":"Exists","effect":"NoSchedule"}]}]'
+  # Q6
+  kubectl -n apps rollout restart deployment catalog
+  kubectl -n apps rollout status deployment catalog --timeout=120s
+  # Q7
+  kubectl create priorityclass critical-workload --value=1000
+  kubectl create priorityclass standard-workload --value=100
+  for p in critical-1:critical-workload critical-2:critical-workload standard-1:standard-workload; do
+    kubectl -n scheduling run "${p%%:*}" --image=nginx:1.29-alpine --overrides="{\"spec\":{\"priorityClassName\":\"${p##*:}\"}}"
+  done
+  echo 'Pods with a higher priority are placed first in the scheduling queue; when a high priority pod cannot fit, the scheduler may preempt (evict) lower priority pods to make room.' > /opt/answers/q7-priority.txt
+  # Q8
+  kubectl -n legacy apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata: { name: legacy-app }
+  spec:
+    type: NodePort
+    selector: { app: legacy }
+    ports: [{ port: 3000, targetPort: 3000, nodePort: 30080, protocol: TCP }]
+  YAML
+  # Q9
+  kubectl -n ops apply -f - <<'YAML'
+  apiVersion: batch/v1
+  kind: CronJob
+  metadata: { name: daily-backup }
+  spec:
+    schedule: "0 2 * * *"
+    timeZone: Etc/UTC
+    successfulJobsHistoryLimit: 3
+    suspend: true
+    jobTemplate:
+      spec:
+        template:
+          spec:
+            restartPolicy: OnFailure
+            containers:
+              - name: backup
+                image: busybox:1.37
+                command: ["sh", "-c", "echo backup started"]
+  YAML
+  kubectl -n ops patch cronjob daily-backup -p '{"spec":{"suspend":false}}'
+  # Q11
+  kubectl -n apps create poddisruptionbudget web --selector=app=web --min-available=8
+  kubectl drain c1-node01 --ignore-daemonsets --delete-emptydir-data --timeout=150s || true
+  kubectl uncordon c1-node01
+  echo 'The budget lets only 2 web pods be evicted at a time (10 ready, at least 8 must stay available). The drain waits until evicted pods are rescheduled on another node and Ready again before it evicts more.' > /opt/answers/q11-pdb.txt
+  # Q12
+  kubectl get crd databases.example.com -o jsonpath='{.spec.versions[?(@.served==true)].name}' > /opt/answers/q12-version.txt
+  kubectl apply -f ~/q12/database.yaml
+  kubectl -n catalogue get databases.example.com orders-db -o yaml >/dev/null
+  kubectl -n catalogue delete databases.example.com orders-db
+  # Q13
+  kubectl create namespace restricted
+  kubectl label namespace restricted pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted
+  kubectl -n restricted apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: restricted-pod }
+  spec:
+    securityContext: { runAsNonRoot: true, runAsUser: 1000, seccompProfile: { type: RuntimeDefault } }
+    containers:
+      - name: app
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+  YAML
+  kubectl -n restricted run blocked-pod --image=busybox:1.37 --overrides='{"spec":{"containers":[{"name":"blocked-pod","image":"busybox:1.37","command":["sleep","1d"],"securityContext":{"privileged":true}}]}}' || true
+  # Q14
+  kubectl -n storage apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata: { name: ssd-claim }
+  spec:
+    storageClassName: fast-ssd
+    accessModes: [ReadWriteOnce]
+    resources: { requests: { storage: 20Gi } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: ssd-pod }
+  spec:
+    volumes: [{ name: data, persistentVolumeClaim: { claimName: ssd-claim } }]
+    containers:
+      - name: app
+        image: nginx:1.29-alpine
+        volumeMounts: [{ name: data, mountPath: /data }]
+  YAML
+  # Q15
+  kubectl create namespace batch-jobs
+  kubectl -n batch-jobs create quota batch-quota --hard=requests.cpu=10,requests.memory=20Gi
+  kubectl -n batch-jobs apply -f - <<'YAML'
+  apiVersion: v1
+  kind: LimitRange
+  metadata: { name: container-bounds }
+  spec:
+    limits:
+      - type: Container
+        min: { cpu: 500m, memory: 256Mi }
+        max: { cpu: "4", memory: 8Gi }
+        defaultRequest: { cpu: 500m, memory: 256Mi }
+  YAML
+  kubectl -n batch-jobs run too-big --image=nginx:1.29-alpine --overrides='{"spec":{"containers":[{"name":"too-big","image":"nginx:1.29-alpine","resources":{"requests":{"cpu":"5","memory":"10Gi"},"limits":{"cpu":"5","memory":"10Gi"}}}]}}' > /opt/answers/q15-rejected.txt 2>&1 || true
+
+  kubectl config use-context c2
+  # Q5
+  sched=$(kubectl -n kube-system get pod kube-apiserver-c2-controlplane -o jsonpath='{.status.phase}')
+  user=$(ssh c2-controlplane 'sudo cat /var/log/kubernetes/audit/audit.log' | jq -r 'select(.responseStatus.code >= 400) | .user.username' | sort | uniq -c | sort -rn | head -n 1 | awk '{print $2}')
+  printf '%s\n' "apiserver: $sched and Ready" 'etcd: healthy' "noisy-user: $user" > /opt/answers/q5-apiserver.txt
+  # Q10 (last: it restarts the control plane)
+  ssh c2-controlplane 'sudo kubeadm certs check-expiration >/dev/null && sudo kubeadm certs renew all >/dev/null'
+  ssh c2-controlplane 'sudo mkdir -p /opt/parked && sudo mv /etc/kubernetes/manifests/*.yaml /opt/parked/'
+  ssh c2-controlplane 'timeout 120 sh -c "until [ -z \"\$(sudo crictl ps -q --name \"kube-apiserver|kube-controller-manager|kube-scheduler|etcd\")\" ]; do sleep 2; done"'
+  ssh c2-controlplane 'sudo mv /opt/parked/*.yaml /etc/kubernetes/manifests/'
+  timeout 180 sh -c 'until [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 3; done'
+
+wrong:
+  - title: A NodePort Service that targets port 80
+    fails: q8-reach
+    script: |
+      kubectl config use-context c1
+      kubectl -n legacy create service nodeport legacy-app --tcp=3000:80 --node-port=30080
+      kubectl -n legacy set selector service legacy-app app=legacy
+  - title: The CronJob left suspended
+    fails: q9-spec
+    script: |
+      kubectl config use-context c1
+      kubectl -n ops create cronjob daily-backup --image=busybox:1.37 --schedule="0 2 * * *" -- sh -c 'echo backup started'
+      kubectl -n ops patch cronjob daily-backup -p '{"spec":{"suspend":true,"timeZone":"Etc/UTC","successfulJobsHistoryLimit":3}}'
+  - title: A budget that allows 8 pods down instead of keeping 8 up
+    fails: q11-pdb
+    script: |
+      kubectl config use-context c1
+      kubectl -n apps create poddisruptionbudget web --selector=app=web --max-unavailable=8
+      echo 'The budget stops the drain until enough pods are available again on other nodes.' > /opt/answers/q11-pdb.txt
+
+tasks:
+  - id: q01-dns
+    title: Service discovery and DNS
+    cluster: c1
+    weight: 5
+    competency: cka/servicing-networking/coredns
+    doc:
+      title: 'Kubernetes docs: DNS for Services and Pods'
+      url: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      A Deployment in namespace `backend` cannot reach the `web-ui` Service in namespace `frontend`, which exposes TCP
+      port 3000.
+
+      1. Determine the Service's fully qualified DNS name and the short cross-namespace name
+      2. From a temporary Pod in `backend`, verify DNS resolution and connect to the Service
+      3. If DNS resolves but the connection fails, inspect the Service endpoints and identify the next likely cause
+
+      Write your findings to `/opt/answers/q1-dns.txt` in this form (do not fix the Service):
+
+      ```
+      fqdn: <fully qualified name>
+      short: <short cross-namespace name>
+      cause: <why the connection fails>
+      ```
+    checks:
+      - id: q1-names
+        runIn: workstation
+        description: the two DNS names are right
+        failMessage: /opt/answers/q1-dns.txt does not give the fully qualified and the short cross-namespace name of web-ui.
+        script: |
+          f=/opt/answers/q1-dns.txt
+          sed -n 's/^fqdn: *//p' "$f" | sed 's/\.$//; s/ *$//' | grep -qx 'web-ui.frontend.svc.cluster.local'
+          sed -n 's/^short: *//p' "$f" | sed 's/ *$//' | grep -qxE 'web-ui\.frontend(\.svc)?'
+      - id: q1-cause
+        runIn: workstation
+        description: the cause names the missing endpoints and the selector
+        failMessage: The cause line does not explain that web-ui has no endpoints because its selector matches no pod.
+        script: |
+          c=$(sed -n 's/^cause: *//p' /opt/answers/q1-dns.txt)
+          echo "$c" | grep -qi endpoint
+          echo "$c" | grep -qiE 'selector|label'
+
+  - id: q02-rollback
+    title: Deployment rollback
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/application-deployments-perform-rolling-update
+    doc:
+      title: 'Kubernetes docs: Rolling Back a Deployment'
+      url: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-back-a-deployment
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The Deployment `payment-service` in namespace `prod` was updated to a faulty image. Roll back to the previous
+      revision.
+
+      1. Inspect rollout history and identify the previous revision
+      2. Roll back to that revision
+      3. Verify the rollout completed and confirm the image now in use
+    checks:
+      - id: q2-rolled-back
+        description: payment-service runs the previous image with every replica ready
+        failMessage: Deployment payment-service in prod does not run nginx:1.28-alpine with 2 ready replicas.
+        wait: 90s
+        script: |
+          kubectl -n prod get deployment payment-service -o json | jq -e '.spec.template.spec.containers[0].image == "nginx:1.28-alpine" and .status.readyReplicas == 2 and .status.updatedReplicas == 2 and (.status.unavailableReplicas // 0) == 0' >/dev/null
+      - id: q2-undo
+        description: the rollback reused revision 1
+        failMessage: The working image came back as a new edit, not as a rollback to the earlier revision.
+        script: |
+          [ "$(kubectl -n prod get rs -l app=payment-service -o json | jq '[.items[] | select(.spec.template.spec.containers[0].image == "nginx:1.28-alpine")] | length')" = 1 ]
+
+  - id: q03-secret-env
+    title: Secret as environment variables
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/configmaps-secrets-configure-applications
+    doc:
+      title: 'Kubernetes docs: Distribute Credentials Securely Using Secrets'
+      url: https://kubernetes.io/docs/tasks/inject-data-application/distribute-credentials-secure/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The Deployment `app-deploy` in namespace `apps` needs database credentials supplied as environment variables.
+      Create a Secret named `db-creds` with:
+
+      - `username`: `dbuser`
+      - `password`: `secret123`
+      - `database`: `appdb`
+
+      Update the Deployment so the container receives these values as `DB_USERNAME`, `DB_PASSWORD`, and
+      `DB_DATABASE`. Verify the variables are present without printing their values or exposing them in logs.
+    checks:
+      - id: q3-secret
+        description: db-creds holds the three values
+        failMessage: The Secret db-creds in apps is missing or holds other values.
+        script: |
+          s=$(kubectl -n apps get secret db-creds -o json)
+          [ "$(echo "$s" | jq -r '.data.username | @base64d')" = dbuser ]
+          [ "$(echo "$s" | jq -r '.data.password | @base64d')" = secret123 ]
+          [ "$(echo "$s" | jq -r '.data.database | @base64d')" = appdb ]
+      - id: q3-env
+        description: app-deploy reads the three variables from db-creds and is rolled out
+        failMessage: Deployment app-deploy does not set DB_USERNAME, DB_PASSWORD and DB_DATABASE from db-creds, or its new pods are not ready.
+        wait: 60s
+        script: |
+          kubectl -n apps get deployment app-deploy -o json | jq -e '
+            (.status.updatedReplicas == .spec.replicas and .status.readyReplicas == .spec.replicas)
+            and (.spec.template.spec.containers[0].env // []) as $e
+            | all(["DB_USERNAME", "username"], ["DB_PASSWORD", "password"], ["DB_DATABASE", "database"];
+                . as [$n, $k] | any($e[]; .name == $n and .valueFrom.secretKeyRef.name == "db-creds" and .valueFrom.secretKeyRef.key == $k))' >/dev/null
+
+  - id: q04-daemonset
+    title: DaemonSet tolerations
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: Taints and Tolerations'
+      url: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      A DaemonSet named `monitoring-agent` in namespace `monitoring` should run on every Linux node, including
+      control-plane nodes. The DaemonSet is already configured with its container and node selector, but its Pods are
+      missing from control-plane nodes.
+
+      Add the required toleration for `node-role.kubernetes.io/control-plane:NoSchedule` and verify the DaemonSet has
+      a Pod on each eligible node. Do not change the image.
+    checks:
+      - id: q4-unchanged
+        guard: true
+        description: the image and the node selector are unchanged
+        failMessage: The image or the node selector of monitoring-agent was changed.
+        script: |
+          kubectl -n monitoring get daemonset monitoring-agent -o json | jq -e '.spec.template.spec.containers[0].image == "busybox:1.37" and .spec.template.spec.nodeSelector["kubernetes.io/os"] == "linux"' >/dev/null
+      - id: q4-everywhere
+        description: monitoring-agent tolerates the taint and runs on all three nodes
+        failMessage: monitoring-agent does not tolerate the control plane taint, or does not run a ready pod on every node.
+        wait: 90s
+        script: |
+          kubectl -n monitoring get daemonset monitoring-agent -o json | jq -e '
+            any(.spec.template.spec.tolerations[]?; .key == "node-role.kubernetes.io/control-plane" and ((.effect // "NoSchedule") == "NoSchedule"))
+            and .status.desiredNumberScheduled == 3 and .status.numberReady == 3' >/dev/null
+
+  - id: q05-apiserver
+    title: API server troubleshooting
+    cluster: c2
+    weight: 7
+    competency: cka/troubleshooting/troubleshoot-cluster-components
+    doc:
+      title: 'Kubernetes docs: Auditing'
+      url: https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/
+    body: |
+      Time: 9 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      The API server on the control-plane node (`ssh c2-controlplane`, then `sudo -i`) is intermittently slow.
+      Investigate without changing cluster configuration:
+
+      1. Check API server Pod status, recent logs, and readiness
+      2. Check node and etcd health indicators available in the cluster
+      3. If audit logging is configured, inspect recent failed or unusually frequent requests and identify the
+         requesting user
+      4. Report findings; do not enable new audit logging as part of this task
+
+      Write your report to `/opt/answers/q5-apiserver.txt` in this form:
+
+      ```
+      apiserver: <its pod status and readiness>
+      etcd: <healthy or unhealthy>
+      noisy-user: <the user behind the failed, frequent requests>
+      ```
+    checks:
+      - id: q5-unchanged
+        guard: true
+        description: the API server configuration is unchanged
+        failMessage: The API server manifest on c2-controlplane was changed.
+        script: |
+          ssh c2-controlplane 'sudo md5sum < /etc/kubernetes/manifests/kube-apiserver.yaml | cmp -s - /root/.q5-apiserver.md5'
+      - id: q5-report
+        runIn: workstation
+        description: the report names the API server state, etcd health and the noisy user
+        failMessage: /opt/answers/q5-apiserver.txt has a wrong or missing apiserver, etcd or noisy-user line.
+        script: |
+          f=/opt/answers/q5-apiserver.txt
+          sed -n 's/^apiserver: *//p' "$f" | grep -qiE 'running|ready'
+          sed -n 's/^etcd: *//p' "$f" | grep -qiE '^ *healthy'
+          [ "$(sed -n 's/^noisy-user: *//p' "$f" | tr -d ' ')" = system:serviceaccount:default:metrics-scraper ]
+
+  - id: q06-configmap-restart
+    title: Apply a ConfigMap update
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/configmaps-secrets-configure-applications
+    doc:
+      title: 'Kubernetes docs: kubectl rollout restart'
+      url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_rollout/kubectl_rollout_restart/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The Deployment `catalog` in namespace `apps` mounts a ConfigMap named `catalog-config` as a volume. The
+      ConfigMap has been updated, but the application has not reloaded the new configuration.
+
+      Trigger a safe rolling restart of the Deployment, then verify the new Pods are Ready and the updated file is
+      mounted. Do not install a third-party reloader.
+    checks:
+      - id: q6-restarted
+        description: catalog was restarted with a rolling restart and its new pods are ready with the new file
+        failMessage: Deployment catalog was not restarted with a rolling restart, its pods are not ready, or they do not see tax-mode=inclusive.
+        wait: 60s
+        script: |
+          kubectl -n apps get deployment catalog -o json | jq -e '(.spec.template.metadata.annotations["kubectl.kubernetes.io/restartedAt"] // "") != "" and .status.readyReplicas == 2 and .status.updatedReplicas == 2 and (.status.unavailableReplicas // 0) == 0' >/dev/null
+          pod=$(kubectl -n apps get pods -l app=catalog -o jsonpath='{.items[0].metadata.name}')
+          kubectl -n apps exec "$pod" -- cat /etc/catalog/catalog.conf | grep -qx 'tax-mode=inclusive'
+
+  - id: q07-priority
+    title: PriorityClass and scheduling
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: Pod Priority and Preemption'
+      url: https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Create two PriorityClasses:
+
+      - `critical-workload` with value `1000`
+      - `standard-workload` with value `100`
+
+      In the namespace `scheduling`, create two Pods `critical-1` and `critical-2` in the critical class and one Pod
+      `standard-1` in the standard class (image `nginx:1.29-alpine`). Verify their assigned priorities and briefly
+      explain in `/opt/answers/q7-priority.txt` how priority affects scheduling and preemption.
+
+      Do not induce node memory pressure. Priority does not guarantee a particular kubelet memory-pressure eviction
+      order.
+    checks:
+      - id: q7-classes
+        description: the two PriorityClasses have the values 1000 and 100
+        failMessage: PriorityClass critical-workload is not 1000 or standard-workload is not 100.
+        script: |
+          [ "$(kubectl get priorityclass critical-workload -o jsonpath='{.value}')" = 1000 ]
+          [ "$(kubectl get priorityclass standard-workload -o jsonpath='{.value}')" = 100 ]
+      - id: q7-pods
+        description: the three pods run with their priorities
+        failMessage: critical-1 and critical-2 do not run with priority 1000, or standard-1 does not run with priority 100.
+        wait: 60s
+        script: |
+          for p in critical-1:critical-workload:1000 critical-2:critical-workload:1000 standard-1:standard-workload:100; do
+            IFS=: read -r name class value <<EOF
+          $p
+          EOF
+            kubectl -n scheduling get pod "$name" -o json | jq -e --arg c "$class" --argjson v "$value" '.spec.priorityClassName == $c and .spec.priority == $v and .status.phase == "Running"' >/dev/null
+          done
+      - id: q7-explain
+        runIn: workstation
+        description: the explanation mentions scheduling order and preemption
+        failMessage: /opt/answers/q7-priority.txt does not explain how priority affects scheduling and preemption.
+        script: |
+          grep -qi preempt /opt/answers/q7-priority.txt
+          grep -qiE 'schedul|queue' /opt/answers/q7-priority.txt
+
+  - id: q08-nodeport
+    title: Expose a Service with NodePort
+    cluster: c1
+    weight: 6
+    competency: cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+    doc:
+      title: 'Kubernetes docs: Service type NodePort'
+      url: https://kubernetes.io/docs/concepts/services-networking/service/#type-nodeport
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      A Deployment in namespace `legacy` has Pods labeled `app=legacy` listening on TCP port 3000. Expose it
+      externally without Ingress. Create a NodePort Service named `legacy-app` with:
+
+      - Service port 3000
+      - Target port 3000
+      - NodePort 30080
+
+      Verify the Service has endpoints and, if the lab network permits, test `http://<node-ip>:30080`.
+    checks:
+      - id: q8-service
+        description: legacy-app is a NodePort Service 3000 to 3000 on node port 30080
+        failMessage: Service legacy-app in legacy is not a NodePort Service with port 3000, target port 3000 and node port 30080.
+        script: |
+          kubectl -n legacy get service legacy-app -o json | jq -e '.spec.type == "NodePort" and .spec.selector.app == "legacy" and any(.spec.ports[]; .port == 3000 and (.targetPort | tostring) == "3000" and .nodePort == 30080)' >/dev/null
+      - id: q8-reach
+        description: the node port answers with the app
+        failMessage: http://<node-ip>:30080 does not answer with the legacy app.
+        wait: 30s
+        script: |
+          node=$(kubectl get node c1-node01 -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+          pod=$(kubectl -n legacy get pods -l app=legacy -o jsonpath='{.items[0].metadata.name}')
+          kubectl -n legacy exec "$pod" -- wget -q -T 3 -O- "http://$node:30080" | grep -q legacy
+
+  - id: q09-cronjob
+    title: CronJob schedule and suspension
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/primitives-used-create-robust-self
+    doc:
+      title: 'Kubernetes docs: CronJob'
+      url: https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Create a CronJob named `daily-backup` in namespace `ops` that runs a placeholder backup command
+      (`echo backup started`, image `busybox:1.37`) every day at 02:00 UTC. Keep the three most recent successful
+      Jobs and suspend scheduled runs for now.
+
+      Verify its schedule, timezone, history limit, and suspended state. Then resume it by updating the CronJob.
+    checks:
+      - id: q9-spec
+        description: daily-backup runs at 02:00 UTC, keeps 3 successful Jobs and is resumed
+        failMessage: CronJob daily-backup in ops does not run daily at 02:00 UTC, does not keep 3 successful Jobs, does not run echo backup started, or is still suspended.
+        script: |
+          kubectl -n ops get cronjob daily-backup -o json | jq -e '
+            (.spec.schedule | gsub(" +"; " ")) == "0 2 * * *"
+            and ((.spec.timeZone // "") | IN("UTC", "Etc/UTC"))
+            and .spec.successfulJobsHistoryLimit == 3
+            and (.spec.suspend // false) == false
+            and ((.spec.jobTemplate.spec.template.spec.containers[0].command // []) + (.spec.jobTemplate.spec.template.spec.containers[0].args // []) | join(" ") | test("echo backup started"))' >/dev/null
+
+  - id: q10-certs
+    title: Renew kubeadm certificates
+    cluster: c2
+    weight: 8
+    competency: cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+    doc:
+      title: 'Kubernetes docs: Certificate Management with kubeadm'
+      url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/
+    body: |
+      Time: 10 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      On the control-plane node of the kubeadm cluster `c2` (`ssh c2-controlplane`, then `sudo -i`):
+
+      1. Check certificate expiration
+      2. Renew the cluster certificates using kubeadm
+      3. Restart the relevant static control-plane Pods safely so they load renewed certificates
+      4. Recheck certificate expiration and confirm the API server is healthy
+
+      Tip: restarting the control plane interrupts the cluster for a moment, so you may want to leave this task for
+      last.
+    checks:
+      - id: q10-renewed
+        description: the API server and etcd certificates were renewed during the exam
+        failMessage: The certificates in /etc/kubernetes/pki on c2-controlplane were not renewed.
+        script: |
+          start=$(ssh c2-controlplane 'sudo cat /root/.q10-start')
+          for c in apiserver.crt apiserver-kubelet-client.crt etcd/server.crt front-proxy-client.crt; do
+            nb=$(ssh c2-controlplane "sudo cat /etc/kubernetes/pki/$c" | openssl x509 -noout -startdate | cut -d= -f2)
+            [ "$(date -d "$nb" +%s)" -ge "$((start - 300))" ]
+          done
+      - id: q10-loaded
+        description: the running API server serves the renewed certificate and is healthy
+        failMessage: The API server is not healthy, or still serves its old certificate (restart it so it loads the new one).
+        wait: 120s
+        script: |
+          [ "$(kubectl get --raw /readyz)" = ok ]
+          server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}' | sed 's#https://##')
+          served=$(echo | openssl s_client -connect "$server" 2>/dev/null | openssl x509 -noout -serial)
+          [ "$served" = "$(ssh c2-controlplane 'sudo cat /etc/kubernetes/pki/apiserver.crt' | openssl x509 -noout -serial)" ]
+
+  - id: q11-pdb
+    title: Pod Disruption Budget
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/application-deployments-perform-rolling-update
+    doc:
+      title: 'Kubernetes docs: Specifying a Disruption Budget'
+      url: https://kubernetes.io/docs/tasks/run-application/configure-pdb/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The Deployment `web` in namespace `apps` has 10 Ready replicas labeled `app=web`. It must retain at least 8
+      available Pods during voluntary disruptions.
+
+      Create a PodDisruptionBudget with the appropriate selector and availability requirement. Inspect its status,
+      then attempt to drain a worker with multiple `web` Pods (`kubectl drain ... --ignore-daemonsets`, then
+      `kubectl uncordon` it again). If the budget prevents eviction, explain in `/opt/answers/q11-pdb.txt` why, and
+      what must become available before the drain can complete.
+    checks:
+      - id: q11-pdb
+        description: a budget keeps at least 8 web pods available
+        failMessage: No PodDisruptionBudget in apps selects app=web with minAvailable 8 (or maxUnavailable 2).
+        script: |
+          kubectl -n apps get pdb -o json | jq -e 'any(.items[]; .spec.selector.matchLabels.app == "web" and ((.spec.minAvailable | tostring) == "8" or (.spec.maxUnavailable | tostring) == "2"))' >/dev/null
+      - id: q11-explain
+        runIn: workstation
+        description: the explanation names the budget and what must come back
+        failMessage: /opt/answers/q11-pdb.txt does not explain how the budget limits evictions and what must become available.
+        script: |
+          f=/opt/answers/q11-pdb.txt
+          [ "$(wc -c < "$f")" -ge 40 ]
+          grep -qiE '8|eight|two|2' "$f"
+          grep -qiE 'available|ready|reschedul' "$f"
+
+  - id: q12-crd
+    title: Work with a custom resource
+    cluster: c1
+    weight: 6
+    competency: cka/cluster-architecture-installation-configuration/crds-install-configure-operators
+    doc:
+      title: 'Kubernetes docs: Custom Resources'
+      url: https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/custom-resources/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The cluster has an existing CRD named `databases.example.com`. A valid sample `Database` resource manifest is at
+      `~/q12/database.yaml` on your terminal.
+
+      1. Check whether the CRD is installed and discover the served API version. Write the version (for example
+         `v1`) to `/opt/answers/q12-version.txt`
+      2. Apply the provided custom resource
+      3. Verify it through the Kubernetes API
+      4. Delete the custom resource
+
+      Do not attempt to query etcd directly.
+    checks:
+      - id: q12-crd
+        guard: true
+        description: the CRD is still installed
+        failMessage: The CRD databases.example.com was removed or changed.
+        script: |
+          kubectl get crd databases.example.com -o json | jq -e '[.spec.versions[] | select(.served) | .name] == ["v1alpha1"]' >/dev/null
+      - id: q12-version
+        runIn: workstation
+        description: the served version is named
+        failMessage: /opt/answers/q12-version.txt does not name the served version of databases.example.com.
+        script: |
+          grep -qE '(^|[^a-z0-9])v1alpha1([^a-z0-9]|$)' /opt/answers/q12-version.txt
+      - id: q12-deleted
+        description: the custom resource is gone again
+        failMessage: The Database orders-db still exists in catalogue.
+        script: |
+          ! kubectl -n catalogue get databases.example.com orders-db >/dev/null 2>&1
+
+  - id: q13-psa
+    title: Pod Security Admission
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: Pod Security Standards'
+      url: https://kubernetes.io/docs/concepts/security/pod-security-standards/
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Create a namespace named `restricted` and configure Pod Security Admission to enforce and warn on the
+      `restricted` standard.
+
+      1. Create a Pod named `restricted-pod` (image `busybox:1.37`, command `sleep 1d`) that complies with the standard
+      2. Attempt to create a privileged Pod named `blocked-pod`
+      3. Confirm that enforcement rejects the privileged Pod
+    checks:
+      - id: q13-labels
+        description: restricted enforces and warns on the restricted standard
+        failMessage: The namespace restricted does not carry enforce=restricted and warn=restricted Pod Security labels.
+        script: |
+          kubectl get namespace restricted -o json | jq -e '.metadata.labels["pod-security.kubernetes.io/enforce"] == "restricted" and .metadata.labels["pod-security.kubernetes.io/warn"] == "restricted"' >/dev/null
+      - id: q13-pods
+        description: restricted-pod runs and blocked-pod was rejected
+        failMessage: restricted-pod does not run in restricted, blocked-pod exists, or a privileged pod is still admitted.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n restricted get pod restricted-pod -o jsonpath='{.status.phase}')" = Running ]
+          ! kubectl -n restricted get pod blocked-pod >/dev/null 2>&1
+          cat <<'YAML' | ! kubectl -n restricted apply --dry-run=server -f - >/dev/null 2>&1
+          apiVersion: v1
+          kind: Pod
+          metadata: { name: probe-privileged }
+          spec:
+            containers:
+              - name: c
+                image: busybox:1.37
+                securityContext: { privileged: true }
+          YAML
+
+  - id: q14-dynamic-volume
+    title: Dynamic volume provisioning
+    cluster: c1
+    weight: 7
+    competency: cka/storage/implement-storage-classes-dynamic-volume
+    doc:
+      title: 'Kubernetes docs: Dynamic Volume Provisioning'
+      url: https://kubernetes.io/docs/concepts/storage/dynamic-provisioning/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The cluster provides an SSD-capable StorageClass named `fast-ssd` with a working provisioner. In the namespace
+      `storage`:
+
+      1. Create a 20Gi PVC named `ssd-claim` using `fast-ssd`
+      2. Create a Pod named `ssd-pod` (image `nginx:1.29-alpine`) that mounts the claim at `/data`
+      3. Verify the claim binds and the Pod mounts the volume
+
+      Do not create or modify the cluster's StorageClass or provisioner.
+    checks:
+      - id: q14-class
+        guard: true
+        description: the StorageClass fast-ssd is unchanged
+        failMessage: The StorageClass fast-ssd was changed.
+        script: |
+          kubectl get storageclass fast-ssd -o json | jq -e '.provisioner == "rancher.io/local-path" and .volumeBindingMode == "WaitForFirstConsumer"' >/dev/null
+      - id: q14-bound
+        description: ssd-claim is a bound 20Gi claim of fast-ssd, mounted by ssd-pod at /data
+        failMessage: ssd-claim is not a bound 20Gi claim of fast-ssd, or ssd-pod does not run with it at /data.
+        wait: 90s
+        script: |
+          kubectl -n storage get pvc ssd-claim -o json | jq -e '.status.phase == "Bound" and .spec.storageClassName == "fast-ssd" and .spec.resources.requests.storage == "20Gi"' >/dev/null
+          kubectl -n storage get pod ssd-pod -o json | jq -e '.status.phase == "Running"
+            and (.spec.volumes[] | select(.persistentVolumeClaim.claimName == "ssd-claim") | .name) as $v
+            | any(.spec.containers[0].volumeMounts[]; .name == $v and .mountPath == "/data")' >/dev/null
+
+  - id: q15-quota-limits
+    title: Namespace quota and LimitRange
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: Limit Ranges'
+      url: https://kubernetes.io/docs/concepts/policy/limit-range/
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Create namespace `batch-jobs` and configure:
+
+      - A ResourceQuota limiting total requested CPU to 10 cores and requested memory to 20Gi
+      - A LimitRange requiring each container to request at least 500m CPU and 256Mi memory, and limiting it to at
+        most 4 CPU and 8Gi memory
+
+      Verify the policies, then attempt to create a Pod whose request and limit exceed the per-container maximum and
+      confirm admission rejects it. Save the error message to `/opt/answers/q15-rejected.txt`.
+    checks:
+      - id: q15-quota
+        description: the quota caps requests at 10 CPU and 20Gi memory
+        failMessage: No ResourceQuota in batch-jobs limits requests.cpu to 10 and requests.memory to 20Gi.
+        script: |
+          kubectl -n batch-jobs get resourcequota -o json | jq -e 'any(.items[]; (.spec.hard["requests.cpu"] == "10" or .spec.hard.cpu == "10") and (.spec.hard["requests.memory"] == "20Gi" or .spec.hard.memory == "20Gi"))' >/dev/null
+      - id: q15-limits
+        description: containers get at least 500m and 256Mi and at most 4 CPU and 8Gi
+        failMessage: No LimitRange in batch-jobs sets a container minimum of 500m CPU and 256Mi memory and a maximum of 4 CPU and 8Gi memory.
+        script: |
+          kubectl -n batch-jobs get limitrange -o json | jq -e 'any(.items[].spec.limits[]; .type == "Container" and .min.cpu == "500m" and .min.memory == "256Mi" and (.max.cpu | tostring) == "4" and .max.memory == "8Gi")' >/dev/null
+      - id: q15-proof
+        runIn: workstation
+        description: the rejection message is saved
+        failMessage: /opt/answers/q15-rejected.txt does not hold the LimitRange's rejection message.
+        script: |
+          grep -qiE 'maximum|forbidden' /opt/answers/q15-rejected.txt
