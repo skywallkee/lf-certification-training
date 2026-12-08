@@ -1,0 +1,770 @@
+# A predefined CKA mock exam of 15 original tasks, weighted like the CKA curriculum, with a suggested time per task.
+# c1: k3s, a control plane and two workers. c2: kubeadm, a control plane and node01 (node01's kubelet points at the
+# wrong API server port, and the API server cannot reach etcd).
+id: cka-mock-exam-6
+title: CKA Mock Exam 6
+summary: '15 new exam-style tasks: Recreate rollouts, Secret files, Indexed Jobs, topology spread, node affinity,
+  projected volumes, the default StorageClass, headless Services, pod NetworkPolicies, pod DNS, a lost kubelet, an
+  API server without etcd and ClusterRole aggregation. 2 hours.'
+minutes: 120
+passPercent: 66
+clusters:
+  - name: c1
+    type: k3s
+    workers: 2
+  - name: c2
+    type: kubeadm
+    workers: 1
+competencies:
+  - cka/troubleshooting/troubleshoot-cluster-components
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+  - cka/servicing-networking/define-enforce-network-policies
+  - cka/storage/implement-storage-classes-dynamic-volume
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+docs:
+  - title: 'Kubernetes docs: kubectl Quick Reference'
+    url: https://kubernetes.io/docs/reference/kubectl/quick-reference/
+images:
+  - nginx:1.28-alpine
+  - nginx:1.29-alpine
+  - busybox:1.37
+
+setup: |
+  set -e
+  k1="kubectl --context c1"
+  k2="kubectl --context c2"
+
+  # 1
+  $k1 create namespace legacy
+  # 2
+  $k1 create namespace billing
+  $k1 -n billing create secret generic stripe-key --from-literal=api-key=sk_live_larkspur_4242 --from-literal=account=acct_larkspur_01
+  # 3
+  $k1 create namespace shards
+  # 4
+  $k1 create namespace spread
+  # 5
+  $k1 create namespace geo
+  $k1 label node c1-node01 zone=west
+  $k1 label node c1-node02 zone=east
+  $k1 label node c1-controlplane zone=core
+  # 6
+  $k1 create namespace info
+  $k1 -n info create configmap panel-settings --from-literal=theme=dark --from-literal=refresh=30
+  $k1 -n info create secret generic panel-token --from-literal=token=pnl-8c1f
+  # 7
+  $k1 create namespace defaults
+  # 8
+  $k1 create namespace mesh
+  $k1 -n mesh create deployment peer --image=nginx:1.29-alpine --replicas=3
+  $k1 -n mesh run dns-client --image=nginx:1.29-alpine
+  # 9
+  $k1 create namespace inventory
+  for app in db backend frontend; do
+    $k1 -n inventory run $app --image=nginx:1.29-alpine --labels=app=$app
+  done
+  # 10
+  $k1 create namespace resolvers
+  # 15: a pod that cannot finish terminating.
+  $k1 create namespace cleanup
+  $k1 -n cleanup apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: export-worker
+    finalizers: [larkspur.io/export-done]
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: worker, image: busybox:1.37, command: ["sleep", "1d"] }]
+  YAML
+  $k1 -n cleanup wait --for=condition=Ready pod/export-worker --timeout=120s
+  $k1 -n cleanup delete pod export-worker --wait=false
+  $k1 -n cleanup run export-helper --image=busybox:1.37 -- sleep 1d
+
+  # c2, 11: node01's kubelet talks to a port nothing listens on.
+  ssh c2-node01 'sed -i -E "s#(server: https://[^:]+):6443#\1:6444#" /etc/kubernetes/kubelet.conf && grep -q ":6444" /etc/kubernetes/kubelet.conf && systemctl restart kubelet'
+  timeout 150 sh -c "until $k2 get node c2-node01 -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}' | grep -qv True; do sleep 3; done"
+  # 12, last: the API server looks for etcd on the wrong port.
+  ssh c2-controlplane 'sed -i "s#--etcd-servers=https://127.0.0.1:2379#--etcd-servers=https://127.0.0.1:2479#" /etc/kubernetes/manifests/kube-apiserver.yaml && grep -q 127.0.0.1:2479 /etc/kubernetes/manifests/kube-apiserver.yaml'
+  timeout 150 sh -c "while $k2 get --raw /readyz >/dev/null 2>&1; do sleep 3; done"
+
+  $k1 -n mesh rollout status deployment peer --timeout=120s
+  $k1 -n inventory wait --for=condition=Ready pod --all --timeout=120s
+  $k1 -n mesh wait --for=condition=Ready pod/dns-client --timeout=120s
+
+solution: |
+  set -e
+  kubectl config use-context c1
+  # 1
+  kubectl -n legacy apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: cache-warmer }
+  spec:
+    replicas: 2
+    revisionHistoryLimit: 2
+    strategy: { type: Recreate }
+    selector: { matchLabels: { app: cache-warmer } }
+    template:
+      metadata: { labels: { app: cache-warmer } }
+      spec:
+        containers: [{ name: warmer, image: nginx:1.28-alpine }]
+  YAML
+  kubectl -n legacy rollout status deployment cache-warmer --timeout=120s
+  kubectl -n legacy set image deployment/cache-warmer warmer=nginx:1.29-alpine
+  kubectl -n legacy rollout status deployment cache-warmer --timeout=120s
+  # 2, 6
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: billing-worker, namespace: billing }
+  spec:
+    volumes: [{ name: key, secret: { secretName: stripe-key, defaultMode: 0400, items: [{ key: api-key, path: api-key }] } }]
+    containers:
+      - name: worker
+        image: nginx:1.29-alpine
+        env: [{ name: STRIPE_ACCOUNT, valueFrom: { secretKeyRef: { name: stripe-key, key: account } } }]
+        volumeMounts: [{ name: key, mountPath: /etc/billing, readOnly: true }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: info-panel, namespace: info, labels: { app: info-panel } }
+  spec:
+    volumes:
+      - name: info
+        projected:
+          sources:
+            - configMap: { name: panel-settings, items: [{ key: theme, path: theme }] }
+            - secret: { name: panel-token, items: [{ key: token, path: token }] }
+            - downwardAPI:
+                items:
+                  - { path: namespace, fieldRef: { fieldPath: metadata.namespace } }
+                  - { path: labels, fieldRef: { fieldPath: metadata.labels } }
+    containers:
+      - name: panel
+        image: nginx:1.29-alpine
+        volumeMounts: [{ name: info, mountPath: /etc/info, readOnly: true }]
+  YAML
+  # 3
+  kubectl -n shards apply -f - <<'YAML'
+  apiVersion: batch/v1
+  kind: Job
+  metadata: { name: shard-indexer }
+  spec:
+    completions: 4
+    parallelism: 2
+    completionMode: Indexed
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: indexer
+            image: busybox:1.37
+            command: ["sh", "-c", "echo indexing shard $JOB_COMPLETION_INDEX"]
+  YAML
+  # 4, 5
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: web-spread, namespace: spread }
+  spec:
+    replicas: 6
+    selector: { matchLabels: { app: web-spread } }
+    template:
+      metadata: { labels: { app: web-spread } }
+      spec:
+        topologySpreadConstraints:
+          - maxSkew: 1
+            topologyKey: kubernetes.io/hostname
+            whenUnsatisfiable: DoNotSchedule
+            labelSelector: { matchLabels: { app: web-spread } }
+        containers: [{ name: web, image: nginx:1.29-alpine }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: geo-api, namespace: geo }
+  spec:
+    replicas: 2
+    selector: { matchLabels: { app: geo-api } }
+    template:
+      metadata: { labels: { app: geo-api } }
+      spec:
+        affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions: [{ key: zone, operator: In, values: [east, west] }]
+            preferredDuringSchedulingIgnoredDuringExecution:
+              - weight: 100
+                preference: { matchExpressions: [{ key: zone, operator: In, values: [east] }] }
+        containers: [{ name: api, image: nginx:1.29-alpine }]
+  YAML
+  # 7
+  kubectl annotate storageclass local-path storageclass.kubernetes.io/is-default-class=false --overwrite
+  kubectl apply -f - <<'YAML'
+  apiVersion: storage.k8s.io/v1
+  kind: StorageClass
+  metadata:
+    name: fast-local
+    annotations: { storageclass.kubernetes.io/is-default-class: "true" }
+  provisioner: rancher.io/local-path
+  volumeBindingMode: WaitForFirstConsumer
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata: { name: scratch, namespace: defaults }
+  spec:
+    accessModes: [ReadWriteOnce]
+    resources: { requests: { storage: 1Gi } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: scratch-user, namespace: defaults }
+  spec:
+    volumes: [{ name: scratch, persistentVolumeClaim: { claimName: scratch } }]
+    containers:
+      - name: user
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        volumeMounts: [{ name: scratch, mountPath: /scratch }]
+  YAML
+  # 8
+  kubectl -n mesh apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata: { name: peers }
+  spec:
+    clusterIP: None
+    selector: { app: peer }
+    ports: [{ port: 80 }]
+  YAML
+  # 9
+  kubectl -n inventory apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: db-ingress }
+  spec:
+    podSelector: { matchLabels: { app: db } }
+    policyTypes: [Ingress]
+    ingress:
+      - from: [{ podSelector: { matchLabels: { app: backend } } }]
+        ports: [{ port: 80, protocol: TCP }]
+  YAML
+  # 10
+  kubectl -n resolvers apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: resolver }
+  spec:
+    dnsPolicy: ClusterFirst
+    dnsConfig:
+      searches: [corp.larkspur.internal]
+      options: [{ name: ndots, value: "2" }]
+    containers: [{ name: resolver, image: busybox:1.37, command: ["sleep", "1d"] }]
+  YAML
+  # 14
+  kubectl apply -f - <<'YAML'
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRole
+  metadata:
+    name: pv-viewer
+    labels: { rbac.authorization.k8s.io/aggregate-to-view: "true" }
+  rules:
+    - apiGroups: [""]
+      resources: [persistentvolumes]
+      verbs: [get, list, watch]
+    - apiGroups: [storage.k8s.io]
+      resources: [storageclasses]
+      verbs: [get, list, watch]
+  YAML
+  kubectl create clusterrolebinding auditors-view --clusterrole=view --group=auditors
+  # 15
+  kubectl -n cleanup patch pod export-worker --type=json -p '[{"op":"remove","path":"/metadata/finalizers"}]'
+
+  kubectl config use-context c2
+  # 12
+  ssh c2-controlplane 'sudo sed -i "s#127.0.0.1:2479#127.0.0.1:2379#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  timeout 180 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+  # 11
+  ssh c2-node01 'sudo sed -i "s#:6444#:6443#" /etc/kubernetes/kubelet.conf && sudo systemctl restart kubelet'
+  # 13
+  kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > /tmp/e6-13.yaml
+  {
+    echo "podSubnet=$(grep -E '^\s*podSubnet:' /tmp/e6-13.yaml | awk '{print $2}')"
+    echo "serviceSubnet=$(grep -E '^\s*serviceSubnet:' /tmp/e6-13.yaml | awk '{print $2}')"
+    echo "kubernetesVersion=$(grep -E '^kubernetesVersion:' /tmp/e6-13.yaml | awk '{print $2}')"
+  } > /opt/answers/e6-13.txt
+
+wrong:
+  - title: The database still accepts every pod
+    fails: e6-09-db
+    script: |
+      kubectl config use-context c1
+      kubectl -n inventory apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: db-ingress }
+      spec:
+        podSelector: { matchLabels: { app: db } }
+        policyTypes: [Ingress]
+        ingress:
+          - ports: [{ port: 80, protocol: TCP }]
+      YAML
+  - title: A second default StorageClass
+    fails: e6-07-default
+    script: |
+      kubectl config use-context c1
+      kubectl apply -f - <<'YAML'
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: fast-local
+        annotations: { storageclass.kubernetes.io/is-default-class: "true" }
+      provisioner: rancher.io/local-path
+      volumeBindingMode: WaitForFirstConsumer
+      YAML
+  - title: Spread only as a preference
+    fails: e6-04-spread
+    script: |
+      kubectl config use-context c1
+      kubectl apply -f - <<'YAML'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: web-spread, namespace: spread }
+      spec:
+        replicas: 6
+        selector: { matchLabels: { app: web-spread } }
+        template:
+          metadata: { labels: { app: web-spread } }
+          spec:
+            topologySpreadConstraints:
+              - maxSkew: 1
+                topologyKey: kubernetes.io/hostname
+                whenUnsatisfiable: ScheduleAnyway
+                labelSelector: { matchLabels: { app: web-spread } }
+            containers: [{ name: web, image: nginx:1.29-alpine }]
+      YAML
+
+tasks:
+  - id: e6-01-recreate
+    title: Replace all pods at once
+    cluster: c1
+    weight: 5
+    competency: cka/workloads-scheduling/application-deployments-perform-rolling-update
+    doc:
+      title: 'Kubernetes docs: Deployments, strategy'
+      url: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#strategy
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The app `cache-warmer` cannot run two versions side by side. In the namespace `legacy`, create a Deployment
+      `cache-warmer` with `2` replicas of `nginx:1.28-alpine` (container `warmer`) that stops all old pods before it
+      starts new ones on an update, and keeps only `2` old ReplicaSets for rollbacks. Then update it to
+      `nginx:1.29-alpine`.
+    checks:
+      - id: e6-01-recreate
+        description: cache-warmer uses Recreate, keeps 2 revisions and runs 2 updated pods
+        failMessage: cache-warmer in legacy does not use the Recreate strategy with revisionHistoryLimit 2, or does not run 2 ready pods of nginx:1.29-alpine after an update.
+        wait: 90s
+        script: |
+          kubectl -n legacy get deployment cache-warmer -o json | jq -e '.spec.strategy.type == "Recreate" and .spec.revisionHistoryLimit == 2 and .spec.template.spec.containers[0].image == "nginx:1.29-alpine" and .status.readyReplicas == 2 and .status.updatedReplicas == 2 and (.metadata.annotations["deployment.kubernetes.io/revision"] | tonumber) >= 2' >/dev/null
+
+  - id: e6-02-secret
+    title: A key file and an account variable
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/configmaps-secrets-configure-applications
+    doc:
+      title: 'Kubernetes docs: Distribute Credentials Securely Using Secrets'
+      url: https://kubernetes.io/docs/tasks/inject-data-application/distribute-credentials-secure/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The Secret `stripe-key` in the namespace `billing` has the keys `api-key` and `account`. Create a pod
+      `billing-worker` (`nginx:1.29-alpine`) in `billing` that:
+
+      - reads the key `api-key` as the file `/etc/billing/api-key`, readable only by its owner (mode `0400`), on a
+        read-only mount;
+      - gets the key `account` as the environment variable `STRIPE_ACCOUNT`.
+    checks:
+      - id: e6-02-file
+        description: the API key is a 0400 file at /etc/billing/api-key
+        failMessage: billing-worker does not have /etc/billing/api-key from stripe-key with mode 0400 on a read-only mount.
+        wait: 60s
+        script: |
+          kubectl -n billing exec billing-worker -- cat /etc/billing/api-key | grep -qx 'sk_live_larkspur_4242'
+          [ "$(kubectl -n billing exec billing-worker -- stat -L -c %a /etc/billing/api-key)" = 400 ]
+          kubectl -n billing get pod billing-worker -o json | jq -e '.spec.containers[0].volumeMounts[] | select(.mountPath == "/etc/billing") | .readOnly == true' >/dev/null
+      - id: e6-02-env
+        description: STRIPE_ACCOUNT comes from the Secret
+        failMessage: billing-worker does not take STRIPE_ACCOUNT from the key account of stripe-key.
+        wait: 60s
+        script: |
+          kubectl -n billing get pod billing-worker -o json | jq -e 'any(.spec.containers[0].env[]?; .name == "STRIPE_ACCOUNT" and .valueFrom.secretKeyRef.name == "stripe-key" and .valueFrom.secretKeyRef.key == "account")' >/dev/null
+          [ "$(kubectl -n billing exec billing-worker -- printenv STRIPE_ACCOUNT)" = acct_larkspur_01 ]
+
+  - id: e6-03-indexed-job
+    title: Four shards, two at a time
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/primitives-used-create-robust-self
+    doc:
+      title: 'Kubernetes docs: Jobs, completion mode'
+      url: https://kubernetes.io/docs/concepts/workloads/controllers/job/#completion-mode
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `shards`, create a Job `shard-indexer` that runs `4` pods in total, at most `2` at a time,
+      where each pod knows its own shard number (`0` to `3`) from its completion index. Each pod runs `busybox:1.37`
+      and prints `indexing shard <number>`, for example with `echo indexing shard $JOB_COMPLETION_INDEX`.
+    checks:
+      - id: e6-03-job
+        description: shard-indexer is an Indexed Job of 4 completions, 2 in parallel, and finished
+        failMessage: Job shard-indexer in shards is not an Indexed Job with completions 4 and parallelism 2, or has not succeeded 4 times.
+        wait: 120s
+        script: |
+          kubectl -n shards get job shard-indexer -o json | jq -e '.spec.completionMode == "Indexed" and .spec.completions == 4 and .spec.parallelism == 2 and .status.succeeded == 4 and .status.completedIndexes == "0-3"' >/dev/null
+      - id: e6-03-output
+        description: each pod printed its own shard
+        failMessage: The pods of shard-indexer do not print "indexing shard 0" to "indexing shard 3".
+        script: |
+          out=$(for p in $(kubectl -n shards get pods -l job-name=shard-indexer -o name); do kubectl -n shards logs "$p"; done)
+          for i in 0 1 2 3; do echo "$out" | grep -qx "indexing shard $i"; done
+
+  - id: e6-04-spread
+    title: Spread evenly over the nodes
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: Pod Topology Spread Constraints'
+      url: https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `spread`, create a Deployment `web-spread` with `6` replicas of `nginx:1.29-alpine` (pod label
+      `app: web-spread`). The number of its pods on any two nodes may differ by at most `1`, and the scheduler must
+      rather leave a pod `Pending` than break that rule.
+    checks:
+      - id: e6-04-spread
+        description: web-spread has a hard spread constraint per hostname with maxSkew 1
+        failMessage: web-spread does not have a topology spread constraint on kubernetes.io/hostname with maxSkew 1 and DoNotSchedule for its own pods.
+        script: |
+          kubectl -n spread get deployment web-spread -o json | jq -e 'any(.spec.template.spec.topologySpreadConstraints[]?; .maxSkew == 1 and .topologyKey == "kubernetes.io/hostname" and .whenUnsatisfiable == "DoNotSchedule" and .labelSelector.matchLabels.app == "web-spread")' >/dev/null
+      - id: e6-04-pods
+        description: 6 ready pods, 2 on each node
+        failMessage: web-spread does not run 6 ready pods with 2 on each of the 3 nodes.
+        wait: 90s
+        script: |
+          kubectl -n spread get deployment web-spread -o json | jq -e '.status.readyReplicas == 6' >/dev/null
+          [ "$(kubectl -n spread get pods -l app=web-spread --field-selector status.phase=Running -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort | uniq -c | awk '{print $1}' | sort -u | tr '\n' ' ')" = "2 " ]
+
+  - id: e6-05-node-affinity
+    title: Two zones, one preferred
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: Node affinity'
+      url: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#node-affinity
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The nodes of `c1` carry a label `zone`. In the namespace `geo`, create a Deployment `geo-api` with `2` replicas
+      of `nginx:1.29-alpine` whose pods:
+
+      - may only run on nodes whose `zone` is `east` or `west` (a rule the scheduler must keep), and
+      - should run on `east` when they can (a preference with weight `100`).
+    checks:
+      - id: e6-05-rules
+        description: geo-api requires zone east or west and prefers east
+        failMessage: geo-api does not require zone In (east, west) and prefer zone east with weight 100.
+        script: |
+          kubectl -n geo get deployment geo-api -o json | jq -e '.spec.template.spec.affinity.nodeAffinity as $a
+            | any($a.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[]?.matchExpressions[]?; .key == "zone" and .operator == "In" and ((.values | sort) == ["east", "west"]))
+            and any($a.preferredDuringSchedulingIgnoredDuringExecution[]?; .weight == 100 and any(.preference.matchExpressions[]?; .key == "zone" and .operator == "In" and .values == ["east"]))' >/dev/null
+      - id: e6-05-pods
+        description: 2 ready pods, none on the control plane
+        failMessage: geo-api does not run 2 ready pods on the east and west nodes.
+        wait: 90s
+        script: |
+          kubectl -n geo get deployment geo-api -o json | jq -e '.status.readyReplicas == 2' >/dev/null
+          ! kubectl -n geo get pods -l app=geo-api -o jsonpath='{.items[*].spec.nodeName}' | grep -q c1-controlplane
+
+  - id: e6-06-projected
+    title: Three sources in one folder
+    cluster: c1
+    weight: 6
+    competency: cka/storage/configure-volume-types-access-modes
+    doc:
+      title: 'Kubernetes docs: Projected Volumes'
+      url: https://kubernetes.io/docs/concepts/storage/projected-volumes/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `info`, create a pod `info-panel` (`nginx:1.29-alpine`, label `app: info-panel`) with **one**
+      volume, mounted read-only at `/etc/info`, that holds:
+
+      - `/etc/info/theme`: the key `theme` of the ConfigMap `panel-settings`;
+      - `/etc/info/token`: the key `token` of the Secret `panel-token`;
+      - `/etc/info/namespace`: the pod's own namespace, from the downward API.
+    checks:
+      - id: e6-06-files
+        description: one projected volume gives theme, token and namespace
+        failMessage: info-panel does not have one projected volume at /etc/info with theme, token and namespace.
+        wait: 60s
+        script: |
+          kubectl -n info get pod info-panel -o json | jq -e '(.spec.containers[0].volumeMounts[] | select(.mountPath == "/etc/info") | .name) as $v | any(.spec.volumes[]; .name == $v and .projected != null)' >/dev/null
+          [ "$(kubectl -n info exec info-panel -- cat /etc/info/theme)" = dark ]
+          [ "$(kubectl -n info exec info-panel -- cat /etc/info/token)" = pnl-8c1f ]
+          [ "$(kubectl -n info exec info-panel -- cat /etc/info/namespace)" = info ]
+
+  - id: e6-07-default-class
+    title: A new default StorageClass
+    cluster: c1
+    weight: 7
+    competency: cka/storage/implement-storage-classes-dynamic-volume
+    doc:
+      title: 'Kubernetes docs: Change the default StorageClass'
+      url: https://kubernetes.io/docs/tasks/administer-cluster/change-default-storage-class/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      1. Create a StorageClass `fast-local` (provisioner `rancher.io/local-path`, binding when a pod uses the claim)
+         and make it the cluster's **only** default StorageClass.
+      2. In the namespace `defaults`, create a PersistentVolumeClaim `scratch` of `1Gi` (`ReadWriteOnce`) **without**
+         naming a class, and a pod `scratch-user` (`busybox:1.37`, command `sleep 1d`) that mounts it at `/scratch`.
+    checks:
+      - id: e6-07-default
+        description: fast-local is the only default class
+        failMessage: fast-local is not the only StorageClass marked as default.
+        script: |
+          [ "$(kubectl get storageclass -o json | jq -r '[.items[] | select(.metadata.annotations["storageclass.kubernetes.io/is-default-class"] == "true") | .metadata.name] | join(",")')" = fast-local ]
+          kubectl get storageclass fast-local -o json | jq -e '.provisioner == "rancher.io/local-path" and .volumeBindingMode == "WaitForFirstConsumer"' >/dev/null
+      - id: e6-07-claim
+        description: scratch got fast-local by default and is in use
+        failMessage: scratch in defaults did not get fast-local as its default class, is not bound, or scratch-user does not run with it.
+        wait: 90s
+        script: |
+          kubectl -n defaults get pvc scratch -o json | jq -e '.spec.storageClassName == "fast-local" and .status.phase == "Bound"' >/dev/null
+          kubectl -n defaults get pod scratch-user -o json | jq -e '.status.phase == "Running" and any(.spec.volumes[]; .persistentVolumeClaim.claimName == "scratch")' >/dev/null
+
+  - id: e6-08-headless
+    title: Every peer in one lookup
+    cluster: c1
+    weight: 6
+    competency: cka/servicing-networking/connectivity-between-pods
+    doc:
+      title: 'Kubernetes docs: Headless Services'
+      url: https://kubernetes.io/docs/concepts/services-networking/service/#headless-services
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The pods of the Deployment `peer` in the namespace `mesh` must find each other. Create a Service `peers` in
+      `mesh` on port `80` for them, so that a DNS lookup of `peers.mesh` returns the IP address of **every** `peer`
+      pod instead of one virtual IP. The pod `dns-client` has `nslookup` for testing.
+    checks:
+      - id: e6-08-headless
+        description: peers is headless and resolves to every peer pod
+        failMessage: Service peers in mesh is not headless, or peers.mesh does not resolve to the IP of every peer pod.
+        wait: 60s
+        script: |
+          kubectl -n mesh get service peers -o json | jq -e '.spec.clusterIP == "None" and .spec.selector.app == "peer"' >/dev/null
+          out=$(kubectl -n mesh exec dns-client -- nslookup -type=a peers.mesh.svc.cluster.local)
+          for ip in $(kubectl -n mesh get pods -l app=peer -o jsonpath='{.items[*].status.podIP}'); do echo "$out" | grep -q "$ip"; done
+
+  - id: e6-09-db-policy
+    title: Only the backend reaches the database
+    cluster: c1
+    weight: 9
+    competency: cka/servicing-networking/define-enforce-network-policies
+    doc:
+      title: 'Kubernetes docs: Network Policies'
+      url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `inventory`, create a NetworkPolicy `db-ingress` so that the pod `db` (label `app: db`)
+      accepts connections only from pods labelled `app: backend` in the same namespace, and only on TCP port `80`.
+      The other pods of the namespace keep their traffic as it is.
+    checks:
+      - id: e6-09-db
+        description: backend reaches db and frontend does not
+        failMessage: The pod backend cannot reach db on port 80, or the pod frontend still can.
+        wait: 30s
+        script: |
+          kubectl -n inventory get networkpolicy db-ingress >/dev/null
+          ip=$(kubectl -n inventory get pod db -o jsonpath='{.status.podIP}')
+          kubectl -n inventory exec backend -- wget -q -T 3 -O- "http://$ip" | grep -qi nginx
+          ! kubectl -n inventory exec frontend -- wget -q -T 3 -O- "http://$ip" >/dev/null 2>&1
+      - id: e6-09-others
+        description: the other pods are not affected
+        failMessage: The policy also blocks traffic to pods other than db.
+        wait: 30s
+        script: |
+          ip=$(kubectl -n inventory get pod backend -o jsonpath='{.status.podIP}')
+          kubectl -n inventory exec frontend -- wget -q -T 3 -O- "http://$ip" | grep -qi nginx
+
+  - id: e6-10-pod-dns
+    title: A search domain for one pod
+    cluster: c1
+    weight: 5
+    competency: cka/servicing-networking/coredns
+    doc:
+      title: 'Kubernetes docs: DNS for Services and Pods, pod DNS config'
+      url: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#pod-dns-config
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `resolvers`, create a pod `resolver` (`busybox:1.37`, command `sleep 1d`) that still uses the
+      cluster's DNS, but also searches the domain `corp.larkspur.internal` and uses `ndots` `2`.
+    checks:
+      - id: e6-10-resolv
+        description: resolver keeps the cluster DNS and adds the search domain and ndots 2
+        failMessage: /etc/resolv.conf of resolver does not use the cluster DNS with the search domain corp.larkspur.internal and ndots 2.
+        wait: 60s
+        script: |
+          conf=$(kubectl -n resolvers exec resolver -- cat /etc/resolv.conf)
+          dns=$(kubectl -n kube-system get service kube-dns -o jsonpath='{.spec.clusterIP}')
+          echo "$conf" | grep -q "^nameserver $dns"
+          echo "$conf" | grep '^search' | grep -q 'resolvers.svc.cluster.local'
+          echo "$conf" | grep '^search' | grep -q 'corp.larkspur.internal'
+          echo "$conf" | grep '^options' | grep -q 'ndots:2'
+
+  - id: e6-11-kubelet-endpoint
+    title: A worker that lost the control plane
+    cluster: c2
+    weight: 9
+    competency: cka/troubleshooting/troubleshoot-clusters-nodes
+    doc:
+      title: 'Kubernetes docs: Troubleshooting kubeadm'
+      url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/troubleshooting-kubeadm/
+    body: |
+      Time: 10 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      `c2-node01` is `NotReady`, although its kubelet service runs. Find out why on the node (`ssh c2-node01`, then
+      `sudo -i`) and fix it so that the node is `Ready` again. (Do task 12 first if the API server of `c2` does not
+      answer.)
+    checks:
+      - id: e6-11-ready
+        description: c2-node01 is Ready and its kubelet uses the API server port
+        failMessage: c2-node01 is not Ready, or its kubelet kubeconfig does not point to the API server on port 6443.
+        wait: 120s
+        script: |
+          kubectl get node c2-node01 -o json | jq -e 'any(.status.conditions[]; .type == "Ready" and .status == "True")' >/dev/null
+          ssh c2-node01 'sudo grep -qE "server: https://[^:]+:6443" /etc/kubernetes/kubelet.conf'
+
+  - id: e6-12-etcd-endpoint
+    title: An API server that cannot reach etcd
+    cluster: c2
+    weight: 9
+    competency: cka/troubleshooting/troubleshoot-cluster-components
+    doc:
+      title: 'Kubernetes docs: kube-apiserver flags'
+      url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
+    body: |
+      Time: 10 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      `kubectl` cannot reach the API server of `c2` any more since a change on `c2-controlplane` this morning. Find the
+      cause on the node (`ssh c2-controlplane`, then `sudo -i`; `crictl` and the logs under `/var/log/pods` help) and
+      fix it, so that the API server answers again.
+    checks:
+      - id: e6-12-apiserver
+        description: the API server answers and talks to etcd on 2379
+        failMessage: The API server of c2 does not answer, or its --etcd-servers does not point to https://127.0.0.1:2379.
+        wait: 120s
+        script: |
+          ssh c2-controlplane 'sudo grep -q -- "--etcd-servers=https://127.0.0.1:2379" /etc/kubernetes/manifests/kube-apiserver.yaml'
+          [ "$(kubectl get --raw /readyz)" = ok ]
+
+  - id: e6-13-cluster-config
+    title: What the cluster was built with
+    cluster: c2
+    weight: 6
+    competency: cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+    doc:
+      title: 'Kubernetes docs: kubeadm configuration'
+      url: https://kubernetes.io/docs/reference/config-api/kubeadm-config.v1beta4/
+    body: |
+      Time: 6 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      Find the configuration `c2` was created with by kubeadm, and write its pod network range, Service network range
+      and Kubernetes version to `/opt/answers/e6-13.txt` on your terminal, in exactly this form:
+
+      ```
+      podSubnet=<range>
+      serviceSubnet=<range>
+      kubernetesVersion=<version>
+      ```
+    checks:
+      - id: e6-13-answer
+        runIn: workstation
+        description: the answer matches the cluster's kubeadm configuration
+        failMessage: /opt/answers/e6-13.txt does not hold the podSubnet, serviceSubnet and kubernetesVersion of c2's kubeadm configuration.
+        script: |
+          export KUBECONFIG=/home/candidate/.kube/config
+          cfg=$(kubectl --context c2 -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}')
+          pod=$(echo "$cfg" | grep -E '^\s*podSubnet:' | awk '{print $2}')
+          svc=$(echo "$cfg" | grep -E '^\s*serviceSubnet:' | awk '{print $2}')
+          ver=$(echo "$cfg" | grep -E '^kubernetesVersion:' | awk '{print $2}')
+          [ -n "$pod" ] && [ -n "$svc" ] && [ -n "$ver" ]
+          f=$(tr -d ' \r' < /opt/answers/e6-13.txt)
+          echo "$f" | grep -qx "podSubnet=$pod"
+          echo "$f" | grep -qx "serviceSubnet=$svc"
+          echo "$f" | grep -qx "kubernetesVersion=$ver"
+
+  - id: e6-14-aggregation
+    title: Auditors who also see the volumes
+    cluster: c1
+    weight: 7
+    competency: cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+    doc:
+      title: 'Kubernetes docs: Aggregated ClusterRoles'
+      url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/#aggregated-clusterroles
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      1. Give the group `auditors` the built-in ClusterRole `view` in every namespace, with a ClusterRoleBinding
+         `auditors-view`.
+      2. `view` does not include PersistentVolumes and StorageClasses. Create a ClusterRole `pv-viewer` with `get`,
+         `list` and `watch` on both, and add it to `view` **through aggregation**, without editing `view` yourself.
+    checks:
+      - id: e6-14-binding
+        description: auditors are bound to view
+        failMessage: The ClusterRoleBinding auditors-view does not give the ClusterRole view to the group auditors.
+        script: |
+          kubectl get clusterrolebinding auditors-view -o json | jq -e '.roleRef.name == "view" and any(.subjects[]; .kind == "Group" and .name == "auditors")' >/dev/null
+      - id: e6-14-aggregated
+        description: pv-viewer is aggregated into view and auditors read volumes and classes
+        failMessage: pv-viewer is not aggregated into view, or auditors cannot list PersistentVolumes and StorageClasses.
+        wait: 30s
+        script: |
+          kubectl get clusterrole pv-viewer -o json | jq -e '.metadata.labels["rbac.authorization.k8s.io/aggregate-to-view"] == "true"' >/dev/null
+          as="--as=ana --as-group=auditors"
+          [ "$(kubectl auth can-i list persistentvolumes $as)" = yes ]
+          [ "$(kubectl auth can-i watch storageclasses.storage.k8s.io $as)" = yes ]
+          [ "$(kubectl auth can-i list pods -n kube-system $as)" = yes ]
+          [ "$(kubectl auth can-i delete persistentvolumes $as)" = no ]
+          [ "$(kubectl auth can-i get secrets -n default $as)" = no ]
+
+  - id: e6-15-finalizer
+    title: A pod that will not go away
+    cluster: c1
+    weight: 6
+    competency: cka/troubleshooting/troubleshoot-clusters-nodes
+    doc:
+      title: 'Kubernetes docs: Finalizers'
+      url: https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers/
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The pod `export-worker` in the namespace `cleanup` was deleted, but it has been `Terminating` ever since. Find
+      what holds it and let the deletion finish. Do not touch the other pods of the namespace.
+    checks:
+      - id: e6-15-gone
+        description: export-worker is gone and export-helper still runs
+        failMessage: The pod export-worker still exists in cleanup, or export-helper was removed.
+        wait: 30s
+        script: |
+          ! kubectl -n cleanup get pod export-worker >/dev/null 2>&1
+          kubectl -n cleanup get pod export-helper -o json | jq -e '.status.phase == "Running"' >/dev/null
