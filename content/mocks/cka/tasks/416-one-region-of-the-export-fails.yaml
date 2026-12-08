@@ -1,0 +1,69 @@
+format: task
+id: cka-mt-one-region-of-the-export-fails
+title: One region of the export fails
+competency: cka/troubleshooting/manage-evaluate-container-output-streams
+difficulty: difficult
+points: 8
+minutes: 10
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Indexed Jobs"
+  url: https://kubernetes.io/docs/concepts/workloads/controllers/job/#completion-mode
+setup: |
+  kubectl create namespace mt-tdl-index
+  kubectl -n mt-tdl-index create configmap export-regions --from-literal=region-0=north --from-literal=region-1=east --from-literal=region-3=west
+  kubectl apply -f - <<'YAML'
+  apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: region-export
+    namespace: mt-tdl-index
+  spec:
+    completionMode: Indexed
+    completions: 4
+    parallelism: 4
+    backoffLimitPerIndex: 1
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: export
+            image: busybox:1.37
+            command: [sh, -c, "r=$(cat /regions/region-$JOB_COMPLETION_INDEX 2>/dev/null) || { echo \"no region for index $JOB_COMPLETION_INDEX\"; exit 1; }; echo exported $r"]
+            volumeMounts: [{ name: regions, mountPath: /regions }]
+        volumes:
+          - { name: regions, configMap: { name: export-regions } }
+  YAML
+  kubectl -n mt-tdl-index wait --for=condition=Failed job/region-export --timeout=150s
+body: |
+  The indexed Job `region-export` in `mt-tdl-index` failed. Find from its pods' logs which index failed and why, and fix the
+  data it reads: that index exports the region `south`. Then run the Job again under the same name with the same spec,
+  and make sure all 4 indexes complete.
+hints:
+  - "Pods of an indexed Job carry the annotation/label `batch.kubernetes.io/job-completion-index`."
+  - "A finished Job does not rerun: delete it and create it again from its manifest."
+checks:
+  - id: done
+    description: all 4 indexes completed
+    failMessage: "The Job region-export did not complete all 4 indexes."
+    wait: 120s
+    script: |
+      kubectl -n mt-tdl-index get job region-export -o json | jq -e '.status.succeeded == 4 and .spec.completions == 4 and .spec.completionMode == "Indexed"' >/dev/null
+  - id: south
+    description: index 2 exported south
+    failMessage: "The pod for index 2 did not export south."
+    wait: 60s
+    script: |
+      p=$(kubectl -n mt-tdl-index get pods -l batch.kubernetes.io/job-completion-index=2 -o json | jq -r '[.items[] | select(.status.phase == "Succeeded")][0].metadata.name')
+      kubectl -n mt-tdl-index logs "$p" | grep -q 'exported south'
+solution: |
+  kubectl -n mt-tdl-index patch configmap export-regions -p '{"data":{"region-2":"south"}}'
+  kubectl -n mt-tdl-index get job region-export -o json | jq 'del(.metadata.uid,.metadata.resourceVersion,.metadata.creationTimestamp,.metadata.labels,.spec.selector,.spec.template.metadata.labels,.status)' > /tmp/job.json
+  kubectl -n mt-tdl-index delete job region-export
+  kubectl apply -f /tmp/job.json
+  kubectl -n mt-tdl-index wait --for=condition=Complete job/region-export --timeout=120s
+wrong:
+  - title: Data fixed, Job not rerun
+    fails: done
+    script: |
+      kubectl -n mt-tdl-index patch configmap export-regions -p '{"data":{"region-2":"south"}}' 

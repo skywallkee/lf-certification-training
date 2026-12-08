@@ -1,0 +1,65 @@
+format: task
+id: cka-mt-size-the-request-to-the-real-use
+title: Size the request to the real use
+competency: cka/troubleshooting/monitor-cluster-application-resource-usage
+difficulty: normal
+points: 5
+minutes: 6
+images: [busybox:1.37, rancher/mirrored-metrics-server:v0.9.0]
+doc:
+  title: "Kubernetes docs: Resource metrics pipeline"
+  url: https://kubernetes.io/docs/tasks/debug/debug-cluster/resource-metrics-pipeline/
+setup: |
+  kubectl create namespace mt-top-size
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: search-index
+    namespace: mt-top-size
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: search-index }
+    template:
+      metadata:
+        labels: { app: search-index }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: main
+            image: busybox:1.37
+            command: [sh, -c, "dd if=/dev/zero of=/fill/x bs=1M count=80 2>/dev/null; sleep 1d"]
+            volumeMounts: [{ name: fill, mountPath: /fill }]
+        volumes:
+          - { name: fill, emptyDir: { medium: Memory } }
+  YAML
+  kubectl -n mt-top-size rollout status deployment/search-index --timeout=150s
+  timeout 180 sh -c 'until [ "$(kubectl -n mt-top-size top pods --no-headers 2>/dev/null | wc -l)" -ge 1 ]; do sleep 5; done'
+body: |
+  The Deployment `search-index` in `mt-top-size` requests no memory, so the scheduler packs it anywhere. Measure how much memory
+  its pod uses now and set the container's **memory request** to that value rounded **up** to the next multiple of
+  `16Mi`, with no limit. The pod must run with the new request.
+hints:
+  - "`kubectl top pod`, then `kubectl set resources deployment/... --requests=memory=...`."
+checks:
+  - id: request
+    description: the request matches the measured use
+    failMessage: "The search-index container does not request a memory amount between its current use and 16Mi above it, or its pod is not ready."
+    wait: 90s
+    script: |
+      r=$(kubectl -n mt-top-size get deployment search-index -o jsonpath='{.spec.template.spec.containers[0].resources.requests.memory}')
+      echo "$r" | grep -Eq '^[0-9]+Mi$'
+      r=${r%Mi}
+      u=$(kubectl -n mt-top-size top pods -l app=search-index --no-headers | awk '{print $3}' | head -1 | sed 's/Mi$//')
+      [ $((r % 16)) -eq 0 ] && [ "$r" -ge $((u - 16)) ] && [ "$r" -le $((u + 32)) ]
+      kubectl -n mt-top-size get deployment search-index -o json | jq -e '.spec.template.spec.containers[0].resources.limits == null and .status.readyReplicas == 1 and .status.updatedReplicas == 1' >/dev/null
+solution: |
+  u=$(kubectl -n mt-top-size top pods -l app=search-index --no-headers | awk '{print $3}' | head -1 | sed 's/Mi$//')
+  kubectl -n mt-top-size set resources deployment/search-index --requests=memory=$(( (u + 15) / 16 * 16 ))Mi
+  kubectl -n mt-top-size rollout status deployment/search-index --timeout=120s
+wrong:
+  - title: A guess
+    fails: request
+    script: |
+      kubectl -n mt-top-size set resources deployment/search-index --requests=memory=512Mi

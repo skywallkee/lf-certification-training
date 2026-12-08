@@ -1,0 +1,148 @@
+format: task
+id: cka-mt-the-storefront-is-shut-out
+title: The storefront is shut out of the ledger
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: difficult
+points: 7
+minutes: 9
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Network Policies"
+  url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+setup: |
+  kubectl create namespace mt-tdn-ledger
+  kubectl create namespace mt-tdn-store
+  kubectl create namespace mt-tdn-guest
+  kubectl label namespace mt-tdn-store team=store-front
+  kubectl label namespace mt-tdn-guest team=guest
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: ledger-echo
+    namespace: mt-tdn-ledger
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=ledger path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: mt-tdn-ledger
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: ledger }
+    template:
+      metadata:
+        labels: { app: ledger }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: ledger-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: ledger
+    namespace: mt-tdn-ledger
+  spec:
+    selector: { app: ledger }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-tdn-ledger rollout status deployment/ledger --timeout=150s
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: ledger-in
+    namespace: mt-tdn-ledger
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels: { team: storefront }
+        ports:
+          - port: 8080
+  YAML
+  timeout 60 sh -c 'until kubectl -n mt-tdn-store get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-tdn-store run client --image=busybox:1.37 --labels=role=client -- sleep 1d
+  kubectl -n mt-tdn-store wait --for=condition=Ready pod/client --timeout=90s
+  timeout 60 sh -c 'until kubectl -n mt-tdn-guest get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-tdn-guest run client --image=busybox:1.37 --labels=role=client -- sleep 1d
+  kubectl -n mt-tdn-guest wait --for=condition=Ready pod/client --timeout=90s
+body: |
+  The NetworkPolicy `ledger-in` in `mt-tdn-ledger` should let every pod of the storefront namespace `mt-tdn-store` reach the Service
+  `ledger` (port 80), and nothing else. The storefront still times out. Namespace labels belong to the platform team:
+  fix the **policy** only.
+hints:
+  - "`kubectl get namespace --show-labels`"
+  - "Policies match the port the pod listens on."
+checks:
+  - id: works
+    description: the storefront reaches the ledger, guests do not
+    failMessage: "The pod client in mt-tdn-store does not reach ledger, or the pod client in mt-tdn-guest still can."
+    wait: 90s
+    script: |
+      kubectl -n mt-tdn-store exec client -- wget -qO- -T 3 http://ledger.mt-tdn-ledger/ | grep -q app=ledger
+      if kubectl -n mt-tdn-guest exec client -- wget -qO- -T 3 http://ledger.mt-tdn-ledger/ >/dev/null 2>&1; then exit 1; fi
+  - id: labels
+    description: namespace labels are unchanged
+    failMessage: "The labels of the storefront or guest namespace were changed."
+    script: |
+      [ "$(kubectl get namespace mt-tdn-store -o jsonpath='{.metadata.labels.team}')" = store-front ]
+      [ "$(kubectl get namespace mt-tdn-guest -o jsonpath='{.metadata.labels.team}')" = guest ]
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: ledger-in
+    namespace: mt-tdn-ledger
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels: { team: store-front }
+        ports:
+          - port: 80
+  YAML
+wrong:
+  - title: Label fixed only
+    fails: works
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: ledger-in
+        namespace: mt-tdn-ledger
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress]
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels: { team: store-front }
+            ports:
+              - port: 8080
+      YAML

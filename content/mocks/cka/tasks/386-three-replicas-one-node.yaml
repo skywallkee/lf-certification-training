@@ -1,0 +1,62 @@
+format: task
+id: cka-mt-three-replicas-one-node
+title: Three replicas, one node
+competency: cka/troubleshooting/troubleshoot-clusters-nodes
+difficulty: normal
+points: 5
+minutes: 6
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Inter-pod affinity and anti-affinity"
+  url: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#inter-pod-affinity-and-anti-affinity
+setup: |
+  kubectl create namespace mt-fix-anti
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: session-store
+    namespace: mt-fix-anti
+  spec:
+    replicas: 3
+    selector:
+      matchLabels: { app: session-store }
+    template:
+      metadata:
+        labels: { app: session-store }
+      spec:
+        terminationGracePeriodSeconds: 1
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              - topologyKey: kubernetes.io/hostname
+                labelSelector: { matchLabels: { app: session-store } }
+        containers:
+          - name: main
+            image: nginx:1.29-alpine
+  YAML
+body: |
+  The Deployment `session-store` in `mt-fix-anti` wants its 3 replicas on different nodes, but this cluster has a single node,
+  so only one runs. Keep the spreading **as a preference** (same topology key and selector, weight `100`) so the
+  replicas still spread when more nodes exist, and get all 3 running now.
+hints:
+  - "`requiredDuringScheduling...` is a hard rule; `preferredDuringScheduling...` with a `podAffinityTerm` is a soft one."
+  - "Anti-affinity works both ways: while an old pod with the hard rule runs, new pods with the same labels can't join its node. Delete the old pod if the rollout stalls."
+checks:
+  - id: ready
+    description: 3 replicas run with a preference
+    failMessage: "session-store does not run 3 ready replicas with a preferred anti-affinity of weight 100 on kubernetes.io/hostname."
+    wait: 90s
+    script: |
+      kubectl -n mt-fix-anti get deployment session-store -o json | jq -e '.status.readyReplicas == 3 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0 and (.spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution == null) and any(.spec.template.spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[]?; .weight == 100 and .podAffinityTerm.topologyKey == "kubernetes.io/hostname" and .podAffinityTerm.labelSelector.matchLabels.app == "session-store")' >/dev/null
+solution: |
+  kubectl -n mt-fix-anti patch deployment session-store --type=json -p '[{"op":"replace","path":"/spec/template/spec/affinity","value":{"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":100,"podAffinityTerm":{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"app":"session-store"}}}}]}}}]'
+  # the running old pod still carries the hard rule, which also keeps the new pods off its node
+  sleep 3
+  kubectl -n mt-fix-anti delete pod -l app=session-store --wait=false
+  kubectl -n mt-fix-anti rollout status deployment/session-store --timeout=120s
+wrong:
+  - title: Affinity removed
+    fails: ready
+    script: |
+      kubectl -n mt-fix-anti patch deployment session-store --type=json -p '[{"op":"remove","path":"/spec/template/spec/affinity"}]' 

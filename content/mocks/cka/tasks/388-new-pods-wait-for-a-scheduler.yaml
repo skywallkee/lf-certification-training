@@ -1,0 +1,48 @@
+format: task
+id: cka-mt-new-pods-wait-for-a-scheduler
+title: New pods wait for a scheduler
+competency: cka/troubleshooting/troubleshoot-cluster-components
+difficulty: normal
+points: 6
+minutes: 7
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Troubleshooting Clusters"
+  url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+setup: |
+  ssh {{controlplane}} 'grep -oE "image: .*kube-scheduler:[^ ]+" /etc/kubernetes/manifests/kube-scheduler.yaml > /root/.mt-scheduler-image'
+  ssh {{controlplane}} 'sed -i "s#\(image: .*kube-scheduler\):.*#\1:v1.36.99#" /etc/kubernetes/manifests/kube-scheduler.yaml
+    grep -q "kube-scheduler:v1.36.99" /etc/kubernetes/manifests/kube-scheduler.yaml'
+  timeout 120 sh -c 'until kubectl -n kube-system get pods -l component=kube-scheduler -o jsonpath="{.items[0].spec.containers[0].image}" | grep -q v1.36.99; do sleep 3; done'
+  kubectl create namespace mt-comp-sched
+  kubectl -n mt-comp-sched create deployment shelf-scanner --image=nginx:1.29-alpine --replicas=2
+body: |
+  Since a maintenance script ran on `{{controlplane}}`, new pods in the cluster stay `Pending` without any event, for example those
+  of the Deployment `shelf-scanner` in `mt-comp-sched`. Find the broken component (`ssh {{controlplane}}`, then `sudo`) and repair it, so that
+  `shelf-scanner` runs. Use the component's original image.
+hints:
+  - "Pending pods with no events at all: nothing has tried to place them. `kubectl -n kube-system get pods`."
+checks:
+  - id: sched
+    description: the scheduler runs its original image
+    failMessage: "The kube-scheduler does not run, or does not use its original image."
+    wait: 120s
+    script: |
+      orig=$(ssh {{controlplane}} 'cat /root/.mt-scheduler-image' | sed 's/^image: //')
+      kubectl -n kube-system get pods -l component=kube-scheduler -o json | jq -e --arg i "$orig" '.items[0].spec.containers[0].image == $i and .items[0].status.phase == "Running"' >/dev/null
+  - id: ready
+    description: shelf-scanner runs
+    failMessage: "shelf-scanner does not have 2 ready pods."
+    wait: 120s
+    script: |
+      kubectl -n mt-comp-sched get deployment shelf-scanner -o json | jq -e '.status.readyReplicas == 2 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0' >/dev/null
+solution: |
+  ssh {{controlplane}} 'img=$(sudo cat /root/.mt-scheduler-image) && sudo sed -i "s#image: .*kube-scheduler:v1.36.99#$img#" /etc/kubernetes/manifests/kube-scheduler.yaml'
+  kubectl -n mt-comp-sched rollout status deployment/shelf-scanner --timeout=150s
+wrong:
+  - title: Pods placed by hand
+    fails: sched
+    script: |
+      for p in $(kubectl -n mt-comp-sched get pods -o name); do kubectl -n mt-comp-sched get $p -o json | jq '.spec.nodeName = "{{node01}}" | del(.metadata.resourceVersion,.metadata.uid,.metadata.creationTimestamp,.status)' > /tmp/p.json; kubectl -n mt-comp-sched delete $p --wait=false; done

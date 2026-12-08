@@ -1,0 +1,101 @@
+format: task
+id: cka-mt-the-allow-rule-that-allows-nobody
+title: The allow rule that allows nobody
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: normal
+points: 4
+minutes: 5
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Network Policies"
+  url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+setup: |
+  kubectl create namespace mt-net-label
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: payroll-api-echo
+    namespace: mt-net-label
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=payroll-api path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: payroll-api
+    namespace: mt-net-label
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: payroll-api }
+    template:
+      metadata:
+        labels: { app: payroll-api }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: payroll-api-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: payroll-api
+    namespace: mt-net-label
+  spec:
+    selector: { app: payroll-api }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-net-label rollout status deployment/payroll-api --timeout=150s
+  timeout 60 sh -c 'until kubectl -n mt-net-label get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-net-label run hr-portal --image=busybox:1.37 --labels=app=hr-portal -- sleep 1d
+  kubectl -n mt-net-label run visitor --image=busybox:1.37 --labels=app=visitor -- sleep 1d
+  kubectl -n mt-net-label wait --for=condition=Ready pod/hr-portal pod/visitor --timeout=90s
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: payroll-api-ingress
+    namespace: mt-net-label
+  spec:
+    podSelector: { matchLabels: { app: payroll-api } }
+    policyTypes: [Ingress]
+    ingress:
+      - from: [{ podSelector: { matchLabels: { app: hr-portl } } }]
+        ports: [{ port: 80 }]
+  YAML
+body: |
+  The policy `payroll-api-ingress` in `mt-net-label` is meant to let only the pod `hr-portal` reach `payroll-api`, but now nobody
+  can. Fix the policy so `hr-portal` gets through and everything else stays blocked.
+hints:
+  - "Compare the policy's `from` selector with the labels of `hr-portal` (`kubectl get pods --show-labels`)."
+checks:
+  - id: works
+    description: hr-portal gets through, visitor not
+    failMessage: "hr-portal cannot reach payroll-api, or visitor can."
+    wait: 60s
+    script: |
+      kubectl -n mt-net-label exec hr-portal -- wget -qO- -T 3 http://payroll-api/ | grep -q app=payroll-api
+      if kubectl -n mt-net-label exec visitor -- wget -qO- -T 3 http://payroll-api/ >/dev/null 2>&1; then exit 1; fi
+solution: |
+  kubectl -n mt-net-label patch networkpolicy payroll-api-ingress --type=json -p '[{"op":"replace","path":"/spec/ingress/0/from/0/podSelector/matchLabels/app","value":"hr-portal"}]' 
+wrong:
+  - title: Allow all
+    fails: works
+    script: |
+      kubectl -n mt-net-label patch networkpolicy payroll-api-ingress --type=json -p '[{"op":"replace","path":"/spec/ingress/0/from","value":[{"podSelector":{}}]}]' 

@@ -1,0 +1,115 @@
+format: task
+id: cka-mt-killed-before-it-finishes-warming
+title: Killed before it finishes warming
+competency: cka/troubleshooting/manage-evaluate-container-output-streams
+difficulty: difficult
+points: 7
+minutes: 9
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Protect slow starting containers with startup probes"
+  url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-startup-probes
+setup: |
+  kubectl create namespace mt-tdl-startup
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: search-warm
+    namespace: mt-tdl-startup
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: search-warm }
+    template:
+      metadata:
+        labels: { app: search-warm }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: search
+            image: busybox:1.37
+            command: [sh, -c, "echo warming index, takes about 25s; sleep 25; mkdir -p /www; echo ok > /www/healthz; echo index warm; httpd -f -p 8080 -h /www"]
+            livenessProbe:
+              httpGet: { path: /healthz, port: 8080 }
+              periodSeconds: 5
+              failureThreshold: 2
+  YAML
+body: |
+  The Deployment `search-warm` in `mt-tdl-startup` never becomes ready: its container is restarted again and again. Read its logs
+  and events to see why. Fix it so the container gets **up to 60 seconds** to start, while the existing liveness probe
+  keeps checking it **as strictly as now** once it has started.
+hints:
+  - "A `startupProbe` holds off the liveness probe until it succeeds; `periodSeconds x failureThreshold` is the start budget."
+checks:
+  - id: ready
+    description: search-warm runs without restarts after start
+    failMessage: "search-warm is not running and warm."
+    wait: 120s
+    script: |
+      kubectl -n mt-tdl-startup get deployment search-warm -o json | jq -e '.status.readyReplicas == 1 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0' >/dev/null
+      kubectl -n mt-tdl-startup logs $(kubectl -n mt-tdl-startup get pods -l app=search-warm -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running")][0].metadata.name') | grep -q 'index warm'
+  - id: probes
+    description: a startup probe and the same liveness probe
+    failMessage: "There is no startup probe giving at least 60 seconds, or the liveness probe changed."
+    script: |
+      kubectl -n mt-tdl-startup get deployment search-warm -o json | jq -e '.spec.template.spec.containers[0] | (.startupProbe != null) and ((.startupProbe.periodSeconds // 10) * (.startupProbe.failureThreshold // 3) >= 60) and .livenessProbe.periodSeconds == 5 and .livenessProbe.failureThreshold == 2 and (.livenessProbe.initialDelaySeconds // 0) == 0' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: search-warm
+    namespace: mt-tdl-startup
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: search-warm }
+    template:
+      metadata:
+        labels: { app: search-warm }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: search
+            image: busybox:1.37
+            command: [sh, -c, "echo warming index, takes about 25s; sleep 25; mkdir -p /www; echo ok > /www/healthz; echo index warm; httpd -f -p 8080 -h /www"]
+            livenessProbe:
+              httpGet: { path: /healthz, port: 8080 }
+              periodSeconds: 5
+              failureThreshold: 2
+            startupProbe:
+              httpGet: { path: /healthz, port: 8080 }
+              periodSeconds: 5
+              failureThreshold: 12
+  YAML
+  kubectl -n mt-tdl-startup rollout status deployment/search-warm --timeout=150s
+wrong:
+  - title: Liveness relaxed
+    fails: probes
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: search-warm
+        namespace: mt-tdl-startup
+      spec:
+        replicas: 1
+        selector:
+          matchLabels: { app: search-warm }
+        template:
+          metadata:
+            labels: { app: search-warm }
+          spec:
+            terminationGracePeriodSeconds: 1
+            containers:
+              - name: search
+                image: busybox:1.37
+                command: [sh, -c, "echo warming index, takes about 25s; sleep 25; mkdir -p /www; echo ok > /www/healthz; echo index warm; httpd -f -p 8080 -h /www"]
+                livenessProbe:
+                  httpGet: { path: /healthz, port: 8080 }
+                  periodSeconds: 5
+                  failureThreshold: 2
+                  initialDelaySeconds: 40
+      YAML

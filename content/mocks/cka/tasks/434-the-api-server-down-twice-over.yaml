@@ -1,0 +1,49 @@
+format: task
+id: cka-mt-the-api-server-down-twice-over
+title: The API server down twice over
+competency: cka/troubleshooting/troubleshoot-cluster-components
+difficulty: difficult
+points: 9
+minutes: 12
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Troubleshooting Clusters"
+  url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+setup: |
+  kubectl create namespace mt-tdc-api
+  kubectl -n mt-tdc-api create configmap store-count --from-literal=stores=41
+  ssh {{controlplane}} 'sed -i -e "s#--etcd-servers=https://127.0.0.1:2379#--etcd-servers=https://127.0.0.1:2389#" -e "s#--client-ca-file=/etc/kubernetes/pki/ca.crt#--client-ca-file=/etc/kubernetes/pki/client-ca.crt#" /etc/kubernetes/manifests/kube-apiserver.yaml
+    grep -q "127.0.0.1:2389" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  timeout 120 sh -c 'while kubectl get --raw /readyz >/dev/null 2>&1; do sleep 2; done'
+body: |
+  The API server on `{{controlplane}}` is down after a botched "hardening" change to its manifest (`ssh {{controlplane}}`, then `sudo`). There is
+  more than one mistake. Bring the API server back with all data intact; don't create new files.
+hints:
+  - "The container logs (`crictl ps -a`, `crictl logs`, or `/var/log/pods/kube-system_kube-apiserver-*`) show one error at a time."
+  - "After fixing one, wait for the kubelet to restart the pod and read the logs again."
+checks:
+  - id: api
+    description: the API server is back with its data
+    failMessage: "The API server is not ready, or the ConfigMap store-count is gone."
+    wait: 120s
+    script: |
+      kubectl get --raw /readyz >/dev/null
+      [ "$(kubectl -n mt-tdc-api get configmap store-count -o jsonpath='{.data.stores}')" = 41 ]
+  - id: flags
+    description: both flags are right
+    failMessage: "The API server manifest does not use etcd on 127.0.0.1:2379 and the client CA /etc/kubernetes/pki/ca.crt, or a new file was created."
+    script: |
+      m=$(ssh {{controlplane}} 'cat /etc/kubernetes/manifests/kube-apiserver.yaml')
+      echo "$m" | grep -q -- '--etcd-servers=https://127.0.0.1:2379'
+      echo "$m" | grep -q -- '--client-ca-file=/etc/kubernetes/pki/ca.crt'
+      if ssh {{controlplane}} 'test -e /etc/kubernetes/pki/client-ca.crt'; then exit 1; fi
+solution: |
+  ssh {{controlplane}} 'sudo sed -i -e "s#127.0.0.1:2389#127.0.0.1:2379#" -e "s#pki/client-ca.crt#pki/ca.crt#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  timeout 180 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+wrong:
+  - title: Only etcd fixed
+    fails: api
+    script: |
+      ssh {{controlplane}} 'sudo sed -i "s#127.0.0.1:2389#127.0.0.1:2379#" /etc/kubernetes/manifests/kube-apiserver.yaml'

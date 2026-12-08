@@ -1,0 +1,197 @@
+format: task
+id: cka-mt-the-shopfront-cannot-find-inventory
+title: The shopfront cannot find inventory
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: difficult
+points: 8
+minutes: 10
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: DNS for Services and Pods"
+  url: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/
+setup: |
+  kubectl create namespace mt-tdn-web
+  kubectl create namespace mt-tdn-inv
+  kubectl create namespace mt-tdn-other
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: inventory-echo
+    namespace: mt-tdn-inv
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=inventory path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: inventory
+    namespace: mt-tdn-inv
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: inventory }
+    template:
+      metadata:
+        labels: { app: inventory }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: inventory-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: inventory
+    namespace: mt-tdn-inv
+  spec:
+    selector: { app: inventory }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-tdn-inv rollout status deployment/inventory --timeout=150s
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: inventory-in
+    namespace: mt-tdn-inv
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - podSelector: {}
+  YAML
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: shopfront
+    namespace: mt-tdn-web
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: shopfront }
+    template:
+      metadata:
+        labels: { app: shopfront }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: main
+            image: busybox:1.37
+            command: [sleep, 1d]
+            env:
+              - { name: INVENTORY_URL, value: "http://inventory" }
+  YAML
+  kubectl -n mt-tdn-web rollout status deployment/shopfront --timeout=150s
+  timeout 60 sh -c 'until kubectl -n mt-tdn-other get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-tdn-other run client --image=busybox:1.37 --labels=role=client -- sleep 1d
+  kubectl -n mt-tdn-other wait --for=condition=Ready pod/client --timeout=90s
+  kubectl -n mt-tdn-inv run stock-audit --image=busybox:1.37 --labels=role=audit -- sleep 1d
+  kubectl -n mt-tdn-inv wait --for=condition=Ready pod/stock-audit --timeout=90s
+body: |
+  The `shopfront` Deployment in `mt-tdn-web` calls the URL in its `INVENTORY_URL` environment variable. The inventory
+  Service `inventory` (port 80) lives in `mt-tdn-inv`, which is protected by the NetworkPolicy `inventory-in`.
+
+  `kubectl -n mt-tdn-web exec deploy/shopfront -- sh -c 'wget -qO- $INVENTORY_URL'` fails. Fix it so that it returns the
+  inventory page. Pods in `mt-tdn-inv` must keep their access, and other namespaces (such as `mt-tdn-other`) must stay blocked.
+hints:
+  - "Which namespace does the short name `inventory` resolve in?"
+  - "`podSelector: {}` alone in `from` only means pods of the policy's own namespace."
+checks:
+  - id: works
+    description: shopfront reaches inventory, others do not
+    failMessage: "shopfront cannot reach inventory with its INVENTORY_URL, or the pod client in mt-tdn-other still can."
+    wait: 90s
+    script: |
+      kubectl -n mt-tdn-web get deployment shopfront -o json | jq -e '.status.readyReplicas == 1 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0' >/dev/null
+      kubectl -n mt-tdn-web exec deploy/shopfront -- sh -c 'wget -qO- -T 3 $INVENTORY_URL' | grep -q app=inventory
+      if kubectl -n mt-tdn-other exec client -- wget -qO- -T 3 http://inventory.mt-tdn-inv/ >/dev/null 2>&1; then exit 1; fi
+  - id: same
+    description: pods in the inventory namespace keep access
+    failMessage: "Pods in mt-tdn-inv can no longer reach inventory."
+    script: |
+      kubectl -n mt-tdn-inv exec stock-audit -- wget -qO- -T 3 http://inventory/ | grep -q app=inventory
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: shopfront
+    namespace: mt-tdn-web
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: shopfront }
+    template:
+      metadata:
+        labels: { app: shopfront }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: main
+            image: busybox:1.37
+            command: [sleep, 1d]
+            env:
+              - { name: INVENTORY_URL, value: "http://inventory.mt-tdn-inv" }
+  YAML
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: inventory-in
+    namespace: mt-tdn-inv
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - podSelector: {}
+          - namespaceSelector:
+              matchLabels: { kubernetes.io/metadata.name: mt-tdn-web }
+  YAML
+  kubectl -n mt-tdn-web rollout status deployment/shopfront --timeout=120s
+wrong:
+  - title: Policy deleted
+    fails: works
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: shopfront
+        namespace: mt-tdn-web
+      spec:
+        replicas: 1
+        selector:
+          matchLabels: { app: shopfront }
+        template:
+          metadata:
+            labels: { app: shopfront }
+          spec:
+            terminationGracePeriodSeconds: 1
+            containers:
+              - name: main
+                image: busybox:1.37
+                command: [sleep, 1d]
+                env:
+                  - { name: INVENTORY_URL, value: "http://inventory.mt-tdn-inv" }
+      YAML
+      kubectl -n mt-tdn-inv delete networkpolicy inventory-in
+      kubectl -n mt-tdn-web rollout status deployment/shopfront --timeout=120s

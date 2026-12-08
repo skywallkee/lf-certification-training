@@ -1,0 +1,71 @@
+format: task
+id: cka-mt-the-worker-after-a-bad-night
+title: The worker after a bad night
+competency: cka/troubleshooting/troubleshoot-clusters-nodes
+difficulty: difficult
+points: 8
+minutes: 10
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Troubleshooting Clusters"
+  url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+setup: |
+  kubectl create namespace mt-tdn-back
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: night-batch
+    namespace: mt-tdn-back
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: night-batch }
+    template:
+      metadata:
+        labels: { app: night-batch }
+      spec:
+        terminationGracePeriodSeconds: 1
+        nodeSelector: { kubernetes.io/hostname: {{node01}} }
+        containers:
+          - name: main
+            image: nginx:1.29-alpine
+  YAML
+  kubectl -n mt-tdn-back rollout status deployment/night-batch --timeout=150s
+  kubectl cordon {{node01}}
+  kubectl taint node {{node01}} larkspur.example/incident=disk:NoExecute
+  ssh {{node01}} 'systemctl stop kubelet'
+  timeout 150 sh -c 'until kubectl get node {{node01}} -o jsonpath="{.status.conditions[?(@.type==\"Ready\")].status}" | grep -qv True; do sleep 3; done'
+body: |
+  After a bad night `{{node01}}` is in a mess: the Deployment `night-batch` in `mt-tdn-back`, which must run on that node, has no
+  running pods. Get the node fully back into service (`ssh {{node01}}`, then `sudo`) so both `night-batch` replicas run on it
+  again. Remove only what the incident left behind; don't change the Deployment.
+hints:
+  - "Check the node's Ready condition, `spec.unschedulable` and its taints."
+checks:
+  - id: ready
+    description: night-batch runs on a healthy {{node01}}
+    failMessage: "The node {{node01}} is not Ready, or night-batch does not run 2 pods."
+    wait: 120s
+    script: |
+      kubectl get node {{node01}} -o json | jq -e 'any(.status.conditions[]; .type == "Ready" and .status == "True")' >/dev/null
+      kubectl -n mt-tdn-back get deployment night-batch -o json | jq -e '.status.readyReplicas == 2 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0' >/dev/null
+  - id: clean
+    description: the node is schedulable and untainted
+    failMessage: "The node {{node01}} is still cordoned or tainted, or night-batch was changed."
+    script: |
+      [ -z "$(kubectl get node {{node01}} -o jsonpath='{.spec.unschedulable}')" ]
+      kubectl get node {{node01}} -o json | jq -e '[.spec.taints[]? | select(.key == "larkspur.example/incident")] | length == 0' >/dev/null
+      kubectl -n mt-tdn-back get deployment night-batch -o json | jq -e '.spec.template.spec.tolerations == null' >/dev/null
+solution: |
+  ssh {{node01}} 'sudo systemctl start kubelet'
+  kubectl uncordon {{node01}}
+  kubectl taint node {{node01}} larkspur.example/incident-
+  kubectl -n mt-tdn-back rollout status deployment/night-batch --timeout=150s
+wrong:
+  - title: Kubelet only
+    fails: clean
+    script: |
+      ssh {{node01}} 'sudo systemctl start kubelet'

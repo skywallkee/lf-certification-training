@@ -1,0 +1,84 @@
+format: task
+id: cka-mt-the-claim-for-a-class-that-does-not-exist
+title: The claim for a class that does not exist
+competency: cka/troubleshooting/troubleshoot-clusters-nodes
+difficulty: normal
+points: 5
+minutes: 6
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Persistent Volumes"
+  url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/
+setup: |
+  kubectl create namespace mt-fix-pvc
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: photo-store
+    namespace: mt-fix-pvc
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: fast-ssd
+    resources: { requests: { storage: 64Mi } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: photo-api
+    namespace: mt-fix-pvc
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: photo-api }
+    template:
+      metadata:
+        labels: { app: photo-api }
+      spec:
+        terminationGracePeriodSeconds: 1
+        volumes: [{ name: d, persistentVolumeClaim: { claimName: photo-store } }]
+        containers:
+          - name: main
+            image: nginx:1.29-alpine
+            volumeMounts: [{ name: d, mountPath: /usr/share/nginx/html }]
+  YAML
+body: |
+  The Deployment `photo-api` in `mt-fix-pvc` is Pending because its claim `photo-store` never binds: the claim asks for a
+  StorageClass that this cluster doesn't have. The claim holds no data yet. Make `photo-store` (same name, same size and
+  access mode) use the cluster's `local-path` class, so `photo-api` runs.
+hints:
+  - "A claim's `storageClassName` can't be changed: delete and recreate the claim."
+checks:
+  - id: bound
+    description: photo-store is bound with local-path
+    failMessage: "The claim photo-store is not Bound with the class local-path and 64Mi."
+    wait: 90s
+    script: |
+      kubectl -n mt-fix-pvc get pvc photo-store -o json | jq -e '.spec.storageClassName == "local-path" and .status.phase == "Bound" and .spec.resources.requests.storage == "64Mi"' >/dev/null
+  - id: ready
+    description: photo-api runs
+    failMessage: "photo-api has no ready pod."
+    wait: 90s
+    script: |
+      kubectl -n mt-fix-pvc get deployment photo-api -o json | jq -e '.status.readyReplicas == 1 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0' >/dev/null
+solution: |
+  kubectl -n mt-fix-pvc get pvc photo-store -o json | jq 'del(.metadata.uid,.metadata.resourceVersion,.metadata.creationTimestamp,.metadata.annotations,.metadata.finalizers,.status) | .spec.storageClassName = "local-path"' > /tmp/pvc.json
+  kubectl -n mt-fix-pvc scale deployment photo-api --replicas=0
+  kubectl -n mt-fix-pvc delete pvc photo-store --timeout=60s
+  kubectl apply -f /tmp/pvc.json
+  kubectl -n mt-fix-pvc scale deployment photo-api --replicas=1
+  kubectl -n mt-fix-pvc rollout status deployment/photo-api --timeout=120s
+wrong:
+  - title: A second claim
+    fails: bound
+    script: |
+      kubectl -n mt-fix-pvc apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: photo-store-2
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources: { requests: { storage: 64Mi } }
+      YAML

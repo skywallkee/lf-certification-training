@@ -1,0 +1,50 @@
+format: task
+id: cka-mt-deployments-without-pods
+title: Deployments without pods
+competency: cka/troubleshooting/troubleshoot-cluster-components
+difficulty: normal
+points: 7
+minutes: 8
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: kube-controller-manager"
+  url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/
+setup: |
+  ssh {{controlplane}} 'sed -i "s#    - --controllers=\*,bootstrapsigner,tokencleaner#    - --controllers=*,bootstrapsigner,tokencleaner,-replicaset-controller#" /etc/kubernetes/manifests/kube-controller-manager.yaml
+    grep -q "tokencleaner,-replicaset-controller" /etc/kubernetes/manifests/kube-controller-manager.yaml'
+  sleep 30
+  timeout 120 sh -c 'until kubectl -n kube-system get pods -l component=kube-controller-manager -o json | grep -q replicaset-controller; do sleep 3; done'
+  sleep 20
+  kubectl create namespace mt-comp-rs
+  kubectl -n mt-comp-rs create deployment pos-sync --image=nginx:1.29-alpine --replicas=2
+body: |
+  New Deployments get a ReplicaSet, but the ReplicaSet never creates any pods, for example `pos-sync` in `mt-comp-rs`. No
+  quota or admission rule is involved. Find the cause in the control plane on `{{controlplane}}` (`ssh {{controlplane}}`, then `sudo`) and fix it so
+  that `pos-sync` runs.
+hints:
+  - "Which component turns a ReplicaSet into pods? Look at its flags in its static pod manifest."
+checks:
+  - id: flag
+    description: all controllers run again
+    failMessage: "The kube-controller-manager still disables a controller."
+    wait: 120s
+    script: |
+      if ssh {{controlplane}} 'cat /etc/kubernetes/manifests/kube-controller-manager.yaml' | grep -q -- '-replicaset-controller'; then exit 1; fi
+      kubectl -n kube-system get pods -l component=kube-controller-manager -o json | jq -e '.items[0].status.phase == "Running" and (.items[0].spec.containers[0].command | join(" ") | test("-replicaset") | not)' >/dev/null
+  - id: ready
+    description: pos-sync runs
+    failMessage: "pos-sync does not have 2 ready pods."
+    wait: 120s
+    script: |
+      kubectl -n mt-comp-rs get deployment pos-sync -o json | jq -e '.status.readyReplicas == 2 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0' >/dev/null
+solution: |
+  ssh {{controlplane}} 'sudo sed -i "s#,-replicaset-controller##" /etc/kubernetes/manifests/kube-controller-manager.yaml'
+  sleep 20
+  kubectl -n mt-comp-rs rollout status deployment/pos-sync --timeout=150s
+wrong:
+  - title: Pods run by hand
+    fails: flag
+    script: |
+      kubectl -n mt-comp-rs run pos-sync-manual --image=nginx:1.29-alpine

@@ -1,0 +1,102 @@
+format: task
+id: cka-mt-only-the-front-page-of-help-works
+title: Only the front page of help works
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: normal
+points: 4
+minutes: 5
+images: [nginx:1.29-alpine, busybox:1.37, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Kubernetes docs: Ingress path types"
+  url: https://kubernetes.io/docs/concepts/services-networking/ingress/#path-types
+setup: |
+  kubectl create namespace mt-net-path
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: help-desk-echo
+    namespace: mt-net-path
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=help-desk path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: help-desk
+    namespace: mt-net-path
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: help-desk }
+    template:
+      metadata:
+        labels: { app: help-desk }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: help-desk-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: help-desk
+    namespace: mt-net-path
+  spec:
+    selector: { app: help-desk }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-net-path rollout status deployment/help-desk --timeout=150s
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata:
+    name: help
+    namespace: mt-net-path
+  spec:
+    ingressClassName: nginx
+    rules:
+      - host: help.larkspur.example
+        http:
+          paths:
+            - path: /help
+              pathType: Exact
+              backend:
+                service: { name: help-desk, port: { number: 80 } }
+  YAML
+  timeout 90 sh -c 'until curl -s -m 5 -H "Host: help.larkspur.example" http://{{cluster}}/help | grep -q app=help-desk; do sleep 2; done'
+body: |
+  On `help.larkspur.example`, `/help` works, but every page below it, like `/help/returns`, gives 404. Fix the Ingress `help` in `mt-net-path`
+  so that `/help` and every path under it go to `help-desk`.
+hints:
+  - "Look at `pathType`."
+checks:
+  - id: works
+    description: paths under /help work
+    failMessage: "/help/returns on help.larkspur.example is not served by help-desk."
+    wait: 90s
+    script: |
+      curl -s -m 5 -H 'Host: help.larkspur.example' http://{{cluster}}/help/returns | grep -q 'app=help-desk path=/help/returns'
+      curl -s -m 5 -H 'Host: help.larkspur.example' http://{{cluster}}/help | grep -q app=help-desk
+solution: |
+  kubectl -n mt-net-path patch ingress help --type=json -p '[{"op":"replace","path":"/spec/rules/0/http/paths/0/pathType","value":"Prefix"}]' 
+wrong:
+  - title: A second Exact path
+    fails: works
+    script: |
+      kubectl -n mt-net-path patch ingress help --type=json -p '[{"op":"add","path":"/spec/rules/0/http/paths/-","value":{"path":"/help/faq","pathType":"Exact","backend":{"service":{"name":"help-desk","port":{"number":80}}}}}]' 

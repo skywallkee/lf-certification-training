@@ -1,0 +1,124 @@
+format: task
+id: cka-mt-the-certificate-nobody-serves
+title: The certificate nobody serves
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: difficult
+points: 7
+minutes: 9
+images: [nginx:1.29-alpine, busybox:1.37, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Kubernetes docs: TLS Secrets"
+  url: https://kubernetes.io/docs/concepts/configuration/secret/#tls-secrets
+setup: |
+  kubectl create namespace mt-tdn-tls
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: secure-checkout-echo
+    namespace: mt-tdn-tls
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=secure-checkout path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: secure-checkout
+    namespace: mt-tdn-tls
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: secure-checkout }
+    template:
+      metadata:
+        labels: { app: secure-checkout }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: secure-checkout-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: secure-checkout
+    namespace: mt-tdn-tls
+  spec:
+    selector: { app: secure-checkout }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-tdn-tls rollout status deployment/secure-checkout --timeout=150s
+  d=$(mktemp -d)
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout $d/k -out $d/c -subj "/CN=secure-checkout.larkspur.example/O=Larkspur Outfitters" -addext "subjectAltName=DNS:secure-checkout.larkspur.example" 2>/dev/null
+  kubectl -n mt-tdn-tls create secret generic checkout-tls --from-file=tls.crt=$d/c --from-file=tls.key=$d/k
+  rm -rf $d
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata:
+    name: secure-checkout
+    namespace: mt-tdn-tls
+  spec:
+    ingressClassName: nginx
+    tls:
+      - hosts: [secure-checkout.larkspur.example]
+        secretName: checkout-tls
+    rules:
+      - host: secure-checkout.larkspur.example
+        http:
+          paths:
+            - path: /
+              pathType: Prefix
+              backend:
+                service:
+                  name: secure-checkout
+                  port: { number: 80 }
+  YAML
+body: |
+  `https://secure-checkout.larkspur.example` (through the Ingress `secure-checkout` in `mt-tdn-tls`) presents the controller's default certificate
+  instead of the shop's own one, which is stored in the Secret `checkout-tls`. Fix it so the site serves the certificate
+  from `checkout-tls`, with the same certificate and key. Test with
+  `curl -vk --connect-to secure-checkout.larkspur.example:443:{{cluster}}:443 https://secure-checkout.larkspur.example/`.
+hints:
+  - "`kubectl get secret checkout-tls` and look at the TYPE column."
+  - "A Secret's type can't be changed in place."
+checks:
+  - id: cert
+    description: the shop certificate is served
+    failMessage: "https://secure-checkout.larkspur.example does not present a certificate for that host, or does not reach the app."
+    wait: 90s
+    script: |
+      curl -sk -m 5 --connect-to secure-checkout.larkspur.example:443:{{cluster}}:443 https://secure-checkout.larkspur.example/ | grep -q app=secure-checkout
+      curl -vsk -m 5 --connect-to secure-checkout.larkspur.example:443:{{cluster}}:443 -o /dev/null https://secure-checkout.larkspur.example/ 2>&1 | grep -i 'subject:' | grep -q 'CN=secure-checkout.larkspur.example' 
+  - id: type
+    description: checkout-tls is a TLS Secret
+    failMessage: "The Secret checkout-tls is not of type kubernetes.io/tls with the shop certificate."
+    script: |
+      kubectl -n mt-tdn-tls get secret checkout-tls -o json | jq -e '.type == "kubernetes.io/tls"' >/dev/null
+      kubectl -n mt-tdn-tls get secret checkout-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -subject | grep -q 'secure-checkout.larkspur.example'
+solution: |
+  kubectl -n mt-tdn-tls get secret checkout-tls -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/c
+  kubectl -n mt-tdn-tls get secret checkout-tls -o jsonpath='{.data.tls\.key}' | base64 -d > /tmp/k
+  kubectl -n mt-tdn-tls delete secret checkout-tls
+  kubectl -n mt-tdn-tls create secret tls checkout-tls --cert=/tmp/c --key=/tmp/k
+wrong:
+  - title: New self-signed for another host
+    fails: type
+    script: |
+      kubectl -n mt-tdn-tls delete secret checkout-tls
+      openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout /tmp/k2 -out /tmp/c2 -subj "/CN=other.larkspur.example" 2>/dev/null
+      kubectl -n mt-tdn-tls create secret tls checkout-tls --cert=/tmp/c2 --key=/tmp/k2

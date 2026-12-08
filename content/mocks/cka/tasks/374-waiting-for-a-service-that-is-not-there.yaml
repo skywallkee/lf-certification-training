@@ -1,0 +1,63 @@
+format: task
+id: cka-mt-waiting-for-a-service-that-is-not-there
+title: Waiting for a service that is not there
+competency: cka/troubleshooting/troubleshoot-clusters-nodes
+difficulty: normal
+points: 4
+minutes: 5
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Debug Init Containers"
+  url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-init-containers/
+setup: |
+  kubectl create namespace mt-fix-init
+  kubectl -n mt-fix-init create deployment inventory-db --image=nginx:1.29-alpine
+  kubectl -n mt-fix-init expose deployment inventory-db --port=5432 --target-port=80
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: inventory-api
+    namespace: mt-fix-init
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: inventory-api }
+    template:
+      metadata:
+        labels: { app: inventory-api }
+      spec:
+        terminationGracePeriodSeconds: 1
+        initContainers:
+          - name: wait-db
+            image: busybox:1.37
+            command: [sh, -c, "until nslookup inventory-database.mt-fix-init.svc.cluster.local; do echo waiting; sleep 2; done"]
+        containers:
+          - name: main
+            image: nginx:1.29-alpine
+  YAML
+body: |
+  The pod of the Deployment `inventory-api` in `mt-fix-init` stays in `Init:0/1` forever, although the database Service in the
+  namespace is up. Fix the Deployment so the pod starts. Keep the init container: it must still wait for the database.
+hints:
+  - "`kubectl logs <pod> -c wait-db` and `kubectl get svc`."
+checks:
+  - id: ready
+    description: inventory-api runs
+    failMessage: "inventory-api has no ready pod."
+    wait: 120s
+    script: |
+      kubectl -n mt-fix-init get deployment inventory-api -o json | jq -e '.status.readyReplicas == 1 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0' >/dev/null
+  - id: init
+    description: the init container still waits for the database
+    failMessage: "The init container wait-db was removed or no longer waits for inventory-db."
+    script: |
+      kubectl -n mt-fix-init get deployment inventory-api -o json | jq -e '.spec.template.spec.initContainers[0].name == "wait-db" and (.spec.template.spec.initContainers[0].command | join(" ") | test("inventory-db[. ]"))' >/dev/null
+solution: |
+  kubectl -n mt-fix-init patch deployment inventory-api --type=json -p '[{"op":"replace","path":"/spec/template/spec/initContainers/0/command/2","value":"until nslookup inventory-db.mt-fix-init.svc.cluster.local; do echo waiting; sleep 2; done"}]'
+  kubectl -n mt-fix-init rollout status deployment/inventory-api --timeout=150s
+wrong:
+  - title: Init container removed
+    fails: init
+    script: |
+      kubectl -n mt-fix-init patch deployment inventory-api --type=json -p '[{"op":"remove","path":"/spec/template/spec/initContainers"}]' 

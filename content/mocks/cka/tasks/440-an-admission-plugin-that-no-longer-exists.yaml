@@ -1,0 +1,57 @@
+format: task
+id: cka-mt-an-admission-plugin-that-no-longer-exists
+title: An admission plugin that no longer exists
+competency: cka/troubleshooting/troubleshoot-cluster-components
+difficulty: difficult
+points: 8
+minutes: 10
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Admission controllers"
+  url: https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/
+setup: |
+  kubectl create namespace mt-tdc-adm
+  kubectl label namespace mt-tdc-adm tier=batch
+  ssh {{controlplane}} 'sed -i "s#--enable-admission-plugins=NodeRestriction#--enable-admission-plugins=NodeRestriction,PodSecurityPolicy,PodNodeSelector#" /etc/kubernetes/manifests/kube-apiserver.yaml
+    grep -q "PodNodeSelector" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  timeout 120 sh -c 'while kubectl get --raw /readyz >/dev/null 2>&1; do sleep 2; done'
+body: |
+  A security change on `{{controlplane}}` meant to turn on the `PodNodeSelector` admission plugin and "the old pod security
+  policies". The API server has been down since. Bring it back (`ssh {{controlplane}}`, then `sudo`) with `NodeRestriction` and
+  `PodNodeSelector` both enabled, and leave out whatever can no longer be enabled in this Kubernetes version.
+
+  Then make every new pod in the namespace `mt-tdc-adm` get the node selector `larkspur.example/pool=batch` through
+  `PodNodeSelector` (a namespace annotation), without changing any workload.
+hints:
+  - "The API server's logs say which plugin it does not know."
+  - "PodNodeSelector reads the namespace annotation `scheduler.alpha.kubernetes.io/node-selector`."
+checks:
+  - id: api
+    description: the API server runs with both plugins
+    failMessage: "The API server is not ready, or it does not enable NodeRestriction and PodNodeSelector (without PodSecurityPolicy)."
+    wait: 120s
+    script: |
+      kubectl get --raw /readyz >/dev/null
+      m=$(ssh {{controlplane}} 'grep -- --enable-admission-plugins= /etc/kubernetes/manifests/kube-apiserver.yaml')
+      echo "$m" | grep -q NodeRestriction
+      echo "$m" | grep -q PodNodeSelector
+      if echo "$m" | grep -q PodSecurityPolicy; then exit 1; fi
+  - id: selector
+    description: new pods in the namespace get the selector
+    failMessage: "A new pod in mt-tdc-adm does not get the node selector larkspur.example/pool=batch."
+    wait: 60s
+    script: |
+      kubectl -n mt-tdc-adm run probe-$RANDOM --image=busybox:1.37 --dry-run=server -o json | jq -e '.spec.nodeSelector["larkspur.example/pool"] == "batch"' >/dev/null
+solution: |
+  ssh {{controlplane}} 'sudo sed -i "s#,PodSecurityPolicy##" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  timeout 180 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+  kubectl annotate namespace mt-tdc-adm scheduler.alpha.kubernetes.io/node-selector=larkspur.example/pool=batch
+wrong:
+  - title: Namespace label only
+    fails: selector
+    script: |
+      ssh {{controlplane}} 'sudo sed -i "s#,PodSecurityPolicy##" /etc/kubernetes/manifests/kube-apiserver.yaml'
+      timeout 180 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+      kubectl label namespace mt-tdc-adm larkspur.example/pool=batch
