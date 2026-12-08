@@ -4,9 +4,10 @@ import {
   type CheckProgress,
   ACTIVE_STATUSES,
   labSessionMinutes,
+  amountLeft,
   minutesUsed,
-  monthStart,
-  nextMonthStart,
+  nextPeriodStart,
+  usageWindowStart,
   QUEUE_STALE_SECONDS,
   slotFor,
   startBlock,
@@ -14,12 +15,14 @@ import {
   type Running,
   type SlotDecision,
   type StartBlock,
+  type UsageLimit,
   type Waiting,
 } from "@lfct/labs";
 import { lab as labTable } from "@lfct/curriculum/db";
 import { getDb } from "@/db";
 import { labCheckRun, labHintUse, labQueue, labSession } from "@/db/schema";
 import { env } from "@/env";
+import { getLimitFor } from "./limits";
 
 export type LabRow = typeof labTable.$inferSelect;
 export type LabSessionRow = typeof labSession.$inferSelect;
@@ -60,28 +63,42 @@ export async function labsForCompetency(ref: string): Promise<Pick<LabRow, "id" 
 
 export interface LabUsage {
   userId: string;
+  /** The learner's lab time limit (their own, or the site default). */
+  limit: UsageLimit;
+  /** Minutes used in the limit's current period (this month when unlimited). */
   minutesUsed: number;
-  monthlyMinutes: number;
-  minutesLeft: number;
-  resetsOn: Date;
+  /** Minutes left in the current period; null when unlimited. */
+  minutesLeft: number | null;
+  /** When the minutes come back; null when unlimited. */
+  resetsOn: Date | null;
   active: LabSessionRow | null;
 }
 
-/** The learner's allowance this month and their active session, if any. */
+/** The learner's lab time in the current period of their limit, and their active session, if any. */
 export async function getUsage(userId: string, now = new Date()): Promise<LabUsage> {
-  const db = getDb();
-  const rows = await db
+  const { limit } = await getLimitFor(userId, "lab_minutes");
+  const from = usageWindowStart(limit, now);
+  // A session that began just before the period counts only its part inside it; labs run for hours at most.
+  const since = new Date(from.getTime() - 86_400_000);
+  const rows = await getDb()
     .select()
     .from(labSession)
-    .where(and(eq(labSession.userId, userId), or(gte(labSession.createdAt, monthStart(now)), isNull(labSession.endedAt))));
+    .where(and(eq(labSession.userId, userId), or(gte(labSession.createdAt, since), isNull(labSession.endedAt))));
   // Mock exams have their own allowance in attempts (server/mocks.ts) and do not use lab minutes.
   const used = minutesUsed(
     rows.filter((r) => r.mode === "lab"),
     now,
+    from,
   );
-  const monthly = env.labs.monthlyMinutes;
   const active = rows.find((r) => (ACTIVE_STATUSES as readonly string[]).includes(r.status)) ?? null;
-  return { userId, minutesUsed: used, monthlyMinutes: monthly, minutesLeft: Math.max(0, monthly - used), resetsOn: nextMonthStart(now), active };
+  return {
+    userId,
+    limit,
+    minutesUsed: used,
+    minutesLeft: amountLeft(limit, used),
+    resetsOn: limit.kind === "unlimited" ? null : nextPeriodStart(limit.period, now),
+    active,
+  };
 }
 
 /** The learner's running lab or mock attempt with its title, for the banner on every page; null if none. */
@@ -178,7 +195,7 @@ export function blockFor(lab: Pick<LabRow, "minutes" | "capacityUnits">, usage: 
   return startBlock({
     labMinutes: lab.minutes,
     minutesUsed: usage.minutesUsed,
-    monthlyMinutes: usage.monthlyMinutes,
+    limit: usage.limit,
     activeSessionId: usage.active?.id ?? null,
     slot: slotForLab(usage.userId, lab, capacity),
     now,

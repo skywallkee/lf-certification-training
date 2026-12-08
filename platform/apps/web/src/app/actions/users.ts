@@ -1,15 +1,16 @@
 "use server";
 
 import { randomBytes } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { APIError } from "better-auth/api";
 import { headers } from "next/headers";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import * as z from "zod";
 import { getDb } from "@/db";
-import { user as userTable } from "@/db/schema";
+import { siteSetting, user as userTable, userLimit } from "@/db/schema";
 import { getAuth } from "@/lib/auth";
+import { defaultKey, isLimitKind, limitToRow, parseLimitForm } from "@/lib/limits";
 import { checkAccessChange, INVITE_SUBJECT, INVITE_TTL_SECONDS, inviteEmailText, type AccessChange, type Notice } from "@/lib/user-admin";
 import { sendEmail } from "@/server/email";
 import { requireAdmin } from "@/server/session";
@@ -155,4 +156,51 @@ export async function resendInviteAction(form: FormData): Promise<void> {
   const target = await findUser(userId);
   await sendInvite(target, admin.name);
   notice("reinvited");
+}
+
+/**
+ * Sets one learner's lab time or mock exam limit: back to the default, unlimited, or a number per day, week or month.
+ * Usage so far in the period still counts, so lowering a limit can leave nothing for the rest of it.
+ */
+export async function setUserLimitAction(form: FormData): Promise<void> {
+  const admin = await requireAdmin();
+  const userId = z.string().min(1).parse(form.get("userId"));
+  const kind = form.get("kind");
+  if (!isLimitKind(kind)) notice("limit-invalid");
+  const parsed = parseLimitForm(form.get("period"), form.get("amount"), true);
+  if (!parsed.ok) notice("limit-invalid");
+  await findUser(userId);
+  const db = getDb();
+  if (parsed.choice.kind === "default") {
+    await db.delete(userLimit).where(and(eq(userLimit.userId, userId), eq(userLimit.kind, kind)));
+  } else {
+    const row = { ...limitToRow(parsed.choice.limit), updatedAt: new Date(), updatedBy: admin.id };
+    await db
+      .insert(userLimit)
+      .values({ userId, kind, ...row })
+      .onConflictDoUpdate({ target: [userLimit.userId, userLimit.kind], set: row });
+  }
+  notice("limit");
+}
+
+/**
+ * Sets the default lab time or mock exam limit, which applies to everyone without their own. With "everyone" ticked,
+ * users' own limits of that kind are removed too, so the new limit applies to every user.
+ */
+export async function setDefaultLimitAction(form: FormData): Promise<void> {
+  const admin = await requireAdmin();
+  const kind = form.get("kind");
+  if (!isLimitKind(kind)) notice("limit-invalid");
+  const parsed = parseLimitForm(form.get("period"), form.get("amount"), false);
+  if (!parsed.ok || parsed.choice.kind !== "set") notice("limit-invalid");
+  const value = limitToRow(parsed.choice.limit);
+  const everyone = form.get("everyone") === "1";
+  await getDb().transaction(async (tx) => {
+    await tx
+      .insert(siteSetting)
+      .values({ key: defaultKey(kind), value, updatedBy: admin.id })
+      .onConflictDoUpdate({ target: siteSetting.key, set: { value, updatedAt: new Date(), updatedBy: admin.id } });
+    if (everyone) await tx.delete(userLimit).where(eq(userLimit.kind, kind));
+  });
+  notice(everyone ? "limit-everyone" : "limit-default");
 }

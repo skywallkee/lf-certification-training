@@ -4,7 +4,7 @@ import { LocalTime } from "@/components/local-time";
 import { ListChecks, SlidersHorizontal, Timer } from "lucide-react";
 import { examShape } from "@lfct/curriculum/custom-mock";
 import { poolCerts } from "@/server/custom-mocks";
-import { MOCK_MODES, trendSummary } from "@lfct/labs";
+import { trendSummary } from "@lfct/labs";
 import { PageHeader } from "@/components/page-header";
 import { SessionStatus } from "@/components/labs/session-status";
 import { SampleBadge } from "@/components/status-chip";
@@ -13,8 +13,9 @@ import { Card, CardTitle } from "@/components/ui/card";
 import { en } from "@/messages/en";
 import { getCatalog } from "@/server/catalog";
 import { getCapacity, getHistory } from "@/server/labs";
-import { customSeriesId, getMockAttemptsUsed, getMockHistory, listMocks, mockAllowance, mockTitleFallback, usedFor } from "@/server/mocks";
+import { customSeriesId, getMockHistory, getMockUsage, listMocks, mockTitleFallback } from "@/server/mocks";
 import { requireUser } from "@/server/session";
+import { mockLeftText } from "@/lib/limits";
 import { startQuizMockAction } from "@/app/actions/quiz-mocks";
 import { getQuizMockHistory, getRunningAttempt, listQuizAttempts, listQuizMocks, plannedCount, type QuizMockRow } from "@/server/quiz-mocks";
 
@@ -24,7 +25,7 @@ export default async function MocksPage({ searchParams }: { searchParams: Promis
   const user = await requireUser("/mocks");
   const [mocks, used, capacity, catalog, sessions, history, quizMocks, quizHistory, quizAttempts, pools] = await Promise.all([
     listMocks(),
-    getMockAttemptsUsed(user.id),
+    getMockUsage(user.id),
     getCapacity(),
     getCatalog(),
     getHistory(user.id, "mock"),
@@ -94,8 +95,8 @@ export default async function MocksPage({ searchParams }: { searchParams: Promis
                 </h2>
                 <p className="mb-3 text-sm text-muted-foreground">
                   {list.length > 0 || pools.has(cert)
-                    ? MOCK_MODES.map((mode) => `${mode === "exam" ? en.mocks.examMode : en.mocks.practiceMode}: ${en.mocks.left(usedFor(used, cert, mode), mockAllowance(mode))}`).join(" · ")
-                    : "Multiple choice, like the real exam. No monthly limit."}
+                    ? `Hands-on, in exam or practice mode · ${mockLeftText(used.limit, used.left)}`
+                    : "Multiple choice, like the real exam. No limit."}
                 </p>
                 <ul className="grid gap-4 lg:grid-cols-2">
                   {pools.has(cert) ? (

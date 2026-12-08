@@ -55,7 +55,7 @@ export function inviteEmailText(name: string, invitedBy: string, url: string): s
   ].join("\n");
 }
 
-export type Notice = "created" | "invited" | "reinvited" | "role" | "disabled" | "enabled" | "last-admin" | "self";
+export type Notice = "created" | "invited" | "reinvited" | "role" | "disabled" | "enabled" | "last-admin" | "self" | "limit" | "limit-default" | "limit-everyone" | "limit-invalid";
 
 export const NOTICES: Record<Notice, { tone: "success" | "error"; text: string }> = {
   created: { tone: "success", text: "User added. They can sign in with the password you set." },
@@ -66,6 +66,10 @@ export const NOTICES: Record<Notice, { tone: "success" | "error"; text: string }
   enabled: { tone: "success", text: "Account enabled." },
   "last-admin": { tone: "error", text: LAST_ADMIN_ERROR },
   self: { tone: "error", text: "You cannot disable your own account." },
+  limit: { tone: "success", text: "Limit saved. It applies from the learner's next start." },
+  "limit-default": { tone: "success", text: "Default saved. It applies to everyone without their own limit." },
+  "limit-everyone": { tone: "success", text: "Limit saved for everyone. Users' own limits of that kind were replaced." },
+  "limit-invalid": { tone: "error", text: "Enter the limit as a whole number of minutes or exams, up to 44640." },
 };
 
 export function isNotice(v: string | undefined): v is Notice {

@@ -4,7 +4,7 @@
  * clock starts when the learner presses Start, and an attempt that is never started ends after a short
  * window. No Node imports: the browser bundle uses this file.
  */
-import { nextMonthStart } from "./quota.ts";
+import { nextPeriodStart, type LimitPeriod, type UsageLimit } from "./quota.ts";
 import type { SlotDecision } from "./capacity.ts";
 import { taskShare, type CheckResult, type TaskWeight } from "./status.ts";
 
@@ -19,19 +19,16 @@ export function isMockMode(mode: string): mode is MockMode {
 /** Minutes a ready attempt waits for Start before it is removed (nothing counts against the quota then). */
 export const START_WINDOW_MINUTES = 15;
 
-/** Default attempts per learner, per cert, per calendar month (UTC), per mode. */
-export const DEFAULT_MOCK_QUOTA: Record<MockMode, number> = { exam: 2, practice: 2 };
-
 export type MockStartBlock =
   | { reason: "active-session"; sessionId: string }
-  | { reason: "quota"; used: number; allowed: number; resetsOn: Date }
+  | { reason: "quota"; used: number; allowed: number; resetsOn: Date; period: LimitPeriod }
   | { reason: "capacity"; position: number | null; waiting: number }
   | { reason: "controller-down" };
 
 export interface MockStartInput {
-  /** Attempts in this mode for this cert this month that were started (pressed Start). */
+  /** Mock attempts (any cert, any mode) started (pressed Start) in the limit's current period. */
   used: number;
-  allowed: number;
+  limit: UsageLimit;
   activeSessionId: string | null;
   /** Room on the machine for this learner now (capacity.ts slotFor). */
   slot: SlotDecision;
@@ -40,14 +37,16 @@ export interface MockStartInput {
 }
 
 /**
- * Why a learner cannot start a mock attempt now, or null. Mocks have their own monthly allowance in attempts
- * and do not use lab minutes. Only attempts that reached Start count, so failed boots and attempts left on
+ * Why a learner cannot start a mock attempt now, or null. Mocks have their own allowance in attempts per period
+ * (5 a day unless an admin changed it) and do not use lab minutes. Only attempts that reached Start count, so failed boots and attempts left on
  * the prepare screen are free.
  */
 export function mockStartBlock(input: MockStartInput): MockStartBlock | null {
   if (input.activeSessionId) return { reason: "active-session", sessionId: input.activeSessionId };
   if (!input.controllerUp) return { reason: "controller-down" };
-  if (input.used >= input.allowed) return { reason: "quota", used: input.used, allowed: input.allowed, resetsOn: nextMonthStart(input.now) };
+  if (input.limit.kind === "limited" && input.used >= input.limit.amount) {
+    return { reason: "quota", used: input.used, allowed: input.limit.amount, resetsOn: nextPeriodStart(input.limit.period, input.now), period: input.limit.period };
+  }
   if (!input.slot.ok) return { reason: "capacity", position: input.slot.position, waiting: input.slot.waiting };
   return null;
 }

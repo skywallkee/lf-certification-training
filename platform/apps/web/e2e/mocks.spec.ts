@@ -58,7 +58,7 @@ test("exam mode shows no checks, and leaving before Start costs nothing", async 
   await expect(page.getByText(/was not started/)).toBeVisible();
 
   await page.goto(`/mocks/${MOCK}`);
-  await expect(page.getByText(/Exam mode · 2 of 2 left this month/)).toBeVisible();
+  await expect(page.getByText(/\d of 5 mock exams left today/)).toBeVisible();
   await page.getByRole("button", { name: "Prepare" }).click();
   await page.getByRole("button", { name: "Start the exam" }).click({ timeout: 30_000 });
   await expect(page.getByText("Task 1 of 8")).toBeVisible();

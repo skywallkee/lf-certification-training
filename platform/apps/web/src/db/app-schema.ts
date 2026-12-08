@@ -437,6 +437,32 @@ export const labQueue = pgTable(
   (t) => [index("lab_queue_order_idx").on(t.createdAt)],
 );
 
+/**
+ * A learner's own limit (lab minutes or mock exam attempts) set by an admin in Admin > Users. No row means the site
+ * default (site_setting "limit_default:<kind>"; 300 lab minutes and 5 mock exams a day when unset). amount is null
+ * when the period is "unlimited".
+ */
+export const userLimit = pgTable(
+  "user_limit",
+  {
+    userId: userRef(),
+    kind: text("kind").$type<"lab_minutes" | "mock_exams">().notNull(),
+    period: text("period").$type<"day" | "week" | "month" | "unlimited">().notNull(),
+    amount: integer("amount"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedBy: text("updated_by").references(() => user.id, { onDelete: "set null" }),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.kind] })],
+);
+
+/** Site-wide settings admins change in the app, by key (for now the default limits, "limit_default:<kind>"). */
+export const siteSetting = pgTable("site_setting", {
+  key: text("key").primaryKey(),
+  value: jsonb("value").$type<unknown>().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedBy: text("updated_by").references(() => user.id, { onDelete: "set null" }),
+});
+
 export const labCheckKind = pgEnum("lab_check_kind", ["check", "final", "lock"]);
 
 /**

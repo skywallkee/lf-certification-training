@@ -1,14 +1,18 @@
 import { desc, sql } from "drizzle-orm";
+import type { LimitKind, UsageLimit } from "@lfct/labs";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { resendInviteAction, setUserDisabledAction, setUserRoleAction } from "@/app/actions/users";
 import { CreateUserForm } from "@/components/admin/create-user-form";
+import { DefaultLimitForm, UserLimitForm } from "@/components/admin/limit-form";
 import { PageHeader } from "@/components/page-header";
 import { Card, CardTitle } from "@/components/ui/card";
 import { getDb } from "@/db";
 import { account, user as userTable } from "@/db/schema";
 import { env } from "@/env";
+import { periodWords } from "@/lib/limits";
 import { isNotice, NOTICES } from "@/lib/user-admin";
+import { getAllCustomLimits, getDefaultLimits, getUsageByUser } from "@/server/limits";
 import { requireAdmin } from "@/server/session";
 
 export const metadata: Metadata = { title: "Users" };
@@ -33,12 +37,22 @@ export default async function AdminUsersPage({ searchParams }: { searchParams: P
     .orderBy(desc(userTable.createdAt))
     .limit(500);
   const shown = isNotice(notice) ? NOTICES[notice] : null;
+  const [defaults, custom] = await Promise.all([getDefaultLimits(), getAllCustomLimits()]);
+  const limitsOf = (userId: string): Record<LimitKind, UsageLimit> => ({ ...defaults, ...custom.get(userId) });
+  const usage = await getUsageByUser(limitsOf);
+  const usedText = (userId: string, kind: LimitKind): string => {
+    const limit = limitsOf(userId)[kind];
+    const u = usage.get(userId);
+    const n = kind === "lab_minutes" ? (u?.labMinutes ?? 0) : (u?.mockExams ?? 0);
+    const unit = kind === "lab_minutes" ? "min" : n === 1 ? "exam" : "exams";
+    return `${n} ${unit} used ${limit.kind === "unlimited" ? "this month" : periodWords(limit.period)}`;
+  };
   return (
     <>
       <PageHeader
         title="Users"
         eyebrow={<Link href="/admin">Admin</Link>}
-        lead="Add people, make them admins, and disable accounts. The site always keeps at least one active admin."
+        lead="Add people, make them admins, set their lab time and mock exam limits, and disable accounts. The site always keeps at least one active admin."
       />
       <div className="flex flex-col gap-6">
         {shown ? (
@@ -55,16 +69,30 @@ export default async function AdminUsersPage({ searchParams }: { searchParams: P
           <CreateUserForm mailInbox={env.mail.inboxUrl ?? null} />
         </Card>
 
+        <Card aria-labelledby="limits">
+          <CardTitle id="limits">Limits for everyone</CardTitle>
+          <p className="mt-1 max-w-[70ch] text-sm text-muted-foreground">
+            The default applies to every user without their own limit, which you set per user below. Days, weeks (from Monday) and months are in UTC.
+            Mock exams count both modes and every cert, from the moment the learner presses Start; multiple-choice mocks have no limit.
+          </p>
+          <div className="mt-3 grid gap-4 md:grid-cols-2">
+            <DefaultLimitForm kind="lab_minutes" current={defaults.lab_minutes} />
+            <DefaultLimitForm kind="mock_exams" current={defaults.mock_exams} />
+          </div>
+        </Card>
+
         <Card aria-labelledby="users">
           <CardTitle id="users">All users ({users.length})</CardTitle>
           <div className="relative mt-3 overflow-x-auto">
-            <table className="w-full min-w-[760px] text-left text-sm">
+            <table className="w-full min-w-[1180px] text-left text-sm">
               <thead className="text-muted-foreground">
                 <tr>
                   <th scope="col" className="py-2 font-semibold">Name</th>
                   <th scope="col" className="py-2 font-semibold">Email</th>
                   <th scope="col" className="py-2 font-semibold">Role</th>
                   <th scope="col" className="py-2 font-semibold">Joined</th>
+                  <th scope="col" className="py-2 font-semibold">Lab time</th>
+                  <th scope="col" className="py-2 font-semibold">Mock exams</th>
                   <th scope="col" className="py-2 font-semibold">Access</th>
                 </tr>
               </thead>
@@ -91,6 +119,12 @@ export default async function AdminUsersPage({ searchParams }: { searchParams: P
                         </form>
                       </td>
                       <td className="py-2">{u.createdAt.toISOString().slice(0, 10)}</td>
+                      <td className="py-2 pr-3">
+                        <UserLimitForm userId={u.id} email={u.email} kind="lab_minutes" own={custom.get(u.id)?.lab_minutes} fallback={defaults.lab_minutes} usage={usedText(u.id, "lab_minutes")} />
+                      </td>
+                      <td className="py-2 pr-3">
+                        <UserLimitForm userId={u.id} email={u.email} kind="mock_exams" own={custom.get(u.id)?.mock_exams} fallback={defaults.mock_exams} usage={usedText(u.id, "mock_exams")} />
+                      </td>
                       <td className="py-2">
                         <div className="flex flex-col gap-1">
                           {isMe ? (

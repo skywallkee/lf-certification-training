@@ -3,23 +3,20 @@ import type { MockMode, MockStartBlock } from "@lfct/labs";
 import { startMockAction } from "@/app/actions/mocks";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { QueueWait } from "@/components/labs/queue-wait";
+import { periodWords, resetWords } from "@/lib/limits";
 import { en } from "@/messages/en";
-
-const dateFmt = new Intl.DateTimeFormat("en", { day: "numeric", month: "long", timeZone: "UTC" });
 
 export interface ModeState {
   mode: MockMode;
-  used: number;
-  allowed: number;
   block: MockStartBlock | null;
 }
 
-export function mockBlockMessage(block: MockStartBlock, mode: MockMode): string {
+export function mockBlockMessage(block: MockStartBlock): string {
   switch (block.reason) {
     case "active-session":
       return en.mocks.activeSession;
     case "quota":
-      return en.mocks.quota(block.allowed, mode === "exam" ? "exam-mode" : "practice-mode", dateFmt.format(block.resetsOn));
+      return en.mocks.quota(block.allowed, periodWords(block.period), resetWords(block.resetsOn));
     case "capacity":
       return en.mocks.capacity(block.waiting);
     case "controller-down":
@@ -28,17 +25,20 @@ export function mockBlockMessage(block: MockStartBlock, mode: MockMode): string 
 }
 
 /**
- * Mode choice (exam by default) and the Prepare button. Each mode shows its attempts left this month; a mode
- * whose allowance is used up cannot be picked.
+ * Mode choice (exam by default) and the Prepare button, with the mock exams left in the learner's period (both
+ * modes share them). When none are left, neither mode can be picked.
  */
 export function StartMock({
   mockId,
   modes,
+  left,
   initialMode = "exam",
   queued,
 }: {
   mockId: string;
   modes: ModeState[];
+  /** "3 of 5 mock exams left today" */
+  left: string;
   initialMode?: MockMode;
   /** The learner's place in line, when they are waiting for any lab or mock. */
   queued?: { labId: string; mode: string; position: number } | null | undefined;
@@ -66,7 +66,9 @@ export function StartMock({
     <form action={startMockAction} className="flex flex-col gap-3">
       <input type="hidden" name="mock" value={mockId} />
       <fieldset className="flex flex-col gap-2">
-        <legend className="mb-1 text-sm font-semibold">Mode</legend>
+        <legend className="mb-1 text-sm font-semibold">
+          Mode <span className="font-normal text-muted-foreground">· {left}</span>
+        </legend>
         {modes.map((m) => {
           const label = m.mode === "exam" ? en.mocks.examMode : en.mocks.practiceMode;
           const hint = m.mode === "exam" ? en.mocks.examModeHint : en.mocks.practiceModeHint;
@@ -78,9 +80,7 @@ export function StartMock({
             >
               <input type="radio" name="mode" value={m.mode} defaultChecked={preferred?.mode === m.mode} disabled={disabled} className="mt-1 accent-[var(--primary)]" />
               <span className="flex flex-col gap-0.5">
-                <span className="text-sm font-semibold">
-                  {label} <span className="font-normal text-muted-foreground">· {en.mocks.left(m.used, m.allowed)}</span>
-                </span>
+                <span className="text-sm font-semibold">{label}</span>
                 <span className="text-[13px] text-muted-foreground">{hint}</span>
               </span>
             </label>
@@ -93,7 +93,7 @@ export function StartMock({
       <p className="text-[13px] text-muted-foreground">{en.mocks.prepareNote}</p>
       {shared?.block ? (
         <p role="status" className="max-w-[60ch] rounded-md bg-warning-soft px-3 py-2 text-sm text-foreground">
-          {mockBlockMessage(shared.block, shared.mode)}
+          {mockBlockMessage(shared.block)}
         </p>
       ) : null}
       {queued && queued.labId !== mockId ? <p className="max-w-[60ch] text-[13px] text-muted-foreground">{en.labs.queueElsewhere}</p> : null}

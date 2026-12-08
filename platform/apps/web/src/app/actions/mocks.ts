@@ -8,7 +8,7 @@ import { MOCK_MODES, type CheckProgress, type MockMode } from "@lfct/labs";
 import { getDb } from "@/db";
 import { labSession } from "@/db/schema";
 import { callController, ControllerError, getCapacity, getSession, getUsage, publicProgress, startOrQueue, type StartOrQueue } from "@/server/labs";
-import { canOpenMock, getMock, getMockAttemptsUsed, mockBlockFor } from "@/server/mocks";
+import { canOpenMock, getMock, getMockUsage, mockBlockFor } from "@/server/mocks";
 import { certForMock, createCustomMock } from "@/server/custom-mocks";
 import { getCatalog } from "@/server/catalog";
 import { parseMockConfig } from "@lfct/curriculum/custom-mock";
@@ -49,8 +49,8 @@ export async function startCustomMockAction(form: FormData): Promise<void> {
   }
   const config = parseMockConfig(raw, cert);
   // Check the allowance and capacity before writing an exam that could not start.
-  const [used, usage, capacity] = await Promise.all([getMockAttemptsUsed(user.id), getUsage(user.id), getCapacity()]);
-  const block = mockBlockFor({ certCode: cert.code, capacityUnits: 1 }, config.mode, used, usage, capacity);
+  const [used, usage, capacity] = await Promise.all([getMockUsage(user.id), getUsage(user.id), getCapacity()]);
+  const block = mockBlockFor({ certCode: cert.code, capacityUnits: 1 }, used, usage, capacity);
   if (block?.reason === "active-session") redirect(`/labs/sessions/${block.sessionId}`);
   if (block && block.reason !== "capacity") redirect(`${back}?blocked=${block.reason}&mode=${config.mode}`);
   const created = await createCustomMock(user.id, cert, config);
@@ -59,8 +59,8 @@ export async function startCustomMockAction(form: FormData): Promise<void> {
 }
 
 async function prepareMock(userId: string, mock: LabRow, mode: MockMode): Promise<never> {
-  const [used, usage, capacity] = await Promise.all([getMockAttemptsUsed(userId), getUsage(userId), getCapacity()]);
-  const block = mockBlockFor(mock, mode, used, usage, capacity);
+  const [used, usage, capacity] = await Promise.all([getMockUsage(userId), getUsage(userId), getCapacity()]);
+  const block = mockBlockFor(mock, used, usage, capacity);
   // The lab session page sends a mock attempt on to the mock player.
   if (block?.reason === "active-session") redirect(`/labs/sessions/${block.sessionId}`);
   if (block && block.reason !== "capacity") redirect(`/mocks/${mock.id}?blocked=${block.reason}&mode=${mode}`);

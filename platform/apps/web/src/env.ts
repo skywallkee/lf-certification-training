@@ -79,9 +79,6 @@ export const env = {
     get provider() {
       return process.env.LAB_PROVIDER_NAME ?? "local-docker";
     },
-    get monthlyMinutes() {
-      return Number(process.env.LAB_MONTHLY_MINUTES ?? 600);
-    },
     /** Concurrent sessions across all learners: local Docker capacity now, the cloud spending cap later. */
     get maxActiveSessions() {
       return Number(process.env.LAB_MAX_ACTIVE_SESSIONS ?? 3);
@@ -107,15 +104,6 @@ export const env = {
     },
     get enabled() {
       return Boolean(process.env.LAB_CONTROLLER_SECRET && process.env.LAB_TOKEN_SECRET);
-    },
-  },
-  /** Practical mock exams: attempts per learner, per cert, per calendar month, per mode. */
-  mocks: {
-    get examsPerMonth() {
-      return Number(process.env.MOCK_EXAMS_PER_MONTH ?? 2);
-    },
-    get practicePerMonth() {
-      return Number(process.env.MOCK_PRACTICE_PER_MONTH ?? 2);
     },
   },
   /**
