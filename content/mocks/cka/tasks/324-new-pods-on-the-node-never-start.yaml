@@ -1,0 +1,53 @@
+format: task
+id: cka-mt-new-pods-on-the-node-never-start
+title: New pods on the node never start
+competency: cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+difficulty: difficult
+points: 8
+minutes: 9
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Network Plugins"
+  url: https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/
+setup: |
+  kubectl create namespace mt-cni-stale
+  ssh {{node01}} 'cat > /etc/cni/net.d/00-mt-legacy.conflist' <<'JSON'
+  {"cniVersion": "1.0.0", "name": "legacy-store-net", "plugins": [{"type": "larkspur-bridge", "bridge": "lsbr0"}]}
+  JSON
+  sleep 5
+  kubectl -n mt-cni-stale create deployment scale-reader --image=nginx:1.29-alpine --replicas=2 --dry-run=client -o json | jq '.spec.template.spec.nodeName = "{{node01}}"' | kubectl apply -f -
+body: |
+  A vendor's install script ran on `{{node01}}` this morning. Since then, new pods there stay in `ContainerCreating`, for
+  example those of the Deployment `scale-reader` in `mt-cni-stale`. Pods that were already running are fine.
+
+  Find the cause on the node and fix it so that new pods on `{{node01}}` start again. Don't change the cluster's own pod
+  network add-on or its configuration file.
+hints:
+  - "`kubectl describe pod` shows the sandbox error."
+  - "The runtime uses the first file in `/etc/cni/net.d` by name."
+checks:
+  - id: runs
+    description: scale-reader runs on {{node01}}
+    failMessage: "The pods of scale-reader on {{node01}} are not running."
+    wait: 120s
+    script: |
+      kubectl -n mt-cni-stale get deployment scale-reader -o json | jq -e '.status.readyReplicas == 2' >/dev/null
+  - id: addon
+    description: the add-on config is untouched
+    failMessage: "The pod network add-on configuration on {{node01}} was changed or removed, or the vendor file is still used."
+    script: |
+      ssh {{node01}} 'ls /etc/cni/net.d/' | grep -vq '^00-mt-legacy.conflist$'
+      f=$(ssh {{node01}} 'ls /etc/cni/net.d/ | sort | head -1')
+      [ "$f" != 00-mt-legacy.conflist ]
+      ssh {{node01}} "cat /etc/cni/net.d/$f" | jq -e '.plugins | length >= 1' >/dev/null
+solution: |
+  ssh {{node01}} 'sudo rm /etc/cni/net.d/00-mt-legacy.conflist'
+  kubectl -n mt-cni-stale delete pods --all --wait=false
+  kubectl -n mt-cni-stale rollout status deployment/scale-reader --timeout=120s
+wrong:
+  - title: Pods deleted only
+    fails: runs
+    script: |
+      kubectl -n mt-cni-stale delete pods --all --wait=false

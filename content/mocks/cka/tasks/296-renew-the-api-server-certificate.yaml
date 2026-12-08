@@ -1,0 +1,49 @@
+format: task
+id: cka-mt-renew-the-api-server-certificate
+title: Renew the API server certificate
+competency: cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+difficulty: normal
+points: 7
+minutes: 8
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: []
+doc:
+  title: "Kubernetes docs: Certificate Management with kubeadm"
+  url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/
+setup: |
+  s=$(ssh {{controlplane}} 'cat /etc/kubernetes/pki/apiserver.crt' | openssl x509 -noout -serial)
+  ssh {{controlplane}} "echo $s > /root/.mt-apiserver-serial"
+body: |
+  An audit found that the API server certificate on `{{controlplane}}` was issued from a key that may have leaked. Renew the API
+  server's serving certificate with kubeadm (`ssh {{controlplane}}`, then `sudo`), and make sure the **running** API server serves
+  the new certificate. Leave the other certificates alone.
+hints:
+  - "`kubeadm certs renew` takes the name of one certificate."
+  - "The API server reads its certificate at start: restart its static pod, for example by stopping its container with crictl."
+checks:
+  - id: served
+    description: the API server serves a new certificate
+    failMessage: "The API server does not serve a renewed certificate yet (the file was not renewed, or the API server was not restarted)."
+    wait: 120s
+    script: |
+      old=$(ssh {{controlplane}} 'cat /root/.mt-apiserver-serial')
+      new=$(ssh {{controlplane}} 'cat /etc/kubernetes/pki/apiserver.crt' | openssl x509 -noout -serial)
+      [ "$new" != "$old" ]
+      srv=$(echo | timeout 10 openssl s_client -connect {{controlplane}}:6443 2>/dev/null | openssl x509 -noout -serial)
+      [ "$srv" = "$new" ]
+      kubectl get --raw /readyz >/dev/null
+  - id: ca
+    description: the CA is unchanged
+    failMessage: "The cluster CA changed. Only the API server certificate was to be renewed."
+    script: |
+      ssh {{controlplane}} 'cat /etc/kubernetes/pki/ca.crt' | cmp -s - <(kubectl -n kube-system get configmap kube-root-ca.crt -o jsonpath='{.data.ca\.crt}')
+solution: |
+  ssh {{controlplane}} 'sudo kubeadm certs renew apiserver && sudo crictl stop $(sudo crictl ps -q --name kube-apiserver)'
+  sleep 10
+  timeout 120 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done' 
+wrong:
+  - title: Renewed but not restarted
+    fails: served
+    script: |
+      ssh {{controlplane}} 'sudo kubeadm certs renew apiserver'

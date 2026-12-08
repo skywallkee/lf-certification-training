@@ -1,0 +1,78 @@
+format: task
+id: cka-mt-two-day-certificates-for-contractors
+title: Two-day certificates for contractors
+competency: cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+difficulty: difficult
+points: 9
+minutes: 12
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: []
+doc:
+  title: "Kubernetes docs: kube-controller-manager"
+  url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/
+setup: |
+  kubectl get nodes >/dev/null
+body: |
+  Contractor certificates must not outlive a weekend. Configure the cluster so that certificates it signs through
+  CertificateSigningRequests are valid for **48 hours** by default (set it on the component that signs them, on `{{controlplane}}`).
+
+  Then prove it: create a key and a CSR for the user `mt-contractor-ana`, submit it as the CertificateSigningRequest
+  `mt-contractor-ana` (signer `kubernetes.io/kube-apiserver-client`, no `expirationSeconds`), and approve it.
+hints:
+  - "The controller manager signs CSRs; look at its `--cluster-signing-duration` flag."
+  - "Wait for the controller manager to restart before you submit the CSR."
+checks:
+  - id: flag
+    description: the controller manager signs for 48h
+    failMessage: "The kube-controller-manager on {{controlplane}} does not have --cluster-signing-duration=48h, or it is not running."
+    wait: 120s
+    script: |
+      ssh {{controlplane}} 'cat /etc/kubernetes/manifests/kube-controller-manager.yaml' | grep -qE -- '--cluster-signing-duration=(48h|48h0m0s|2880m|172800s)'
+      kubectl -n kube-system get pods -l component=kube-controller-manager -o json | jq -e 'any(.items[]; .status.phase == "Running")' >/dev/null
+  - id: cert
+    description: the contractor certificate lasts 48 hours
+    failMessage: "The CSR mt-contractor-ana is not approved and issued with a certificate valid for about 48 hours."
+    wait: 60s
+    script: |
+      kubectl get csr mt-contractor-ana -o json | jq -e '.spec.expirationSeconds == null and any(.status.conditions[]?; .type == "Approved")' >/dev/null
+      c=$(kubectl get csr mt-contractor-ana -o jsonpath='{.status.certificate}' | base64 -d)
+      s=$(date -d "$(echo "$c" | openssl x509 -noout -startdate | cut -d= -f2)" +%s)
+      e=$(date -d "$(echo "$c" | openssl x509 -noout -enddate | cut -d= -f2)" +%s)
+      d=$(( (e - s) / 3600 ))
+      [ "$d" -ge 47 ] && [ "$d" -le 49 ]
+solution: |
+  old=$(kubectl -n kube-system get lease kube-controller-manager -o jsonpath='{.spec.holderIdentity}')
+  ssh {{controlplane}} 'sudo sed -i "s#    - --cluster-signing-key-file=#    - --cluster-signing-duration=48h\n    - --cluster-signing-key-file=#" /etc/kubernetes/manifests/kube-controller-manager.yaml'
+  for i in $(seq 60); do h=$(kubectl -n kube-system get lease kube-controller-manager -o jsonpath='{.spec.holderIdentity}' 2>/dev/null || true); [ -n "$h" ] && [ "$h" != "$old" ] && break; sleep 3; done
+  d=$(mktemp -d)
+  openssl req -new -newkey rsa:2048 -nodes -keyout $d/ana.key -subj "/CN=mt-contractor-ana" -out $d/ana.csr 2>/dev/null
+  kubectl apply -f - <<YAML
+  apiVersion: certificates.k8s.io/v1
+  kind: CertificateSigningRequest
+  metadata:
+    name: mt-contractor-ana
+  spec:
+    request: $(base64 -w0 $d/ana.csr)
+    signerName: kubernetes.io/kube-apiserver-client
+    usages: [client auth]
+  YAML
+  kubectl certificate approve mt-contractor-ana
+wrong:
+  - title: expirationSeconds on the CSR only
+    fails: flag
+    script: |
+      d=$(mktemp -d)
+      openssl req -new -newkey rsa:2048 -nodes -keyout $d/ana.key -subj "/CN=mt-contractor-ana" -out $d/ana.csr 2>/dev/null
+      kubectl apply -f - <<YAML
+      apiVersion: certificates.k8s.io/v1
+      kind: CertificateSigningRequest
+      metadata:
+        name: mt-contractor-ana
+      spec:
+        request: $(base64 -w0 $d/ana.csr)
+        signerName: kubernetes.io/kube-apiserver-client
+        expirationSeconds: 172800
+        usages: [client auth]
+      YAML
+      kubectl certificate approve mt-contractor-ana

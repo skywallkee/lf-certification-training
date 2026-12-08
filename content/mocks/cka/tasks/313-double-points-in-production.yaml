@@ -1,0 +1,113 @@
+format: task
+id: cka-mt-double-points-in-production
+title: Double points in production
+competency: cka/cluster-architecture-installation-configuration/helm-kustomize-install-cluster-components
+difficulty: difficult
+points: 7
+minutes: 8
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Declarative Management of Kubernetes Objects Using Kustomize"
+  url: https://kubernetes.io/docs/tasks/manage-kubernetes-objects/kustomization/
+setup: |
+  kubectl create namespace mt-kzd-loyalty
+workstationSetup: |
+  mkdir -p mt-kzd/loyalty/base
+  cat > mt-kzd/loyalty/base/deployment.yaml <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: loyalty
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: loyalty }
+    template:
+      metadata:
+        labels: { app: loyalty }
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            ports: [{ containerPort: 80 }]
+            envFrom:
+              - configMapRef: { name: loyalty-settings }
+  YAML
+  cat > mt-kzd/loyalty/base/service.yaml <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: loyalty
+  spec:
+    selector: { app: loyalty }
+    ports: [{ port: 80, targetPort: 80 }]
+  YAML
+  cat > mt-kzd/loyalty/base/kustomization.yaml <<'YAML'
+  resources: [deployment.yaml, service.yaml]
+  YAML
+  cat >> mt-kzd/loyalty/base/kustomization.yaml <<'YAML'
+  configMapGenerator:
+    - name: loyalty-settings
+      literals: [POINTS_PER_EURO=1]
+  YAML
+body: |
+  `~/mt-kzd/loyalty/base` holds the loyalty app; its settings come from a generated ConfigMap `loyalty-settings`.
+
+  Create the overlay `~/mt-kzd/loyalty/prod` (don't change the base) that puts everything in the namespace `mt-kzd-loyalty`,
+  prefixes names with `prod-`, and sets `POINTS_PER_EURO=2` while keeping the generated ConfigMap's hash suffix, so a
+  future settings change rolls the pods. Apply it. The running pod must see `POINTS_PER_EURO=2`.
+hints:
+  - "In the overlay, a `configMapGenerator` entry with `behavior: merge` changes a ConfigMap the base generates."
+  - "Kustomize rewrites the reference in the Deployment to the prefixed, hashed name for you."
+checks:
+  - id: env
+    description: the pod sees 2 points per euro
+    failMessage: "The pod of prod-loyalty in mt-kzd-loyalty does not have POINTS_PER_EURO=2."
+    wait: 90s
+    script: |
+      p=$(kubectl -n mt-kzd-loyalty get pods -l app=loyalty -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running")][0].metadata.name')
+      [ "$(kubectl -n mt-kzd-loyalty exec "$p" -c web -- printenv POINTS_PER_EURO)" = 2 ]
+  - id: hash
+    description: the ConfigMap is generated with a hash
+    failMessage: "The Deployment does not use a generated, hashed ConfigMap prod-loyalty-settings-<hash>."
+    script: |
+      n=$(kubectl -n mt-kzd-loyalty get deployment prod-loyalty -o jsonpath='{.spec.template.spec.containers[0].envFrom[0].configMapRef.name}')
+      echo "$n" | grep -Eq '^prod-loyalty-settings-[a-z0-9]{10}$'
+      [ "$(kubectl -n mt-kzd-loyalty get configmap "$n" -o jsonpath='{.data.POINTS_PER_EURO}')" = 2 ]
+  - id: base
+    runIn: workstation
+    description: the base is unchanged
+    failMessage: "The base in ~/mt-kzd/loyalty/base was changed."
+    script: |
+      grep -q 'POINTS_PER_EURO=1' /home/candidate/mt-kzd/loyalty/base/kustomization.yaml
+solution: |
+  mkdir -p ~/mt-kzd/loyalty/prod
+  cat > ~/mt-kzd/loyalty/prod/kustomization.yaml <<'YAML'
+  resources: [../base]
+  namespace: mt-kzd-loyalty
+  namePrefix: prod-
+  configMapGenerator:
+    - name: loyalty-settings
+      behavior: merge
+      literals: [POINTS_PER_EURO=2]
+  YAML
+  kubectl apply -k ~/mt-kzd/loyalty/prod
+  kubectl -n mt-kzd-loyalty rollout status deployment/prod-loyalty --timeout=120s
+wrong:
+  - title: Hash switched off
+    fails: hash
+    script: |
+      mkdir -p ~/mt-kzd/loyalty/prod
+      cat > ~/mt-kzd/loyalty/prod/kustomization.yaml <<'YAML'
+      resources: [../base]
+      namespace: mt-kzd-loyalty
+      namePrefix: prod-
+      configMapGenerator:
+        - name: loyalty-settings
+          behavior: merge
+          literals: [POINTS_PER_EURO=2]
+          options:
+            disableNameSuffixHash: true
+      YAML
+      kubectl apply -k ~/mt-kzd/loyalty/prod
+      kubectl -n mt-kzd-loyalty rollout status deployment/prod-loyalty --timeout=120s
