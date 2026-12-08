@@ -1,0 +1,171 @@
+format: task
+id: cka-mt-the-scale-keeps-its-disk-on-node01
+title: The weighing scale keeps its disk on node01
+competency: cka/storage/configure-volume-types-access-modes
+difficulty: difficult
+points: 8
+minutes: 9
+cluster: { type: k3s, workers: 1 }
+exclusive: true
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Volumes, local"
+  url: https://kubernetes.io/docs/concepts/storage/volumes/#local
+setup: |
+  kubectl create namespace mt-scales
+  kubectl apply -f - <<'YAML'
+  apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: prepare-disk
+    namespace: mt-scales
+  spec:
+    template:
+      spec:
+        restartPolicy: Never
+        nodeSelector: { kubernetes.io/hostname: {{node01}} }
+        containers:
+          - name: p
+            image: busybox:1.37
+            command: ["sh", "-c", "echo 'scale-7 calibrated' > /disk/calibration.txt"]
+            volumeMounts: [{ name: d, mountPath: /disk }]
+        volumes:
+          - name: d
+            hostPath: { path: /mnt/mt-scale-disk, type: DirectoryOrCreate }
+  YAML
+  kubectl -n mt-scales wait job/prepare-disk --for=condition=Complete --timeout=150s
+  kubectl -n mt-scales delete job prepare-disk --wait
+body: |
+  The weighing scale's calibration lives on a disk mounted at `/mnt/mt-scale-disk` on the node `{{node01}}`, and
+  only there.
+
+  1. Create a StorageClass `mt-local-disks` (no provisioner, binding only when a pod uses the claim).
+  2. Create a PersistentVolume `mt-scale-disk-pv` of that class: `64Mi`, `ReadWriteOnce`, reclaim policy `Retain`,
+     a **`local`** volume at `/mnt/mt-scale-disk` that can only be used on `{{node01}}`.
+  3. In the namespace `mt-scales`, create the claim `scale-disk` (`64Mi`, `ReadWriteOnce`, class `mt-local-disks`)
+     and a pod `scale-reader` (image `busybox:1.37`, command `sleep 1d`) that mounts it at `/calibration`.
+
+  Do **not** pin the pod to a node yourself: the volume must take it to `{{node01}}`.
+hints:
+  - "A `local` volume needs `nodeAffinity` with a required node selector term."
+  - "`kubernetes.io/hostname` is the node label to match."
+checks:
+  - id: volume
+    description: mt-scale-disk-pv is a local volume tied to node01
+    failMessage: mt-scale-disk-pv is not a 64Mi ReadWriteOnce Retain local volume at /mnt/mt-scale-disk of class mt-local-disks with node affinity to {{node01}}.
+    script: |
+      kubectl get pv mt-scale-disk-pv -o json | jq -e '.spec.local.path == "/mnt/mt-scale-disk" and .spec.storageClassName == "mt-local-disks" and .spec.capacity.storage == "64Mi" and .spec.persistentVolumeReclaimPolicy == "Retain"
+        and ([.spec.nodeAffinity.required.nodeSelectorTerms[].matchExpressions[] | select(.key == "kubernetes.io/hostname" and .operator == "In" and .values == ["{{node01}}"])] | length == 1)' >/dev/null
+      kubectl get storageclass mt-local-disks -o json | jq -e '.provisioner == "kubernetes.io/no-provisioner" and .volumeBindingMode == "WaitForFirstConsumer"' >/dev/null
+  - id: reader
+    description: scale-reader runs on node01 and reads the calibration, without being pinned
+    failMessage: The pod scale-reader does not run on {{node01}} with the calibration at /calibration, or it was pinned to the node by its own spec.
+    wait: 90s
+    script: |
+      kubectl -n mt-scales get pod scale-reader -o json | jq -e '.spec.nodeName == "{{node01}}" and .status.phase == "Running" and (.spec.nodeSelector // {} | length == 0) and (.spec.affinity.nodeAffinity == null)' >/dev/null
+      [ "$(kubectl -n mt-scales exec scale-reader -- cat /calibration/calibration.txt)" = 'scale-7 calibrated' ]
+      [ "$(kubectl -n mt-scales get pvc scale-disk -o jsonpath='{.spec.volumeName}')" = mt-scale-disk-pv ]
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: storage.k8s.io/v1
+  kind: StorageClass
+  metadata:
+    name: mt-local-disks
+  provisioner: kubernetes.io/no-provisioner
+  volumeBindingMode: WaitForFirstConsumer
+  ---
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: mt-scale-disk-pv
+  spec:
+    capacity: { storage: 64Mi }
+    accessModes: [ReadWriteOnce]
+    persistentVolumeReclaimPolicy: Retain
+    storageClassName: mt-local-disks
+    local:
+      path: /mnt/mt-scale-disk
+    nodeAffinity:
+      required:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: In
+                values: [{{node01}}]
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: scale-disk
+    namespace: mt-scales
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: mt-local-disks
+    resources: { requests: { storage: 64Mi } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: scale-reader
+    namespace: mt-scales
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: reader
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        volumeMounts: [{ name: disk, mountPath: /calibration }]
+    volumes:
+      - name: disk
+        persistentVolumeClaim: { claimName: scale-disk }
+  YAML
+  kubectl -n mt-scales wait pod/scale-reader --for=condition=Ready --timeout=120s
+wrong:
+  - title: A hostPath volume, so the pod may land on the wrong node
+    fails: volume
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: mt-local-disks
+      provisioner: kubernetes.io/no-provisioner
+      volumeBindingMode: WaitForFirstConsumer
+      ---
+      apiVersion: v1
+      kind: PersistentVolume
+      metadata:
+        name: mt-scale-disk-pv
+      spec:
+        capacity: { storage: 64Mi }
+        accessModes: [ReadWriteOnce]
+        persistentVolumeReclaimPolicy: Retain
+        storageClassName: mt-local-disks
+        hostPath: { path: /mnt/mt-scale-disk }
+      ---
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: scale-disk
+        namespace: mt-scales
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: mt-local-disks
+        resources: { requests: { storage: 64Mi } }
+      ---
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: scale-reader
+        namespace: mt-scales
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: reader
+            image: busybox:1.37
+            command: ["sleep", "1d"]
+            volumeMounts: [{ name: disk, mountPath: /calibration }]
+        volumes:
+          - name: disk
+            persistentVolumeClaim: { claimName: scale-disk }
+      YAML

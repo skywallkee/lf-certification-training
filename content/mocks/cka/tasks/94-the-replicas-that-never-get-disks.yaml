@@ -1,0 +1,86 @@
+format: task
+id: cka-mt-the-replicas-that-never-get-disks
+title: The session store replicas never get their disks
+competency: cka/storage/implement-storage-classes-dynamic-volume
+difficulty: difficult
+points: 8
+minutes: 10
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+doc:
+  title: "Kubernetes docs: StatefulSets, limitations"
+  url: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#limitations
+setup: |
+  kubectl create namespace mt-sessions
+  kubectl -n mt-sessions create service clusterip session-store --clusterip=None
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata:
+    name: session-store
+    namespace: mt-sessions
+  spec:
+    serviceName: session-store
+    replicas: 2
+    selector:
+      matchLabels: { app: session-store }
+    template:
+      metadata:
+        labels: { app: session-store }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: store
+            image: busybox:1.37
+            command: ["sh", "-c", "hostname > /data/owner; sleep 1d"]
+            volumeMounts: [{ name: data, mountPath: /data }]
+    volumeClaimTemplates:
+      - metadata: { name: data }
+        spec:
+          accessModes: [ReadWriteOnce]
+          storageClassName: local-ssd
+          resources: { requests: { storage: 32Mi } }
+  YAML
+  timeout 60 sh -c 'until kubectl -n mt-sessions get pvc data-session-store-0 >/dev/null 2>&1; do sleep 1; done'
+body: |
+  The StatefulSet `session-store` in the namespace `mt-sessions` has never started: its first pod is `Pending` and
+  its claim waits for a StorageClass `local-ssd` that this cluster does not have.
+
+  Fix it so that `session-store` runs with **2 ready replicas**, each with its own `32Mi` claim of the class
+  `local-path`, named as the StatefulSet names them (`data-session-store-0`, `data-session-store-1`). The pods, the
+  Service and everything else about the StatefulSet stay as they are. Nothing is stored yet, so no data must be kept.
+hints:
+  - "The `volumeClaimTemplates` of a StatefulSet cannot be edited. Save it, delete it, and create it again."
+  - "Claims that a StatefulSet already made are not changed when it is recreated: delete the wrong ones too."
+checks:
+  - id: claims
+    description: Both claims are bound local-path claims of 32Mi
+    failMessage: data-session-store-0 and data-session-store-1 are not both Bound 32Mi claims of the class local-path.
+    wait: 120s
+    script: |
+      for i in 0 1; do
+        kubectl -n mt-sessions get pvc "data-session-store-$i" -o json | jq -e '.spec.storageClassName == "local-path" and .spec.resources.requests.storage == "32Mi" and .status.phase == "Bound"' >/dev/null
+      done
+  - id: running
+    description: session-store has 2 ready replicas with the template class local-path
+    failMessage: The StatefulSet session-store does not have 2 ready replicas, or its claim template does not use local-path.
+    wait: 120s
+    script: |
+      kubectl -n mt-sessions get statefulset session-store -o json | jq -e '.status.readyReplicas == 2 and .spec.serviceName == "session-store" and .spec.volumeClaimTemplates[0].metadata.name == "data" and .spec.volumeClaimTemplates[0].spec.storageClassName == "local-path"' >/dev/null
+      [ "$(kubectl -n mt-sessions exec session-store-1 -- cat /data/owner)" = session-store-1 ]
+solution: |
+  kubectl -n mt-sessions get statefulset session-store -o json \
+    | jq 'del(.status, .metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.generation, .metadata.managedFields)
+          | .spec.volumeClaimTemplates[0].spec.storageClassName = "local-path"' > /tmp/session-store.json
+  kubectl -n mt-sessions delete statefulset session-store --wait
+  kubectl -n mt-sessions delete pvc data-session-store-0 --wait
+  kubectl apply -f /tmp/session-store.json
+  kubectl -n mt-sessions rollout status statefulset/session-store --timeout=180s
+wrong:
+  - title: The StatefulSet recreated, but the old claim kept
+    fails: running
+    script: |
+      kubectl -n mt-sessions get statefulset session-store -o json \
+        | jq 'del(.status, .metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.generation, .metadata.managedFields)
+              | .spec.volumeClaimTemplates[0].spec.storageClassName = "local-path"' > /tmp/session-store.json
+      kubectl -n mt-sessions delete statefulset session-store --wait
+      kubectl apply -f /tmp/session-store.json

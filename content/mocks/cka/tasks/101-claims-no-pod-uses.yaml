@@ -1,0 +1,112 @@
+format: task
+id: cka-mt-claims-no-pod-uses
+title: Delete the claims that no workload uses
+competency: cka/storage/manage-persistent-volumes-persistent-volume
+difficulty: difficult
+points: 7
+minutes: 9
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+doc:
+  title: "Kubernetes docs: Persistent Volumes, lifecycle of a volume and claim"
+  url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#lifecycle-of-a-volume-and-claim
+setup: |
+  kubectl create namespace mt-marketing
+  timeout 60 sh -c 'until kubectl -n mt-marketing get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  for c in campaign-assets newsletter-drafts old-flyers survey-results print-proofs spring-2024; do
+    kubectl apply -f - <<YAML
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: $c
+    namespace: mt-marketing
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: local-path
+    resources: { requests: { storage: 16Mi } }
+  YAML
+  done
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: asset-server
+    namespace: mt-marketing
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: asset-server }
+    template:
+      metadata:
+        labels: { app: asset-server }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: s, image: busybox:1.37, command: [sleep, 1d], volumeMounts: [{ name: a, mountPath: /a }] }]
+        volumes: [{ name: a, persistentVolumeClaim: { claimName: campaign-assets } }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: newsletter
+    namespace: mt-marketing
+  spec:
+    replicas: 0
+    selector:
+      matchLabels: { app: newsletter }
+    template:
+      metadata:
+        labels: { app: newsletter }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: s, image: busybox:1.37, command: [sleep, 1d], volumeMounts: [{ name: a, mountPath: /a }] }]
+        volumes: [{ name: a, persistentVolumeClaim: { claimName: newsletter-drafts } }]
+  ---
+  apiVersion: batch/v1
+  kind: CronJob
+  metadata:
+    name: survey-export
+    namespace: mt-marketing
+  spec:
+    schedule: "0 3 * * *"
+    jobTemplate:
+      spec:
+        template:
+          spec:
+            restartPolicy: Never
+            containers: [{ name: s, image: busybox:1.37, command: [ls, /a], volumeMounts: [{ name: a, mountPath: /a }] }]
+            volumes: [{ name: a, persistentVolumeClaim: { claimName: survey-results } }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: proof-checker
+    namespace: mt-marketing
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: s, image: busybox:1.37, command: [sleep, 1d], volumeMounts: [{ name: a, mountPath: /a }] }]
+    volumes: [{ name: a, persistentVolumeClaim: { claimName: print-proofs } }]
+  YAML
+  kubectl -n mt-marketing rollout status deployment/asset-server --timeout=150s
+  kubectl -n mt-marketing wait pod/proof-checker --for=condition=Ready --timeout=150s
+body: |
+  The namespace `mt-marketing` has six claims, and the team wants to delete the ones **nothing refers to**.
+
+  A claim is still needed if a running pod mounts it, **or** if a Deployment, StatefulSet, DaemonSet, Job or CronJob
+  in the namespace names it in its pod template, even when that workload has no pods right now (scaled to 0, or a
+  CronJob between runs). Delete every other claim, and none of the needed ones.
+hints:
+  - "`kubectl describe pvc` only shows pods (`Used By`): a Deployment scaled to 0 or a CronJob has none."
+  - "Look at `.spec.template.spec.volumes` of Deployments and `.spec.jobTemplate.spec.template.spec.volumes` of CronJobs."
+checks:
+  - id: deleted
+    description: Exactly the two unused claims are gone
+    failMessage: The namespace mt-marketing does not hold exactly the four claims that pods or workloads still use.
+    wait: 30s
+    script: |
+      [ "$(kubectl -n mt-marketing get pvc -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sort | tr '\n' ' ')" = 'campaign-assets newsletter-drafts print-proofs survey-results ' ]
+solution: |
+  kubectl -n mt-marketing delete pvc old-flyers spring-2024
+wrong:
+  - title: Every claim no pod uses right now, the scaled-down Deployment's and the CronJob's too
+    fails: deleted
+    script: |
+      kubectl -n mt-marketing delete pvc old-flyers spring-2024 newsletter-drafts survey-results --wait=false

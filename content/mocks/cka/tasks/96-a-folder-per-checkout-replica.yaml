@@ -1,0 +1,141 @@
+format: task
+id: cka-mt-a-folder-per-checkout-replica
+title: A folder per checkout replica on one shared volume
+competency: cka/storage/configure-volume-types-access-modes
+difficulty: difficult
+points: 7
+minutes: 8
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Volumes, using subPath with expanded environment variables"
+  url: https://kubernetes.io/docs/concepts/storage/volumes/#using-subpath-expanded-environment
+setup: |
+  kubectl create namespace mt-checkout-logs
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: mt-checkout-logs-pv
+  spec:
+    capacity: { storage: 100Mi }
+    accessModes: [ReadWriteMany]
+    storageClassName: mt-checkout-logs
+    hostPath: { path: /opt/mt-checkout-logs, type: DirectoryOrCreate }
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: checkout-logs
+    namespace: mt-checkout-logs
+  spec:
+    accessModes: [ReadWriteMany]
+    storageClassName: mt-checkout-logs
+    resources: { requests: { storage: 100Mi } }
+  YAML
+body: |
+  In the namespace `mt-checkout-logs`, create a Deployment `checkout` with `3` replicas (pods labelled
+  `app=checkout`, image `busybox:1.37`, command `sh -c 'while true; do date >> /var/log/checkout/app.log; sleep 5; done'`).
+
+  All replicas share the claim `checkout-logs`, but each must write into **its own folder** on it, named after the
+  pod: the pod `checkout-abc12` writes to `<volume>/checkout-abc12/app.log`. Inside every container the log path
+  stays `/var/log/checkout/app.log`.
+hints:
+  - "`subPathExpr` expands `$(VAR)` from the container's environment."
+  - "The Downward API puts the pod name in an environment variable: `fieldRef: metadata.name`."
+checks:
+  - id: subpath
+    description: The container mounts the claim with subPathExpr from the pod name
+    failMessage: The Deployment checkout does not mount the claim checkout-logs at /var/log/checkout with a subPathExpr built from the pod name.
+    script: |
+      kubectl -n mt-checkout-logs get deployment checkout -o json | jq -e '.spec.template.spec as $s
+        | [$s.volumes[] | select(.persistentVolumeClaim.claimName == "checkout-logs") | .name] as $v
+        | $s.containers[0] as $c
+        | [$c.env[]? | select(.valueFrom.fieldRef.fieldPath == "metadata.name") | .name] as $e
+        | [$c.volumeMounts[] | select(.mountPath == "/var/log/checkout" and (.name | IN($v[])) and (.subPathExpr // "" | test("\\$\\((" + ($e | join("|")) + ")\\)")))] | length == 1' >/dev/null
+  - id: folders
+    description: Each replica writes into its own folder on the volume
+    failMessage: The shared volume does not hold one folder per running checkout pod with its app.log.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-checkout-logs get deployment checkout -o jsonpath='{.status.readyReplicas}')" = 3 ]
+      pods=$(kubectl -n mt-checkout-logs get pods -l app=checkout --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}')
+      n="mt-probe-$$"
+      trap 'kubectl -n mt-checkout-logs delete pod "$n" --ignore-not-found --wait=false >/dev/null 2>&1' EXIT
+      kubectl -n mt-checkout-logs apply -f - >/dev/null <<YAML
+      apiVersion: v1
+      kind: Pod
+      metadata: { name: $n }
+      spec:
+        terminationGracePeriodSeconds: 0
+        containers: [{ name: p, image: busybox:1.37, command: [sleep, "300"], volumeMounts: [{ name: v, mountPath: /all }] }]
+        volumes: [{ name: v, persistentVolumeClaim: { claimName: checkout-logs } }]
+      YAML
+      kubectl -n mt-checkout-logs wait pod "$n" --for=condition=Ready --timeout=60s >/dev/null
+      for p in $pods; do
+        kubectl -n mt-checkout-logs exec "$n" -- test -s "/all/$p/app.log"
+      done
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: checkout
+    namespace: mt-checkout-logs
+  spec:
+    replicas: 3
+    selector:
+      matchLabels: { app: checkout }
+    template:
+      metadata:
+        labels: { app: checkout }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: checkout
+            image: busybox:1.37
+            command: ["sh", "-c", "while true; do date >> /var/log/checkout/app.log; sleep 5; done"]
+            env:
+              - name: POD_NAME
+                valueFrom:
+                  fieldRef: { fieldPath: metadata.name }
+            volumeMounts:
+              - name: logs
+                mountPath: /var/log/checkout
+                subPathExpr: $(POD_NAME)
+        volumes:
+          - name: logs
+            persistentVolumeClaim: { claimName: checkout-logs }
+  YAML
+  kubectl -n mt-checkout-logs rollout status deployment/checkout --timeout=150s
+wrong:
+  - title: All replicas in one folder
+    fails: subpath
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: checkout
+        namespace: mt-checkout-logs
+      spec:
+        replicas: 3
+        selector:
+          matchLabels: { app: checkout }
+        template:
+          metadata:
+            labels: { app: checkout }
+          spec:
+            terminationGracePeriodSeconds: 1
+            containers:
+              - name: checkout
+                image: busybox:1.37
+                command: ["sh", "-c", "while true; do date >> /var/log/checkout/app.log; sleep 5; done"]
+                volumeMounts:
+                  - name: logs
+                    mountPath: /var/log/checkout
+                    subPath: shared
+            volumes:
+              - name: logs
+                persistentVolumeClaim: { claimName: checkout-logs }
+      YAML
+      kubectl -n mt-checkout-logs rollout status deployment/checkout --timeout=150s

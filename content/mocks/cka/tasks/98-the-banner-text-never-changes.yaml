@@ -1,0 +1,90 @@
+format: task
+id: cka-mt-the-banner-text-never-changes
+title: The banner text never changes in the running pod
+competency: cka/storage/configure-volume-types-access-modes
+difficulty: difficult
+points: 7
+minutes: 8
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: ConfigMaps, mounted ConfigMaps are updated automatically"
+  url: https://kubernetes.io/docs/concepts/configuration/configmap/#mounted-configmaps-are-updated-automatically
+setup: |
+  kubectl create namespace mt-banner
+  kubectl -n mt-banner create configmap banner --from-literal=banner.txt='Autumn sale'
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: banner-board
+    namespace: mt-banner
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: banner-board }
+    template:
+      metadata:
+        labels: { app: banner-board }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: board
+            image: busybox:1.37
+            command: ["sleep", "1d"]
+            volumeMounts:
+              - name: banner
+                mountPath: /etc/board/banner.txt
+                subPath: banner.txt
+        volumes:
+          - name: banner
+            configMap: { name: banner }
+  YAML
+  kubectl -n mt-banner rollout status deployment/banner-board --timeout=120s
+body: |
+  The marketing team edits the ConfigMap `banner` in the namespace `mt-banner`, but the running `banner-board` pod
+  never sees the new text in `/etc/board/banner.txt`. They want changes to reach the **running** pod without a
+  restart.
+
+  1. Change the Deployment `banner-board` so that edits of the ConfigMap reach its pod while it runs. The file
+     must still be `/etc/board/banner.txt`.
+  2. Then change the ConfigMap's `banner.txt` to `Winter sale`. Do not restart the pod after that change: it must
+     pick it up by itself.
+hints:
+  - "A volume mounted with `subPath` is a copy made at start-up: it never receives updates."
+  - "Mount the ConfigMap as a folder (`/etc/board`) instead."
+checks:
+  - id: no-subpath
+    description: The ConfigMap is mounted as a folder at /etc/board
+    failMessage: The Deployment banner-board still mounts the banner with subPath, or not at /etc/board.
+    script: |
+      kubectl -n mt-banner get deployment banner-board -o json | jq -e '.spec.template.spec as $s
+        | [$s.volumes[] | select(.configMap.name == "banner") | .name] as $v
+        | [$s.containers[0].volumeMounts[] | select((.name | IN($v[])) and .mountPath == "/etc/board" and (.subPath // "") == "")] | length == 1' >/dev/null
+  - id: live
+    description: The running pod shows the new text and has not restarted since the edit
+    failMessage: The banner-board pod does not show "Winter sale" in /etc/board/banner.txt, or the ConfigMap still holds the old text.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-banner get configmap banner -o jsonpath='{.data.banner\.txt}')" = 'Winter sale' ]
+      pod=$(kubectl -n mt-banner get pods -l app=banner-board --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+      [ "$(kubectl -n mt-banner exec "$pod" -- cat /etc/board/banner.txt)" = 'Winter sale' ]
+  - id: no-restart
+    description: The pod was not restarted after the ConfigMap edit
+    failMessage: The banner-board pod started after the ConfigMap was changed. The update had to reach the running pod.
+    script: |
+      pod=$(kubectl -n mt-banner get pods -l app=banner-board --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+      started=$(kubectl -n mt-banner get pod "$pod" -o jsonpath='{.status.startTime}')
+      edited=$(kubectl -n mt-banner get configmap banner -o json --show-managed-fields | jq -r '[.metadata.managedFields[] | select(.fieldsV1."f:data") | .time] | max')
+      [ "$(date -d "$started" +%s)" -lt "$(date -d "$edited" +%s)" ]
+solution: |
+  kubectl -n mt-banner patch deployment banner-board --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/volumeMounts/0","value":{"name":"banner","mountPath":"/etc/board"}}]'
+  kubectl -n mt-banner rollout status deployment/banner-board --timeout=120s
+  sleep 3
+  kubectl -n mt-banner create configmap banner --from-literal=banner.txt='Winter sale' --dry-run=client -o yaml | kubectl apply -f -
+wrong:
+  - title: The ConfigMap changed and the pod restarted, subPath kept
+    fails: no-subpath
+    script: |
+      kubectl -n mt-banner create configmap banner --from-literal=banner.txt='Winter sale' --dry-run=client -o yaml | kubectl apply -f -
+      kubectl -n mt-banner rollout restart deployment/banner-board
+      kubectl -n mt-banner rollout status deployment/banner-board --timeout=120s

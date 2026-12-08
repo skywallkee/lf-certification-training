@@ -1,0 +1,98 @@
+format: task
+id: cka-mt-a-default-class-for-the-waiting-claims
+title: A default class for the claims that are waiting
+competency: cka/storage/implement-storage-classes-dynamic-volume
+difficulty: difficult
+points: 8
+minutes: 9
+exclusive: true
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+doc:
+  title: "Kubernetes docs: Retroactive default StorageClass assignment"
+  url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#retroactive-default-storageclass-assignment
+setup: |
+  kubectl annotate storageclass local-path storageclass.kubernetes.io/is-default-class=false --overwrite
+  kubectl create namespace mt-onboarding
+  timeout 60 sh -c 'until kubectl -n mt-onboarding get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: welcome-kits
+    namespace: mt-onboarding
+  spec:
+    accessModes: [ReadWriteOnce]
+    resources: { requests: { storage: 32Mi } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: kit-builder
+    namespace: mt-onboarding
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: b, image: busybox:1.37, command: [sleep, 1d], volumeMounts: [{ name: k, mountPath: /kits }] }]
+    volumes: [{ name: k, persistentVolumeClaim: { claimName: welcome-kits } }]
+  YAML
+  kubectl -n mt-onboarding create configmap claim-uid --from-literal=uid="$(kubectl -n mt-onboarding get pvc welcome-kits -o jsonpath='{.metadata.uid}')"
+body: |
+  After a storage change this cluster has **no default StorageClass**. The claim `welcome-kits` in the namespace
+  `mt-onboarding` was created without a class and has been `Pending` since, and so has the pod `kit-builder`.
+
+  1. Create a StorageClass `mt-standard` that provisions with the same provisioner as `local-path`, binds when a pod
+     uses the claim, and make it the cluster's **only** default class.
+  2. Get `welcome-kits` bound with that class and `kit-builder` running, **without deleting or recreating** the claim
+     or the pod.
+hints:
+  - "The annotation `storageclass.kubernetes.io/is-default-class: \"true\"` marks the default class."
+  - "Since Kubernetes 1.28 a claim with no class gets the default class assigned once a default exists."
+checks:
+  - id: default
+    description: mt-standard is the only default class and uses local-path's provisioner
+    failMessage: mt-standard is missing, does not use local-path's provisioner and WaitForFirstConsumer, or is not the only default class.
+    script: |
+      prov=$(kubectl get storageclass local-path -o jsonpath='{.provisioner}')
+      kubectl get storageclass mt-standard -o json | jq -e --arg p "$prov" '.provisioner == $p and .volumeBindingMode == "WaitForFirstConsumer"' >/dev/null
+      [ "$(kubectl get storageclass -o json | jq -r '[.items[] | select(.metadata.annotations["storageclass.kubernetes.io/is-default-class"] == "true") | .metadata.name] | join(",")')" = mt-standard ]
+  - id: bound
+    description: welcome-kits got mt-standard, is bound, and kit-builder runs
+    failMessage: The claim welcome-kits is not Bound with the class mt-standard, or the pod kit-builder is not Running.
+    wait: 120s
+    script: |
+      [ "$(kubectl -n mt-onboarding get pvc welcome-kits -o jsonpath='{.spec.storageClassName}/{.status.phase}')" = mt-standard/Bound ]
+      [ "$(kubectl -n mt-onboarding get pod kit-builder -o jsonpath='{.status.phase}')" = Running ]
+  - id: same-claim
+    guard: true
+    description: welcome-kits is the original claim
+    failMessage: The claim welcome-kits was deleted and recreated. The task asked to keep it.
+    script: |
+      [ "$(kubectl -n mt-onboarding get pvc welcome-kits -o jsonpath='{.metadata.uid}')" = "$(kubectl -n mt-onboarding get configmap claim-uid -o jsonpath='{.data.uid}')" ]
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: storage.k8s.io/v1
+  kind: StorageClass
+  metadata:
+    name: mt-standard
+    annotations:
+      storageclass.kubernetes.io/is-default-class: "true"
+  provisioner: rancher.io/local-path
+  reclaimPolicy: Delete
+  volumeBindingMode: WaitForFirstConsumer
+  YAML
+  # The claim gets the new default class within a resync; setting it on the still-unset claim is the same change.
+  timeout 30 sh -c 'until [ -n "$(kubectl -n mt-onboarding get pvc welcome-kits -o jsonpath={.spec.storageClassName})" ]; do sleep 2; done' \
+    || kubectl -n mt-onboarding patch pvc welcome-kits -p '{"spec":{"storageClassName":"mt-standard"}}'
+  # The scheduler may retry the waiting pod only when it next flushes its unschedulable queue (up to 5 minutes).
+  kubectl -n mt-onboarding wait pod/kit-builder --for=condition=Ready --timeout=330s
+wrong:
+  - title: The class created, but not made the default
+    fails: default
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: mt-standard
+      provisioner: rancher.io/local-path
+      volumeBindingMode: WaitForFirstConsumer
+      YAML

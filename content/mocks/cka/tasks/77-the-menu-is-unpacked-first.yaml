@@ -1,0 +1,123 @@
+format: task
+id: cka-mt-the-menu-is-unpacked-first
+title: The café menu is unpacked before nginx starts
+competency: cka/storage/manage-persistent-volumes-persistent-volume
+difficulty: normal
+points: 6
+minutes: 7
+images: [busybox:1.37, nginx:1.29-alpine, rancher/mirrored-library-busybox:1.37.0]
+doc:
+  title: "Kubernetes docs: Init containers"
+  url: https://kubernetes.io/docs/concepts/workloads/pods/init-containers/
+setup: |
+  kubectl create namespace mt-cafe
+body: |
+  In the namespace `mt-cafe`:
+
+  1. Create a claim `menu-site` (`32Mi`, `ReadWriteOnce`, class `local-path`).
+  2. Create a Deployment `cafe-menu` (1 replica, pods labelled `app=cafe-menu`) whose pod has:
+     - an **init container** `unpack` (image `busybox:1.37`) that runs
+       `sh -c 'echo "<h1>Larkspur cafe: soup of the day</h1>" > /site/index.html'` with the claim at `/site`;
+     - the container `web` (image `nginx:1.29-alpine`) with the claim at `/usr/share/nginx/html`.
+
+  nginx must serve the page the init container wrote.
+hints:
+  - "Init containers run to completion before the app containers start, and can share volumes with them."
+checks:
+  - id: init
+    description: The pod has the init container unpack and the claim menu-site in both containers
+    failMessage: The Deployment cafe-menu has no init container unpack, or the claim menu-site is not mounted at /site in it and at /usr/share/nginx/html in web.
+    script: |
+      kubectl -n mt-cafe get deployment cafe-menu -o json | jq -e '.spec.template.spec as $s
+        | [$s.volumes[] | select(.persistentVolumeClaim.claimName == "menu-site") | .name] as $v
+        | ([$s.initContainers[]? | select(.name == "unpack") | .volumeMounts[] | select(.mountPath == "/site" and (.name | IN($v[])))] | length == 1)
+          and ([$s.containers[] | select(.name == "web") | .volumeMounts[] | select(.mountPath == "/usr/share/nginx/html" and (.name | IN($v[])))] | length == 1)' >/dev/null
+  - id: serves
+    description: nginx serves the café menu
+    failMessage: The cafe-menu pod does not serve the page the init container wrote.
+    wait: 90s
+    script: |
+      pod=$(kubectl -n mt-cafe get pods -l app=cafe-menu --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+      kubectl -n mt-cafe exec "$pod" -c web -- wget -qO- http://127.0.0.1/ | grep -q 'soup of the day'
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: menu-site
+    namespace: mt-cafe
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: local-path
+    resources:
+      requests:
+        storage: 32Mi
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: cafe-menu
+    namespace: mt-cafe
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: cafe-menu }
+    template:
+      metadata:
+        labels: { app: cafe-menu }
+      spec:
+        terminationGracePeriodSeconds: 1
+        initContainers:
+          - name: unpack
+            image: busybox:1.37
+            command: ["sh", "-c", "echo '<h1>Larkspur cafe: soup of the day</h1>' > /site/index.html"]
+            volumeMounts: [{ name: site, mountPath: /site }]
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts: [{ name: site, mountPath: /usr/share/nginx/html }]
+        volumes:
+          - name: site
+            persistentVolumeClaim: { claimName: menu-site }
+  YAML
+  kubectl -n mt-cafe rollout status deployment/cafe-menu --timeout=150s
+wrong:
+  - title: No init container, so nginx serves an empty volume
+    fails: init
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: menu-site
+        namespace: mt-cafe
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 32Mi
+      ---
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: cafe-menu
+        namespace: mt-cafe
+      spec:
+        replicas: 1
+        selector:
+          matchLabels: { app: cafe-menu }
+        template:
+          metadata:
+            labels: { app: cafe-menu }
+          spec:
+            terminationGracePeriodSeconds: 1
+            containers:
+              - name: web
+                image: nginx:1.29-alpine
+                volumeMounts: [{ name: site, mountPath: /usr/share/nginx/html }]
+            volumes:
+              - name: site
+                persistentVolumeClaim: { claimName: menu-site }
+      YAML
+      kubectl -n mt-cafe rollout status deployment/cafe-menu --timeout=150s

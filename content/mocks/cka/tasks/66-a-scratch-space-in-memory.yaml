@@ -1,0 +1,92 @@
+format: task
+id: cka-mt-a-scratch-space-in-memory
+title: A scratch space in memory for the thumbnailer
+competency: cka/storage/configure-volume-types-access-modes
+difficulty: normal
+points: 5
+minutes: 6
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Volumes, emptyDir"
+  url: https://kubernetes.io/docs/concepts/storage/volumes/#emptydir
+setup: |
+  kubectl create namespace mt-thumbs
+body: |
+  Create a pod `thumbnailer` in the namespace `mt-thumbs` with two containers that share one volume:
+
+  - Volume `scratch`: an `emptyDir` kept **in memory** (tmpfs), limited to `64Mi`.
+  - Container `resizer`, image `busybox:1.37`, command `sh -c 'while true; do date > /scratch/last-run; sleep 5; done'`,
+    with `scratch` at `/scratch`.
+  - Container `uploader`, image `busybox:1.37`, command `sleep 1d`, with `scratch` at `/incoming`.
+
+  `uploader` must see the file `last-run` that `resizer` writes.
+hints:
+  - "`emptyDir.medium: Memory` puts the volume in RAM; `sizeLimit` caps it."
+checks:
+  - id: volume
+    description: scratch is a 64Mi in-memory emptyDir mounted in both containers
+    failMessage: The pod thumbnailer has no 64Mi in-memory emptyDir named scratch mounted at /scratch in resizer and /incoming in uploader.
+    script: |
+      kubectl -n mt-thumbs get pod thumbnailer -o json | jq -e '
+        ([.spec.volumes[] | select(.name == "scratch" and .emptyDir.medium == "Memory" and .emptyDir.sizeLimit == "64Mi")] | length == 1)
+        and ([.spec.containers[] | select(.name == "resizer") | .volumeMounts[] | select(.name == "scratch" and .mountPath == "/scratch")] | length == 1)
+        and ([.spec.containers[] | select(.name == "uploader") | .volumeMounts[] | select(.name == "scratch" and .mountPath == "/incoming")] | length == 1)' >/dev/null
+  - id: shared
+    description: uploader sees the file resizer writes, on a tmpfs
+    failMessage: The container uploader cannot read /incoming/last-run, or /incoming is not a tmpfs.
+    wait: 60s
+    script: |
+      kubectl -n mt-thumbs exec thumbnailer -c uploader -- test -s /incoming/last-run
+      kubectl -n mt-thumbs exec thumbnailer -c uploader -- grep -q ' /incoming tmpfs ' /proc/mounts
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: thumbnailer
+    namespace: mt-thumbs
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: resizer
+        image: busybox:1.37
+        command: ["sh", "-c", "while true; do date > /scratch/last-run; sleep 5; done"]
+        volumeMounts: [{ name: scratch, mountPath: /scratch }]
+      - name: uploader
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        volumeMounts: [{ name: scratch, mountPath: /incoming }]
+    volumes:
+      - name: scratch
+        emptyDir:
+          medium: Memory
+          sizeLimit: 64Mi
+  YAML
+  kubectl -n mt-thumbs wait pod/thumbnailer --for=condition=Ready --timeout=120s
+wrong:
+  - title: An emptyDir on the node's disk
+    fails: volume
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: thumbnailer
+        namespace: mt-thumbs
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: resizer
+            image: busybox:1.37
+            command: ["sh", "-c", "while true; do date > /scratch/last-run; sleep 5; done"]
+            volumeMounts: [{ name: scratch, mountPath: /scratch }]
+          - name: uploader
+            image: busybox:1.37
+            command: ["sleep", "1d"]
+            volumeMounts: [{ name: scratch, mountPath: /incoming }]
+        volumes:
+          - name: scratch
+            emptyDir:
+              sizeLimit: 64Mi
+      YAML
+      kubectl -n mt-thumbs wait pod/thumbnailer --for=condition=Ready --timeout=120s

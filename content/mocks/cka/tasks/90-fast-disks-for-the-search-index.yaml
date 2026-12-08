@@ -1,0 +1,100 @@
+format: task
+id: cka-mt-fast-disks-for-the-search-index
+title: Only a fast disk for the search index
+competency: cka/storage/configure-volume-types-access-modes
+difficulty: difficult
+points: 7
+minutes: 8
+doc:
+  title: "Kubernetes docs: Persistent Volumes, selector"
+  url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#selector
+setup: |
+  kubectl create namespace mt-search
+  for v in "a hdd 200Mi ReadWriteOnce" "b ssd 150Mi ReadOnlyMany" "c nvme 80Mi ReadWriteOnce" "d ssd 300Mi ReadWriteOnce" "e hdd 120Mi ReadWriteOnce"; do
+    set -- $v
+    kubectl apply -f - <<YAML
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: mt-search-disk-$1
+    labels: { media: $2, zone: shelf-$1 }
+  spec:
+    capacity: { storage: $3 }
+    accessModes: [$4]
+    storageClassName: mt-search
+    hostPath: { path: /opt/mt-search-disk-$1, type: DirectoryOrCreate }
+  YAML
+  done
+body: |
+  The search index needs a fast disk. Five volumes of the class `mt-search` exist, labelled with their `media`:
+  `hdd`, `ssd` or `nvme`.
+
+  In the namespace `mt-search`, create a claim `search-index` of class `mt-search` that asks for `100Mi`,
+  `ReadWriteOnce`, and accepts **any** volume whose `media` label is `ssd` **or** `nvme`, using a label selector
+  (not a volume name). It must end up `Bound`.
+
+  Then write the name of the volume it was bound to into `~/mt-search/index-volume.txt`.
+hints:
+  - "`selector.matchExpressions` with the operator `In` takes a list of values."
+  - "The volume must also offer the claim's size and access mode: work out which one can match."
+checks:
+  - id: selector
+    description: search-index selects media In [ssd, nvme] and asks for 100Mi ReadWriteOnce
+    failMessage: The claim search-index does not ask for 100Mi ReadWriteOnce of class mt-search with a matchExpressions selector media In (ssd, nvme), or names a volume.
+    script: |
+      kubectl -n mt-search get pvc search-index -o json | jq -e '
+        .spec.storageClassName == "mt-search" and .spec.resources.requests.storage == "100Mi" and .spec.accessModes == ["ReadWriteOnce"]
+        and ([.spec.selector.matchExpressions[]? | select(.key == "media" and .operator == "In" and ((.values | sort) == ["nvme", "ssd"]))] | length == 1)
+        and ((.spec.selector.matchLabels // {}) == {})' >/dev/null
+  - id: bound
+    description: search-index is bound to the only fitting fast volume
+    failMessage: The claim search-index is not Bound to mt-search-disk-d, the only fast volume that is big enough and ReadWriteOnce.
+    wait: 30s
+    script: |
+      [ "$(kubectl -n mt-search get pvc search-index -o jsonpath='{.spec.volumeName}/{.status.phase}')" = mt-search-disk-d/Bound ]
+  - id: answer
+    runIn: workstation
+    description: index-volume.txt names the bound volume
+    failMessage: ~/mt-search/index-volume.txt does not hold the name of the volume search-index is bound to.
+    script: |
+      [ "$(sed 's/\r$//; s/[[:space:]]*$//' /home/candidate/mt-search/index-volume.txt | sed '/^$/d')" = mt-search-disk-d ]
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: search-index
+    namespace: mt-search
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: mt-search
+    selector:
+      matchExpressions:
+        - key: media
+          operator: In
+          values: [ssd, nvme]
+    resources: { requests: { storage: 100Mi } }
+  YAML
+  timeout 60 sh -c 'until [ "$(kubectl -n mt-search get pvc search-index -o jsonpath="{.status.phase}")" = Bound ]; do sleep 1; done'
+  mkdir -p ~/mt-search
+  kubectl -n mt-search get pvc search-index -o jsonpath='{.spec.volumeName}{"\n"}' > ~/mt-search/index-volume.txt
+wrong:
+  - title: Only ssd, by matchLabels
+    fails: selector
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: search-index
+        namespace: mt-search
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: mt-search
+        selector:
+          matchLabels: { media: ssd }
+        resources: { requests: { storage: 100Mi } }
+      YAML
+      timeout 60 sh -c 'until [ "$(kubectl -n mt-search get pvc search-index -o jsonpath="{.status.phase}")" = Bound ]; do sleep 1; done'
+      mkdir -p ~/mt-search
+      kubectl -n mt-search get pvc search-index -o jsonpath='{.spec.volumeName}{"\n"}' > ~/mt-search/index-volume.txt

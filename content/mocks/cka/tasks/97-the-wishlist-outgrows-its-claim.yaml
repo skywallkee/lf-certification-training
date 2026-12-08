@@ -1,0 +1,144 @@
+format: task
+id: cka-mt-the-wishlist-outgrows-its-claim
+title: The wishlist service outgrows its claim
+competency: cka/storage/manage-persistent-volumes-persistent-volume
+difficulty: difficult
+points: 9
+minutes: 11
+images: [busybox:1.37, rancher/mirrored-library-busybox:1.37.0]
+doc:
+  title: "Kubernetes docs: Expanding Persistent Volumes Claims"
+  url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#expanding-persistent-volumes-claims
+setup: |
+  kubectl create namespace mt-wishlist
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: wishlist-v1
+    namespace: mt-wishlist
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: local-path
+    resources: { requests: { storage: 32Mi } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: wishlist
+    namespace: mt-wishlist
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: wishlist }
+    template:
+      metadata:
+        labels: { app: wishlist }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: wishlist
+            image: busybox:1.37
+            command: ["sleep", "1d"]
+            volumeMounts: [{ name: data, mountPath: /data }]
+        volumes:
+          - name: data
+            persistentVolumeClaim: { claimName: wishlist-v1 }
+  YAML
+  kubectl -n mt-wishlist rollout status deployment/wishlist --timeout=150s
+  pod=$(kubectl -n mt-wishlist get pods -l app=wishlist -o jsonpath='{.items[0].metadata.name}')
+  kubectl -n mt-wishlist exec "$pod" -- sh -c "mkdir -p /data/lists && echo 'red scarf' > /data/lists/ana.txt && echo 'tea set' > /data/lists/ben.txt"
+body: |
+  The Deployment `wishlist` in the namespace `mt-wishlist` keeps its data on the claim `wishlist-v1` (32Mi). It needs
+  more room, and its class `local-path` cannot expand volumes.
+
+  Move the service to a new claim `wishlist-v2` (`128Mi`, `ReadWriteOnce`, class `local-path`):
+
+  - every file on `wishlist-v1` must be on `wishlist-v2`, in the same folders;
+  - the Deployment must run with `wishlist-v2` as its volume `data`;
+  - delete `wishlist-v1` when you are done.
+hints:
+  - "Stop the service first (scale to 0) so nothing writes during the copy."
+  - "A one-off pod or Job that mounts both claims can copy with `cp -a /old/. /new/`."
+checks:
+  - id: switched
+    description: wishlist runs with wishlist-v2 as its data volume
+    failMessage: The Deployment wishlist does not run 1 ready replica with the claim wishlist-v2 as its volume data.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-wishlist get deployment wishlist -o jsonpath='{.spec.template.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}/{.status.readyReplicas}')" = wishlist-v2/1 ]
+      kubectl -n mt-wishlist get pvc wishlist-v2 -o json | jq -e '.spec.resources.requests.storage == "128Mi" and .spec.storageClassName == "local-path" and .status.phase == "Bound"' >/dev/null
+  - id: data
+    description: The wish lists are on the new volume
+    failMessage: The running wishlist pod does not see both wish lists under /data/lists.
+    wait: 60s
+    script: |
+      pod=$(kubectl -n mt-wishlist get pods -l app=wishlist --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+      [ "$(kubectl -n mt-wishlist exec "$pod" -- cat /data/lists/ana.txt)" = 'red scarf' ]
+      [ "$(kubectl -n mt-wishlist exec "$pod" -- cat /data/lists/ben.txt)" = 'tea set' ]
+  - id: old-gone
+    description: wishlist-v1 is deleted
+    failMessage: The claim wishlist-v1 still exists.
+    wait: 30s
+    script: |
+      ! kubectl -n mt-wishlist get pvc wishlist-v1 >/dev/null 2>&1
+solution: |
+  kubectl -n mt-wishlist scale deployment wishlist --replicas=0
+  kubectl -n mt-wishlist wait pod -l app=wishlist --for=delete --timeout=60s
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: wishlist-v2
+    namespace: mt-wishlist
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: local-path
+    resources: { requests: { storage: 128Mi } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: copy-wishlists
+    namespace: mt-wishlist
+  spec:
+    restartPolicy: Never
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: copy
+        image: busybox:1.37
+        command: ["sh", "-c", "cp -a /old/. /new/"]
+        volumeMounts:
+          - { name: old, mountPath: /old }
+          - { name: new, mountPath: /new }
+    volumes:
+      - name: old
+        persistentVolumeClaim: { claimName: wishlist-v1 }
+      - name: new
+        persistentVolumeClaim: { claimName: wishlist-v2 }
+  YAML
+  timeout 150 sh -c 'until [ "$(kubectl -n mt-wishlist get pod copy-wishlists -o jsonpath="{.status.phase}")" = Succeeded ]; do sleep 2; done'
+  kubectl -n mt-wishlist delete pod copy-wishlists --wait
+  kubectl -n mt-wishlist patch deployment wishlist --type=json -p '[{"op":"replace","path":"/spec/template/spec/volumes/0/persistentVolumeClaim/claimName","value":"wishlist-v2"},{"op":"replace","path":"/spec/replicas","value":1}]'
+  kubectl -n mt-wishlist rollout status deployment/wishlist --timeout=150s
+  kubectl -n mt-wishlist delete pvc wishlist-v1 --wait
+wrong:
+  - title: Switched to the new claim without copying
+    fails: data
+    script: |
+      kubectl -n mt-wishlist scale deployment wishlist --replicas=0
+      kubectl -n mt-wishlist wait pod -l app=wishlist --for=delete --timeout=60s
+      kubectl -n mt-wishlist delete pvc wishlist-v1 --wait
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: wishlist-v2
+        namespace: mt-wishlist
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources: { requests: { storage: 128Mi } }
+      YAML
+      kubectl -n mt-wishlist patch deployment wishlist --type=json -p '[{"op":"replace","path":"/spec/template/spec/volumes/0/persistentVolumeClaim/claimName","value":"wishlist-v2"},{"op":"replace","path":"/spec/replicas","value":1}]'
+      kubectl -n mt-wishlist rollout status deployment/wishlist --timeout=150s

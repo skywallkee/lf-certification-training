@@ -70,6 +70,12 @@ until apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-i
   echo "apt: attempt $n/$attempts failed, retrying in ${delay}s" >&2
   rm -rf /var/lib/apt/lists/*; sleep "$delay"; n=$((n + 1)) delay=$((delay * 2))
 done
+# kind ships only the CNI plugins kindnet needs (ptp, host-local, loopback, portmap). Flannel delegates to the
+# bridge plugin, so take that one binary out of Debian's package, without installing the package (no units, no
+# scripts) and without replacing kind's own binaries.
+(cd /tmp && apt-get download containernetworking-plugins && dpkg-deb -x containernetworking-plugins_*.deb cni-deb)
+cp -n /tmp/cni-deb/usr/lib/cni/bridge /opt/cni/bin/bridge
+rm -rf /tmp/cni-deb /tmp/containernetworking-plugins_*.deb
 apt-get clean
 rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/log/apt/* /var/log/dpkg.log
 SH

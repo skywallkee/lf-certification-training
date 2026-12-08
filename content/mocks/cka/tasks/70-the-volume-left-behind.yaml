@@ -1,0 +1,128 @@
+format: task
+id: cka-mt-the-volume-left-behind
+title: Bind the volume left behind
+competency: cka/storage/manage-persistent-volumes-persistent-volume
+difficulty: normal
+points: 6
+minutes: 7
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Persistent Volumes, reclaiming"
+  url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#retain
+setup: |
+  kubectl create namespace mt-loyalty
+  timeout 60 sh -c 'until kubectl -n mt-loyalty get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: mt-loyalty-points-pv
+  spec:
+    capacity:
+      storage: 80Mi
+    accessModes: [ReadWriteOnce]
+    persistentVolumeReclaimPolicy: Retain
+    storageClassName: mt-loyalty
+    hostPath:
+      path: /opt/mt-loyalty-points
+      type: DirectoryOrCreate
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: points-old
+    namespace: mt-loyalty
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: mt-loyalty
+    resources:
+      requests:
+        storage: 80Mi
+  ---
+  apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: seed-points
+    namespace: mt-loyalty
+  spec:
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: seed
+            image: busybox:1.37
+            command: ["sh", "-c", "echo 'member-4411 1250' > /points/balances.txt"]
+            volumeMounts: [{ name: points, mountPath: /points }]
+        volumes:
+          - name: points
+            persistentVolumeClaim: { claimName: points-old }
+  YAML
+  kubectl -n mt-loyalty wait job/seed-points --for=condition=Complete --timeout=120s
+  kubectl -n mt-loyalty delete job seed-points --wait
+  kubectl -n mt-loyalty delete pvc points-old --wait
+  timeout 60 sh -c 'until [ "$(kubectl get pv mt-loyalty-points-pv -o jsonpath="{.status.phase}")" = Released ]; do sleep 1; done'
+body: |
+  The claim of the loyalty points was deleted by mistake. Its volume `mt-loyalty-points-pv` was kept (reclaim
+  policy `Retain`), with the balances still on it, but it is now `Released` and no new claim binds to it.
+
+  In the namespace `mt-loyalty`, create a claim `loyalty-points` (`80Mi`, `ReadWriteOnce`, class `mt-loyalty`) and
+  make it bind to `mt-loyalty-points-pv`. Keep the data on the volume: do not delete or recreate the volume.
+hints:
+  - "A Released volume still names its old claim in `spec.claimRef`."
+  - "Removing that reference makes the volume Available again."
+checks:
+  - id: bound
+    description: loyalty-points is bound to mt-loyalty-points-pv
+    failMessage: The claim loyalty-points in mt-loyalty is not Bound to mt-loyalty-points-pv.
+    wait: 30s
+    script: |
+      [ "$(kubectl -n mt-loyalty get pvc loyalty-points -o jsonpath='{.spec.volumeName}/{.status.phase}')" = mt-loyalty-points-pv/Bound ]
+  - id: data-kept
+    description: The balances are still on the volume
+    failMessage: The volume mt-loyalty-points-pv no longer holds balances.txt. Was it recreated?
+    script: |
+      n="mt-probe-$$"
+      trap 'kubectl -n mt-loyalty delete pod "$n" --ignore-not-found --wait=false >/dev/null 2>&1' EXIT
+      kubectl -n mt-loyalty apply -f - >/dev/null <<YAML
+      apiVersion: v1
+      kind: Pod
+      metadata: { name: $n }
+      spec:
+        terminationGracePeriodSeconds: 0
+        containers: [{ name: p, image: busybox:1.37, command: [sleep, "300"], volumeMounts: [{ name: v, mountPath: /points }] }]
+        volumes: [{ name: v, persistentVolumeClaim: { claimName: loyalty-points } }]
+      YAML
+      kubectl -n mt-loyalty wait pod "$n" --for=condition=Ready --timeout=60s >/dev/null
+      kubectl -n mt-loyalty exec "$n" -- cat /points/balances.txt | grep -q 'member-4411 1250'
+solution: |
+  kubectl patch pv mt-loyalty-points-pv --type=json -p '[{"op":"remove","path":"/spec/claimRef"}]'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: loyalty-points
+    namespace: mt-loyalty
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: mt-loyalty
+    resources:
+      requests:
+        storage: 80Mi
+  YAML
+wrong:
+  - title: A new claim, with the volume still Released
+    fails: bound
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: loyalty-points
+        namespace: mt-loyalty
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: mt-loyalty
+        resources:
+          requests:
+            storage: 80Mi
+      YAML
