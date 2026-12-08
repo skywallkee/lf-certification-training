@@ -1,0 +1,76 @@
+format: task
+id: cka-mt-the-control-plane-that-went-quiet
+title: The control plane that went quiet
+competency: cka/troubleshooting/troubleshoot-cluster-components
+difficulty: difficult
+points: 9
+minutes: 12
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Troubleshooting Clusters"
+  url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+setup: |
+  kubectl create namespace mt-tdc-park
+  ssh {{controlplane}} 'mkdir -p /etc/kubernetes/parked && mv /etc/kubernetes/manifests/kube-scheduler.yaml /etc/kubernetes/parked/'
+  timeout 120 sh -c 'while kubectl -n kube-system get pods -l component=kube-scheduler -o name | grep -q pod; do sleep 2; done'
+  ssh {{controlplane}} 'systemctl stop kubelet'
+  timeout 150 sh -c 'until kubectl get node controlplane -o jsonpath="{.status.conditions[?(@.type==\"Ready\")].status}" | grep -qv True; do sleep 3; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: returns-api
+    namespace: mt-tdc-park
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: returns-api }
+    template:
+      metadata:
+        labels: { app: returns-api }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: main
+            image: nginx:1.29-alpine
+  YAML
+body: |
+  After a maintenance window on `{{controlplane}}`, the node `{{controlplane}}` shows `NotReady` and the new Deployment `returns-api` in `mt-tdc-park` has
+  only Pending pods. A colleague "parked" some files under `/etc/kubernetes/parked` during the work.
+
+  Bring the control plane back to normal (`ssh {{controlplane}}`, then `sudo`), so the node is Ready, the default scheduler runs as a
+  static pod again, and `returns-api` runs 2 replicas.
+hints:
+  - "Pending pods with no events mean nobody tried to schedule them."
+  - "`systemctl status kubelet` on the node."
+checks:
+  - id: node
+    description: the node controlplane is Ready
+    failMessage: "The node controlplane is not Ready."
+    wait: 120s
+    script: |
+      kubectl get node controlplane -o json | jq -e 'any(.status.conditions[]; .type == "Ready" and .status == "True")' >/dev/null
+  - id: sched
+    description: the scheduler runs as a static pod
+    failMessage: "There is no ready kube-scheduler static pod."
+    wait: 120s
+    script: |
+      ssh {{controlplane}} 'test -f /etc/kubernetes/manifests/kube-scheduler.yaml'
+      kubectl -n kube-system get pods -l component=kube-scheduler -o json | jq -e '.items[0].status.containerStatuses[0].ready == true' >/dev/null
+  - id: ready
+    description: returns-api runs 2 replicas
+    failMessage: "returns-api does not run 2 ready replicas."
+    wait: 120s
+    script: |
+      kubectl -n mt-tdc-park get deployment returns-api -o json | jq -e '.status.readyReplicas == 2 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0' >/dev/null
+solution: |
+  ssh {{controlplane}} 'sudo systemctl start kubelet; sudo mv /etc/kubernetes/parked/kube-scheduler.yaml /etc/kubernetes/manifests/'
+  kubectl wait --for=condition=Ready node/controlplane --timeout=120s
+  kubectl -n mt-tdc-park rollout status deployment/returns-api --timeout=150s
+wrong:
+  - title: Kubelet only
+    fails: sched
+    script: |
+      ssh {{controlplane}} 'sudo systemctl start kubelet'

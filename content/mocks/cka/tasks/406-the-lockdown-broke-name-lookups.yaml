@@ -1,0 +1,134 @@
+format: task
+id: cka-mt-the-lockdown-broke-name-lookups
+title: The lockdown broke name lookups
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: normal
+points: 6
+minutes: 7
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Network Policies (egress)"
+  url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+setup: |
+  kubectl create namespace mt-net-egress
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: tax-api-echo
+    namespace: mt-net-egress
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=tax-api path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: tax-api
+    namespace: mt-net-egress
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: tax-api }
+    template:
+      metadata:
+        labels: { app: tax-api }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: tax-api-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: tax-api
+    namespace: mt-net-egress
+  spec:
+    selector: { app: tax-api }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-net-egress rollout status deployment/tax-api --timeout=150s
+  timeout 60 sh -c 'until kubectl -n mt-net-egress get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-net-egress run billing --image=busybox:1.37 --labels=app=billing -- sleep 1d
+  kubectl -n mt-net-egress wait --for=condition=Ready pod/billing --timeout=90s
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: billing-egress
+    namespace: mt-net-egress
+  spec:
+    podSelector: { matchLabels: { app: billing } }
+    policyTypes: [Egress]
+    egress:
+      - to: [{ podSelector: { matchLabels: { app: tax-api } } }]
+        ports: [{ port: 80, protocol: TCP }]
+  YAML
+body: |
+  The policy `billing-egress` in `mt-net-egress` should let the pod `billing` call `http://tax-api` and nothing else. Since it
+  was applied, `billing` can't reach `tax-api` by name, although calls to the pod IP work. Fix the policy so `billing`
+  reaches `tax-api` by name, while other egress (for example to the internet or other pods) stays blocked.
+hints:
+  - "Name lookups go to the cluster DNS (namespace `kube-system`, pods `k8s-app=kube-dns`) on port 53, UDP and TCP."
+checks:
+  - id: works
+    description: billing reaches tax-api by name, not more
+    failMessage: "billing cannot reach http://tax-api, or it can reach other pods."
+    wait: 60s
+    script: |
+      kubectl -n mt-net-egress exec billing -- wget -qO- -T 3 http://tax-api/ | grep -q app=tax-api
+      ip=$(kubectl -n kube-system get pods -l k8s-app=kube-dns -o jsonpath='{.items[0].status.podIP}')
+      if kubectl -n mt-net-egress exec billing -- wget -qO- -T 3 http://kubernetes.default.svc:443 >/dev/null 2>&1; then exit 1; fi
+      if kubectl -n mt-net-egress exec billing -- wget -qO- -T 3 "http://$ip:9153/metrics" >/dev/null 2>&1; then exit 1; fi
+  - id: policy
+    description: the policy still limits egress
+    failMessage: "The policy billing-egress no longer limits egress of billing."
+    script: |
+      kubectl -n mt-net-egress get networkpolicy billing-egress -o json | jq -e '(.spec.policyTypes | index("Egress")) and (.spec.egress | length >= 1) and all(.spec.egress[]; (.to // []) | length > 0)' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: billing-egress
+    namespace: mt-net-egress
+  spec:
+    podSelector: { matchLabels: { app: billing } }
+    policyTypes: [Egress]
+    egress:
+      - to: [{ podSelector: { matchLabels: { app: tax-api } } }]
+        ports: [{ port: 80, protocol: TCP }]
+      - to:
+          - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+            podSelector: { matchLabels: { k8s-app: kube-dns } }
+        ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+  YAML
+wrong:
+  - title: All egress allowed
+    fails: policy
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: billing-egress
+        namespace: mt-net-egress
+      spec:
+        podSelector: { matchLabels: { app: billing } }
+        policyTypes: [Egress]
+        egress: [{}]
+      YAML

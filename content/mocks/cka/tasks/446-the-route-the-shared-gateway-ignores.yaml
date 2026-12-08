@@ -1,0 +1,143 @@
+format: task
+id: cka-mt-the-route-the-shared-gateway-ignores
+title: The route the shared Gateway ignores
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: difficult
+points: 8
+minutes: 10
+images: [nginx:1.29-alpine, busybox:1.37, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Gateway API docs: Cross-namespace routing"
+  url: https://gateway-api.sigs.k8s.io/guides/multiple-ns/
+setup: |
+  kubectl create namespace mt-tdn-gw
+  kubectl create namespace mt-tdn-vouch
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: shared-gw
+    namespace: mt-tdn-gw
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: web
+        protocol: HTTP
+        port: 80
+        hostname: "*.larkspur.example"
+        allowedRoutes:
+          namespaces:
+            from: Selector
+            selector:
+              matchLabels: { shared-gateway-access: "true" }
+  YAML
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: vouchers-echo
+    namespace: mt-tdn-vouch
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=vouchers path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: vouchers
+    namespace: mt-tdn-vouch
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: vouchers }
+    template:
+      metadata:
+        labels: { app: vouchers }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: vouchers-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: vouchers
+    namespace: mt-tdn-vouch
+  spec:
+    selector: { app: vouchers }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-tdn-vouch rollout status deployment/vouchers --timeout=150s
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: vouchers
+    namespace: mt-tdn-vouch
+  spec:
+    parentRefs:
+      - name: shared-gw
+        namespace: mt-tdn-gw
+        sectionName: http-public
+    hostnames: [vouchers.larkspur.example]
+    rules:
+      - backendRefs:
+          - { name: vouchers, port: 80 }
+  YAML
+body: |
+  The platform team runs the shared Gateway `shared-gw` in `mt-tdn-gw`. The voucher team's HTTPRoute `vouchers` in `mt-tdn-vouch`
+  should publish `vouchers.larkspur.example`, but `curl -H "Host: vouchers.larkspur.example" http://{{cluster}}/` returns 404.
+
+  Make the route work. Don't change the Gateway; the platform team grants access to namespaces through labels.
+hints:
+  - "`kubectl describe httproute vouchers` shows the status of each parent."
+  - "Read the Gateway's `allowedRoutes` and the listener names."
+checks:
+  - id: works
+    description: the voucher site answers
+    failMessage: "A request for vouchers.larkspur.example does not reach vouchers."
+    wait: 90s
+    script: |
+      curl -s -m 5 -H 'Host: vouchers.larkspur.example' http://{{cluster}}/ | grep -q app=vouchers
+  - id: gw
+    description: the Gateway is unchanged
+    failMessage: "The Gateway shared-gw was changed."
+    script: |
+      kubectl -n mt-tdn-gw get gateway shared-gw -o json | jq -e '.spec.listeners[0].name == "web" and .spec.listeners[0].allowedRoutes.namespaces.from == "Selector"' >/dev/null
+solution: |
+  kubectl label namespace mt-tdn-vouch shared-gateway-access=true
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: vouchers
+    namespace: mt-tdn-vouch
+  spec:
+    parentRefs:
+      - name: shared-gw
+        namespace: mt-tdn-gw
+        sectionName: web
+    hostnames: [vouchers.larkspur.example]
+    rules:
+      - backendRefs:
+          - { name: vouchers, port: 80 }
+  YAML
+wrong:
+  - title: Label only
+    fails: works
+    script: |
+      kubectl label namespace mt-tdn-vouch shared-gateway-access=true

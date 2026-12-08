@@ -1,0 +1,84 @@
+format: task
+id: cka-mt-the-queue-peers-cannot-find-each-other
+title: The queue peers cannot find each other
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: normal
+points: 5
+minutes: 6
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: StatefulSets (stable network ID)"
+  url: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#stable-network-id
+setup: |
+  kubectl create namespace mt-net-headless
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata:
+    name: queue
+    namespace: mt-net-headless
+  spec:
+    serviceName: queue-peers
+    replicas: 2
+    selector:
+      matchLabels: { app: queue }
+    template:
+      metadata:
+        labels: { app: queue }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: q
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: queue
+    namespace: mt-net-headless
+  spec:
+    selector: { app: queue }
+    ports: [{ port: 80 }]
+  YAML
+  kubectl -n mt-net-headless rollout status statefulset/queue --timeout=150s
+  timeout 60 sh -c 'until kubectl -n mt-net-headless get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-net-headless run client --image=busybox:1.37 --labels=role=client -- sleep 1d
+  kubectl -n mt-net-headless wait --for=condition=Ready pod/client --timeout=90s
+body: |
+  The StatefulSet `queue` in `mt-net-headless` needs each replica to be reachable by its own DNS name, such as
+  `queue-0.queue-peers.mt-net-headless.svc.cluster.local`, but these names don't resolve. Fix it without changing the StatefulSet or
+  the existing Service `queue`.
+hints:
+  - "The StatefulSet's `serviceName` must name a **headless** Service (`clusterIP: None`) that selects its pods."
+checks:
+  - id: dns
+    description: each replica has a DNS name
+    failMessage: "queue-0 and queue-1 are not reachable by their names under queue-peers."
+    wait: 90s
+    script: |
+      kubectl -n mt-net-headless exec client -- wget -qO- -T 3 http://queue-0.queue-peers.mt-net-headless.svc.cluster.local/ | grep -qi nginx
+      kubectl -n mt-net-headless exec client -- wget -qO- -T 3 http://queue-1.queue-peers.mt-net-headless.svc.cluster.local/ | grep -qi nginx
+  - id: kept
+    description: the StatefulSet and Service queue are unchanged
+    failMessage: "The StatefulSet queue or the Service queue changed."
+    script: |
+      [ "$(kubectl -n mt-net-headless get statefulset queue -o jsonpath='{.spec.serviceName}')" = queue-peers ]
+      [ "$(kubectl -n mt-net-headless get service queue -o jsonpath='{.spec.clusterIP}')" != None ]
+      [ "$(kubectl -n mt-net-headless get service queue-peers -o jsonpath='{.spec.clusterIP}')" = None ]
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: queue-peers
+    namespace: mt-net-headless
+  spec:
+    clusterIP: None
+    selector: { app: queue }
+    ports: [{ port: 80 }]
+  YAML
+wrong:
+  - title: A normal Service
+    fails: dns
+    script: |
+      kubectl -n mt-net-headless expose statefulset queue --name=queue-peers --port=80

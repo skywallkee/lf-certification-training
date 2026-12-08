@@ -1,0 +1,90 @@
+format: task
+id: cka-mt-two-apps-one-host-port
+title: Two apps, one host port
+competency: cka/troubleshooting/troubleshoot-clusters-nodes
+difficulty: normal
+points: 5
+minutes: 6
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Configuration Best Practices (hostPort)"
+  url: https://kubernetes.io/docs/concepts/configuration/overview/#services
+setup: |
+  kubectl create namespace mt-fix-hostport
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: scale-gateway
+    namespace: mt-fix-hostport
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: scale-gateway }
+    template:
+      metadata:
+        labels: { app: scale-gateway }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: main
+            image: nginx:1.29-alpine
+            ports: [{ containerPort: 80, hostPort: 18080 }]
+  YAML
+  kubectl -n mt-fix-hostport rollout status deployment/scale-gateway --timeout=120s
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: label-gateway
+    namespace: mt-fix-hostport
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: label-gateway }
+    template:
+      metadata:
+        labels: { app: label-gateway }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: main
+            image: nginx:1.29-alpine
+            ports: [{ containerPort: 80, hostPort: 18080 }]
+  YAML
+body: |
+  In `mt-fix-hostport`, `scale-gateway` runs but `label-gateway` stays Pending on this single-node cluster. Nothing outside the
+  cluster uses `label-gateway`'s host port; other apps reach it through a Service. Fix `label-gateway` so it runs (leave
+  `scale-gateway` alone), and expose it as a ClusterIP Service `label-gateway` on port 80.
+hints:
+  - "Only one pod per node can bind a host port."
+checks:
+  - id: ready
+    description: label-gateway runs without a host port
+    failMessage: "label-gateway is not running, or still uses a hostPort."
+    wait: 90s
+    script: |
+      kubectl -n mt-fix-hostport get deployment label-gateway -o json | jq -e '.status.readyReplicas == 1 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0 and ([.spec.template.spec.containers[0].ports[]? | select(.hostPort != null)] | length == 0)' >/dev/null
+  - id: svc
+    description: the Service reaches it
+    failMessage: "The Service label-gateway on port 80 does not have a ready endpoint."
+    wait: 60s
+    script: |
+      kubectl -n mt-fix-hostport get service label-gateway -o json | jq -e '.spec.ports[0].port == 80' >/dev/null
+      kubectl -n mt-fix-hostport get endpointslices -l kubernetes.io/service-name=label-gateway -o json | jq -e '[.items[].endpoints[]? | select(.conditions.ready)] | length == 1' >/dev/null
+  - id: other
+    description: scale-gateway is unchanged
+    failMessage: "scale-gateway changed or is not running with its host port."
+    script: |
+      kubectl -n mt-fix-hostport get deployment scale-gateway -o json | jq -e '.status.readyReplicas == 1 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0 and .spec.template.spec.containers[0].ports[0].hostPort == 18080' >/dev/null
+solution: |
+  kubectl -n mt-fix-hostport patch deployment label-gateway --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/ports/0/hostPort"}]'
+  kubectl -n mt-fix-hostport rollout status deployment/label-gateway --timeout=120s
+  kubectl -n mt-fix-hostport expose deployment label-gateway --port=80
+wrong:
+  - title: Other app moved
+    fails: other
+    script: |
+      kubectl -n mt-fix-hostport patch deployment scale-gateway --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/ports/0/hostPort"}]'
+      kubectl -n mt-fix-hostport expose deployment label-gateway --port=80

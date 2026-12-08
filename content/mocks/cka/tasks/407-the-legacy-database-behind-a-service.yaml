@@ -1,0 +1,116 @@
+format: task
+id: cka-mt-the-legacy-database-behind-a-service
+title: The legacy database behind a Service
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: normal
+points: 6
+minutes: 7
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Services without selectors"
+  url: https://kubernetes.io/docs/concepts/services-networking/service/#services-without-selectors
+setup: |
+  kubectl create namespace mt-net-external
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: legacy-db-host-echo
+    namespace: mt-net-external
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=legacy-db-host path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: legacy-db-host
+    namespace: mt-net-external
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: legacy-db-host }
+    template:
+      metadata:
+        labels: { app: legacy-db-host }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: legacy-db-host-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: legacy-db-host
+    namespace: mt-net-external
+  spec:
+    selector: { app: legacy-db-host }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-net-external rollout status deployment/legacy-db-host --timeout=150s
+  kubectl -n mt-net-external delete service legacy-db-host
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: legacy-db
+    namespace: mt-net-external
+  spec:
+    ports: [{ name: http, port: 80, targetPort: 80 }]
+  YAML
+  timeout 60 sh -c 'until kubectl -n mt-net-external get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-net-external run client --image=busybox:1.37 --labels=role=client -- sleep 1d
+  kubectl -n mt-net-external wait --for=condition=Ready pod/client --timeout=90s
+body: |
+  `legacy-db` in `mt-net-external` stands for an old database host that Kubernetes doesn't manage; its Service has no selector on
+  purpose. For now, the "host" is the pod of the Deployment `legacy-db-host` (use its current pod IP). Make the Service
+  `legacy-db` send traffic there **without adding a selector**, using an EndpointSlice named `legacy-db-1`.
+hints:
+  - "An EndpointSlice is linked to its Service by the label `kubernetes.io/service-name`; its port name must match the Service port name."
+checks:
+  - id: works
+    description: legacy-db answers
+    failMessage: "The Service legacy-db does not answer from the pod client."
+    wait: 60s
+    script: |
+      kubectl -n mt-net-external exec client -- wget -qO- -T 3 http://legacy-db/ | grep -q app=legacy-db-host
+  - id: noselector
+    description: the Service still has no selector
+    failMessage: "The Service legacy-db now has a selector, or the EndpointSlice legacy-db-1 is missing."
+    script: |
+      kubectl -n mt-net-external get service legacy-db -o json | jq -e '.spec.selector == null' >/dev/null
+      kubectl -n mt-net-external get endpointslice legacy-db-1 >/dev/null
+solution: |
+  ip=$(kubectl -n mt-net-external get pods -l app=legacy-db-host -o jsonpath='{.items[0].status.podIP}')
+  kubectl apply -f - <<YAML
+  apiVersion: discovery.k8s.io/v1
+  kind: EndpointSlice
+  metadata:
+    name: legacy-db-1
+    namespace: mt-net-external
+    labels:
+      kubernetes.io/service-name: legacy-db
+  addressType: IPv4
+  ports: [{ name: http, port: 80, protocol: TCP }]
+  endpoints:
+    - addresses: ["$ip"]
+  YAML
+wrong:
+  - title: A selector added
+    fails: noselector
+    script: |
+      kubectl -n mt-net-external patch service legacy-db -p '{"spec":{"selector":{"app":"legacy-db-host"}}}' 

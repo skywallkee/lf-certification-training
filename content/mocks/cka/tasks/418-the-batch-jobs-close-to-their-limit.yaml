@@ -1,0 +1,139 @@
+format: task
+id: cka-mt-the-batch-jobs-close-to-their-limit
+title: The batch pods close to their limit
+competency: cka/troubleshooting/monitor-cluster-application-resource-usage
+difficulty: difficult
+points: 7
+minutes: 9
+images: [busybox:1.37, rancher/mirrored-metrics-server:v0.9.0]
+doc:
+  title: "Kubernetes docs: Resource metrics pipeline"
+  url: https://kubernetes.io/docs/tasks/debug/debug-cluster/resource-metrics-pipeline/
+setup: |
+  kubectl create namespace mt-tdm-limit
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: nightly-pdf
+    namespace: mt-tdm-limit
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: nightly-pdf }
+    template:
+      metadata:
+        labels: { app: nightly-pdf, tier: batch }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: main
+            image: busybox:1.37
+            command: [sh, -c, "dd if=/dev/zero of=/fill/x bs=1M count=100 2>/dev/null; sleep 1d"]
+            resources: { requests: { memory: 64Mi }, limits: { memory: 128Mi } }
+            volumeMounts: [{ name: fill, mountPath: /fill }]
+        volumes:
+          - { name: fill, emptyDir: { medium: Memory } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: stock-merge
+    namespace: mt-tdm-limit
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: stock-merge }
+    template:
+      metadata:
+        labels: { app: stock-merge, tier: batch }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: main
+            image: busybox:1.37
+            command: [sh, -c, "dd if=/dev/zero of=/fill/x bs=1M count=30 2>/dev/null; sleep 1d"]
+            resources: { requests: { memory: 64Mi }, limits: { memory: 256Mi } }
+            volumeMounts: [{ name: fill, mountPath: /fill }]
+        volumes:
+          - { name: fill, emptyDir: { medium: Memory } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: label-render
+    namespace: mt-tdm-limit
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: label-render }
+    template:
+      metadata:
+        labels: { app: label-render, tier: batch }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: main
+            image: busybox:1.37
+            command: [sh, -c, "dd if=/dev/zero of=/fill/x bs=1M count=50 2>/dev/null; sleep 1d"]
+            resources: { requests: { memory: 32Mi }, limits: { memory: 64Mi } }
+            volumeMounts: [{ name: fill, mountPath: /fill }]
+        volumes:
+          - { name: fill, emptyDir: { medium: Memory } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: csv-split
+    namespace: mt-tdm-limit
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: csv-split }
+    template:
+      metadata:
+        labels: { app: csv-split, tier: batch }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: main
+            image: busybox:1.37
+            command: [sh, -c, "dd if=/dev/zero of=/fill/x bs=1M count=20 2>/dev/null; sleep 1d"]
+            resources: { requests: { memory: 16Mi }, limits: { memory: 128Mi } }
+            volumeMounts: [{ name: fill, mountPath: /fill }]
+        volumes:
+          - { name: fill, emptyDir: { medium: Memory } }
+  YAML
+  kubectl -n mt-tdm-limit rollout status deployment/nightly-pdf --timeout=150s
+  kubectl -n mt-tdm-limit rollout status deployment/stock-merge --timeout=150s
+  kubectl -n mt-tdm-limit rollout status deployment/label-render --timeout=150s
+  kubectl -n mt-tdm-limit rollout status deployment/csv-split --timeout=150s
+  timeout 180 sh -c 'until [ "$(kubectl -n mt-tdm-limit top pods --no-headers 2>/dev/null | wc -l)" -ge 4 ]; do sleep 5; done'
+workstationSetup: |
+  mkdir -p mt-top
+body: |
+  Batch pods that get close to their memory limit are about to be OOM-killed. In `mt-tdm-limit`, find every pod whose current
+  memory use is **above 70% of its container's memory limit**, and write their names to `~/mt-top/near-limit.txt`, one per
+  line, sorted alphabetically.
+hints:
+  - "Combine `kubectl top pods` (use) with the limits from `kubectl get pods -o json`."
+checks:
+  - id: answer
+    runIn: workstation
+    description: near-limit.txt lists the right pods
+    failMessage: "~/mt-top/near-limit.txt does not list exactly the pods above 70% of their memory limit, sorted."
+    script: |
+      [ "$(sed 's/\r$//' /home/candidate/mt-top/near-limit.txt | sed '/^$/d')" = "$(for d in label-render nightly-pdf; do kubectl --context {{cluster}} -n mt-tdm-limit get pods -l app=$d -o jsonpath='{.items[0].metadata.name}'; echo; done | sort)" ]
+solution: |
+  kubectl -n mt-tdm-limit top pods --no-headers | while read p cpu mem; do
+    m=${mem%Mi}; l=$(kubectl -n mt-tdm-limit get pod $p -o jsonpath='{.spec.containers[0].resources.limits.memory}'); l=${l%Mi}
+    [ $((m * 100)) -gt $((l * 70)) ] && echo $p
+  done | sort > ~/mt-top/near-limit.txt
+wrong:
+  - title: Above the request instead
+    fails: answer
+    script: |
+      kubectl -n mt-tdm-limit top pods --no-headers | while read p cpu mem; do
+        m=${mem%Mi}; r=$(kubectl -n mt-tdm-limit get pod $p -o jsonpath='{.spec.containers[0].resources.requests.memory}'); r=${r%Mi}
+        [ $m -gt $r ] && echo $p
+      done | sort > ~/mt-top/near-limit.txt

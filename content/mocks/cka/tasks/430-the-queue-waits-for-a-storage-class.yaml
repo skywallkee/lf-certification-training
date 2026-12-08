@@ -1,0 +1,84 @@
+format: task
+id: cka-mt-the-queue-waits-for-a-storage-class
+title: The queue waits for a storage class
+competency: cka/troubleshooting/troubleshoot-clusters-nodes
+difficulty: difficult
+points: 7
+minutes: 9
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Storage Classes"
+  url: https://kubernetes.io/docs/concepts/storage/storage-classes/
+setup: |
+  kubectl create namespace mt-tdn-sts
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata:
+    name: event-queue
+    namespace: mt-tdn-sts
+  spec:
+    serviceName: event-queue
+    replicas: 2
+    selector:
+      matchLabels: { app: event-queue }
+    template:
+      metadata:
+        labels: { app: event-queue }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: q
+            image: busybox:1.37
+            command: [sh, -c, "echo $HOSTNAME > /data/owner; sleep 1d"]
+            volumeMounts: [{ name: data, mountPath: /data }]
+    volumeClaimTemplates:
+      - metadata: { name: data }
+        spec:
+          accessModes: [ReadWriteOnce]
+          storageClassName: mt-queue-local
+          resources: { requests: { storage: 32Mi } }
+  YAML
+body: |
+  The StatefulSet `event-queue` in `mt-tdn-sts` has no running pods: its claims wait for the StorageClass `mt-queue-local`,
+  which was deleted during a cleanup. Bring the StatefulSet up **without changing it**: recreate the class so it
+  provisions with the same provisioner as the cluster's `local-path` class and binds when a pod uses the claim.
+hints:
+  - "A StatefulSet's `volumeClaimTemplates` can't be edited; the class name is what the claims wait for."
+checks:
+  - id: ready
+    description: both replicas run
+    failMessage: "event-queue does not have 2 ready replicas."
+    wait: 120s
+    script: |
+      [ "$(kubectl -n mt-tdn-sts get statefulset event-queue -o jsonpath='{.status.readyReplicas}')" = 2 ]
+  - id: class
+    description: the class is right and the StatefulSet unchanged
+    failMessage: "The StorageClass mt-queue-local does not use the local-path provisioner with WaitForFirstConsumer, or the StatefulSet changed."
+    script: |
+      p=$(kubectl get storageclass local-path -o jsonpath='{.provisioner}')
+      kubectl get storageclass mt-queue-local -o json | jq -e --arg p "$p" '.provisioner == $p and .volumeBindingMode == "WaitForFirstConsumer"' >/dev/null
+      [ "$(kubectl -n mt-tdn-sts get statefulset event-queue -o jsonpath='{.spec.volumeClaimTemplates[0].spec.storageClassName}')" = mt-queue-local ]
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: storage.k8s.io/v1
+  kind: StorageClass
+  metadata:
+    name: mt-queue-local
+  provisioner: rancher.io/local-path
+  volumeBindingMode: WaitForFirstConsumer
+  reclaimPolicy: Delete
+  YAML
+  timeout 150 sh -c 'until [ "$(kubectl -n mt-tdn-sts get statefulset event-queue -o jsonpath={.status.readyReplicas})" = 2 ]; do sleep 3; done'
+wrong:
+  - title: Immediate binding
+    fails: class
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: mt-queue-local
+      provisioner: rancher.io/local-path
+      volumeBindingMode: Immediate
+      YAML

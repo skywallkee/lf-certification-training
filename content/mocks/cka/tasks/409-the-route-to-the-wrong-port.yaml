@@ -1,0 +1,112 @@
+format: task
+id: cka-mt-the-route-to-the-wrong-port
+title: The route to the wrong port
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: normal
+points: 4
+minutes: 5
+images: [nginx:1.29-alpine, busybox:1.37, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Kubernetes docs: Gateway API"
+  url: https://kubernetes.io/docs/concepts/services-networking/gateway/
+setup: |
+  kubectl create namespace mt-net-gwport
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: rental-desk-echo
+    namespace: mt-net-gwport
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=rental-desk path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: rental-desk
+    namespace: mt-net-gwport
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: rental-desk }
+    template:
+      metadata:
+        labels: { app: rental-desk }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: rental-desk-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: rental-desk
+    namespace: mt-net-gwport
+  spec:
+    selector: { app: rental-desk }
+    ports:
+      - port: 8080
+        targetPort: 80
+  YAML
+  kubectl -n mt-net-gwport rollout status deployment/rental-desk --timeout=150s
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: rentals-gw
+    namespace: mt-net-gwport
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes:
+          namespaces:
+            from: Same
+  YAML
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: rentals
+    namespace: mt-net-gwport
+  spec:
+    parentRefs: [{ name: rentals-gw }]
+    hostnames: [rentals.larkspur.example]
+    rules:
+      - backendRefs: [{ name: rental-desk, port: 80 }]
+  YAML
+body: |
+  Requests for `rentals.larkspur.example` through the Gateway `rentals-gw` in `mt-net-gwport` fail, although the route is accepted and the pods run.
+  Fix the HTTPRoute `rentals` (don't change the Service).
+hints:
+  - "`kubectl describe httproute rentals` shows `ResolvedRefs`; compare with `kubectl get svc rental-desk`."
+checks:
+  - id: works
+    description: rentals are served
+    failMessage: "The HTTPRoute rentals does not serve rental-desk for rentals.larkspur.example."
+    wait: 90s
+    script: |
+      curl -s -m 5 -H 'Host: rentals.larkspur.example' http://{{cluster}}/ | grep -q app=rental-desk
+      [ "$(kubectl -n mt-net-gwport get service rental-desk -o jsonpath='{.spec.ports[0].port}')" = 8080 ]
+solution: |
+  kubectl -n mt-net-gwport patch httproute rentals --type=json -p '[{"op":"replace","path":"/spec/rules/0/backendRefs/0/port","value":8080}]' 
+wrong:
+  - title: Service changed
+    fails: works
+    script: |
+      kubectl -n mt-net-gwport patch service rental-desk --type=json -p '[{"op":"replace","path":"/spec/ports/0/port","value":80}]' 

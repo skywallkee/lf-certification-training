@@ -1,0 +1,71 @@
+format: task
+id: cka-mt-the-pricing-pod-half-works
+title: The pricing pod half works
+competency: cka/troubleshooting/manage-evaluate-container-output-streams
+difficulty: difficult
+points: 7
+minutes: 9
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: kubectl logs"
+  url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_logs/
+setup: |
+  kubectl create namespace mt-tdl-pricing
+  kubectl -n mt-tdl-pricing create configmap pricing-rules --from-literal=rounding=0.05 --from-literal=currency=EUR
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: price-engine
+    namespace: mt-tdl-pricing
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: price-engine }
+    template:
+      metadata:
+        labels: { app: price-engine }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: api
+            image: busybox:1.37
+            command: [sh, -c, "echo api up; sleep 1d"]
+          - name: rules-loader
+            image: busybox:1.37
+            command: [sh, -c, "for k in currency rounding vat_mode; do [ -f /rules/$k ] || { echo \"rule file $k missing\"; exit 2; }; echo loaded $k=$(cat /rules/$k); done; sleep 1d"]
+            volumeMounts: [{ name: rules, mountPath: /rules }]
+        volumes:
+          - { name: rules, configMap: { name: pricing-rules } }
+  YAML
+body: |
+  The pod of the Deployment `price-engine` in `mt-tdl-pricing` shows `1/2` ready and keeps restarting one container. Find out from
+  the logs what is missing and fix it. The finance team says the missing setting must have the value `gross`. Don't
+  change the Deployment.
+hints:
+  - "Find the restarting container first (`kubectl get pod -o wide`, `describe`), then read its **previous** logs with `-c`."
+checks:
+  - id: ready
+    description: price-engine is fully ready
+    failMessage: "price-engine does not have 2/2 containers ready."
+    wait: 120s
+    script: |
+      kubectl -n mt-tdl-pricing get pods -l app=price-engine -o json | jq -e 'any(.items[]; .metadata.deletionTimestamp == null and ([.status.containerStatuses[] | select(.ready)] | length == 2))' >/dev/null
+  - id: loaded
+    description: the rules are loaded with gross
+    failMessage: "The rules-loader container did not load vat_mode=gross, or the Deployment changed."
+    wait: 60s
+    script: |
+      kubectl -n mt-tdl-pricing logs $(kubectl -n mt-tdl-pricing get pods -l app=price-engine -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running")][0].metadata.name') -c rules-loader | grep -q 'loaded vat_mode=gross'
+      kubectl -n mt-tdl-pricing get deployment price-engine -o json | jq -e '(.spec.template.spec.containers[1].command[2] | test("vat_mode")) and .spec.template.spec.volumes[0].configMap.name == "pricing-rules"' >/dev/null
+solution: |
+  kubectl -n mt-tdl-pricing patch configmap pricing-rules -p '{"data":{"vat_mode":"gross"}}'
+  kubectl -n mt-tdl-pricing delete pods -l app=price-engine --wait=false
+  sleep 5
+  kubectl -n mt-tdl-pricing wait --for=condition=Ready pod -l app=price-engine --timeout=120s
+wrong:
+  - title: Wrong value
+    fails: loaded
+    script: |
+      kubectl -n mt-tdl-pricing patch configmap pricing-rules -p '{"data":{"vat_mode":"net"}}'
+      kubectl -n mt-tdl-pricing delete pods -l app=price-engine --wait=false

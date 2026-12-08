@@ -1,0 +1,149 @@
+format: task
+id: cka-mt-the-books-are-too-open
+title: The books are too open
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: difficult
+points: 7
+minutes: 9
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Network Policies"
+  url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+setup: |
+  kubectl create namespace mt-tdn-books
+  kubectl create namespace mt-tdn-finance
+  kubectl create namespace mt-tdn-misc
+  kubectl label namespace mt-tdn-finance team=finance
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: books-echo
+    namespace: mt-tdn-books
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=books path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: books
+    namespace: mt-tdn-books
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: books }
+    template:
+      metadata:
+        labels: { app: books }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: books-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: books
+    namespace: mt-tdn-books
+  spec:
+    selector: { app: books }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-tdn-books rollout status deployment/books --timeout=150s
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: books-in
+    namespace: mt-tdn-books
+  spec:
+    podSelector:
+      matchLabels: { app: books }
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels: { team: finance }
+          - podSelector:
+              matchLabels: { role: auditor }
+  YAML
+  timeout 60 sh -c 'until kubectl -n mt-tdn-finance get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-tdn-finance run auditor --image=busybox:1.37 --labels=role=auditor -- sleep 1d
+  kubectl -n mt-tdn-finance wait --for=condition=Ready pod/auditor --timeout=90s
+  timeout 60 sh -c 'until kubectl -n mt-tdn-finance get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-tdn-finance run intern --image=busybox:1.37 --labels=role=intern -- sleep 1d
+  kubectl -n mt-tdn-finance wait --for=condition=Ready pod/intern --timeout=90s
+  timeout 60 sh -c 'until kubectl -n mt-tdn-misc get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-tdn-misc run auditor --image=busybox:1.37 --labels=role=auditor -- sleep 1d
+  kubectl -n mt-tdn-misc wait --for=condition=Ready pod/auditor --timeout=90s
+  timeout 60 sh -c 'until kubectl -n mt-tdn-books get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-tdn-books run auditor --image=busybox:1.37 --labels=role=auditor -- sleep 1d
+  kubectl -n mt-tdn-books wait --for=condition=Ready pod/auditor --timeout=90s
+body: |
+  An audit found that the NetworkPolicy `books-in` in `mt-tdn-books` lets far too many pods reach the `books` app. The rule
+  should be: **only** pods labelled `role=auditor` **in** namespaces labelled `team=finance` may reach `books` (port 80).
+  Fix the policy. Test pods exist in `mt-tdn-finance` (`auditor`, `intern`), `mt-tdn-misc` (`auditor`) and `mt-tdn-books` (`auditor`).
+hints:
+  - "Inside one `from` entry, two selectors in the same list item are AND; two list items are OR."
+checks:
+  - id: works
+    description: only finance auditors reach books
+    failMessage: "The finance auditor cannot reach books, or another test pod still can."
+    wait: 90s
+    script: |
+      kubectl -n mt-tdn-finance exec auditor -- wget -qO- -T 3 http://books.mt-tdn-books/ | grep -q app=books
+      if kubectl -n mt-tdn-finance exec intern -- wget -qO- -T 3 http://books.mt-tdn-books/ >/dev/null 2>&1; then exit 1; fi
+      if kubectl -n mt-tdn-misc exec auditor -- wget -qO- -T 3 http://books.mt-tdn-books/ >/dev/null 2>&1; then exit 1; fi
+      if kubectl -n mt-tdn-books exec auditor -- wget -qO- -T 3 http://books/ >/dev/null 2>&1; then exit 1; fi
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: books-in
+    namespace: mt-tdn-books
+  spec:
+    podSelector:
+      matchLabels: { app: books }
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels: { team: finance }
+            podSelector:
+              matchLabels: { role: auditor }
+  YAML
+wrong:
+  - title: Pod selector only
+    fails: works
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: books-in
+        namespace: mt-tdn-books
+      spec:
+        podSelector:
+          matchLabels: { app: books }
+        policyTypes: [Ingress]
+        ingress:
+          - from:
+              - podSelector:
+                  matchLabels: { role: auditor }
+      YAML

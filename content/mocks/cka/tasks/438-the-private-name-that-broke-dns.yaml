@@ -1,0 +1,117 @@
+format: task
+id: cka-mt-the-private-name-that-broke-dns
+title: The private name that broke DNS
+competency: cka/troubleshooting/troubleshoot-cluster-components
+difficulty: difficult
+points: 8
+minutes: 10
+exclusive: true
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Customizing DNS Service"
+  url: https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/
+setup: |
+  kubectl create namespace mt-tdc-dns
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: stock-api-echo
+    namespace: mt-tdc-dns
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=stock-api path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: stock-api
+    namespace: mt-tdc-dns
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: stock-api }
+    template:
+      metadata:
+        labels: { app: stock-api }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: stock-api-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: stock-api
+    namespace: mt-tdc-dns
+  spec:
+    selector: { app: stock-api }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-tdc-dns rollout status deployment/stock-api --timeout=150s
+  timeout 60 sh -c 'until kubectl -n mt-tdc-dns get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-tdc-dns run client --image=busybox:1.37 --labels=role=client -- sleep 1d
+  kubectl -n mt-tdc-dns wait --for=condition=Ready pod/client --timeout=90s
+  kubectl -n mt-tdc-dns create service clusterip stock-api-old --tcp=80:80
+  OLD=$(kubectl -n mt-tdc-dns get service stock-api-old -o jsonpath='{.spec.clusterIP}')
+  kubectl -n mt-tdc-dns delete service stock-api-old
+  kubectl -n kube-system create configmap coredns-custom --from-literal=larkspur.server="larkspur.internal:53 {
+      hots {
+        $OLD stock.larkspur.internal
+      }
+  }"
+  kubectl -n kube-system delete pods -l k8s-app=kube-dns --wait=false
+  timeout 150 sh -c 'until kubectl -n kube-system get pods -l k8s-app=kube-dns -o json | grep -Eq "CrashLoopBackOff|\"Error\""; do sleep 3; done'
+body: |
+  Cluster DNS stopped answering right after someone added a private zone for `larkspur.internal` to CoreDNS through
+  the ConfigMap `coredns-custom` in `kube-system` (k3s imports its `*.server` and `*.override` keys).
+
+  Fix it so that cluster DNS works again **and** `stock.larkspur.internal` resolves to the ClusterIP of the Service
+  `stock-api` in `mt-tdc-dns`. Keep the private zone in `coredns-custom`; don't edit the ConfigMap `coredns`.
+hints:
+  - "`kubectl -n kube-system logs -l k8s-app=kube-dns` names the bad line."
+  - "Is the address in the zone the one `stock-api` has today?"
+checks:
+  - id: dns
+    description: cluster DNS and the private name work
+    failMessage: "From the pod client in mt-tdc-dns, stock-api or stock.larkspur.internal does not answer."
+    wait: 120s
+    script: |
+      kubectl -n mt-tdc-dns exec client -- wget -qO- -T 3 http://stock-api/ | grep -q app=stock-api
+      kubectl -n mt-tdc-dns exec client -- wget -qO- -T 3 http://stock.larkspur.internal/ | grep -q app=stock-api
+  - id: kept
+    description: the zone is still in coredns-custom
+    failMessage: "The ConfigMap coredns-custom no longer has a larkspur.internal server block, or coredns was changed."
+    script: |
+      kubectl -n kube-system get configmap coredns-custom -o json | jq -e '[.data | to_entries[] | select(.key | endswith(".server")) | .value | test("larkspur.internal")] | any' >/dev/null
+      if kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}' | grep -q larkspur; then exit 1; fi
+solution: |
+  IP=$(kubectl -n mt-tdc-dns get service stock-api -o jsonpath='{.spec.clusterIP}')
+  kubectl -n kube-system create configmap coredns-custom --dry-run=client -o yaml --from-literal=larkspur.server="larkspur.internal:53 {
+      hosts {
+        $IP stock.larkspur.internal
+      }
+  }" | kubectl replace -f -
+  kubectl -n kube-system delete pods -l k8s-app=kube-dns
+  kubectl -n kube-system rollout status deployment/coredns --timeout=120s
+wrong:
+  - title: ConfigMap deleted
+    fails: kept
+    script: |
+      kubectl -n kube-system delete configmap coredns-custom
+      kubectl -n kube-system delete pods -l k8s-app=kube-dns
+      kubectl -n kube-system rollout status deployment/coredns --timeout=120s

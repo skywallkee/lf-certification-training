@@ -1,0 +1,172 @@
+format: task
+id: cka-mt-the-printer-that-forgot-cluster-names
+title: The printer that forgot cluster names
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: difficult
+points: 7
+minutes: 8
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: DNS for Services and Pods"
+  url: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/
+setup: |
+  kubectl create namespace mt-tdn-dnsp
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: stock-api-echo
+    namespace: mt-tdn-dnsp
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=stock-api path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: stock-api
+    namespace: mt-tdn-dnsp
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: stock-api }
+    template:
+      metadata:
+        labels: { app: stock-api }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: stock-api-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: stock-api
+    namespace: mt-tdn-dnsp
+  spec:
+    selector: { app: stock-api }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-tdn-dnsp rollout status deployment/stock-api --timeout=150s
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: label-printer
+    namespace: mt-tdn-dnsp
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: label-printer }
+    template:
+      metadata:
+        labels: { app: label-printer }
+      spec:
+        terminationGracePeriodSeconds: 1
+        dnsPolicy: "None"
+        dnsConfig:
+          nameservers: [192.0.2.53]
+          searches: [larkspur.internal]
+          options:
+            - { name: ndots, value: "2" }
+        containers:
+          - name: main
+            image: busybox:1.37
+            command: [sleep, 1d]
+  YAML
+  kubectl -n mt-tdn-dnsp rollout status deployment/label-printer --timeout=150s
+body: |
+  The pods of the Deployment `label-printer` in `mt-tdn-dnsp` can't resolve `stock-api` (a Service in the same namespace). The
+  team copied its DNS settings from an old VM. Fix the Deployment so its pods use the **cluster DNS** with the usual
+  cluster search domains, and still also search `larkspur.internal` and keep the option `ndots: 2`.
+hints:
+  - "`kubectl exec deploy/label-printer -- cat /etc/resolv.conf`"
+  - "Which `dnsPolicy` merges `dnsConfig` with the cluster settings?"
+checks:
+  - id: works
+    description: the pods resolve and reach stock-api
+    failMessage: "A label-printer pod cannot reach http://stock-api."
+    wait: 90s
+    script: |
+      kubectl -n mt-tdn-dnsp get deployment label-printer -o json | jq -e '.status.readyReplicas == 1 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0' >/dev/null
+      kubectl -n mt-tdn-dnsp exec deploy/label-printer -- wget -qO- -T 3 http://stock-api/ | grep -q app=stock-api
+  - id: conf
+    description: resolv.conf keeps the extras
+    failMessage: "The pods do not use the cluster DNS with mt-tdn-dnsp.svc.cluster.local and larkspur.internal in search and ndots:2."
+    script: |
+      r=$(kubectl -n mt-tdn-dnsp exec deploy/label-printer -- cat /etc/resolv.conf)
+      ns=$(kubectl -n kube-system get service kube-dns -o jsonpath='{.spec.clusterIP}')
+      echo "$r" | grep -q "nameserver $ns"
+      echo "$r" | grep '^search' | grep -q mt-tdn-dnsp.svc.cluster.local
+      echo "$r" | grep '^search' | grep -q larkspur.internal
+      echo "$r" | grep -q 'ndots:2'
+      if echo "$r" | grep -q 192.0.2.53; then exit 1; fi
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: label-printer
+    namespace: mt-tdn-dnsp
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: label-printer }
+    template:
+      metadata:
+        labels: { app: label-printer }
+      spec:
+        terminationGracePeriodSeconds: 1
+        dnsPolicy: ClusterFirst
+        dnsConfig:
+          searches: [larkspur.internal]
+          options:
+            - { name: ndots, value: "2" }
+        containers:
+          - name: main
+            image: busybox:1.37
+            command: [sleep, 1d]
+  YAML
+  kubectl -n mt-tdn-dnsp rollout status deployment/label-printer --timeout=120s
+wrong:
+  - title: Extras dropped
+    fails: conf
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: label-printer
+        namespace: mt-tdn-dnsp
+      spec:
+        replicas: 1
+        selector:
+          matchLabels: { app: label-printer }
+        template:
+          metadata:
+            labels: { app: label-printer }
+          spec:
+            terminationGracePeriodSeconds: 1
+            dnsPolicy: ClusterFirst
+            dnsConfig:
+              options: []
+            containers:
+              - name: main
+                image: busybox:1.37
+                command: [sleep, 1d]
+      YAML
+      kubectl -n mt-tdn-dnsp rollout status deployment/label-printer --timeout=120s

@@ -1,0 +1,65 @@
+format: task
+id: cka-mt-the-update-the-quota-will-not-fit
+title: The update the quota will not fit
+competency: cka/troubleshooting/monitor-cluster-application-resource-usage
+difficulty: difficult
+points: 7
+minutes: 9
+images: [nginx:1.28-alpine, nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Deployment strategy"
+  url: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#strategy
+setup: |
+  kubectl create namespace mt-tdm-surge
+  kubectl -n mt-tdm-surge create quota tight --hard=requests.memory=256Mi,limits.memory=256Mi
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog
+    namespace: mt-tdm-surge
+  spec:
+    replicas: 4
+    selector:
+      matchLabels: { app: catalog }
+    template:
+      metadata:
+        labels: { app: catalog }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.28-alpine
+            resources: { requests: { memory: 64Mi }, limits: { memory: 64Mi } }
+  YAML
+  kubectl -n mt-tdm-surge rollout status deployment/catalog --timeout=150s
+  kubectl -n mt-tdm-surge set image deployment/catalog web=nginx:1.29-alpine
+body: |
+  The update of the Deployment `catalog` in `mt-tdm-surge` to `nginx:1.29-alpine` doesn't move: the namespace quota is fully
+  used by the 4 running replicas. The quota and the pods' resources must stay as they are. Make the rollout finish, with 4
+  replicas on the new image, by changing how the Deployment rolls out.
+hints:
+  - "`kubectl describe rs` of the new ReplicaSet shows the quota refusing the surge pod."
+  - "With `maxSurge: 0` the rollout first removes an old pod, then starts a new one."
+checks:
+  - id: done
+    description: all 4 replicas run the new image
+    failMessage: "catalog does not run 4 updated, ready replicas of nginx:1.29-alpine."
+    wait: 120s
+    script: |
+      kubectl -n mt-tdm-surge get deployment catalog -o json | jq -e '.status.readyReplicas == 4 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0 and .spec.template.spec.containers[0].image == "nginx:1.29-alpine"' >/dev/null
+  - id: kept
+    description: the quota and resources are unchanged
+    failMessage: "The quota tight or the memory resources of catalog changed."
+    script: |
+      kubectl -n mt-tdm-surge get quota tight -o json | jq -e '.spec.hard["requests.memory"] == "256Mi"' >/dev/null
+      kubectl -n mt-tdm-surge get deployment catalog -o json | jq -e '.spec.template.spec.containers[0].resources.requests.memory == "64Mi" and .spec.replicas == 4' >/dev/null
+solution: |
+  kubectl -n mt-tdm-surge patch deployment catalog -p '{"spec":{"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxSurge":0,"maxUnavailable":1}}}}'
+  kubectl -n mt-tdm-surge rollout status deployment/catalog --timeout=150s
+wrong:
+  - title: Quota raised
+    fails: kept
+    script: |
+      kubectl -n mt-tdm-surge patch quota tight -p '{"spec":{"hard":{"requests.memory":"512Mi","limits.memory":"512Mi"}}}'
+      kubectl -n mt-tdm-surge rollout status deployment/catalog --timeout=150s

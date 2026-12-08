@@ -1,0 +1,136 @@
+format: task
+id: cka-mt-checkout-cannot-pay
+title: Checkout cannot pay
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: difficult
+points: 8
+minutes: 10
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Debug Services"
+  url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
+setup: |
+  kubectl create namespace mt-tdn-pay
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: pay-api-echo
+    namespace: mt-tdn-pay
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=pay-api path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: pay-api
+    namespace: mt-tdn-pay
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: pay-api }
+    template:
+      metadata:
+        labels: { app: pay-api }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: pay-api-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: pay-api
+    namespace: mt-tdn-pay
+  spec:
+    selector: { app: pay-api }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-tdn-pay rollout status deployment/pay-api --timeout=150s
+  kubectl -n mt-tdn-pay patch deployment pay-api --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/ports","value":[{"name":"web","containerPort":80}]}]'
+  kubectl -n mt-tdn-pay rollout status deployment/pay-api --timeout=150s
+  kubectl -n mt-tdn-pay patch service pay-api --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":"http"}]'
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: pay-api-in
+    namespace: mt-tdn-pay
+  spec:
+    podSelector:
+      matchLabels: { app: pay-api }
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - podSelector:
+              matchLabels: { role: checkout }
+        ports:
+          - port: 8080
+  YAML
+  timeout 60 sh -c 'until kubectl -n mt-tdn-pay get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-tdn-pay run checkout --image=busybox:1.37 --labels=role=checkout -- sleep 1d
+  kubectl -n mt-tdn-pay wait --for=condition=Ready pod/checkout --timeout=90s
+  timeout 60 sh -c 'until kubectl -n mt-tdn-pay get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-tdn-pay run client --image=busybox:1.37 --labels=role=client -- sleep 1d
+  kubectl -n mt-tdn-pay wait --for=condition=Ready pod/client --timeout=90s
+body: |
+  In `mt-tdn-pay`, the pod `checkout` must reach `http://pay-api` (port 80), and no other pod may reach `pay-api` (the
+  NetworkPolicy `pay-api-in` is meant to enforce that). Today `checkout` times out. Fix the Service and the policy;
+  don't change the `pay-api` Deployment or the pods' labels.
+hints:
+  - "There is more than one fault: check the Service endpoints first (`kubectl get endpointslices`), then the policy."
+  - "Which port does the policy see: the Service port or the pod port?"
+checks:
+  - id: works
+    description: checkout reaches pay-api and client does not
+    failMessage: "The pod checkout does not reach pay-api, or the pod client still can."
+    wait: 90s
+    script: |
+      kubectl -n mt-tdn-pay exec checkout -- wget -qO- -T 3 http://pay-api/ | grep -q app=pay-api
+      if kubectl -n mt-tdn-pay exec client -- wget -qO- -T 3 http://pay-api/ >/dev/null 2>&1; then exit 1; fi
+  - id: same
+    description: the Deployment and labels are unchanged
+    failMessage: "The pay-api Deployment or the pod labels were changed."
+    script: |
+      kubectl -n mt-tdn-pay get deployment pay-api -o json | jq -e '.spec.template.spec.containers[0].ports[0].name == "web"' >/dev/null
+      [ "$(kubectl -n mt-tdn-pay get pod client -o jsonpath='{.metadata.labels.role}')" = client ]
+solution: |
+  kubectl -n mt-tdn-pay patch service pay-api --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":"web"}]'
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: pay-api-in
+    namespace: mt-tdn-pay
+  spec:
+    podSelector:
+      matchLabels: { app: pay-api }
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - podSelector:
+              matchLabels: { role: checkout }
+        ports:
+          - port: 80
+  YAML
+wrong:
+  - title: Policy deleted
+    fails: works
+    script: |
+      kubectl -n mt-tdn-pay patch service pay-api --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":"web"}]'
+      kubectl -n mt-tdn-pay delete networkpolicy pay-api-in

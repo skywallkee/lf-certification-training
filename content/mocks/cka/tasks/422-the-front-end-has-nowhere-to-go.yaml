@@ -1,0 +1,66 @@
+format: task
+id: cka-mt-the-front-end-has-nowhere-to-go
+title: The front end has nowhere to go
+competency: cka/troubleshooting/troubleshoot-clusters-nodes
+difficulty: difficult
+points: 7
+minutes: 9
+cluster: { type: k3s, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Taints and Tolerations"
+  url: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
+setup: |
+  kubectl create namespace mt-tdn-front
+  kubectl taint node {{node01}} larkspur.example/tier=frontend:NoSchedule
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: mt-tdn-front
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: storefront }
+    template:
+      metadata:
+        labels: { app: storefront }
+      spec:
+        terminationGracePeriodSeconds: 1
+        nodeSelector: { larkspur.example/tier: frontend }
+        containers:
+          - name: main
+            image: nginx:1.29-alpine
+  YAML
+body: |
+  The front-end node `{{node01}}` is reserved: it carries the taint `larkspur.example/tier=frontend:NoSchedule` so nothing else
+  lands there. The Deployment `storefront` in `mt-tdn-front` must run **only** on that node, but both its pods are Pending. Fix
+  what is missing on the node and in the Deployment so both replicas run on `{{node01}}`. Keep the taint.
+hints:
+  - "`kubectl describe pod` lists every reason a node was rejected."
+  - "A node selector needs a node label; a taint needs a toleration."
+checks:
+  - id: placed
+    description: both pods run on {{node01}}
+    failMessage: "The storefront pods are not both running on {{node01}}."
+    wait: 90s
+    script: |
+      kubectl -n mt-tdn-front get deployment storefront -o json | jq -e '.status.readyReplicas == 2 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0' >/dev/null
+      kubectl -n mt-tdn-front get pods -l app=storefront -o json | jq -e '[.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running" and .spec.nodeName == "{{node01}}")] | length == 2' >/dev/null
+  - id: taint
+    description: the node keeps its taint
+    failMessage: "The node {{node01}} lost its larkspur.example/tier taint."
+    script: |
+      kubectl get node {{node01}} -o json | jq -e 'any(.spec.taints[]?; .key == "larkspur.example/tier" and .value == "frontend" and .effect == "NoSchedule")' >/dev/null
+solution: |
+  kubectl label node {{node01}} larkspur.example/tier=frontend
+  kubectl -n mt-tdn-front patch deployment storefront -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"larkspur.example/tier","operator":"Equal","value":"frontend","effect":"NoSchedule"}]}}}}'
+  kubectl -n mt-tdn-front rollout status deployment/storefront --timeout=120s
+wrong:
+  - title: Taint removed
+    fails: taint
+    script: |
+      kubectl label node {{node01}} larkspur.example/tier=frontend
+      kubectl taint node {{node01}} larkspur.example/tier-

@@ -1,0 +1,111 @@
+format: task
+id: cka-mt-the-archive-claim-never-binds
+title: The archive claim never binds
+competency: cka/troubleshooting/troubleshoot-clusters-nodes
+difficulty: difficult
+points: 8
+minutes: 10
+exclusive: true
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Persistent Volumes (binding)"
+  url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#binding
+setup: |
+  kubectl create namespace mt-tdn-pv
+  n=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+  kubectl apply -f - <<YAML
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: mt-archive-pv
+  spec:
+    capacity: { storage: 200Mi }
+    accessModes: [ReadWriteOnce]
+    storageClassName: ""
+    persistentVolumeReclaimPolicy: Retain
+    hostPath: { path: /var/lib/mt-archive, type: DirectoryOrCreate }
+    nodeAffinity:
+      required:
+        nodeSelectorTerms:
+          - matchExpressions: [{ key: kubernetes.io/hostname, operator: In, values: ["$n"] }]
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: archive
+    namespace: mt-tdn-pv
+  spec:
+    accessModes: [ReadWriteMany]
+    storageClassName: ""
+    volumeName: mt-archive-pv
+    resources: { requests: { storage: 500Mi } }
+  YAML
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: archive-reader
+    namespace: mt-tdn-pv
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: archive-reader }
+    template:
+      metadata:
+        labels: { app: archive-reader }
+      spec:
+        terminationGracePeriodSeconds: 1
+        volumes: [{ name: a, persistentVolumeClaim: { claimName: archive } }]
+        containers:
+          - name: main
+            image: busybox:1.37
+            command: [sh, -c, "echo receipts-2025 > /archive/index.txt; cat /archive/index.txt; sleep 1d"]
+            volumeMounts: [{ name: a, mountPath: /archive }]
+  YAML
+body: |
+  The claim `archive` in `mt-tdn-pv` is meant for the existing volume `mt-archive-pv`, but it stays Pending, and so does the
+  Deployment `archive-reader`. The volume is right; the claim was written by hand with mistakes. Recreate the claim (same
+  name) so it binds to `mt-archive-pv`, and get `archive-reader` running. Don't change the volume.
+hints:
+  - "Compare the claim with the volume: access modes, size, class."
+  - "A claim can't be edited in those fields: delete it (scale the Deployment down first) and create it again."
+checks:
+  - id: bound
+    description: archive is bound to mt-archive-pv
+    failMessage: "The claim archive is not Bound to mt-archive-pv."
+    wait: 90s
+    script: |
+      kubectl -n mt-tdn-pv get pvc archive -o json | jq -e '.status.phase == "Bound" and .spec.volumeName == "mt-archive-pv"' >/dev/null
+  - id: ready
+    description: archive-reader runs
+    failMessage: "archive-reader has no ready pod."
+    wait: 90s
+    script: |
+      kubectl -n mt-tdn-pv get deployment archive-reader -o json | jq -e '.status.readyReplicas == 1 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0' >/dev/null
+  - id: pv
+    description: the volume is unchanged
+    failMessage: "The PersistentVolume mt-archive-pv was changed."
+    script: |
+      kubectl get pv mt-archive-pv -o json | jq -e '.spec.capacity.storage == "200Mi" and .spec.accessModes == ["ReadWriteOnce"]' >/dev/null
+solution: |
+  kubectl -n mt-tdn-pv scale deployment archive-reader --replicas=0
+  kubectl -n mt-tdn-pv delete pvc archive --timeout=60s
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: archive
+    namespace: mt-tdn-pv
+  spec:
+    accessModes: [ReadWriteOnce]
+    storageClassName: ""
+    volumeName: mt-archive-pv
+    resources: { requests: { storage: 200Mi } }
+  YAML
+  kubectl -n mt-tdn-pv scale deployment archive-reader --replicas=1
+  kubectl -n mt-tdn-pv rollout status deployment/archive-reader --timeout=120s
+wrong:
+  - title: Volume edited
+    fails: pv
+    script: |
+      kubectl patch pv mt-archive-pv -p '{"spec":{"accessModes":["ReadWriteMany"],"capacity":{"storage":"500Mi"}}}' 

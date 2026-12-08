@@ -1,0 +1,89 @@
+format: task
+id: cka-mt-nobody-schedules-the-reports
+title: Nobody schedules the reports
+competency: cka/troubleshooting/troubleshoot-cluster-components
+difficulty: difficult
+points: 9
+minutes: 12
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Troubleshooting Clusters"
+  url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+setup: |
+  ssh {{controlplane}} 'sed -i "s#--kubeconfig=/etc/kubernetes/scheduler.conf#--kubeconfig=/etc/kubernetes/scheduler.kubeconfig#" /etc/kubernetes/manifests/kube-scheduler.yaml
+    grep -q scheduler.kubeconfig /etc/kubernetes/manifests/kube-scheduler.yaml'
+  sleep 20
+  kubectl create namespace mt-tdc-sched
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: report-api
+    namespace: mt-tdc-sched
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: report-api }
+    template:
+      metadata:
+        labels: { app: report-api }
+      spec:
+        terminationGracePeriodSeconds: 1
+        schedulerName: larkspur-scheduler
+        containers:
+          - name: main
+            image: nginx:1.29-alpine
+  YAML
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: report-ui
+    namespace: mt-tdc-sched
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: report-ui }
+    template:
+      metadata:
+        labels: { app: report-ui }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: main
+            image: nginx:1.29-alpine
+  YAML
+body: |
+  Pods in `mt-tdc-sched` stay Pending with no events: both `report-api` and `report-ui`. The team says `report-api` was once
+  set up for a custom scheduler that was never installed; it must use the cluster's default scheduler. Find all causes
+  (`ssh {{controlplane}}`, then `sudo` if needed) and fix them so both Deployments run. Don't create new files.
+hints:
+  - "Is the default scheduler running? Its logs or `crictl logs` say why not."
+  - "`kubectl get pod -o jsonpath='{.spec.schedulerName}'`"
+checks:
+  - id: sched
+    description: the default scheduler runs with its kubeconfig
+    failMessage: "kube-scheduler is not running with /etc/kubernetes/scheduler.conf."
+    wait: 120s
+    script: |
+      ssh {{controlplane}} 'grep -q -- "--kubeconfig=/etc/kubernetes/scheduler.conf" /etc/kubernetes/manifests/kube-scheduler.yaml'
+      kubectl -n kube-system get pods -l component=kube-scheduler -o json | jq -e '.items[0].status.containerStatuses[0].ready == true' >/dev/null
+  - id: ready
+    description: both Deployments run on the default scheduler
+    failMessage: "report-api or report-ui is not fully ready, or report-api still names another scheduler."
+    wait: 120s
+    script: |
+      kubectl -n mt-tdc-sched get deployment report-api -o json | jq -e '.status.readyReplicas == 2 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0 and ((.spec.template.spec.schedulerName // "default-scheduler") == "default-scheduler")' >/dev/null
+      kubectl -n mt-tdc-sched get deployment report-ui -o json | jq -e '.status.readyReplicas == 1 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0' >/dev/null
+solution: |
+  ssh {{controlplane}} 'sudo sed -i "s#scheduler.kubeconfig#scheduler.conf#" /etc/kubernetes/manifests/kube-scheduler.yaml'
+  kubectl -n mt-tdc-sched patch deployment report-api --type=json -p '[{"op":"replace","path":"/spec/template/spec/schedulerName","value":"default-scheduler"}]'
+  kubectl -n mt-tdc-sched rollout status deployment/report-api --timeout=150s
+  kubectl -n mt-tdc-sched rollout status deployment/report-ui --timeout=150s
+wrong:
+  - title: Scheduler only
+    fails: ready
+    script: |
+      ssh {{controlplane}} 'sudo sed -i "s#scheduler.kubeconfig#scheduler.conf#" /etc/kubernetes/manifests/kube-scheduler.yaml'

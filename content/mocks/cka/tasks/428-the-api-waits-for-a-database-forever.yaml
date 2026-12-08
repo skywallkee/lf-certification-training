@@ -1,0 +1,67 @@
+format: task
+id: cka-mt-the-api-waits-for-a-database-forever
+title: The API waits for a database forever
+competency: cka/troubleshooting/troubleshoot-clusters-nodes
+difficulty: difficult
+points: 7
+minutes: 9
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Debug Init Containers"
+  url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-init-containers/
+setup: |
+  kubectl create namespace mt-tdn-chain
+  kubectl -n mt-tdn-chain create deployment points-db --image=nginx:1.29-alpine --replicas=0
+  kubectl -n mt-tdn-chain create service clusterip points-db --tcp=80:80
+  kubectl -n mt-tdn-chain patch service points-db -p '{"spec":{"selector":{"app":"points-database"}}}'
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: points-api
+    namespace: mt-tdn-chain
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: points-api }
+    template:
+      metadata:
+        labels: { app: points-api }
+      spec:
+        terminationGracePeriodSeconds: 1
+        initContainers:
+          - name: wait-db
+            image: busybox:1.37
+            command: [sh, -c, "until wget -qO- -T 2 http://points-db.mt-tdn-chain.svc.cluster.local/ >/dev/null; do echo waiting for points-db; sleep 2; done"]
+        containers:
+          - name: main
+            image: nginx:1.29-alpine
+  YAML
+body: |
+  The pod of `points-api` in `mt-tdn-chain` is stuck in `Init:0/1`: its init container waits for `points-db` to answer. Make
+  `points-db` answer through its Service (1 replica is enough), so `points-api` starts. Keep the init container as it is.
+hints:
+  - "Check the Service's endpoints, then why there are none: replicas? selector?"
+checks:
+  - id: ready
+    description: points-api runs
+    failMessage: "points-api has no ready pod."
+    wait: 120s
+    script: |
+      kubectl -n mt-tdn-chain get deployment points-api -o json | jq -e '.status.readyReplicas == 1 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0' >/dev/null
+  - id: db
+    description: points-db answers through its Service
+    failMessage: "The Service points-db has no ready endpoint."
+    wait: 60s
+    script: |
+      kubectl -n mt-tdn-chain get endpointslices -l kubernetes.io/service-name=points-db -o json | jq -e '[.items[].endpoints[]? | select(.conditions.ready)] | length >= 1' >/dev/null
+      kubectl -n mt-tdn-chain get deployment points-api -o json | jq -e '.spec.template.spec.initContainers[0].command[2] | test("points-db")' >/dev/null
+solution: |
+  kubectl -n mt-tdn-chain scale deployment points-db --replicas=1
+  kubectl -n mt-tdn-chain patch service points-db -p '{"spec":{"selector":{"app":"points-db"}}}'
+  kubectl -n mt-tdn-chain rollout status deployment/points-api --timeout=150s
+wrong:
+  - title: Scaled only
+    fails: db
+    script: |
+      kubectl -n mt-tdn-chain scale deployment points-db --replicas=1

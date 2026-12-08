@@ -1,0 +1,127 @@
+format: task
+id: cka-mt-the-route-attached-to-nothing
+title: The route attached to nothing
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: normal
+points: 5
+minutes: 6
+images: [nginx:1.29-alpine, busybox:1.37, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Kubernetes docs: Gateway API"
+  url: https://kubernetes.io/docs/concepts/services-networking/gateway/
+setup: |
+  kubectl create namespace mt-net-gw
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: giftcard-web-echo
+    namespace: mt-net-gw
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=giftcard-web path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: giftcard-web
+    namespace: mt-net-gw
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: giftcard-web }
+    template:
+      metadata:
+        labels: { app: giftcard-web }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: giftcard-web-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: giftcard-web
+    namespace: mt-net-gw
+  spec:
+    selector: { app: giftcard-web }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-net-gw rollout status deployment/giftcard-web --timeout=150s
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata:
+    name: store-gw
+    namespace: mt-net-gw
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes:
+          namespaces:
+            from: Same
+  YAML
+  kubectl apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata:
+    name: giftcards
+    namespace: mt-net-gw
+  spec:
+    parentRefs: [{ name: store-gateway }]
+    hostnames: [giftcards.larkspur.example]
+    rules:
+      - backendRefs: [{ name: giftcard-web, port: 80 }]
+  YAML
+body: |
+  `curl -H "Host: giftcards.larkspur.example" http://{{cluster}}/` should show the gift card page through the Gateway `store-gw` in `mt-net-gw`, but
+  returns 404. Fix the HTTPRoute `giftcards`.
+hints:
+  - "`kubectl describe httproute giftcards`: look at the parent status and conditions."
+checks:
+  - id: works
+    description: gift cards are served
+    failMessage: "The HTTPRoute giftcards does not serve giftcard-web for giftcards.larkspur.example through store-gw."
+    wait: 90s
+    script: |
+      curl -s -m 5 -H 'Host: giftcards.larkspur.example' http://{{cluster}}/ | grep -q app=giftcard-web
+      [ "$(kubectl -n mt-net-gw get httproute giftcards -o jsonpath='{.spec.parentRefs[0].name}')" = store-gw ]
+solution: |
+  kubectl -n mt-net-gw patch httproute giftcards --type=json -p '[{"op":"replace","path":"/spec/parentRefs/0/name","value":"store-gw"}]' 
+wrong:
+  - title: A new Gateway
+    fails: works
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      metadata:
+        name: store-gateway
+        namespace: mt-net-gw
+      spec:
+        gatewayClassName: traefik
+        listeners:
+          - name: http
+            protocol: HTTP
+            port: 80
+            allowedRoutes:
+              namespaces:
+                from: Same
+      YAML

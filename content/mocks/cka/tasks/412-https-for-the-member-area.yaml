@@ -1,0 +1,107 @@
+format: task
+id: cka-mt-https-for-the-member-area
+title: HTTPS for the member area
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: normal
+points: 6
+minutes: 7
+images: [nginx:1.29-alpine, busybox:1.37, rancher/mirrored-library-traefik:3.7.15]
+doc:
+  title: "Kubernetes docs: Ingress TLS"
+  url: https://kubernetes.io/docs/concepts/services-networking/ingress/#tls
+setup: |
+  kubectl create namespace mt-net-tls
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: member-area-echo
+    namespace: mt-net-tls
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=member-area path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: member-area
+    namespace: mt-net-tls
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: member-area }
+    template:
+      metadata:
+        labels: { app: member-area }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: member-area-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: member-area
+    namespace: mt-net-tls
+  spec:
+    selector: { app: member-area }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-net-tls rollout status deployment/member-area --timeout=150s
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata:
+    name: members
+    namespace: mt-net-tls
+  spec:
+    ingressClassName: nginx
+    tls:
+      - hosts: [members.larkspur.example]
+        secretName: members-tls
+    rules:
+      - host: members.larkspur.example
+        http:
+          paths:
+            - path: /
+              pathType: Prefix
+              backend:
+                service: { name: member-area, port: { number: 80 } }
+  YAML
+workstationSetup: |
+  mkdir -p mt-tls && openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj '/CN=members.larkspur.example' -addext 'subjectAltName=DNS:members.larkspur.example' -keyout mt-tls/members.key -out mt-tls/members.crt 2>/dev/null
+body: |
+  The Ingress `members` in `mt-net-tls` should serve `https://members.larkspur.example` with the store's certificate, but the controller falls
+  back to its default certificate. The certificate and key are on your terminal in `~/mt-tls/members.crt` and
+  `~/mt-tls/members.key`. Make the Ingress serve them.
+hints:
+  - "`kubectl describe ingress members` names the Secret it expects; `kubectl create secret tls`."
+checks:
+  - id: tls
+    description: the store certificate is served
+    failMessage: "https://members.larkspur.example is not served with the certificate from ~/mt-tls."
+    wait: 90s
+    script: |
+      curl -sk -m 5 --connect-to members.larkspur.example:443:{{cluster}}:443 https://members.larkspur.example/ | grep -q app=member-area
+      curl -vsk -m 5 --connect-to members.larkspur.example:443:{{cluster}}:443 -o /dev/null https://members.larkspur.example/ 2>&1 | grep -i 'subject:' | grep -q 'CN=members.larkspur.example'
+solution: |
+  kubectl -n mt-net-tls create secret tls members-tls --cert=$HOME/mt-tls/members.crt --key=$HOME/mt-tls/members.key
+wrong:
+  - title: Wrong name
+    fails: tls
+    script: |
+      kubectl -n mt-net-tls create secret tls member-tls --cert=$HOME/mt-tls/members.crt --key=$HOME/mt-tls/members.key

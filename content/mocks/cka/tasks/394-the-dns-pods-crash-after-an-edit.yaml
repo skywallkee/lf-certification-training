@@ -1,0 +1,57 @@
+format: task
+id: cka-mt-the-dns-pods-crash-after-an-edit
+title: The DNS pods crash after an edit
+competency: cka/troubleshooting/troubleshoot-cluster-components
+difficulty: normal
+points: 6
+minutes: 7
+exclusive: true
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Customizing DNS Service"
+  url: https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/
+setup: |
+  kubectl create namespace mt-comp-corefile
+  timeout 60 sh -c 'until kubectl -n mt-comp-corefile get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-comp-corefile create deployment loyalty-api --image=nginx:1.29-alpine
+  kubectl -n mt-comp-corefile expose deployment loyalty-api --port=80
+  kubectl -n mt-comp-corefile run client --image=busybox:1.37 -- sleep 1d
+  kubectl -n mt-comp-corefile wait --for=condition=Ready pod/client --timeout=90s
+  kubectl -n kube-system get configmap coredns -o json | jq '.data.Corefile |= sub("forward \\. /etc/resolv.conf"; "forwards . /etc/resolv.conf")' | kubectl replace -f -
+  kubectl -n kube-system delete pods -l k8s-app=kube-dns --wait=false
+  timeout 120 sh -c 'until kubectl -n kube-system get pods -l k8s-app=kube-dns -o json | grep -q CrashLoopBackOff; do sleep 3; done'
+  timeout 60 sh -c 'while kubectl -n kube-system get pods -l k8s-app=kube-dns -o json | jq -e "any(.items[]; .status.containerStatuses[0].ready == true)" >/dev/null; do sleep 3; done'
+body: |
+  After someone edited the cluster DNS configuration, the DNS pods in `kube-system` crash, and pods can no longer
+  resolve names (try `kubectl -n mt-comp-corefile exec client -- nslookup loyalty-api`). Find the mistake and fix it. Keep every
+  other line of the configuration as it is.
+hints:
+  - "`kubectl -n kube-system logs -l k8s-app=kube-dns` names the bad directive."
+  - "The configuration is the `Corefile` key of the ConfigMap `coredns`."
+checks:
+  - id: dns
+    description: names resolve again
+    failMessage: "The pod client cannot resolve loyalty-api, or CoreDNS is not ready."
+    wait: 120s
+    script: |
+      kubectl -n mt-comp-corefile exec client -- nslookup loyalty-api.mt-comp-corefile.svc.cluster.local >/dev/null
+      kubectl -n kube-system get deployment coredns -o json | jq -e '.status.readyReplicas >= 1 and (.status.unavailableReplicas // 0) == 0' >/dev/null
+  - id: kept
+    description: the rest of the Corefile is kept
+    failMessage: "The Corefile lost its forward, kubernetes or import lines."
+    script: |
+      c=$(kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}')
+      echo "$c" | grep -q 'forward \. /etc/resolv.conf'
+      echo "$c" | grep -q 'kubernetes cluster.local'
+      echo "$c" | grep -q 'import /etc/coredns/custom'
+solution: |
+  kubectl -n kube-system get configmap coredns -o json | jq '.data.Corefile |= sub("forwards \\. "; "forward . ")' | kubectl replace -f -
+  kubectl -n kube-system rollout restart deployment/coredns
+  kubectl -n kube-system rollout status deployment/coredns --timeout=120s
+wrong:
+  - title: Line removed
+    fails: kept
+    script: |
+      kubectl -n kube-system get configmap coredns -o json | jq '.data.Corefile |= sub("\\s*forwards [^\\n]*"; "")' | kubectl replace -f -
+      kubectl -n kube-system rollout restart deployment/coredns
+      kubectl -n kube-system rollout status deployment/coredns --timeout=120s

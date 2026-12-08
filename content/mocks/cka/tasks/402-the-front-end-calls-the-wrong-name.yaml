@@ -1,0 +1,112 @@
+format: task
+id: cka-mt-the-front-end-calls-the-wrong-name
+title: The front end calls the wrong name
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: normal
+points: 4
+minutes: 5
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: DNS for Services and Pods"
+  url: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/
+setup: |
+  kubectl create namespace mt-net-env
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: promo-api-echo
+    namespace: mt-net-env
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=promo-api path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: promo-api
+    namespace: mt-net-env
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: promo-api }
+    template:
+      metadata:
+        labels: { app: promo-api }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: promo-api-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: promo-api
+    namespace: mt-net-env
+  spec:
+    selector: { app: promo-api }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-net-env rollout status deployment/promo-api --timeout=150s
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: promo-web
+    namespace: mt-net-env
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: promo-web }
+    template:
+      metadata:
+        labels: { app: promo-web }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: main
+            image: busybox:1.37
+            command: [sh, -c, "while true; do wget -qO- -T 3 http://$API_HOST/ && echo OK || echo FAIL; sleep 3; done"]
+            env: [{ name: API_HOST, value: promotions-api }]
+  YAML
+body: |
+  The Deployment `promo-web` in `mt-net-env` logs `FAIL` every few seconds: it can't reach the promotions API, which runs in
+  the same namespace and is healthy. Find the cause and fix **promo-web**'s configuration (not the API's Service).
+hints:
+  - "`kubectl logs deploy/promo-web` shows the error; compare its `API_HOST` with `kubectl get svc`."
+checks:
+  - id: works
+    description: promo-web reaches the API
+    failMessage: "promo-web still logs FAIL, or does not point at promo-api."
+    wait: 90s
+    script: |
+      kubectl -n mt-net-env get deployment promo-web -o json | jq -e '.status.readyReplicas == 1 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0' >/dev/null
+      kubectl -n mt-net-env logs deploy/promo-web --tail=2 | grep -q app=promo-api
+      kubectl -n mt-net-env get deployment promo-web -o json | jq -e '.spec.template.spec.containers[0].env[0].value | test("^promo-api")' >/dev/null
+  - id: svc
+    description: the API Service is unchanged
+    failMessage: "A Service was renamed or added; the fix belongs in promo-web."
+    script: |
+      [ "$(kubectl -n mt-net-env get services -o name)" = service/promo-api ]
+solution: |
+  kubectl -n mt-net-env set env deployment/promo-web API_HOST=promo-api
+  kubectl -n mt-net-env rollout status deployment/promo-web --timeout=120s
+wrong:
+  - title: Extra Service
+    fails: svc
+    script: |
+      kubectl -n mt-net-env expose deployment promo-api --name=promotions-api --port=80

@@ -1,0 +1,73 @@
+format: task
+id: cka-mt-stuck-creating-the-container
+title: Stuck creating the container
+competency: cka/troubleshooting/troubleshoot-clusters-nodes
+difficulty: difficult
+points: 7
+minutes: 9
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Configure a Pod to Use a ConfigMap"
+  url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-pod-configmap/#add-configmap-data-to-a-specific-path-in-the-volume
+setup: |
+  kubectl create namespace mt-tdn-volume
+  kubectl -n mt-tdn-volume create configmap shop-nginx --from-literal=default.conf='server { listen 80; location / { return 200 "shop v3\n"; } }'
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: shop-edge
+    namespace: mt-tdn-volume
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: shop-edge }
+    template:
+      metadata:
+        labels: { app: shop-edge }
+      spec:
+        terminationGracePeriodSeconds: 1
+        volumes:
+          - name: conf
+            configMap:
+              name: shop-nginx
+              items: [{ key: nginx.conf, path: default.conf }]
+          - name: tls
+            secret: { secretName: shop-edge-tls }
+        containers:
+          - name: main
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: conf, mountPath: /etc/nginx/conf.d }
+              - { name: tls, mountPath: /etc/tls, readOnly: true }
+  YAML
+body: |
+  The pod of the Deployment `shop-edge` in `mt-tdn-volume` hangs in `ContainerCreating`. Find every reason. The ConfigMap
+  `shop-nginx` holds the right configuration; the TLS volume is optional for now: the pod must start even while the Secret
+  `shop-edge-tls` doesn't exist. Fix the **Deployment** so the page answers `shop v3`.
+hints:
+  - "`kubectl describe pod` lists the volume errors (`FailedMount`)."
+  - "A ConfigMap `items` entry must name an existing key; Secret and ConfigMap volumes can be `optional: true`."
+checks:
+  - id: ready
+    description: shop-edge serves shop v3
+    failMessage: "shop-edge is not running, or does not answer shop v3."
+    wait: 120s
+    script: |
+      kubectl -n mt-tdn-volume get deployment shop-edge -o json | jq -e '.status.readyReplicas == 1 and .status.updatedReplicas == .spec.replicas and (.status.unavailableReplicas // 0) == 0' >/dev/null
+      kubectl -n mt-tdn-volume exec $(kubectl -n mt-tdn-volume get pods -l app=shop-edge -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running")][0].metadata.name') -- wget -qO- -T 3 http://127.0.0.1/ | grep -q 'shop v3'
+  - id: optional
+    description: the TLS volume stays, optional
+    failMessage: "The TLS volume was removed or is not optional, or a Secret shop-edge-tls was created."
+    script: |
+      kubectl -n mt-tdn-volume get deployment shop-edge -o json | jq -e 'any(.spec.template.spec.volumes[]; .secret.secretName == "shop-edge-tls" and .secret.optional == true)' >/dev/null
+      if kubectl -n mt-tdn-volume get secret shop-edge-tls >/dev/null 2>&1; then exit 1; fi
+solution: |
+  kubectl -n mt-tdn-volume patch deployment shop-edge --type=json -p '[{"op":"replace","path":"/spec/template/spec/volumes/0/configMap/items/0/key","value":"default.conf"},{"op":"add","path":"/spec/template/spec/volumes/1/secret/optional","value":true}]'
+  kubectl -n mt-tdn-volume rollout status deployment/shop-edge --timeout=120s
+wrong:
+  - title: Secret created
+    fails: optional
+    script: |
+      kubectl -n mt-tdn-volume patch deployment shop-edge --type=json -p '[{"op":"replace","path":"/spec/template/spec/volumes/0/configMap/items/0/key","value":"default.conf"}]'
+      kubectl -n mt-tdn-volume create secret generic shop-edge-tls --from-literal=x=y

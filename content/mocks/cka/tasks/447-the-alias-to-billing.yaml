@@ -1,0 +1,127 @@
+format: task
+id: cka-mt-the-alias-to-billing
+title: The alias to billing
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: difficult
+points: 7
+minutes: 9
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: ExternalName Services"
+  url: https://kubernetes.io/docs/concepts/services-networking/service/#externalname
+setup: |
+  kubectl create namespace mt-tdn-legacy
+  kubectl create namespace mt-tdn-bill
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: billing-api-echo
+    namespace: mt-tdn-bill
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=billing-api path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: billing-api
+    namespace: mt-tdn-bill
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: billing-api }
+    template:
+      metadata:
+        labels: { app: billing-api }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: billing-api-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: billing-api
+    namespace: mt-tdn-bill
+  spec:
+    selector: { app: billing-api }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-tdn-bill rollout status deployment/billing-api --timeout=150s
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: legacy-billing
+    namespace: mt-tdn-legacy
+  spec:
+    type: ExternalName
+    externalName: billing-api.mt-tdn-bill.svc.cluster.locl
+  YAML
+  timeout 60 sh -c 'until kubectl -n mt-tdn-legacy get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-tdn-legacy run client --image=busybox:1.37 --labels=role=client -- sleep 1d
+  kubectl -n mt-tdn-legacy wait --for=condition=Ready pod/client --timeout=90s
+body: |
+  Old apps in `mt-tdn-legacy` call `http://legacy-billing:8080`; that URL is compiled into them and can't change. The Service
+  `legacy-billing` is an alias for the Service `billing-api` in `mt-tdn-bill`, which serves on port 80. The pod `client` in
+  `mt-tdn-legacy` can't reach it.
+
+  Make `http://legacy-billing:8080` from `mt-tdn-legacy` reach `billing-api`. Keep `legacy-billing` an `ExternalName` Service
+  and keep `billing-api` reachable on port 80.
+hints:
+  - "`nslookup legacy-billing` from the client pod."
+  - "An ExternalName Service has no ports of its own: the client connects to the target Service with the port in its URL."
+checks:
+  - id: works
+    description: legacy-billing:8080 reaches billing-api
+    failMessage: "From client in mt-tdn-legacy, http://legacy-billing:8080 does not reach billing-api."
+    wait: 90s
+    script: |
+      kubectl -n mt-tdn-legacy exec client -- wget -qO- -T 3 http://legacy-billing:8080/ | grep -q app=billing-api
+  - id: kept
+    description: both Services keep their shape
+    failMessage: "legacy-billing is not an ExternalName Service, or billing-api no longer serves on port 80."
+    script: |
+      kubectl -n mt-tdn-legacy get service legacy-billing -o json | jq -e '.spec.type == "ExternalName"' >/dev/null
+      kubectl -n mt-tdn-legacy exec client -- wget -qO- -T 3 http://billing-api.mt-tdn-bill/ | grep -q app=billing-api
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: legacy-billing
+    namespace: mt-tdn-legacy
+  spec:
+    type: ExternalName
+    externalName: billing-api.mt-tdn-bill.svc.cluster.local
+  YAML
+  kubectl -n mt-tdn-bill patch service billing-api --type=json -p '[{"op":"add","path":"/spec/ports/0/name","value":"http"},{"op":"add","path":"/spec/ports/-","value":{"name":"legacy","port":8080,"targetPort":80}}]' 
+wrong:
+  - title: Name only
+    fails: works
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: legacy-billing
+        namespace: mt-tdn-legacy
+      spec:
+        type: ExternalName
+        externalName: billing-api.mt-tdn-bill.svc.cluster.local
+      YAML

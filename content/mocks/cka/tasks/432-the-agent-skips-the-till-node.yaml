@@ -1,0 +1,61 @@
+format: task
+id: cka-mt-the-agent-skips-the-till-node
+title: The agent skips the till node
+competency: cka/troubleshooting/troubleshoot-clusters-nodes
+difficulty: difficult
+points: 7
+minutes: 9
+cluster: { type: k3s, workers: 1 }
+exclusive: true
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: DaemonSet"
+  url: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/
+setup: |
+  kubectl create namespace mt-tdn-ds
+  kubectl label node {{node01}} larkspur.example/role=till
+  kubectl taint node {{node01}} larkspur.example/role=till:NoSchedule
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: DaemonSet
+  metadata:
+    name: till-agent
+    namespace: mt-tdn-ds
+  spec:
+    selector:
+      matchLabels: { app: till-agent }
+    template:
+      metadata:
+        labels: { app: till-agent }
+      spec:
+        terminationGracePeriodSeconds: 1
+        nodeSelector: { larkspur.example/role: tills }
+        containers:
+          - { name: agent, image: busybox:1.37, command: [sleep, 1d] }
+  YAML
+body: |
+  The DaemonSet `till-agent` in `mt-tdn-ds` must run on every **till** node (label `larkspur.example/role=till`), and only
+  there. Right now it runs nowhere. Fix the DaemonSet (not the nodes) so it runs on `{{node01}}`, the cluster's only till node.
+hints:
+  - "`kubectl get ds` shows DESIRED 0: compare the node selector with the node labels, then look at the node's taints."
+checks:
+  - id: runs
+    description: till-agent runs on {{node01}} only
+    failMessage: "till-agent does not run exactly one ready pod, on {{node01}}."
+    wait: 90s
+    script: |
+      kubectl -n mt-tdn-ds get daemonset till-agent -o json | jq -e '.status.desiredNumberScheduled == 1 and .status.numberReady == 1' >/dev/null
+      kubectl -n mt-tdn-ds get pods -l app=till-agent -o json | jq -e 'all(.items[]; .spec.nodeName == "{{node01}}")' >/dev/null
+  - id: nodes
+    description: the node is unchanged
+    failMessage: "The node {{node01}} lost its till label or taint."
+    script: |
+      kubectl get node {{node01}} -o json | jq -e '.metadata.labels["larkspur.example/role"] == "till" and any(.spec.taints[]?; .key == "larkspur.example/role")' >/dev/null
+solution: |
+  kubectl -n mt-tdn-ds patch daemonset till-agent -p '{"spec":{"template":{"spec":{"nodeSelector":{"larkspur.example/role":"till"},"tolerations":[{"key":"larkspur.example/role","operator":"Equal","value":"till","effect":"NoSchedule"}]}}}}'
+  kubectl -n mt-tdn-ds rollout status daemonset/till-agent --timeout=120s
+wrong:
+  - title: Selector removed
+    fails: runs
+    script: |
+      kubectl -n mt-tdn-ds patch daemonset till-agent --type=json -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector"},{"op":"add","path":"/spec/template/spec/tolerations","value":[{"operator":"Exists"}]}]' 

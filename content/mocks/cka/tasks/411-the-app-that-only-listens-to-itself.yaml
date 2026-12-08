@@ -1,0 +1,66 @@
+format: task
+id: cka-mt-the-app-that-only-listens-to-itself
+title: The app that only listens to itself
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: normal
+points: 5
+minutes: 6
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Debug Services"
+  url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
+setup: |
+  kubectl create namespace mt-net-local
+  kubectl -n mt-net-local create configmap price-page --from-literal=index.html='price list v7'
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: price-list
+    namespace: mt-net-local
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: price-list }
+    template:
+      metadata:
+        labels: { app: price-list }
+      spec:
+        terminationGracePeriodSeconds: 1
+        volumes: [{ name: www, configMap: { name: price-page } }]
+        containers:
+          - name: main
+            image: busybox:1.37
+            command: [httpd, -f, -p, "127.0.0.1:8080", -h, /www]
+            volumeMounts: [{ name: www, mountPath: /www }]
+  YAML
+  kubectl -n mt-net-local rollout status deployment/price-list --timeout=150s
+  kubectl -n mt-net-local expose deployment price-list --port=80 --target-port=8080
+  timeout 60 sh -c 'until kubectl -n mt-net-local get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-net-local run client --image=busybox:1.37 --labels=role=client -- sleep 1d
+  kubectl -n mt-net-local wait --for=condition=Ready pod/client --timeout=90s
+body: |
+  `price-list` in `mt-net-local` answers inside its own pod (`wget -qO- 127.0.0.1:8080`), but `http://price-list` from the pod
+  `client` gets "connection refused". The Service is correct. Fix the Deployment so the Service works, keeping port 8080.
+hints:
+  - "Which address does the server bind to? `kubectl exec ... -- netstat -tln`."
+checks:
+  - id: works
+    description: price-list answers through the Service
+    failMessage: "The Service price-list does not answer from the pod client."
+    wait: 90s
+    script: |
+      kubectl -n mt-net-local exec client -- wget -qO- -T 3 http://price-list/ | grep -q 'price list v7'
+  - id: svc
+    description: the Service is unchanged
+    failMessage: "The Service price-list changed."
+    script: |
+      [ "$(kubectl -n mt-net-local get service price-list -o jsonpath='{.spec.ports[0].targetPort}')" = 8080 ]
+solution: |
+  kubectl -n mt-net-local patch deployment price-list --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/command/3","value":"8080"}]'
+  kubectl -n mt-net-local rollout status deployment/price-list --timeout=120s
+wrong:
+  - title: Service retargeted
+    fails: works
+    script: |
+      kubectl -n mt-net-local patch service price-list --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":80}]' 

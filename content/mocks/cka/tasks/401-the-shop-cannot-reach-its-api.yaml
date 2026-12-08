@@ -1,0 +1,117 @@
+format: task
+id: cka-mt-the-shop-cannot-reach-its-api
+title: The shop cannot reach its API
+competency: cka/troubleshooting/troubleshoot-services-networking
+difficulty: normal
+points: 5
+minutes: 6
+images: [nginx:1.29-alpine, busybox:1.37]
+doc:
+  title: "Kubernetes docs: Network Policies"
+  url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+setup: |
+  kubectl create namespace mt-net-deny
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: cart-api-echo
+    namespace: mt-net-deny
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=cart-api path=$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: cart-api
+    namespace: mt-net-deny
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: cart-api }
+    template:
+      metadata:
+        labels: { app: cart-api }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts:
+              - { name: echo, mountPath: /etc/nginx/templates }
+        volumes:
+          - name: echo
+            configMap: { name: cart-api-echo }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: cart-api
+    namespace: mt-net-deny
+  spec:
+    selector: { app: cart-api }
+    ports:
+      - port: 80
+        targetPort: 80
+  YAML
+  kubectl -n mt-net-deny rollout status deployment/cart-api --timeout=150s
+  timeout 60 sh -c 'until kubectl -n mt-net-deny get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n mt-net-deny run shop-web --image=busybox:1.37 --labels=app=shop-web -- sleep 1d
+  kubectl -n mt-net-deny run intruder --image=busybox:1.37 --labels=app=intruder -- sleep 1d
+  kubectl -n mt-net-deny wait --for=condition=Ready pod/shop-web pod/intruder --timeout=90s
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: default-deny-ingress
+    namespace: mt-net-deny
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress]
+  YAML
+body: |
+  Since the security team added the policy `default-deny-ingress` in `mt-net-deny`, the pod `shop-web` can no longer reach
+  `http://cart-api`. Keep the default deny, and allow **only** pods labelled `app=shop-web` to reach the `cart-api` pods on
+  port 80. Name the new policy `cart-api-from-shop`.
+hints:
+  - "A second NetworkPolicy that selects the cart-api pods adds an allowed source; policies add up."
+checks:
+  - id: allowed
+    description: shop-web reaches cart-api, others not
+    failMessage: "shop-web cannot reach cart-api, or the pod intruder can."
+    wait: 60s
+    script: |
+      kubectl -n mt-net-deny exec shop-web -- wget -qO- -T 3 http://cart-api/ | grep -q app=cart-api
+      if kubectl -n mt-net-deny exec intruder -- wget -qO- -T 3 http://cart-api/ >/dev/null 2>&1; then exit 1; fi
+  - id: kept
+    description: the default deny stays
+    failMessage: "The policy default-deny-ingress was changed or removed, or cart-api-from-shop is missing."
+    script: |
+      kubectl -n mt-net-deny get networkpolicy default-deny-ingress -o json | jq -e '.spec.podSelector == {} and (.spec.ingress // []) == []' >/dev/null
+      kubectl -n mt-net-deny get networkpolicy cart-api-from-shop >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: cart-api-from-shop
+    namespace: mt-net-deny
+  spec:
+    podSelector: { matchLabels: { app: cart-api } }
+    policyTypes: [Ingress]
+    ingress:
+      - from: [{ podSelector: { matchLabels: { app: shop-web } } }]
+        ports: [{ port: 80, protocol: TCP }]
+  YAML
+wrong:
+  - title: Deny removed
+    fails: kept
+    script: |
+      kubectl -n mt-net-deny delete networkpolicy default-deny-ingress
