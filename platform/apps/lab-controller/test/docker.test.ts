@@ -99,7 +99,7 @@ describe("kubeadm clusters", () => {
 describe("mirrorReference", () => {
   it("finds a Docker Hub image on a mirror of Docker Hub", () => {
     expect(mirrorReference("nginx:1.29-alpine", "mirror.gcr.io")).toBe("mirror.gcr.io/library/nginx:1.29-alpine");
-    expect(mirrorReference("rancher/k3s:v1.34.13-k3s1", "mirror.gcr.io")).toBe("mirror.gcr.io/rancher/k3s:v1.34.13-k3s1");
+    expect(mirrorReference("rancher/k3s:v1.37.3-k3s1", "mirror.gcr.io")).toBe("mirror.gcr.io/rancher/k3s:v1.37.3-k3s1");
     expect(mirrorReference("docker.io/library/busybox:1.37", "mirror.gcr.io")).toBe("mirror.gcr.io/library/busybox:1.37");
   });
 

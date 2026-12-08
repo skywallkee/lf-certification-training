@@ -1,0 +1,94 @@
+format: task
+id: cka-mt-the-node-runbook
+title: The node runbook, all of it
+competency: cka/cluster-architecture-installation-configuration/prepare-underlying-infrastructure-installing
+difficulty: difficult
+points: 8
+minutes: 9
+cluster: { type: kubeadm, workers: 1 }
+exclusive: true
+images: []
+doc:
+  title: "Kubernetes docs: Container runtimes, prerequisites"
+  url: https://kubernetes.io/docs/setup/production-environment/container-runtimes/#install-and-configure-prerequisites
+docs:
+  - title: "Kubernetes docs: Installing kubeadm"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/
+setup: |
+  ssh {{node01}} 'mkdir -p /etc/modules-load.d /etc/sysctl.d; touch /etc/fstab
+    for f in /etc/modules-load.d/*.conf /etc/modules; do [ -e "$f" ] && sed -i -E "/^[[:space:]]*(overlay|br_netfilter)[[:space:]]*$/d" "$f"; done
+    for f in /etc/sysctl.conf /etc/sysctl.d/*.conf; do [ -e "$f" ] && sed -i -E "/ip_forward|bridge-nf-call/d" "$f"; done
+    grep -q "^/swapfile " /etc/fstab || echo "/swapfile none swap sw 0 0" >> /etc/fstab
+    systemctl disable kubelet containerd >/dev/null 2>&1; true'
+body: |
+  `{{node01}}` (`ssh {{node01}}`, then `sudo`) runs fine today, but it was set up by hand and would not come back
+  as a Kubernetes node after a reboot. Bring it in line with Larkspur's node runbook. Everything below must hold
+  **at the next boot**; nothing that runs now may be stopped.
+
+  1. The kernel modules `overlay` and `br_netfilter` are loaded at boot.
+  2. `net.ipv4.ip_forward`, `net.bridge.bridge-nf-call-iptables` and `net.bridge.bridge-nf-call-ip6tables` are `1`
+     at boot, from a file under `/etc/sysctl.d/`.
+  3. No swap is activated at boot.
+  4. `containerd` and `kubelet` start at boot.
+hints:
+  - "Modules: a `*.conf` file in `/etc/modules-load.d/`. Kernel parameters: a `*.conf` file in `/etc/sysctl.d/`, applied now with `sysctl --system`."
+  - "Swap at boot comes from `/etc/fstab`."
+  - "`systemctl is-enabled <unit>` says whether a unit starts at boot; `systemctl enable` makes it so."
+checks:
+  - id: modules
+    description: overlay and br_netfilter load at boot
+    failMessage: "No *.conf file in /etc/modules-load.d/ on {{node01}} lists both overlay and br_netfilter."
+    script: |
+      m=$(ssh {{node01}} 'cat /etc/modules-load.d/*.conf 2>/dev/null | sed "s/#.*//" | tr -d " \t"')
+      echo "$m" | grep -qx overlay
+      echo "$m" | grep -qx br_netfilter
+  - id: sysctl
+    description: The three kernel parameters are 1 at boot
+    failMessage: "After the three kernel parameters are reset to 0 and the boot-time settings applied (sysctl --system), at least one does not come back as 1."
+    script: |
+      out=$(ssh {{node01}} 'sysctl -q -w net.ipv4.ip_forward=0 net.bridge.bridge-nf-call-iptables=0 net.bridge.bridge-nf-call-ip6tables=0 >/dev/null
+        sysctl --system >/dev/null 2>&1
+        sysctl -n net.ipv4.ip_forward net.bridge.bridge-nf-call-iptables net.bridge.bridge-nf-call-ip6tables | tr "\n" " "
+        sysctl -q -w net.ipv4.ip_forward=1 net.bridge.bridge-nf-call-iptables=1 net.bridge.bridge-nf-call-ip6tables=1 >/dev/null')
+      [ "$out" = "1 1 1 " ]
+  - id: swap
+    description: /etc/fstab activates no swap
+    failMessage: "/etc/fstab on {{node01}} still has an active line of type swap."
+    script: |
+      f=$(ssh {{node01}} 'cat /etc/fstab')
+      ! echo "$f" | awk '$1 !~ /^#/ && $3 == "swap"' | grep -q .
+  - id: services
+    description: containerd and kubelet are enabled
+    failMessage: "containerd or kubelet on {{node01}} does not start at boot."
+    script: |
+      [ "$(ssh {{node01}} 'systemctl is-enabled containerd kubelet' | tr '\n' ' ')" = "enabled enabled " ]
+  - id: running
+    guard: true
+    description: The node stays Ready
+    failMessage: "{{node01}} is not Ready. Nothing that runs now was to be stopped."
+    wait: 60s
+    script: |
+      [ "$(kubectl --context {{cluster}} get node {{node01}} -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+solution: |
+  ssh {{node01}} 'set -e
+    printf "%s\n" overlay br_netfilter | sudo tee /etc/modules-load.d/k8s.conf >/dev/null
+    printf "%s\n" "net.ipv4.ip_forward = 1" "net.bridge.bridge-nf-call-iptables = 1" "net.bridge.bridge-nf-call-ip6tables = 1" | sudo tee /etc/sysctl.d/k8s.conf >/dev/null
+    sudo sysctl --system >/dev/null 2>&1 || true
+    sudo sed -i -E "/^[^#].*[[:space:]]swap[[:space:]]/ s/^/#/" /etc/fstab
+    sudo systemctl enable containerd kubelet >/dev/null 2>&1'
+wrong:
+  - title: Everything but the services
+    fails: services
+    script: |
+      ssh {{node01}} 'set -e
+        printf "%s\n" overlay br_netfilter | sudo tee /etc/modules-load.d/k8s.conf >/dev/null
+        printf "%s\n" "net.ipv4.ip_forward = 1" "net.bridge.bridge-nf-call-iptables = 1" "net.bridge.bridge-nf-call-ip6tables = 1" | sudo tee /etc/sysctl.d/k8s.conf >/dev/null
+        sudo sed -i -E "/^[^#].*[[:space:]]swap[[:space:]]/ s/^/#/" /etc/fstab'
+  - title: Parameters set in memory only
+    fails: sysctl
+    script: |
+      ssh {{node01}} 'set -e
+        printf "%s\n" overlay br_netfilter | sudo tee /etc/modules-load.d/k8s.conf >/dev/null
+        sudo sysctl -q -w net.ipv4.ip_forward=1 net.bridge.bridge-nf-call-iptables=1 net.bridge.bridge-nf-call-ip6tables=1
+        sudo sed -i -E "/^[^#].*[[:space:]]swap[[:space:]]/ s/^/#/" /etc/fstab
+        sudo systemctl enable containerd kubelet >/dev/null 2>&1'
