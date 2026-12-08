@@ -1,0 +1,99 @@
+format: task
+id: cka-mt-stop-retrying-bad-input
+title: Stop retrying the import on bad input
+competency: cka/workloads-scheduling/primitives-used-create-robust-self
+difficulty: difficult
+points: 7
+minutes: 8
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Handling Pod failures with Pod failure policy"
+  url: https://kubernetes.io/docs/concepts/workloads/controllers/job/#pod-failure-policy
+setup: |
+  kubectl create namespace mt-supplier-import
+  kubectl -n mt-supplier-import create configmap import-script --from-literal=run.sh='
+  echo "reading supplier file"
+  if [ ! -s /data/suppliers.csv ]; then echo "suppliers.csv is missing or empty" >&2; exit 42; fi
+  echo imported'
+body: |
+  The import of supplier files in the namespace `mt-supplier-import` runs the script `run.sh` from the ConfigMap
+  `import-script`. It exits with code **`42`** when its input is bad, and with other codes on passing problems
+  (network, a full disk) that a retry can fix.
+
+  Create a Job `supplier-import` in `mt-supplier-import`:
+
+  - image `busybox:1.37`, command `sh /scripts/run.sh`, with the ConfigMap mounted at `/scripts`;
+  - up to `4` retries (`backoffLimit`) for passing problems;
+  - but the Job must **fail at once, without retrying**, when the container exits with code `42`.
+
+  (Today the input is missing, so expect the Job to end as failed after one pod.)
+hints:
+  - "A Job's `podFailurePolicy` can map exit codes to the action `FailJob`."
+  - "A `podFailurePolicy` needs `restartPolicy: Never` in the pod template."
+checks:
+  - id: policy
+    description: Exit code 42 fails the Job, backoffLimit 4
+    failMessage: The Job supplier-import does not have backoffLimit 4 and a podFailurePolicy rule that fails the Job on exit code 42.
+    script: |
+      kubectl -n mt-supplier-import get job supplier-import -o json | jq -e '.spec.backoffLimit == 4
+        and ([.spec.podFailurePolicy.rules[]? | select(.action == "FailJob" and .onExitCodes.operator == "In" and (.onExitCodes.values | index(42)))] | length == 1)
+        and .spec.template.spec.containers[0].image == "busybox:1.37"
+        and ([.spec.template.spec.volumes[]? | select(.configMap.name == "import-script")] | length == 1)' >/dev/null
+  - id: failed-once
+    description: The Job failed by its failure policy after one pod
+    failMessage: The Job supplier-import did not fail by its pod failure policy after a single pod.
+    wait: 90s
+    script: |
+      kubectl -n mt-supplier-import get job supplier-import -o json | jq -e '([.status.conditions[]? | select(.type == "Failed" and .status == "True" and .reason == "PodFailurePolicy")] | length == 1) and .status.failed == 1' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: supplier-import
+    namespace: mt-supplier-import
+  spec:
+    backoffLimit: 4
+    podFailurePolicy:
+      rules:
+        - action: FailJob
+          onExitCodes:
+            containerName: import
+            operator: In
+            values: [42]
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: import
+            image: busybox:1.37
+            command: [sh, /scripts/run.sh]
+            volumeMounts: [{ name: scripts, mountPath: /scripts }]
+        volumes:
+          - name: scripts
+            configMap: { name: import-script }
+  YAML
+wrong:
+  - title: backoffLimit 0 instead of a failure policy
+    fails: policy
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: batch/v1
+      kind: Job
+      metadata:
+        name: supplier-import
+        namespace: mt-supplier-import
+      spec:
+        backoffLimit: 0
+        template:
+          spec:
+            restartPolicy: Never
+            containers:
+              - name: import
+                image: busybox:1.37
+                command: [sh, /scripts/run.sh]
+                volumeMounts: [{ name: scripts, mountPath: /scripts }]
+            volumes:
+              - name: scripts
+                configMap: { name: import-script }
+      YAML

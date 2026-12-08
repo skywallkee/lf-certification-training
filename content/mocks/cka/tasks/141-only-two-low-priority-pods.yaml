@@ -1,0 +1,65 @@
+format: task
+id: cka-mt-only-two-low-priority-pods
+title: Only two low-priority pods in the reports namespace
+competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+difficulty: difficult
+points: 7
+minutes: 8
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Resource quota per PriorityClass"
+  url: https://kubernetes.io/docs/concepts/policy/resource-quotas/#resource-quota-per-priorityclass
+setup: |
+  kubectl create namespace mt-night-reports
+  kubectl get priorityclass mt-reports-low >/dev/null 2>&1 || kubectl create priorityclass mt-reports-low --value=100 --description="Larkspur night reports"
+body: |
+  In the namespace `mt-night-reports` the report jobs run with the PriorityClass `mt-reports-low`.
+
+  1. Create a ResourceQuota `low-priority-pods` in `mt-night-reports` that allows at most **`2` pods** with the
+     PriorityClass `mt-reports-low`. Pods with any other priority must not count against it.
+  2. Create a Deployment `report-workers` in `mt-night-reports` (image `busybox:1.37`, command `sleep 1d`,
+     `3` replicas) whose pods use the PriorityClass `mt-reports-low`. Expect only 2 of them to start.
+     Create it with the PriorityClass from the start: a later change starts a rollout that the quota blocks.
+hints:
+  - "A quota can be limited to some pods with `spec.scopeSelector` and the scope `PriorityClass`."
+checks:
+  - id: quota
+    description: The quota counts only mt-reports-low pods, at most 2
+    failMessage: The ResourceQuota low-priority-pods does not limit pods with the PriorityClass mt-reports-low to 2.
+    script: |
+      kubectl -n mt-night-reports get resourcequota low-priority-pods -o json | jq -e '(.spec.hard.pods == "2")
+        and ([.spec.scopeSelector.matchExpressions[]? | select(.scopeName == "PriorityClass" and .operator == "In" and .values == ["mt-reports-low"])] | length == 1)' >/dev/null
+  - id: workers
+    description: Only 2 of the 3 low-priority report workers run
+    failMessage: The Deployment report-workers does not use mt-reports-low with 3 replicas, or more or fewer than 2 of its pods run.
+    wait: 90s
+    script: |
+      kubectl -n mt-night-reports get deployment report-workers -o json | jq -e '.spec.replicas == 3 and .spec.template.spec.priorityClassName == "mt-reports-low" and .status.readyReplicas == 2' >/dev/null
+  - id: others
+    description: Pods with another priority are not limited
+    failMessage: Pods without the PriorityClass mt-reports-low are refused in mt-night-reports, so the quota covers too much.
+    script: |
+      kubectl -n mt-night-reports run "mt-other-$$" --image=busybox:1.37 --restart=Never --dry-run=server -o name -- true >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: ResourceQuota
+  metadata:
+    name: low-priority-pods
+    namespace: mt-night-reports
+  spec:
+    hard: { pods: "2" }
+    scopeSelector:
+      matchExpressions:
+        - { scopeName: PriorityClass, operator: In, values: [mt-reports-low] }
+  YAML
+  kubectl -n mt-night-reports create deployment report-workers --image=busybox:1.37 --replicas=3 --dry-run=client -o json -- sleep 1d \
+    | jq '.spec.template.spec.priorityClassName = "mt-reports-low" | .spec.template.spec.terminationGracePeriodSeconds = 1' \
+    | kubectl apply -f -
+wrong:
+  - title: A quota on all pods of the namespace
+    fails: quota
+    script: |
+      kubectl -n mt-night-reports create quota low-priority-pods --hard=pods=2
+      kubectl -n mt-night-reports create deployment report-workers --image=busybox:1.37 --replicas=3 -- sleep 1d
+      kubectl -n mt-night-reports patch deployment report-workers -p '{"spec":{"template":{"spec":{"priorityClassName":"mt-reports-low","terminationGracePeriodSeconds":1}}}}'

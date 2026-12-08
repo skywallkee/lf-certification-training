@@ -1,0 +1,63 @@
+format: task
+id: cka-mt-the-cache-stays-on-the-drained-node
+title: The edge cache stays on the tainted node
+competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+difficulty: difficult
+points: 7
+minutes: 8
+cluster: { type: k3s, workers: 1 }
+exclusive: true
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Taint based evictions"
+  url: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/#taint-based-evictions
+setup: |
+  kubectl create namespace mt-edge
+  kubectl label node {{node01}} larkspur.example/role=edge --overwrite
+  kubectl -n mt-edge create deployment edge-cache --image=busybox:1.37 --replicas=2 -- sleep 1d
+  kubectl -n mt-edge patch deployment edge-cache -p '{"spec":{"template":{"spec":{"terminationGracePeriodSeconds":1,"nodeSelector":{"larkspur.example/role":"edge"}}}}}'
+  kubectl -n mt-edge rollout status deployment/edge-cache --timeout=150s
+  kubectl taint node {{node01}} network=flaky:NoExecute
+body: |
+  Someone tainted `{{node01}}` with `network=flaky:NoExecute`. The pods of the Deployment `edge-cache`
+  (namespace `mt-edge`) were evicted and cannot come back.
+
+  The edge cache must run on `{{node01}}` anyway. Without removing the taint, change `edge-cache` so that its
+  `2` pods run on `{{node01}}` again and are **not** evicted by that taint, however long it stays.
+  Other pods must still be kept off the node.
+hints:
+  - "A NoExecute taint both blocks scheduling and evicts running pods that don't tolerate it."
+  - "A toleration with `tolerationSeconds` is evicted after that time; without it, the pod stays."
+checks:
+  - id: running
+    description: 2 edge-cache pods run on node01
+    failMessage: The Deployment edge-cache does not have 2 ready pods on {{node01}}.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-edge get deployment edge-cache -o jsonpath='{.status.readyReplicas}')" = 2 ]
+      [ "$(kubectl -n mt-edge get pods -l app=edge-cache --field-selector=status.phase=Running -o json | jq '[.items[] | select(.metadata.deletionTimestamp == null and .spec.nodeName == "{{node01}}")] | length')" = 2 ]
+  - id: toleration
+    description: The pods tolerate network=flaky:NoExecute without a time limit
+    failMessage: The edge-cache pods do not tolerate network=flaky:NoExecute for good (a missing or time-limited toleration).
+    script: |
+      kubectl -n mt-edge get deployment edge-cache -o json | jq -e '[.spec.template.spec.tolerations[]? | select((.key == "network" and ((.operator // "Equal") == "Exists" or .value == "flaky")) or (.key == null and .operator == "Exists"))
+        | select((.effect // "NoExecute") == "NoExecute" and .tolerationSeconds == null)] | length >= 1' >/dev/null
+  - id: taint
+    guard: true
+    description: The taint is still on node01
+    failMessage: The taint network=flaky:NoExecute was removed from {{node01}}.
+    script: |
+      kubectl get node {{node01}} -o json | jq -e '[.spec.taints[]? | select(.key == "network" and .value == "flaky" and .effect == "NoExecute")] | length == 1' >/dev/null
+solution: |
+  kubectl -n mt-edge patch deployment edge-cache -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"network","operator":"Equal","value":"flaky","effect":"NoExecute"}]}}}}'
+  kubectl -n mt-edge rollout status deployment/edge-cache --timeout=150s
+wrong:
+  - title: Tolerates the taint for 10 minutes only
+    fails: toleration
+    script: |
+      kubectl -n mt-edge patch deployment edge-cache -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"network","operator":"Equal","value":"flaky","effect":"NoExecute","tolerationSeconds":600}]}}}}'
+      kubectl -n mt-edge rollout status deployment/edge-cache --timeout=150s
+  - title: Tolerates NoSchedule instead of NoExecute
+    fails: toleration
+    script: |
+      kubectl -n mt-edge patch deployment edge-cache -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"network","operator":"Equal","value":"flaky","effect":"NoSchedule"}]}}}}'

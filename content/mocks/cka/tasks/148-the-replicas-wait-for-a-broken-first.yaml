@@ -1,0 +1,78 @@
+format: task
+id: cka-mt-the-replicas-wait-for-a-broken-first
+title: The replicas wait for a broken first one
+competency: cka/workloads-scheduling/primitives-used-create-robust-self
+difficulty: difficult
+points: 8
+minutes: 9
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: StatefulSet pod management policies"
+  url: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#pod-management-policies
+setup: |
+  kubectl create namespace mt-search-shards
+  kubectl -n mt-search-shards create service clusterip shards --clusterip=None
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata:
+    name: shards
+    namespace: mt-search-shards
+  spec:
+    serviceName: shards
+    replicas: 3
+    selector:
+      matchLabels: { app: shards }
+    template:
+      metadata:
+        labels: { app: shards }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: shard
+            image: nginx:1.29-alpine
+            readinessProbe:
+              exec: { command: [sh, -c, 'test -f /tmp/joined'] }
+              periodSeconds: 2
+  YAML
+  timeout 90 sh -c 'until kubectl -n mt-search-shards get pod shards-0 -o jsonpath="{.status.phase}" 2>/dev/null | grep -q Running; do sleep 2; done'
+body: |
+  The StatefulSet `shards` in the namespace `mt-search-shards` should run 3 search shards, but only `shards-0`
+  exists. A shard reports ready only after it has joined the others (the file `/tmp/joined`), so `shards-0`
+  waits for shards that are never started.
+
+  Make the StatefulSet start **all 3 shards at once**, without waiting for each other to be ready. Keep its
+  name, labels, image and the readiness probe as they are.
+
+  Then mark every shard as joined by creating `/tmp/joined` in each pod, so that all 3 become ready.
+hints:
+  - "A StatefulSet's `podManagementPolicy` decides whether pods start one by one (`OrderedReady`) or together (`Parallel`)."
+  - "That field cannot be changed on an existing StatefulSet. `kubectl delete statefulset --cascade=orphan` keeps the pods while you recreate it."
+checks:
+  - id: parallel
+    description: The StatefulSet starts its pods in parallel and keeps the readiness probe
+    failMessage: The StatefulSet shards does not use podManagementPolicy Parallel with 3 replicas, nginx:1.29-alpine and the /tmp/joined readiness probe.
+    script: |
+      kubectl -n mt-search-shards get statefulset shards -o json | jq -e '.spec.podManagementPolicy == "Parallel" and .spec.replicas == 3 and .spec.serviceName == "shards"
+        and .spec.template.spec.containers[0].image == "nginx:1.29-alpine"
+        and (.spec.template.spec.containers[0].readinessProbe.exec.command | join(" ") | test("/tmp/joined"))' >/dev/null
+  - id: ready
+    description: All 3 shards are ready
+    failMessage: The StatefulSet shards does not have 3 ready pods.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-search-shards get statefulset shards -o jsonpath='{.status.readyReplicas}')" = 3 ]
+solution: |
+  kubectl -n mt-search-shards get statefulset shards -o json \
+    | jq 'del(.status, .metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.generation, .metadata.managedFields) | .spec.podManagementPolicy = "Parallel"' > /tmp/shards.json
+  kubectl -n mt-search-shards delete statefulset shards --cascade=orphan
+  kubectl apply -f /tmp/shards.json
+  timeout 90 sh -c 'until [ "$(kubectl -n mt-search-shards get pods -l app=shards --field-selector=status.phase=Running -o name | wc -l)" = 3 ]; do sleep 2; done'
+  for i in 0 1 2; do kubectl -n mt-search-shards exec "shards-$i" -- touch /tmp/joined; done
+wrong:
+  - title: The readiness probe was removed instead
+    fails: parallel
+    script: |
+      kubectl -n mt-search-shards patch statefulset shards --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/readinessProbe"}]'
+      kubectl -n mt-search-shards delete pod shards-0
+      kubectl -n mt-search-shards rollout status statefulset/shards --timeout=150s

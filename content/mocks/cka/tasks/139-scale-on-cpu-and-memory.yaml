@@ -1,0 +1,106 @@
+format: task
+id: cka-mt-scale-on-cpu-and-memory
+title: Scale the checkout on CPU and memory, but slowly up
+competency: cka/workloads-scheduling/configure-workload-autoscaling
+difficulty: difficult
+points: 7
+minutes: 8
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Scaling on multiple metrics"
+  url: https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale-walkthrough/#autoscaling-on-multiple-metrics-and-custom-metrics
+setup: |
+  kubectl create namespace mt-checkout-scale
+  kubectl -n mt-checkout-scale create deployment checkout --image=nginx:1.29-alpine --replicas=2
+  kubectl -n mt-checkout-scale set resources deployment checkout --requests=cpu=50m,memory=32Mi
+body: |
+  Create a HorizontalPodAutoscaler `checkout` in the namespace `mt-checkout-scale` for the Deployment `checkout`:
+
+  - between `2` and `10` replicas;
+  - it scales on **both** an average CPU utilisation of `65%` **and** an average memory utilisation of `75%`;
+  - when it scales **up**, it adds at most **`2` pods per `60` seconds**.
+hints:
+  - "`kubectl autoscale` only knows CPU: write an `autoscaling/v2` manifest (`kubectl create ... --dry-run=client -o yaml` gives a start)."
+  - "Scale-up limits are `policies` under `spec.behavior.scaleUp` (type `Pods`, value, periodSeconds)."
+checks:
+  - id: metrics
+    description: The HPA scales checkout 2-10 on CPU 65% and memory 75%
+    failMessage: The HPA checkout does not scale the Deployment checkout between 2 and 10 on 65% CPU and 75% memory utilisation.
+    script: |
+      kubectl -n mt-checkout-scale get hpa.v2.autoscaling checkout -o json | jq -e '.spec.scaleTargetRef.kind == "Deployment" and .spec.scaleTargetRef.name == "checkout"
+        and .spec.minReplicas == 2 and .spec.maxReplicas == 10
+        and ([.spec.metrics[]? | select(.type == "Resource" and .resource.name == "cpu" and .resource.target.type == "Utilization" and .resource.target.averageUtilization == 65)] | length == 1)
+        and ([.spec.metrics[]? | select(.type == "Resource" and .resource.name == "memory" and .resource.target.type == "Utilization" and .resource.target.averageUtilization == 75)] | length == 1)' >/dev/null
+  - id: scale-up
+    description: Scale-up adds at most 2 pods per 60 seconds
+    failMessage: The HPA checkout does not limit scale-up to 2 pods per 60 seconds.
+    script: |
+      kubectl -n mt-checkout-scale get hpa.v2.autoscaling checkout -o json | jq -e '[.spec.behavior.scaleUp.policies[]?] as $p
+        | ($p | length) >= 1 and ([$p[] | select(.type == "Pods" and .value == 2 and .periodSeconds == 60)] | length == 1)
+        and ((.spec.behavior.scaleUp.selectPolicy // "Max") == "Min" or ($p | length) == 1)' >/dev/null
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: autoscaling/v2
+  kind: HorizontalPodAutoscaler
+  metadata:
+    name: checkout
+    namespace: mt-checkout-scale
+  spec:
+    scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: checkout }
+    minReplicas: 2
+    maxReplicas: 10
+    metrics:
+      - type: Resource
+        resource: { name: cpu, target: { type: Utilization, averageUtilization: 65 } }
+      - type: Resource
+        resource: { name: memory, target: { type: Utilization, averageUtilization: 75 } }
+    behavior:
+      scaleUp:
+        policies:
+          - { type: Pods, value: 2, periodSeconds: 60 }
+  YAML
+wrong:
+  - title: Only the CPU metric
+    fails: metrics
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: checkout
+        namespace: mt-checkout-scale
+      spec:
+        scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: checkout }
+        minReplicas: 2
+        maxReplicas: 10
+        metrics:
+          - type: Resource
+            resource: { name: cpu, target: { type: Utilization, averageUtilization: 65 } }
+        behavior:
+          scaleUp:
+            policies:
+              - { type: Pods, value: 2, periodSeconds: 60 }
+      YAML
+  - title: The limit is a percentage
+    fails: scale-up
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: checkout
+        namespace: mt-checkout-scale
+      spec:
+        scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: checkout }
+        minReplicas: 2
+        maxReplicas: 10
+        metrics:
+          - type: Resource
+            resource: { name: cpu, target: { type: Utilization, averageUtilization: 65 } }
+          - type: Resource
+            resource: { name: memory, target: { type: Utilization, averageUtilization: 75 } }
+        behavior:
+          scaleUp:
+            policies:
+              - { type: Percent, value: 2, periodSeconds: 60 }
+      YAML

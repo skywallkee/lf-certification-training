@@ -1,0 +1,94 @@
+format: task
+id: cka-mt-prefer-the-fast-node
+title: Prefer the fast node, but run anywhere
+competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+difficulty: normal
+points: 5
+minutes: 6
+cluster: { type: k3s, workers: 1 }
+exclusive: true
+images: [nginx:1.29-alpine]
+doc:
+  title: "Kubernetes docs: Node affinity"
+  url: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#node-affinity
+setup: |
+  kubectl label node {{node01}} disk=nvme
+  kubectl create namespace mt-recommend
+body: |
+  The node `{{node01}}` has fast disks (label `disk=nvme`). In the namespace `mt-recommend`, create a Deployment
+  `recommendations` with `2` replicas (pods labelled `app=recommendations`, image `nginx:1.29-alpine`) whose pods
+  **prefer** nodes with `disk=nvme` (weight `80`), but still start on other nodes if no such node has room.
+hints:
+  - "`preferredDuringSchedulingIgnoredDuringExecution` is a soft rule; `required...` is a hard one."
+checks:
+  - id: preferred
+    description: The template prefers disk=nvme with weight 80 and requires nothing
+    failMessage: The Deployment recommendations does not prefer disk=nvme with weight 80, or makes it a hard requirement.
+    script: |
+      kubectl -n mt-recommend get deployment recommendations -o json | jq -e '.spec.template.spec.affinity.nodeAffinity as $a
+        | ([$a.preferredDuringSchedulingIgnoredDuringExecution[]? | select(.weight == 80 and ([.preference.matchExpressions[]? | select(.key == "disk" and .operator == "In" and .values == ["nvme"])] | length == 1))] | length == 1)
+          and ($a.requiredDuringSchedulingIgnoredDuringExecution == null) and ((.spec.template.spec.nodeSelector // {}) | length == 0)' >/dev/null
+  - id: running
+    description: Both replicas run
+    failMessage: The Deployment recommendations does not have 2 ready replicas.
+    wait: 90s
+    script: |
+      [ "$(kubectl -n mt-recommend get deployment recommendations -o jsonpath='{.status.readyReplicas}')" = 2 ]
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: recommendations
+    namespace: mt-recommend
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: recommendations }
+    template:
+      metadata:
+        labels: { app: recommendations }
+      spec:
+        terminationGracePeriodSeconds: 1
+        affinity:
+          nodeAffinity:
+            preferredDuringSchedulingIgnoredDuringExecution:
+              - weight: 80
+                preference:
+                  matchExpressions:
+                    - { key: disk, operator: In, values: [nvme] }
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  YAML
+  kubectl -n mt-recommend rollout status deployment/recommendations --timeout=150s
+wrong:
+  - title: A hard requirement
+    fails: preferred
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: recommendations
+        namespace: mt-recommend
+      spec:
+        replicas: 2
+        selector:
+          matchLabels: { app: recommendations }
+        template:
+          metadata:
+            labels: { app: recommendations }
+          spec:
+            terminationGracePeriodSeconds: 1
+            affinity:
+              nodeAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  nodeSelectorTerms:
+                    - matchExpressions:
+                        - { key: disk, operator: In, values: [nvme] }
+            containers:
+              - name: web
+                image: nginx:1.29-alpine
+      YAML
+      kubectl -n mt-recommend rollout status deployment/recommendations --timeout=150s

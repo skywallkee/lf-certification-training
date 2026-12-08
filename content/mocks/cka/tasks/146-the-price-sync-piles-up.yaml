@@ -1,0 +1,73 @@
+format: task
+id: cka-mt-the-price-sync-piles-up
+title: The price sync piles up
+competency: cka/workloads-scheduling/primitives-used-create-robust-self
+difficulty: difficult
+points: 7
+minutes: 8
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: CronJob concurrency policy"
+  url: https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/#concurrency-policy
+setup: |
+  kubectl create namespace mt-price-sync
+  kubectl apply -f - <<'YAML'
+  apiVersion: batch/v1
+  kind: CronJob
+  metadata:
+    name: price-sync
+    namespace: mt-price-sync
+  spec:
+    schedule: "*/1 * * * *"
+    jobTemplate:
+      spec:
+        template:
+          spec:
+            restartPolicy: Never
+            terminationGracePeriodSeconds: 1
+            containers:
+              - name: sync
+                image: busybox:1.37
+                command: [sh, -c, 'echo syncing prices; sleep 600']
+  YAML
+body: |
+  The CronJob `price-sync` in the namespace `mt-price-sync` starts every minute, but a sync sometimes hangs for
+  much longer, and the hanging jobs pile up.
+
+  Change the CronJob (keep its schedule) so that:
+
+  1. a new run is **skipped** while the previous one is still running;
+  2. a run is stopped after at most **`50` seconds**;
+  3. a run that could not start within **`20` seconds** of its scheduled time is skipped;
+  4. Kubernetes keeps only the **last `1` successful** and the **last `2` failed** jobs;
+  5. the schedule is read in the time zone **`Europe/Bucharest`**.
+hints:
+  - "`concurrencyPolicy`, `startingDeadlineSeconds`, `successfulJobsHistoryLimit`, `failedJobsHistoryLimit` and `timeZone` are CronJob fields."
+  - "The time limit of a run belongs to the Job: `jobTemplate.spec.activeDeadlineSeconds`."
+checks:
+  - id: overlap
+    description: Runs never overlap
+    failMessage: The CronJob price-sync still allows overlapping runs (concurrencyPolicy is not Forbid).
+    script: |
+      [ "$(kubectl -n mt-price-sync get cronjob price-sync -o jsonpath='{.spec.concurrencyPolicy}')" = Forbid ]
+  - id: deadlines
+    description: A run is stopped after 50 s and skipped if not started within 20 s
+    failMessage: The CronJob price-sync does not stop runs after 50 seconds (activeDeadlineSeconds) or skip runs that start more than 20 seconds late (startingDeadlineSeconds).
+    script: |
+      kubectl -n mt-price-sync get cronjob price-sync -o json | jq -e '.spec.jobTemplate.spec.activeDeadlineSeconds == 50 and .spec.startingDeadlineSeconds == 20' >/dev/null
+  - id: history
+    description: 1 successful and 2 failed jobs are kept, schedule in Europe/Bucharest
+    failMessage: The CronJob price-sync does not keep 1 successful and 2 failed jobs, or its time zone is not Europe/Bucharest, or the schedule changed.
+    script: |
+      kubectl -n mt-price-sync get cronjob price-sync -o json | jq -e '.spec.successfulJobsHistoryLimit == 1 and .spec.failedJobsHistoryLimit == 2 and .spec.timeZone == "Europe/Bucharest" and .spec.schedule == "*/1 * * * *"' >/dev/null
+solution: |
+  kubectl -n mt-price-sync patch cronjob price-sync --type=merge -p '{"spec":{"concurrencyPolicy":"Forbid","startingDeadlineSeconds":20,"successfulJobsHistoryLimit":1,"failedJobsHistoryLimit":2,"timeZone":"Europe/Bucharest","jobTemplate":{"spec":{"activeDeadlineSeconds":50}}}}'
+wrong:
+  - title: The time limit on the pod instead of the job
+    fails: deadlines
+    script: |
+      kubectl -n mt-price-sync patch cronjob price-sync --type=merge -p '{"spec":{"concurrencyPolicy":"Forbid","startingDeadlineSeconds":20,"successfulJobsHistoryLimit":1,"failedJobsHistoryLimit":2,"timeZone":"Europe/Bucharest","jobTemplate":{"spec":{"template":{"spec":{"activeDeadlineSeconds":50}}}}}}'
+  - title: Replace instead of Forbid
+    fails: overlap
+    script: |
+      kubectl -n mt-price-sync patch cronjob price-sync --type=merge -p '{"spec":{"concurrencyPolicy":"Replace","startingDeadlineSeconds":20,"successfulJobsHistoryLimit":1,"failedJobsHistoryLimit":2,"timeZone":"Europe/Bucharest","jobTemplate":{"spec":{"activeDeadlineSeconds":50}}}}'

@@ -1,0 +1,64 @@
+format: task
+id: cka-mt-more-memory-for-the-running-till-db
+title: More memory for the running till database
+competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+difficulty: difficult
+points: 7
+minutes: 7
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Resize CPU and Memory Resources assigned to Containers"
+  url: https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/
+setup: |
+  kubectl create namespace mt-till-db
+  timeout 60 sh -c 'until kubectl -n mt-till-db get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: till-db
+    namespace: mt-till-db
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: db
+        image: busybox:1.37
+        command: [sh, -c, 'echo replaying the till journal; exec sleep infinity']
+        resources:
+          requests: { cpu: 50m, memory: 64Mi }
+          limits: { cpu: 100m, memory: 64Mi }
+  YAML
+  kubectl -n mt-till-db wait --for=condition=Ready pod/till-db --timeout=150s
+  kubectl -n mt-till-db create configmap mt-state --from-literal=uid="$(kubectl -n mt-till-db get pod till-db -o jsonpath='{.metadata.uid}')"
+body: |
+  The pod `till-db` in the namespace `mt-till-db` replays a journal that takes hours, and it is running short of
+  memory. Give its container `db` a memory **request and limit of `128Mi`** while it runs.
+
+  It must stay the same pod and its container must not restart. (The ConfigMap `mt-state` belongs to the grader.)
+hints:
+  - "`kubectl edit pod` refuses resource changes. Resizes go to the pod's `resize` subresource."
+checks:
+  - id: resized
+    description: The running db container has 128Mi requested and as its limit
+    failMessage: The running container db of till-db does not have a memory request and limit of 128Mi yet.
+    wait: 60s
+    script: |
+      p=$(kubectl -n mt-till-db get pod till-db -o json)
+      [ "$(jq -r '.spec.containers[0].resources.requests.memory + "/" + .spec.containers[0].resources.limits.memory' <<<"$p")" = 128Mi/128Mi ]
+      [ "$(jq -r '.status.containerStatuses[0].resources.requests.memory' <<<"$p")" = 128Mi ]
+      [ "$(jq '[.status.conditions[]? | select(.type == "PodResizePending" or .type == "PodResizeInProgress")] | length' <<<"$p")" = 0 ]
+  - id: same-pod
+    guard: true
+    description: till-db is the same pod and never restarted
+    failMessage: till-db was replaced or its container restarted, so the journal replay starts over.
+    script: |
+      p=$(kubectl -n mt-till-db get pod till-db -o json)
+      [ "$(jq -r '.metadata.uid' <<<"$p")" = "$(kubectl -n mt-till-db get configmap mt-state -o jsonpath='{.data.uid}')" ]
+      [ "$(jq -r '.status.containerStatuses[0].restartCount' <<<"$p")" = 0 ]
+solution: |
+  kubectl -n mt-till-db patch pod till-db --subresource resize -p '{"spec":{"containers":[{"name":"db","resources":{"requests":{"memory":"128Mi"},"limits":{"memory":"128Mi"}}}]}}'
+wrong:
+  - title: Only the limit was raised
+    fails: resized
+    script: |
+      kubectl -n mt-till-db patch pod till-db --subresource resize -p '{"spec":{"containers":[{"name":"db","resources":{"limits":{"memory":"128Mi"}}}]}}'

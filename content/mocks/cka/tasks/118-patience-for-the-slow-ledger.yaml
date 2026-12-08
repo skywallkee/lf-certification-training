@@ -1,0 +1,70 @@
+format: task
+id: cka-mt-patience-for-the-slow-ledger
+title: Patience for the slow-starting ledger
+competency: cka/workloads-scheduling/primitives-used-create-robust-self
+difficulty: normal
+points: 6
+minutes: 7
+images: [busybox:1.37]
+doc:
+  title: "Kubernetes docs: Protect slow starting containers with startup probes"
+  url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-startup-probes
+setup: |
+  kubectl create namespace mt-slow-ledger
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: mt-slow-ledger
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: ledger }
+    template:
+      metadata:
+        labels: { app: ledger }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: ledger
+            image: busybox:1.37
+            command: ["sh", "-c", "sleep 40; touch /tmp/up; sleep 1d"]
+            livenessProbe:
+              exec: { command: ["cat", "/tmp/up"] }
+              periodSeconds: 5
+              failureThreshold: 2
+  YAML
+body: |
+  The Deployment `ledger` in the namespace `mt-slow-ledger` keeps restarting: it needs about 40 seconds to start,
+  and its liveness probe kills it long before that.
+
+  Keep the liveness probe as it is, and add a **startup probe** to the container `ledger` with the same command
+  (`cat /tmp/up`) that checks every `5` seconds and gives the container up to **`90` seconds** to start. The pod must
+  then run without restarting.
+hints:
+  - "A startup probe holds the liveness probe back until it succeeds; `failureThreshold × periodSeconds` is the time allowed."
+checks:
+  - id: startup
+    description: The container has a startup probe with 90 seconds to start
+    failMessage: The container ledger has no exec startup probe cat /tmp/up every 5 seconds with failureThreshold 18 (90 seconds), or its liveness probe was changed.
+    script: |
+      kubectl -n mt-slow-ledger get deployment ledger -o json | jq -e '.spec.template.spec.containers[] | select(.name == "ledger")
+        | ((.startupProbe.exec.command | join(" ")) == "cat /tmp/up" and .startupProbe.periodSeconds == 5 and .startupProbe.failureThreshold == 18)
+          and (.livenessProbe.periodSeconds == 5 and .livenessProbe.failureThreshold == 2)' >/dev/null
+  - id: stable
+    description: The new pod is running without restarts
+    failMessage: The ledger pod with the startup probe is not ready, or has restarted.
+    wait: 120s
+    script: |
+      [ "$(kubectl -n mt-slow-ledger get deployment ledger -o jsonpath='{.status.updatedReplicas}/{.status.readyReplicas}/{.status.replicas}')" = 1/1/1 ]
+      [ "$(kubectl -n mt-slow-ledger get pods -l app=ledger --field-selector=status.phase=Running -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}')" = 0 ]
+solution: |
+  kubectl -n mt-slow-ledger patch deployment ledger -p '{"spec":{"template":{"spec":{"containers":[{"name":"ledger","startupProbe":{"exec":{"command":["cat","/tmp/up"]},"periodSeconds":5,"failureThreshold":18}}]}}}}'
+  kubectl -n mt-slow-ledger rollout status deployment/ledger --timeout=150s
+wrong:
+  - title: The liveness probe removed instead
+    fails: startup
+    script: |
+      kubectl -n mt-slow-ledger patch deployment ledger --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/livenessProbe"}]'
+      kubectl -n mt-slow-ledger rollout status deployment/ledger --timeout=150s
