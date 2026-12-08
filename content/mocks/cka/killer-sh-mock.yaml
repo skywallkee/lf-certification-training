@@ -1,0 +1,1336 @@
+# A predefined CKA mock exam: always the same 27 tasks on the same two clusters, listed under "Predefined exams" on
+# /mocks. Modelled on the topics, cluster split and difficulty of a well-known CKA simulator's question set (one task
+# per question there, plus its two extras), but every task, name and sentence here is written for this app.
+#
+# c1: k3s, a control plane (tainted here, as in kubeadm) and two workers, for the workload, storage, RBAC and
+#     network tasks.
+# c2: kubeadm, a control plane, node01 (its kubelet is broken by the setup) and node02 (never joined, kubelet and
+#     kubectl removed), for the control plane, node and etcd tasks. Reach the nodes with `ssh c2-...`, then `sudo -i`.
+id: cka-killer-sh-mock
+title: Killer.SH Mock
+summary: 'A hard, fixed CKA mock in the style of the well-known simulator: 25 tasks plus 2 extras on a k3s cluster and
+  a kubeadm cluster, 2 hours. Same tasks every time, so you can retake it and compare.'
+minutes: 120
+passPercent: 66
+clusters:
+  - name: c1
+    type: k3s
+    workers: 2
+  - name: c2
+    type: kubeadm
+    workers: 2
+    bare: 1
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+  - cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+  - cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+  - cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+  - cka/storage/manage-persistent-volumes-persistent-volume
+  - cka/servicing-networking/define-enforce-network-policies
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+docs:
+  - title: 'Kubernetes docs: kubectl Quick Reference'
+    url: https://kubernetes.io/docs/reference/kubectl/quick-reference/
+  - title: 'Kubernetes docs: Configure Access to Multiple Clusters'
+    url: https://kubernetes.io/docs/tasks/access-application-cluster/configure-access-multiple-clusters/
+  - title: 'Kubernetes docs: Operating etcd clusters for Kubernetes'
+    url: https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/
+  - title: 'Kubernetes docs: kubeadm join'
+    url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-join/
+images:
+  - nginx:1.29-alpine
+  - busybox:1.37
+  - rancher/mirrored-metrics-server:v0.9.0
+
+setup: |
+  set -e
+  k1="kubectl --context c1"
+  k2="kubectl --context c2"
+
+  # c1: the control plane carries the taint kubeadm gives it, so that pods need a toleration to land there.
+  $k1 taint node c1-controlplane node-role.kubernetes.io/control-plane=:NoSchedule --overwrite
+
+  # Task 3: a StatefulSet with two replicas.
+  $k1 create namespace ledger
+  $k1 -n ledger apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata: { name: ledger-db }
+  spec:
+    clusterIP: None
+    selector: { app: ledger-db }
+    ports: [{ port: 80 }]
+  ---
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata: { name: ledger-db }
+  spec:
+    serviceName: ledger-db
+    replicas: 2
+    selector: { matchLabels: { app: ledger-db } }
+    template:
+      metadata: { labels: { app: ledger-db } }
+      spec:
+        containers: [{ name: db, image: nginx:1.29-alpine }]
+  YAML
+
+  # Task 4: the Service the readiness probe will ask, with no pod behind it yet.
+  $k1 create namespace checkout
+  $k1 -n checkout create service clusterip checkout-backend --tcp=80:80
+  $k1 -n checkout set selector service checkout-backend id=checkout-backend
+
+  # Task 6 and 16.
+  $k1 create namespace archive
+  for ns in team-north team-south team-east team-west; do $k1 create namespace "$ns"; done
+  for i in 1 2 3; do $k1 -n team-north create role "reader-$i" --verb=get --resource=pods; done
+  for i in 1 2 3 4 5 6 7; do $k1 -n team-south create role "reader-$i" --verb=get --resource=pods; done
+  for i in 1 2; do $k1 -n team-east create role "reader-$i" --verb=get --resource=pods; done
+  for i in 1 2 3 4 5; do $k1 -n team-west create role "reader-$i" --verb=get --resource=pods; done
+
+  # Task 10, 11, 12, 19.
+  $k1 create namespace fleet
+  $k1 create namespace pay
+
+  # Task 24: three back ends, each nginx listening on 5432 and 6379, and an api pod to test from.
+  $k1 create namespace orders
+  for tier in postgres redis vault; do
+  $k1 -n orders apply -f - <<YAML
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: $tier, labels: { tier: $tier } }
+  spec:
+    containers:
+      - name: server
+        image: nginx:1.29-alpine
+        command: ["sh", "-c", "printf 'server { listen 5432; return 200 \"$tier-5432\\\\n\"; }\\nserver { listen 6379; return 200 \"$tier-6379\\\\n\"; }\\n' > /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'"]
+  YAML
+  done
+  $k1 -n orders run api --image=nginx:1.29-alpine --labels=tier=api
+
+  # Extra 1: pods of three QoS classes.
+  $k1 create namespace cash
+  $k1 -n cash create deployment till-guaranteed --image=nginx:1.29-alpine --replicas=1
+  $k1 -n cash set resources deployment till-guaranteed --requests=cpu=10m,memory=16Mi --limits=cpu=10m,memory=16Mi
+  $k1 -n cash create deployment till-burstable --image=nginx:1.29-alpine --replicas=1
+  $k1 -n cash set resources deployment till-burstable --requests=cpu=10m
+  $k1 -n cash create deployment till-receipts --image=nginx:1.29-alpine --replicas=2
+  $k1 -n cash create deployment till-display --image=nginx:1.29-alpine --replicas=1
+
+  # Extra 2: a service account that may read the Secrets of its namespace.
+  $k1 create namespace api-check
+  $k1 -n api-check create serviceaccount secret-reader
+  $k1 -n api-check create role secret-reader --verb=get,list --resource=secrets
+  $k1 -n api-check create rolebinding secret-reader --role=secret-reader --serviceaccount=api-check:secret-reader
+  $k1 -n api-check create secret generic vendor-key --from-literal=key=v-1138
+  $k1 -n api-check create secret generic shipping-token --from-literal=token=s-2187
+
+  # c2, task 15: remember the kube-proxy pod of the control plane node.
+  ssh c2-controlplane "echo $($k2 -n kube-system get pods -l k8s-app=kube-proxy --field-selector spec.nodeName=c2-controlplane -o jsonpath='{.items[0].metadata.name}') > /root/.kt-proxy-pod"
+
+  # Task 17: a pod on the control plane node.
+  $k2 create namespace audit
+  $k2 -n audit run shelf-scan --image=nginx:1.29-alpine --overrides='{"spec":{"nodeName":"c2-controlplane"}}'
+
+  # Task 25: a marker written before the learner's snapshot, which a real restore keeps.
+  $k2 create namespace books
+  $k2 -n books create configmap etcd-marker --from-literal=written=before-the-snapshot
+
+  # Task 20: node02 was never joined, and its kubelet and kubectl packages were removed.
+  ssh c2-node02 'apt-mark unhold kubelet kubectl >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get remove -y kubelet kubectl >/dev/null 2>&1 && ! test -e /usr/bin/kubelet'
+
+  # Task 18: node01's kubelet unit points at a binary that does not exist.
+  ssh c2-node01 'set -e
+    sed -i "s#^ExecStart=/usr/bin/kubelet#ExecStart=/usr/local/bin/kubelet#" /etc/systemd/system/kubelet.service.d/*.conf
+    systemctl daemon-reload
+    systemctl show -p ExecStart kubelet | grep -q "path=/usr/local/bin/kubelet "
+    systemctl restart kubelet || true'
+  timeout 120 sh -c "until $k2 get node c2-node01 -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}' | grep -qv True; do sleep 3; done"
+
+  $k1 -n ledger rollout status statefulset/ledger-db --timeout=120s
+  $k1 -n orders wait --for=condition=Ready pod --all --timeout=120s
+  $k1 -n cash wait --for=condition=Available deployment --all --timeout=120s
+  $k2 -n audit wait --for=condition=Ready pod/shelf-scan --timeout=120s
+
+workstationSetup: |
+  mkdir -p ~/kt-19
+  cat > ~/kt-19/feed-secret.yaml <<'YAML'
+  apiVersion: v1
+  kind: Secret
+  metadata:
+    name: feed-secret
+    namespace: todo
+  type: Opaque
+  stringData:
+    feed-url: https://feeds.larkspur.example/prices
+    feed-token: 7d1e-44a0-bb3c
+  YAML
+
+solution: |
+  set -e
+  # 1
+  kubectl config get-contexts -o name > /opt/answers/01-contexts
+  echo 'kubectl config current-context' > /opt/answers/01-current.sh
+  echo "grep '^current-context:' ~/.kube/config | sed 's/^current-context: *//'" > /opt/answers/01-current-raw.sh
+
+  kubectl config use-context c1
+  # 2
+  kubectl run ledger-cp --image=nginx:1.29-alpine --dry-run=client -o json \
+    | jq '.spec.containers[0].name = "ledger-cp-container"
+      | .spec.tolerations = [{"key":"node-role.kubernetes.io/control-plane","operator":"Exists","effect":"NoSchedule"}]
+      | .spec.nodeSelector = {"node-role.kubernetes.io/control-plane":"true"}' | kubectl apply -f -
+  # 3
+  kubectl -n ledger scale statefulset ledger-db --replicas=1
+  # 4
+  kubectl -n checkout apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: checkout-probe }
+  spec:
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        livenessProbe: { exec: { command: ["true"] } }
+        readinessProbe: { exec: { command: ["sh", "-c", "wget -q -T 2 -O- http://checkout-backend:80"] }, periodSeconds: 5 }
+  YAML
+  kubectl -n checkout run checkout-backend --image=nginx:1.29-alpine --labels=id=checkout-backend
+  # 5
+  echo 'kubectl get pods -A --sort-by=.metadata.creationTimestamp' > /opt/answers/05-by-age.sh
+  echo 'kubectl get pods -A --sort-by=.metadata.uid' > /opt/answers/05-by-uid.sh
+  # 6
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata: { name: archive-pv }
+  spec:
+    capacity: { storage: 2Gi }
+    accessModes: [ReadWriteOnce]
+    hostPath: { path: /srv/archive, type: DirectoryOrCreate }
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata: { name: archive-pvc, namespace: archive }
+  spec:
+    storageClassName: ""
+    accessModes: [ReadWriteOnce]
+    resources: { requests: { storage: 2Gi } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: archive, namespace: archive }
+  spec:
+    selector: { matchLabels: { app: archive } }
+    template:
+      metadata: { labels: { app: archive } }
+      spec:
+        volumes: [{ name: data, persistentVolumeClaim: { claimName: archive-pvc } }]
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts: [{ name: data, mountPath: /tmp/archive-data }]
+  YAML
+  # 7
+  echo 'kubectl top node' > /opt/answers/07-nodes.sh
+  echo 'kubectl top pod -A --containers' > /opt/answers/07-pods.sh
+  # 10
+  kubectl -n ledger create serviceaccount bookkeeper
+  kubectl -n ledger create role bookkeeper --verb=create --resource=secrets,configmaps
+  kubectl -n ledger create rolebinding bookkeeper --role=bookkeeper --serviceaccount=ledger:bookkeeper
+  # 11
+  kubectl -n fleet apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: DaemonSet
+  metadata: { name: node-probe, labels: { app: node-probe, tier: infra } }
+  spec:
+    selector: { matchLabels: { app: node-probe } }
+    template:
+      metadata: { labels: { app: node-probe, tier: infra } }
+      spec:
+        tolerations: [{ key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule }]
+        containers:
+          - name: probe
+            image: nginx:1.29-alpine
+            resources: { requests: { cpu: 10m, memory: 10Mi } }
+  YAML
+  # 12
+  kubectl -n fleet apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: edge-cache }
+  spec:
+    replicas: 3
+    selector: { matchLabels: { id: edge-cache } }
+    template:
+      metadata: { labels: { id: edge-cache } }
+      spec:
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              - labelSelector: { matchLabels: { id: edge-cache } }
+                topologyKey: kubernetes.io/hostname
+        containers: [{ name: cache, image: nginx:1.29-alpine }]
+  YAML
+  # 13
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: audit-trail, namespace: default }
+  spec:
+    volumes: [{ name: shared, emptyDir: {} }]
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        env: [{ name: NODE_NAME, valueFrom: { fieldRef: { fieldPath: spec.nodeName } } }]
+        volumeMounts: [{ name: shared, mountPath: /vol }]
+      - name: writer
+        image: busybox:1.37
+        command: ["sh", "-c", "while true; do date >> /vol/date.log; sleep 1; done"]
+        volumeMounts: [{ name: shared, mountPath: /vol }]
+      - name: reader
+        image: busybox:1.37
+        command: ["sh", "-c", "tail -F /vol/date.log"]
+        volumeMounts: [{ name: shared, mountPath: /vol }]
+  YAML
+  # 16
+  kubectl create namespace cashflow
+  kubectl api-resources --namespaced -o name > /opt/answers/16-resources.txt
+  echo 'team-south with 7 roles' > /opt/answers/16-busiest.txt
+  # 19
+  sed 's/namespace: todo/namespace: pay/' ~/kt-19/feed-secret.yaml | kubectl apply -f -
+  kubectl -n pay create secret generic pay-credentials --from-literal=user=teller --from-literal=pass=larkspur-42
+  kubectl -n pay apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: pay-runner }
+  spec:
+    volumes: [{ name: feed, secret: { secretName: feed-secret } }]
+    containers:
+      - name: runner
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        env:
+          - { name: APP_USER, valueFrom: { secretKeyRef: { name: pay-credentials, key: user } } }
+          - { name: APP_PASS, valueFrom: { secretKeyRef: { name: pay-credentials, key: pass } } }
+        volumeMounts: [{ name: feed, mountPath: /tmp/feed, readOnly: true }]
+  YAML
+  # 24
+  kubectl -n orders apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: api-egress }
+  spec:
+    podSelector: { matchLabels: { tier: api } }
+    policyTypes: [Egress]
+    egress:
+      - to: [{ podSelector: { matchLabels: { tier: postgres } } }]
+        ports: [{ port: 5432, protocol: TCP }]
+      - to: [{ podSelector: { matchLabels: { tier: redis } } }]
+        ports: [{ port: 6379, protocol: TCP }]
+  YAML
+  # Extra 1
+  kubectl -n cash get pods -o json | jq -r '.items[] | select(.status.qosClass == "BestEffort") | .metadata.name' > /opt/answers/e1-besteffort.txt
+  # Extra 2
+  kubectl -n api-check run api-contact --image=nginx:1.29-alpine --overrides='{"spec":{"serviceAccountName":"secret-reader"}}'
+  kubectl -n api-check wait --for=condition=Ready pod/api-contact --timeout=120s
+  kubectl -n api-check exec api-contact -- sh -c 'curl -s --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt -H "Authorization: Bearer $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)" https://kubernetes.default.svc/api/v1/namespaces/api-check/secrets' > /opt/answers/e2-secrets.json
+
+  kubectl config use-context c2
+  # 8
+  printf '%s\n' 'kubelet: process' 'kube-apiserver: static-pod' 'kube-scheduler: static-pod' 'kube-controller-manager: static-pod' 'etcd: static-pod' 'dns: pod coredns' > /opt/answers/08-control-plane.txt
+  # 9
+  ssh c2-controlplane 'sudo mv /etc/kubernetes/manifests/kube-scheduler.yaml /opt/kube-scheduler.yaml'
+  timeout 120 sh -c 'while kubectl -n kube-system get pod kube-scheduler-c2-controlplane >/dev/null 2>&1; do sleep 2; done'
+  kubectl run till-manual --image=nginx:1.29-alpine --overrides='{"spec":{"nodeName":"c2-controlplane"}}'
+  ssh c2-controlplane 'sudo mv /opt/kube-scheduler.yaml /etc/kubernetes/manifests/kube-scheduler.yaml'
+  timeout 120 sh -c 'until kubectl -n kube-system wait --for=condition=Ready pod/kube-scheduler-c2-controlplane --timeout=5s >/dev/null 2>&1; do sleep 2; done'
+  kubectl run till-auto --image=nginx:1.29-alpine --overrides='{"spec":{"tolerations":[{"key":"node-role.kubernetes.io/control-plane","operator":"Exists","effect":"NoSchedule"}]}}'
+  # 14
+  cidr=$(ssh c2-controlplane 'sudo grep -oE -- "--service-cluster-ip-range=[^ ]+" /etc/kubernetes/manifests/kube-apiserver.yaml' | cut -d= -f2)
+  conf=$(ssh c2-controlplane 'sudo sh -c "ls /etc/cni/net.d/*.conflist" | head -n 1')
+  name=$(ssh c2-controlplane "sudo cat $conf" | jq -r .name)
+  printf '%s\n' 'control-plane-nodes: 1' "service-cidr: $cidr" "cni: $name $conf" 'static-pod-suffix: -c2-controlplane' > /opt/answers/14-cluster.txt
+  # 15
+  echo 'kubectl get events -A --sort-by=.metadata.creationTimestamp' > /opt/answers/15-events.sh
+  kubectl -n kube-system delete pod -l k8s-app=kube-proxy --field-selector spec.nodeName=c2-controlplane
+  sleep 5
+  kubectl get events -A --sort-by=.metadata.creationTimestamp > /opt/answers/15-pod-kill.log
+  ssh c2-controlplane 'sudo crictl rm -f $(sudo crictl ps -q --name kube-proxy)'
+  timeout 60 sh -c 'until [ "$(kubectl -n kube-system get pods -l k8s-app=kube-proxy --field-selector spec.nodeName=c2-controlplane -o jsonpath="{.items[0].status.containerStatuses[0].restartCount}")" -ge 1 ]; do sleep 2; done'
+  kubectl get events -A --sort-by=.metadata.creationTimestamp > /opt/answers/15-container-kill.log
+  # 17
+  id=$(ssh c2-controlplane 'sudo crictl ps -q --name shelf-scan')
+  rt=$(ssh c2-controlplane "sudo crictl inspect $id" | jq -r .info.runtimeType)
+  echo "$id $rt" > /opt/answers/17-container.txt
+  ssh c2-controlplane "sudo crictl logs $id" > /opt/answers/17-container.log 2>&1
+  # 18
+  ssh c2-node01 'sudo sed -i "s#^ExecStart=/usr/local/bin/kubelet#ExecStart=/usr/bin/kubelet#" /etc/systemd/system/kubelet.service.d/*.conf && sudo systemctl daemon-reload && sudo systemctl restart kubelet'
+  # 20
+  v=$(kubectl get node c2-controlplane -o jsonpath='{.status.nodeInfo.kubeletVersion}')
+  ssh c2-node02 "sudo apt-get install -y kubelet=${v#v}-1.1 kubectl=${v#v}-1.1 >/dev/null && sudo apt-mark hold kubelet kubectl >/dev/null"
+  join=$(ssh c2-controlplane 'sudo kubeadm token create --print-join-command')
+  ssh c2-node02 "sudo $join --ignore-preflight-errors=all"
+  # 21
+  ssh c2-controlplane 'sudo tee /etc/kubernetes/manifests/cashier.yaml >/dev/null' <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: cashier
+    namespace: default
+    labels: { app: cashier }
+  spec:
+    containers:
+      - name: cashier
+        image: nginx:1.29-alpine
+        resources: { requests: { cpu: 10m, memory: 20Mi } }
+  YAML
+  timeout 120 sh -c 'until kubectl wait --for=condition=Ready pod/cashier-c2-controlplane --timeout=5s >/dev/null 2>&1; do sleep 2; done'
+  kubectl expose pod cashier-c2-controlplane --name=cashier-svc --type=NodePort --port=80
+  # 22
+  ssh c2-controlplane 'sudo cat /etc/kubernetes/pki/apiserver.crt' | openssl x509 -noout -enddate > /opt/answers/22-expiry.txt
+  echo 'kubeadm certs renew apiserver' > /opt/answers/22-renew.sh
+  # 23
+  ci=$(ssh c2-controlplane 'sudo cat /var/lib/kubelet/pki/kubelet-client-current.pem' | openssl x509 -noout -issuer | sed 's/^issuer=//')
+  ce=$(ssh c2-controlplane 'sudo cat /var/lib/kubelet/pki/kubelet-client-current.pem' | openssl x509 -noout -ext extendedKeyUsage | tail -n 1 | sed 's/^ *//')
+  si=$(ssh c2-controlplane 'sudo cat /var/lib/kubelet/pki/kubelet.crt' | openssl x509 -noout -issuer | sed 's/^issuer=//')
+  se=$(ssh c2-controlplane 'sudo cat /var/lib/kubelet/pki/kubelet.crt' | openssl x509 -noout -ext extendedKeyUsage | tail -n 1 | sed 's/^ *//')
+  printf '%s\n' "client-issuer: $ci" "client-eku: $ce" "server-issuer: $si" "server-eku: $se" > /opt/answers/23-kubelet-certs.txt
+  # 25 (last: it restarts the control plane)
+  ssh c2-controlplane 'sudo mkdir -p /srv/etcd-backup && sudo etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key snapshot save /srv/etcd-backup/snapshot.db >/dev/null'
+  ssh c2-controlplane 'sudo etcdutl snapshot restore /srv/etcd-backup/snapshot.db --data-dir /var/lib/etcd-from-snapshot >/dev/null'
+  ssh c2-controlplane 'sudo sed -i "s#path: /var/lib/etcd\$#path: /var/lib/etcd-from-snapshot#" /etc/kubernetes/manifests/etcd.yaml'
+  timeout 180 sh -c 'until [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ] && kubectl -n books get configmap etcd-marker >/dev/null 2>&1; do sleep 3; done'
+
+wrong:
+  - title: The claim takes the default StorageClass and never binds to the volume
+    fails: t06-bound
+    script: |
+      kubectl config use-context c1
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolume
+      metadata: { name: archive-pv }
+      spec:
+        capacity: { storage: 2Gi }
+        accessModes: [ReadWriteOnce]
+        hostPath: { path: /srv/archive, type: DirectoryOrCreate }
+      ---
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata: { name: archive-pvc, namespace: archive }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 2Gi } }
+      YAML
+  - title: One egress rule that allows both ports to both back ends
+    fails: t24-only
+    script: |
+      kubectl config use-context c1
+      kubectl -n orders apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: api-egress }
+      spec:
+        podSelector: { matchLabels: { tier: api } }
+        policyTypes: [Egress]
+        egress:
+          - to:
+              - podSelector: { matchLabels: { tier: postgres } }
+              - podSelector: { matchLabels: { tier: redis } }
+            ports: [{ port: 5432, protocol: TCP }, { port: 6379, protocol: TCP }]
+      YAML
+  - title: kubelet and kubectl installed at the newest version in the repository, not the cluster's
+    fails: t20-version
+    script: |
+      ssh c2-node02 'echo "deb [trusted=yes] file:/opt/pkgs.k8s.io/core/stable/v1.37/deb/ /" | sudo tee /etc/apt/sources.list.d/kubernetes.list >/dev/null && sudo apt-get update >/dev/null 2>&1 && sudo apt-get install -y kubelet kubectl >/dev/null'
+      join=$(ssh c2-controlplane 'sudo kubeadm token create --print-join-command')
+      ssh c2-node02 "sudo $join --ignore-preflight-errors=all"
+
+tasks:
+  - id: t01-contexts
+    title: Contexts
+    cluster: c1
+    weight: 1
+    competency: cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+    doc:
+      title: 'Kubernetes docs: Configure Access to Multiple Clusters'
+      url: https://kubernetes.io/docs/tasks/access-application-cluster/configure-access-multiple-clusters/
+    body: |
+      Your terminal reaches several clusters through kubectl contexts.
+
+      - Write the name of every context in your kubeconfig, one per line, to `/opt/answers/01-contexts`.
+      - Write a shell script `/opt/answers/01-current.sh` that prints the name of the current context, using `kubectl`.
+      - Write a second script `/opt/answers/01-current-raw.sh` that prints the same name **without** using `kubectl`.
+    checks:
+      - id: t01-list
+        runIn: workstation
+        description: 01-contexts lists every context
+        failMessage: /opt/answers/01-contexts does not list exactly the contexts of your kubeconfig.
+        script: |
+          export KUBECONFIG=/home/candidate/.kube/config
+          [ "$(sort /opt/answers/01-contexts | sed '/^$/d')" = "$(kubectl config get-contexts -o name | sort)" ]
+      - id: t01-scripts
+        runIn: workstation
+        description: both scripts print the current context, the second without kubectl
+        failMessage: A script does not print the current context, or 01-current-raw.sh uses kubectl.
+        script: |
+          export KUBECONFIG=/home/candidate/.kube/config
+          want=$(kubectl config current-context)
+          [ "$(runuser -u candidate -- env HOME=/home/candidate sh /opt/answers/01-current.sh)" = "$want" ]
+          grep -q kubectl /opt/answers/01-current.sh
+          ! grep -q kubectl /opt/answers/01-current-raw.sh
+          [ "$(runuser -u candidate -- env HOME=/home/candidate PATH=/usr/bin:/bin sh /opt/answers/01-current-raw.sh)" = "$want" ]
+
+  - id: t02-control-plane-pod
+    title: A pod on the control plane only
+    cluster: c1
+    weight: 3
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: Taints and Tolerations'
+      url: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
+    body: |
+      Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `default`, create a pod `ledger-cp` with the image `nginx:1.29-alpine` and one container named
+      `ledger-cp-container`. It must be scheduled on control plane nodes only, and must not be pinned with
+      `nodeName`. Do not add labels to any node.
+    checks:
+      - id: t02-running
+        description: ledger-cp runs on c1-controlplane with its container ledger-cp-container
+        failMessage: Pod ledger-cp in default is not running on the control plane node, or its container is not named ledger-cp-container.
+        wait: 60s
+        script: |
+          kubectl get pod ledger-cp -o json | jq -e '.spec.nodeName == "c1-controlplane" and .status.phase == "Running" and .spec.containers[0].name == "ledger-cp-container" and .spec.containers[0].image == "nginx:1.29-alpine"' >/dev/null
+      - id: t02-scheduled
+        description: ledger-cp tolerates the control plane taint and selects control plane nodes
+        failMessage: ledger-cp does not tolerate the control plane taint, does not select control plane nodes by their label, or is pinned with nodeName.
+        script: |
+          kubectl get pod ledger-cp -o json | jq -e '
+            any(.spec.tolerations[]?; .key == "node-role.kubernetes.io/control-plane")
+            and ((.spec.nodeSelector // {} | has("node-role.kubernetes.io/control-plane"))
+              or ([.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[]?.matchExpressions[]?.key] | index("node-role.kubernetes.io/control-plane") != null))' >/dev/null
+
+  - id: t03-scale-statefulset
+    title: Scale down a StatefulSet
+    cluster: c1
+    weight: 1
+    competency: cka/workloads-scheduling/application-deployments-perform-rolling-update
+    doc:
+      title: 'Kubernetes docs: Scale a StatefulSet'
+      url: https://kubernetes.io/docs/tasks/run-application/scale-stateful-set/
+    body: |
+      Use context `c1`: `kubectl config use-context c1`
+
+      The pods named `ledger-db-*` in the namespace `ledger` take too much memory. Scale them down to one replica.
+    checks:
+      - id: t03-one
+        description: StatefulSet ledger-db runs one ready replica
+        failMessage: StatefulSet ledger-db in ledger does not run exactly one ready replica.
+        wait: 60s
+        script: |
+          kubectl -n ledger get statefulset ledger-db -o json | jq -e '.spec.replicas == 1 and .status.readyReplicas == 1 and .status.replicas == 1' >/dev/null
+
+  - id: t04-ready-if-reachable
+    title: Ready only when the back end answers
+    cluster: c1
+    weight: 4
+    competency: cka/workloads-scheduling/primitives-used-create-robust-self
+    doc:
+      title: 'Kubernetes docs: Configure Liveness, Readiness and Startup Probes'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/
+    body: |
+      Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `checkout`:
+
+      1. Create a pod `checkout-probe` with the image `nginx:1.29-alpine`. Give it a liveness probe that runs the
+         command `true`, and a readiness probe that runs `wget -q -T 2 -O- http://checkout-backend:80`, so that the pod
+         is ready only while the Service `checkout-backend` answers. Confirm it does not become ready.
+      2. Create a pod `checkout-backend` with the image `nginx:1.29-alpine` and the label `id: checkout-backend`. The
+         existing Service `checkout-backend` selects it. Now `checkout-probe` becomes ready.
+    checks:
+      - id: t04-probes
+        description: checkout-probe has the two probes
+        failMessage: Pod checkout-probe in checkout does not have an exec liveness probe running true and an exec readiness probe that calls checkout-backend.
+        script: |
+          kubectl -n checkout get pod checkout-probe -o json | jq -e '.spec.containers[0]
+            | (.livenessProbe.exec.command | join(" ") | test("(^| )true$"))
+            and (.readinessProbe.exec.command | join(" ") | test("checkout-backend"))' >/dev/null
+      - id: t04-ready
+        description: checkout-backend runs behind the Service and checkout-probe is ready
+        failMessage: The Service checkout-backend has no ready pod behind it, or checkout-probe is not ready.
+        wait: 90s
+        script: |
+          kubectl -n checkout get pod checkout-backend -o json | jq -e '.metadata.labels.id == "checkout-backend" and .spec.containers[0].image == "nginx:1.29-alpine"' >/dev/null
+          kubectl -n checkout wait --for=condition=Ready pod/checkout-probe --timeout=2s >/dev/null
+
+  - id: t05-sorting
+    title: Pods sorted
+    cluster: c1
+    weight: 1
+    competency: cka/troubleshooting/monitor-cluster-application-resource-usage
+    doc:
+      title: 'Kubernetes docs: kubectl Quick Reference'
+      url: https://kubernetes.io/docs/reference/kubectl/quick-reference/
+    body: |
+      Use context `c1`: `kubectl config use-context c1`
+
+      - Write a script `/opt/answers/05-by-age.sh` with a `kubectl` command that lists the pods of **all** namespaces
+        sorted by their creation time (`metadata.creationTimestamp`).
+      - Write a script `/opt/answers/05-by-uid.sh` that lists them sorted by `metadata.uid`.
+    checks:
+      - id: t05-scripts
+        runIn: workstation
+        description: both scripts list the pods of all namespaces, sorted as asked
+        failMessage: A script does not list pods of all namespaces sorted by creation time or by uid, or does not run.
+        script: |
+          for f in 05-by-age 05-by-uid; do grep -qE -- '(-A|--all-namespaces)( |$)' /opt/answers/$f.sh; done
+          grep -qE -- '--sort-by[= ]["'\'']?\{?\.metadata\.creationTimestamp' /opt/answers/05-by-age.sh
+          grep -qE -- '--sort-by[= ]["'\'']?\{?\.metadata\.uid' /opt/answers/05-by-uid.sh
+          for f in 05-by-age 05-by-uid; do runuser -u candidate -- env HOME=/home/candidate sh /opt/answers/$f.sh | grep -q kube-system; done
+
+  - id: t06-storage
+    title: A volume, a claim and a Deployment
+    cluster: c1
+    weight: 8
+    competency: cka/storage/manage-persistent-volumes-persistent-volume
+    doc:
+      title: 'Kubernetes docs: Configure a Pod to Use a PersistentVolume for Storage'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-persistent-volume-storage/
+    body: |
+      Use context `c1`: `kubectl config use-context c1`
+
+      - Create a PersistentVolume `archive-pv` of `2Gi` with the access mode `ReadWriteOnce` and the hostPath
+        `/srv/archive`. It has no StorageClass.
+      - In the namespace `archive`, create a PersistentVolumeClaim `archive-pvc` that requests `2Gi` with
+        `ReadWriteOnce`, uses no StorageClass either, and binds to `archive-pv`.
+      - In `archive`, create a Deployment `archive` with the image `nginx:1.29-alpine` that mounts the claim at
+        `/tmp/archive-data`.
+    checks:
+      - id: t06-pv
+        description: archive-pv is a 2Gi ReadWriteOnce hostPath volume without a StorageClass
+        failMessage: PersistentVolume archive-pv is missing, or its size, access mode, hostPath or StorageClass is not as asked.
+        script: |
+          kubectl get pv archive-pv -o json | jq -e '.spec.capacity.storage == "2Gi" and .spec.accessModes == ["ReadWriteOnce"] and .spec.hostPath.path == "/srv/archive" and ((.spec.storageClassName // "") == "")' >/dev/null
+      - id: t06-bound
+        description: archive-pvc is bound to archive-pv
+        failMessage: PersistentVolumeClaim archive-pvc in archive is not bound to archive-pv, or asks for a StorageClass.
+        wait: 30s
+        script: |
+          kubectl -n archive get pvc archive-pvc -o json | jq -e '.status.phase == "Bound" and .spec.volumeName == "archive-pv" and ((.spec.storageClassName // "") == "") and .spec.resources.requests.storage == "2Gi"' >/dev/null
+      - id: t06-deploy
+        description: Deployment archive runs with the claim at /tmp/archive-data
+        failMessage: Deployment archive in archive is not ready, or does not mount archive-pvc at /tmp/archive-data.
+        wait: 90s
+        script: |
+          kubectl -n archive get deployment archive -o json | jq -e '
+            (.status.readyReplicas // 0) >= 1
+            and (.spec.template.spec.volumes[]? | select(.persistentVolumeClaim.claimName == "archive-pvc") | .name) as $v
+            | any(.spec.template.spec.containers[].volumeMounts[]?; .name == $v and .mountPath == "/tmp/archive-data")' >/dev/null
+
+  - id: t07-resource-usage
+    title: Node and pod resource usage
+    cluster: c1
+    weight: 1
+    competency: cka/troubleshooting/monitor-cluster-application-resource-usage
+    doc:
+      title: 'Kubernetes docs: Resource metrics pipeline'
+      url: https://kubernetes.io/docs/tasks/debug/debug-cluster/resource-metrics-pipeline/
+    body: |
+      Use context `c1`: `kubectl config use-context c1`
+
+      - Write a script `/opt/answers/07-nodes.sh` with a `kubectl` command that shows the resource usage of the nodes.
+      - Write a script `/opt/answers/07-pods.sh` that shows the resource usage of the pods **and of their containers**.
+    checks:
+      - id: t07-scripts
+        runIn: workstation
+        description: the scripts use kubectl top for nodes, and for pods with their containers
+        failMessage: 07-nodes.sh does not run kubectl top node, or 07-pods.sh does not run kubectl top pod with --containers.
+        script: |
+          grep -qE 'kubectl +top +(node|nodes|no)( |$)' /opt/answers/07-nodes.sh
+          grep -qE 'kubectl +top +(pod|pods|po)( |$)' /opt/answers/07-pods.sh
+          grep -qE -- '--containers' /opt/answers/07-pods.sh
+
+  - id: t08-control-plane-facts
+    title: How the control plane runs
+    cluster: c2
+    weight: 2
+    competency: cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+    doc:
+      title: 'Kubernetes docs: Create static Pods'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/static-pod/
+    body: |
+      Use context `c2`: `kubectl config use-context c2`
+
+      Find out how the control plane of `c2` runs on `c2-controlplane` (`ssh c2-controlplane`). For the kubelet, the
+      API server, the scheduler, the controller manager and etcd, find whether each runs as a plain `process`, a
+      `static-pod` or a normal `pod`. Also find the DNS application and how it runs. Write
+      `/opt/answers/08-control-plane.txt` in exactly this form:
+
+      ```
+      kubelet: <type>
+      kube-apiserver: <type>
+      kube-scheduler: <type>
+      kube-controller-manager: <type>
+      etcd: <type>
+      dns: <type> <name>
+      ```
+    checks:
+      - id: t08-answer
+        runIn: workstation
+        description: the answer names how each part runs
+        failMessage: /opt/answers/08-control-plane.txt has a wrong or missing line.
+        script: |
+          f=/opt/answers/08-control-plane.txt
+          line() { grep -iE "^$1: *$2 *$" "$f" >/dev/null; }
+          line kubelet process
+          for c in kube-apiserver kube-scheduler kube-controller-manager etcd; do line "$c" static-pod; done
+          line dns 'pod +coredns'
+
+  - id: t09-manual-scheduling
+    title: Schedule by hand while the scheduler is down
+    cluster: c2
+    weight: 5
+    competency: cka/troubleshooting/troubleshoot-cluster-components
+    doc:
+      title: 'Kubernetes docs: Assigning Pods to Nodes (nodeName)'
+      url: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#nodename
+    body: |
+      Use context `c2`: `kubectl config use-context c2`
+
+      1. Stop the kube-scheduler of `c2` for a while (`ssh c2-controlplane`, then `sudo -i`), and make sure it is gone.
+      2. Create a pod `till-manual` in `default` with the image `nginx:1.29-alpine`, and confirm it stays `Pending`.
+      3. Without a scheduler, get `till-manual` running on `c2-controlplane`.
+      4. Start the kube-scheduler again and confirm it runs. Then create a pod `till-auto` (same image) that
+         tolerates the control plane taint, and confirm the scheduler places it.
+    checks:
+      - id: t09-manual
+        description: till-manual runs on c2-controlplane
+        failMessage: Pod till-manual in default does not run on c2-controlplane.
+        wait: 60s
+        script: |
+          kubectl get pod till-manual -o json | jq -e '.spec.nodeName == "c2-controlplane" and .status.phase == "Running"' >/dev/null
+      - id: t09-scheduler
+        description: the scheduler runs again and placed till-auto
+        failMessage: The kube-scheduler does not run as a static pod on c2-controlplane, or till-auto was not scheduled.
+        wait: 90s
+        script: |
+          ssh c2-controlplane 'sudo test -f /etc/kubernetes/manifests/kube-scheduler.yaml'
+          kubectl -n kube-system wait --for=condition=Ready pod/kube-scheduler-c2-controlplane --timeout=2s >/dev/null
+          kubectl get pod till-auto -o json | jq -e '(.spec.nodeName // "") != "" and any(.status.conditions[]?; .type == "PodScheduled" and .status == "True")' >/dev/null
+
+  - id: t10-rbac
+    title: A service account that may only create
+    cluster: c1
+    weight: 6
+    competency: cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+    doc:
+      title: 'Kubernetes docs: Using RBAC Authorization'
+      url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+    body: |
+      Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `ledger`, create a ServiceAccount `bookkeeper`, a Role `bookkeeper` and a RoleBinding
+      `bookkeeper`. The service account may **create** Secrets and ConfigMaps in `ledger`, and nothing else.
+    checks:
+      - id: t10-objects
+        description: ServiceAccount, Role and RoleBinding bookkeeper exist and are linked
+        failMessage: The ServiceAccount, Role or RoleBinding bookkeeper is missing in ledger, or the binding does not give the Role to the service account.
+        script: |
+          kubectl -n ledger get serviceaccount bookkeeper >/dev/null
+          kubectl -n ledger get role bookkeeper >/dev/null
+          kubectl -n ledger get rolebinding bookkeeper -o json | jq -e '.roleRef.kind == "Role" and .roleRef.name == "bookkeeper" and any(.subjects[]; .kind == "ServiceAccount" and .name == "bookkeeper" and (.namespace // "ledger") == "ledger")' >/dev/null
+      - id: t10-can
+        description: bookkeeper can create Secrets and ConfigMaps in ledger and nothing more
+        failMessage: bookkeeper cannot create Secrets or ConfigMaps in ledger, or it can do more than that.
+        script: |
+          as=system:serviceaccount:ledger:bookkeeper
+          [ "$(kubectl auth can-i create secrets -n ledger --as=$as)" = yes ]
+          [ "$(kubectl auth can-i create configmaps -n ledger --as=$as)" = yes ]
+          [ "$(kubectl auth can-i get secrets -n ledger --as=$as)" = no ]
+          [ "$(kubectl auth can-i delete configmaps -n ledger --as=$as)" = no ]
+          [ "$(kubectl auth can-i create pods -n ledger --as=$as)" = no ]
+          [ "$(kubectl auth can-i create secrets -n default --as=$as)" = no ]
+
+  - id: t11-daemonset
+    title: A DaemonSet on every node
+    cluster: c1
+    weight: 4
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: DaemonSet'
+      url: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/
+    body: |
+      Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `fleet`, create a DaemonSet `node-probe` with the image `nginx:1.29-alpine`. The DaemonSet and
+      its pods carry the labels `app: node-probe` and `tier: infra`. Each pod requests `10m` CPU and `10Mi` memory.
+      Its pods run on **every** node of the cluster, the control plane included.
+    checks:
+      - id: t11-everywhere
+        description: node-probe runs one ready pod on each of the three nodes
+        failMessage: DaemonSet node-probe in fleet does not run a ready pod on every node, the control plane included.
+        wait: 90s
+        script: |
+          kubectl -n fleet get daemonset node-probe -o json | jq -e '.status.desiredNumberScheduled == 3 and .status.numberReady == 3' >/dev/null
+      - id: t11-spec
+        description: node-probe has the labels and the requests
+        failMessage: node-probe or its pod template misses the labels app=node-probe and tier=infra, or the requests of 10m CPU and 10Mi memory.
+        script: |
+          kubectl -n fleet get daemonset node-probe -o json | jq -e '
+            .metadata.labels.app == "node-probe" and .metadata.labels.tier == "infra"
+            and .spec.template.metadata.labels.app == "node-probe" and .spec.template.metadata.labels.tier == "infra"
+            and .spec.template.spec.containers[0].resources.requests.cpu == "10m"
+            and .spec.template.spec.containers[0].resources.requests.memory == "10Mi"
+            and .spec.template.spec.containers[0].image == "nginx:1.29-alpine"' >/dev/null
+
+  - id: t12-one-per-node
+    title: One pod per worker node
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: Inter-pod affinity and anti-affinity'
+      url: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#inter-pod-affinity-and-anti-affinity
+    body: |
+      Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `fleet`, create a Deployment `edge-cache` with `3` replicas and the label `id: edge-cache` on
+      its pods, one container `cache` with the image `nginx:1.29-alpine`. A node may run **at most one** of its pods,
+      and they stay off the control plane. With two worker nodes, two pods run and the third stays `Pending`. Use pod
+      anti-affinity or a topology spread constraint.
+    checks:
+      - id: t12-spread
+        description: two edge-cache pods run, on two different workers, and the third waits
+        failMessage: Deployment edge-cache in fleet does not run exactly two pods on two different worker nodes with a third pod Pending.
+        wait: 90s
+        script: |
+          kubectl -n fleet get deployment edge-cache -o json | jq -e '.spec.replicas == 3 and .status.readyReplicas == 2' >/dev/null
+          nodes=$(kubectl -n fleet get pods -l id=edge-cache --field-selector status.phase=Running -o jsonpath='{.items[*].spec.nodeName}' | tr ' ' '\n' | sort)
+          [ "$(echo "$nodes" | sort -u | wc -l)" = 2 ] && [ "$(echo "$nodes" | wc -l)" = 2 ]
+          ! echo "$nodes" | grep -q controlplane
+          [ "$(kubectl -n fleet get pods -l id=edge-cache --field-selector status.phase=Pending -o name | wc -l)" = 1 ]
+      - id: t12-rule
+        description: the spread comes from anti-affinity or a topology spread constraint on the hostname
+        failMessage: edge-cache does not use required pod anti-affinity or a DoNotSchedule topology spread constraint on kubernetes.io/hostname.
+        script: |
+          kubectl -n fleet get deployment edge-cache -o json | jq -e '.spec.template.spec
+            | any(.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution[]?; .topologyKey == "kubernetes.io/hostname")
+              or any(.topologySpreadConstraints[]?; .topologyKey == "kubernetes.io/hostname" and .whenUnsatisfiable == "DoNotSchedule" and .maxSkew == 1)' >/dev/null
+
+  - id: t13-shared-volume
+    title: Three containers and a shared volume
+    cluster: c1
+    weight: 4
+    competency: cka/storage/configure-volume-types-access-modes
+    doc:
+      title: 'Kubernetes docs: Volumes (emptyDir)'
+      url: https://kubernetes.io/docs/concepts/storage/volumes/#emptydir
+    body: |
+      Use context `c1`: `kubectl config use-context c1`
+
+      In `default`, create a pod `audit-trail` with three containers that share a volume which is not kept when the
+      pod is deleted, mounted at `/vol` in each:
+
+      - `web`, image `nginx:1.29-alpine`, with an environment variable `NODE_NAME` set to the name of the node the
+        pod runs on.
+      - `writer`, image `busybox:1.37`, that appends the output of `date` to `/vol/date.log` every second.
+      - `reader`, image `busybox:1.37`, that streams `/vol/date.log` to its standard output (`tail -f`).
+
+      Check the logs of `reader`.
+    checks:
+      - id: t13-pod
+        description: audit-trail runs three containers on one emptyDir mounted at /vol
+        failMessage: Pod audit-trail in default does not run the containers web, writer and reader, all mounting one emptyDir at /vol.
+        wait: 60s
+        script: |
+          kubectl get pod audit-trail -o json | jq -e '
+            ([.spec.containers[].name] | sort) == ["reader", "web", "writer"]
+            and ([.spec.volumes[] | select(.emptyDir != null) | .name] | length) >= 1
+            and ([.spec.volumes[] | select(.emptyDir != null) | .name] as $e | all(.spec.containers[]; any(.volumeMounts[]?; .mountPath == "/vol" and (.name | IN($e[])))))
+            and ([.status.containerStatuses[] | select(.ready)] | length) == 3' >/dev/null
+      - id: t13-env
+        description: web knows its node name from the downward API
+        failMessage: Container web does not set NODE_NAME from the pod's spec.nodeName.
+        script: |
+          kubectl get pod audit-trail -o json | jq -e '.spec.containers[] | select(.name == "web") | any(.env[]?; .name == "NODE_NAME" and .valueFrom.fieldRef.fieldPath == "spec.nodeName")' >/dev/null
+      - id: t13-logs
+        description: reader shows the dates writer appends
+        failMessage: The logs of the reader container show no dates written by writer.
+        wait: 30s
+        script: |
+          [ "$(kubectl logs audit-trail -c reader --tail=20 | grep -cE '[0-9]{2}:[0-9]{2}:[0-9]{2}')" -ge 2 ]
+
+  - id: t14-cluster-facts
+    title: Facts about the kubeadm cluster
+    cluster: c2
+    weight: 2
+    competency: cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+    doc:
+      title: 'Kubernetes docs: Network Plugins'
+      url: https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/
+    body: |
+      Use context `c2`: `kubectl config use-context c2`
+
+      Find out about cluster `c2` and write `/opt/answers/14-cluster.txt` in exactly this form:
+
+      ```
+      control-plane-nodes: <how many control plane nodes c2 has>
+      service-cidr: <the Service IP range of c2>
+      cni: <name of the network plugin> <full path of its CNI configuration file on the nodes>
+      static-pod-suffix: <what kubelet appends to the name of a static pod on c2-controlplane>
+      ```
+    checks:
+      - id: t14-answer
+        runIn: workstation
+        description: the four facts are right
+        failMessage: /opt/answers/14-cluster.txt has a wrong or missing line.
+        script: |
+          f=/opt/answers/14-cluster.txt
+          val() { sed -n "s/^$1: *//p" "$f" | head -n 1 | sed 's/ *$//'; }
+          [ "$(val control-plane-nodes)" = 1 ]
+          cidr=$(ssh c2-controlplane 'sudo grep -oE -- "--service-cluster-ip-range=[^ ]+" /etc/kubernetes/manifests/kube-apiserver.yaml' | cut -d= -f2)
+          [ "$(val service-cidr)" = "$cidr" ]
+          conf=$(ssh c2-controlplane 'sudo sh -c "ls /etc/cni/net.d/*.conflist" | head -n 1')
+          name=$(ssh c2-controlplane "sudo cat $conf" | jq -r .name)
+          val cni | grep -qiw "$name"
+          val cni | grep -qF "$conf"
+          [ "$(val static-pod-suffix)" = "-c2-controlplane" ]
+
+  - id: t15-events
+    title: Events of a deleted pod and a killed container
+    cluster: c2
+    weight: 3
+    competency: cka/troubleshooting/manage-evaluate-container-output-streams
+    doc:
+      title: 'Kubernetes docs: kubectl get events'
+      url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_events/
+    body: |
+      Use context `c2`: `kubectl config use-context c2`
+
+      1. Write a script `/opt/answers/15-events.sh` with a `kubectl` command that lists the latest events of the whole
+         cluster, ordered by time (`metadata.creationTimestamp`).
+      2. Delete the `kube-proxy` pod that runs on `c2-controlplane`. Write the events this caused to
+         `/opt/answers/15-pod-kill.log`.
+      3. Then kill (stop and remove) the container of the new `kube-proxy` pod on `c2-controlplane` with the
+         container runtime's tools on the node. Write the events this caused to `/opt/answers/15-container-kill.log`.
+    checks:
+      - id: t15-script
+        runIn: workstation
+        description: the script lists the events of all namespaces sorted by time
+        failMessage: /opt/answers/15-events.sh does not list the events of all namespaces sorted by creation time.
+        script: |
+          grep -qE 'kubectl +(get +events|get +ev|events)' /opt/answers/15-events.sh
+          grep -qE -- '(-A|--all-namespaces)( |$)' /opt/answers/15-events.sh
+          grep -qE -- '(--sort-by[= ]["'\'']?\{?\.metadata\.creationTimestamp|--sort-by[= ]["'\'']?\{?\.lastTimestamp|^ *kubectl +events)' /opt/answers/15-events.sh
+      - id: t15-killed
+        description: the pod was replaced, its container restarted, and both logs hold kube-proxy events
+        failMessage: The kube-proxy pod on c2-controlplane was not replaced, its new container was not killed, or a log file holds no kube-proxy events.
+        script: |
+          old=$(ssh c2-controlplane 'sudo cat /root/.kt-proxy-pod')
+          kubectl -n kube-system get pods -l k8s-app=kube-proxy --field-selector spec.nodeName=c2-controlplane -o json | jq -e --arg old "$old" '.items[0] | .metadata.name != $old and .status.containerStatuses[0].restartCount >= 1' >/dev/null
+          grep -q kube-proxy /opt/answers/15-pod-kill.log
+          grep -q kube-proxy /opt/answers/15-container-kill.log
+
+  - id: t16-namespaces-resources
+    title: Namespaced resources and the busiest team
+    cluster: c1
+    weight: 2
+    competency: cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+    doc:
+      title: 'Kubernetes docs: kubectl api-resources'
+      url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_api-resources/
+    body: |
+      Use context `c1`: `kubectl config use-context c1`
+
+      - Create a namespace `cashflow`.
+      - Write the names of **all namespaced** resource types of the cluster to `/opt/answers/16-resources.txt`, one
+        per line, as `kubectl` prints them with `-o name`.
+      - Of the namespaces `team-*`, find the one with the most Roles. Write it to `/opt/answers/16-busiest.txt` in the
+        form `<namespace> with <number> roles`.
+    checks:
+      - id: t16-namespace
+        description: namespace cashflow exists
+        failMessage: There is no namespace cashflow.
+        script: kubectl get namespace cashflow >/dev/null
+      - id: t16-resources
+        runIn: workstation
+        description: 16-resources.txt lists the namespaced types only
+        failMessage: /opt/answers/16-resources.txt misses namespaced resource types or lists cluster-wide ones.
+        script: |
+          f=/opt/answers/16-resources.txt
+          for r in pods configmaps secrets deployments.apps roles.rbac.authorization.k8s.io networkpolicies.networking.k8s.io; do grep -qx "$r" "$f"; done
+          ! grep -qxE '(nodes|namespaces|persistentvolumes|clusterroles\.rbac\.authorization\.k8s\.io)' "$f"
+      - id: t16-busiest
+        runIn: workstation
+        description: the busiest team namespace is named with its Role count
+        failMessage: /opt/answers/16-busiest.txt does not name the team namespace with the most Roles and its count.
+        script: |
+          grep -qE '^ *team-south with 7 roles *$' /opt/answers/16-busiest.txt
+
+  - id: t17-container-runtime
+    title: A pod's container on the node
+    cluster: c2
+    weight: 3
+    competency: cka/troubleshooting/manage-evaluate-container-output-streams
+    doc:
+      title: 'Kubernetes docs: Debugging Kubernetes nodes with crictl'
+      url: https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/
+    body: |
+      Use context `c2`: `kubectl config use-context c2`
+
+      The pod `shelf-scan` runs in the namespace `audit`. On the node it runs on, use `crictl`:
+
+      - Write the ID of its container and the container's `info.runtimeType` to `/opt/answers/17-container.txt`,
+        on one line separated by a space: `<container-id> <runtime-type>`.
+      - Write the container's logs, as the container runtime keeps them, to `/opt/answers/17-container.log`.
+    checks:
+      - id: t17-id
+        runIn: workstation
+        description: the container ID and runtime type are right
+        failMessage: /opt/answers/17-container.txt does not hold the container ID of shelf-scan and its runtime type.
+        script: |
+          read -r id rt _ < /opt/answers/17-container.txt
+          [ "${#id}" -ge 12 ]
+          full=$(ssh c2-controlplane 'sudo crictl ps -q --name shelf-scan')
+          case "$full" in "$id"*) ;; *) exit 1 ;; esac
+          [ "$rt" = "$(ssh c2-controlplane "sudo crictl inspect $full" | jq -r .info.runtimeType)" ]
+      - id: t17-logs
+        runIn: workstation
+        description: the logs of the container are saved
+        failMessage: /opt/answers/17-container.log does not hold the logs of the shelf-scan container.
+        script: |
+          grep -q 'ready for start up' /opt/answers/17-container.log
+
+  - id: t18-fix-kubelet
+    title: Fix the kubelet on node01
+    cluster: c2
+    weight: 7
+    competency: cka/troubleshooting/troubleshoot-clusters-nodes
+    doc:
+      title: 'Kubernetes docs: Troubleshooting kubeadm'
+      url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/troubleshooting-kubeadm/
+    body: |
+      Use context `c2`: `kubectl config use-context c2`
+
+      The node `c2-node01` is `NotReady`. Find out why (`ssh c2-node01`, then `sudo -i`) and fix it so that it is
+      `Ready` again and stays so after a reboot.
+    checks:
+      - id: t18-ready
+        description: c2-node01 is Ready
+        failMessage: The node c2-node01 is not Ready.
+        wait: 120s
+        script: |
+          kubectl get node c2-node01 -o json | jq -e 'any(.status.conditions[]; .type == "Ready" and .status == "True")' >/dev/null
+      - id: t18-service
+        description: the kubelet service runs /usr/bin/kubelet and is enabled
+        failMessage: The kubelet service on c2-node01 does not run /usr/bin/kubelet, or is not enabled.
+        script: |
+          ssh c2-node01 'systemctl is-active --quiet kubelet && systemctl is-enabled --quiet kubelet && systemctl show -p ExecStart kubelet | grep -q "path=/usr/bin/kubelet "'
+
+  - id: t19-secrets
+    title: Two Secrets in one pod
+    cluster: c1
+    weight: 3
+    competency: cka/workloads-scheduling/configmaps-secrets-configure-applications
+    doc:
+      title: 'Kubernetes docs: Secrets'
+      url: https://kubernetes.io/docs/concepts/configuration/secret/
+    body: |
+      Use context `c1`: `kubectl config use-context c1`
+
+      1. The file `~/kt-19/feed-secret.yaml` on your terminal defines a Secret. Create it in the namespace `pay`.
+      2. In `pay`, create a Secret `pay-credentials` with `user=teller` and `pass=larkspur-42`.
+      3. In `pay`, create a pod `pay-runner` with the image `busybox:1.37` that keeps running (`sleep 1d`). It mounts
+         the Secret from step 1 **read-only** at `/tmp/feed`, and has the environment variables `APP_USER` and
+         `APP_PASS` from the keys `user` and `pass` of `pay-credentials`.
+    checks:
+      - id: t19-secrets
+        description: both Secrets are in pay
+        failMessage: The Secret feed-secret or pay-credentials in pay is missing or holds other values.
+        script: |
+          [ "$(kubectl -n pay get secret feed-secret -o jsonpath='{.data.feed-token}' | base64 -d)" = 7d1e-44a0-bb3c ]
+          [ "$(kubectl -n pay get secret pay-credentials -o jsonpath='{.data.user}' | base64 -d)" = teller ]
+          [ "$(kubectl -n pay get secret pay-credentials -o jsonpath='{.data.pass}' | base64 -d)" = larkspur-42 ]
+      - id: t19-pod
+        description: pay-runner mounts feed-secret read-only and reads the credentials into its environment
+        failMessage: Pod pay-runner in pay is not running, does not mount feed-secret read-only at /tmp/feed, or does not set APP_USER and APP_PASS from pay-credentials.
+        wait: 60s
+        script: |
+          kubectl -n pay get pod pay-runner -o json | jq -e '
+            .status.phase == "Running"
+            and (.spec.volumes[] | select(.secret.secretName == "feed-secret") | .name) as $v
+            | any(.spec.containers[0].volumeMounts[]; .name == $v and .mountPath == "/tmp/feed" and .readOnly == true)' >/dev/null
+          kubectl -n pay get pod pay-runner -o json | jq -e '.spec.containers[0].env as $e
+            | any($e[]; .name == "APP_USER" and .valueFrom.secretKeyRef.name == "pay-credentials" and .valueFrom.secretKeyRef.key == "user")
+            and any($e[]; .name == "APP_PASS" and .valueFrom.secretKeyRef.name == "pay-credentials" and .valueFrom.secretKeyRef.key == "pass")' >/dev/null
+          [ "$(kubectl -n pay exec pay-runner -- cat /tmp/feed/feed-token)" = 7d1e-44a0-bb3c ]
+
+  - id: t20-install-and-join
+    title: Install the node packages and join node02
+    cluster: c2
+    weight: 8
+    competency: cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+    doc:
+      title: 'Kubernetes docs: Installing kubeadm'
+      url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/
+    body: |
+      Use context `c2`: `kubectl config use-context c2`
+
+      `c2-node02` is not part of the cluster yet, and someone removed its `kubelet` and `kubectl` packages.
+      (`ssh c2-node02`, then `sudo -i`.)
+
+      1. Install `kubelet` and `kubectl` on `c2-node02` with apt, at **exactly** the version the control plane node's
+         kubelet runs. The node's apt sources are offline copies of the official package repositories, one folder per
+         minor version under `/opt/pkgs.k8s.io`.
+      2. Join `c2-node02` to the cluster as a worker. The nodes are containers: add
+         `--ignore-preflight-errors=all` to `kubeadm join`.
+    checks:
+      - id: t20-ready
+        description: c2-node02 is a Ready worker
+        failMessage: There is no Ready worker node c2-node02 in the cluster.
+        wait: 120s
+        script: |
+          kubectl get node c2-node02 -o json | jq -e 'any(.status.conditions[]; .type == "Ready" and .status == "True") and (.metadata.labels["node-role.kubernetes.io/control-plane"] == null)' >/dev/null
+      - id: t20-version
+        description: kubelet and kubectl on c2-node02 match the control plane's version
+        failMessage: The kubelet or kubectl on c2-node02 does not run the control plane node's version.
+        script: |
+          want=$(kubectl get node c2-controlplane -o jsonpath='{.status.nodeInfo.kubeletVersion}')
+          [ "$(kubectl get node c2-node02 -o jsonpath='{.status.nodeInfo.kubeletVersion}')" = "$want" ]
+          [ "$(ssh c2-node02 'kubectl version --client -o json' | jq -r .clientVersion.gitVersion)" = "$want" ]
+
+  - id: t21-static-pod-service
+    title: A static pod behind a NodePort
+    cluster: c2
+    weight: 2
+    competency: cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+    doc:
+      title: 'Kubernetes docs: Create static Pods'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/static-pod/
+    body: |
+      Use context `c2`: `kubectl config use-context c2`
+
+      - Create a **static pod** `cashier` in `default` on `c2-controlplane`, with the image `nginx:1.29-alpine` and
+        requests of `10m` CPU and `20Mi` memory.
+      - Create a NodePort Service `cashier-svc` in `default` that exposes the static pod on port `80`, and confirm it
+        has the pod as its endpoint.
+    checks:
+      - id: t21-static
+        description: cashier runs as a static pod on c2-controlplane with the requests
+        failMessage: There is no static pod cashier on c2-controlplane running nginx:1.29-alpine with requests of 10m CPU and 20Mi memory.
+        wait: 60s
+        script: |
+          ssh c2-controlplane 'sudo grep -lE "^ *name: cashier *$" /etc/kubernetes/manifests/*' >/dev/null
+          kubectl get pod cashier-c2-controlplane -o json | jq -e '.metadata.ownerReferences[0].kind == "Node" and .status.phase == "Running"
+            and .spec.containers[0].image == "nginx:1.29-alpine"
+            and .spec.containers[0].resources.requests.cpu == "10m" and .spec.containers[0].resources.requests.memory == "20Mi"' >/dev/null
+      - id: t21-service
+        description: cashier-svc is a NodePort Service on port 80 with the static pod as its endpoint
+        failMessage: Service cashier-svc in default is not a NodePort Service on port 80, or the static pod is not its endpoint.
+        wait: 30s
+        script: |
+          kubectl get service cashier-svc -o json | jq -e '.spec.type == "NodePort" and any(.spec.ports[]; .port == 80)' >/dev/null
+          ip=$(kubectl get pod cashier-c2-controlplane -o jsonpath='{.status.podIP}')
+          kubectl get endpointslices -l kubernetes.io/service-name=cashier-svc -o json | jq -e --arg ip "$ip" 'any(.items[].endpoints[]?; (.addresses | index($ip)) != null)' >/dev/null
+
+  - id: t22-cert-expiry
+    title: When the API server certificate expires
+    cluster: c2
+    weight: 2
+    competency: cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+    doc:
+      title: 'Kubernetes docs: Certificate Management with kubeadm'
+      url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/
+    body: |
+      Use context `c2`: `kubectl config use-context c2`
+
+      On `c2-controlplane`, find when the API server's serving certificate expires, with `openssl` or with `kubeadm`.
+
+      - Write the expiry date to `/opt/answers/22-expiry.txt`.
+      - Write the `kubeadm` command that renews **only** this certificate to `/opt/answers/22-renew.sh`. Do not run it.
+    checks:
+      - id: t22-date
+        runIn: workstation
+        description: the expiry date is right
+        failMessage: /opt/answers/22-expiry.txt does not hold the expiry date of the API server certificate.
+        script: |
+          end=$(ssh c2-controlplane 'sudo cat /etc/kubernetes/pki/apiserver.crt' | openssl x509 -noout -enddate | cut -d= -f2)
+          f=/opt/answers/22-expiry.txt
+          mon=$(echo "$end" | awk '{print $1}'); day=$(echo "$end" | awk '{print $2}'); year=$(echo "$end" | awk '{print $4}')
+          grep -q "$year" "$f"
+          grep -qi "$mon" "$f" || grep -qE -- "$year-$(date -d "$mon 1" +%m)" "$f"
+          grep -qE "(^|[^0-9])0?$day([^0-9]|$)" "$f"
+      - id: t22-renew
+        runIn: workstation
+        description: the renew command renews only the API server certificate
+        failMessage: /opt/answers/22-renew.sh does not hold the kubeadm command that renews only the apiserver certificate.
+        script: |
+          grep -qE 'kubeadm +certs +renew +apiserver( |$)' /opt/answers/22-renew.sh
+          ! grep -qE 'renew +all' /opt/answers/22-renew.sh
+
+  - id: t23-kubelet-certs
+    title: The kubelet's two certificates
+    cluster: c2
+    weight: 2
+    competency: cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+    doc:
+      title: 'Kubernetes docs: TLS bootstrapping'
+      url: https://kubernetes.io/docs/reference/access-authn-authz/kubelet-tls-bootstrapping/
+    body: |
+      Use context `c2`: `kubectl config use-context c2`
+
+      The kubelet on `c2-controlplane` uses a **client** certificate to talk to the API server, and a **server**
+      certificate for its own HTTPS endpoint. Find both on the node (`ssh c2-controlplane`, then `sudo -i`) and write
+      their issuer and extended key usage to `/opt/answers/23-kubelet-certs.txt` in this form:
+
+      ```
+      client-issuer: <issuer>
+      client-eku: <extended key usage>
+      server-issuer: <issuer>
+      server-eku: <extended key usage>
+      ```
+    checks:
+      - id: t23-answer
+        runIn: workstation
+        description: issuer and extended key usage of both certificates are right
+        failMessage: /opt/answers/23-kubelet-certs.txt has a wrong issuer or extended key usage.
+        script: |
+          f=/opt/answers/23-kubelet-certs.txt
+          val() { sed -n "s/^$1: *//p" "$f" | head -n 1; }
+          cn() { openssl x509 -noout -issuer | sed -E 's/.*CN *= *([^,\/]+).*/\1/'; }
+          eku() { openssl x509 -noout -ext extendedKeyUsage | tail -n 1 | sed 's/^ *//'; }
+          client=$(ssh c2-controlplane 'sudo cat /var/lib/kubelet/pki/kubelet-client-current.pem')
+          server=$(ssh c2-controlplane 'sudo cat /var/lib/kubelet/pki/kubelet.crt')
+          val client-issuer | grep -qF "$(echo "$client" | cn)"
+          val server-issuer | grep -qF "$(echo "$server" | cn)"
+          val client-eku | grep -qiF "$(echo "$client" | eku)"
+          val server-eku | grep -qiF "$(echo "$server" | eku)"
+
+  - id: t24-network-policy
+    title: Egress for the api pods only
+    cluster: c1
+    weight: 9
+    competency: cka/servicing-networking/define-enforce-network-policies
+    doc:
+      title: 'Kubernetes docs: Network Policies'
+      url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+    body: |
+      Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `orders`, the pods `postgres` (label `tier: postgres`), `redis` (`tier: redis`) and `vault`
+      (`tier: vault`) each listen on the ports `5432` and `6379`. The pod `api` (`tier: api`) may reach them all.
+
+      Create a NetworkPolicy `api-egress` so that pods with `tier: api` may open connections **only**:
+
+      - to `postgres` pods on port `5432`, and
+      - to `redis` pods on port `6379`.
+
+      Every other outgoing connection of the api pods is refused (DNS can be left out).
+    checks:
+      - id: t24-allowed
+        description: api reaches postgres on 5432 and redis on 6379
+        failMessage: The api pod cannot reach postgres on 5432 or redis on 6379.
+        wait: 30s
+        script: |
+          get() { kubectl -n orders exec api -- wget -q -T 3 -O- "http://$(kubectl -n orders get pod "$1" -o jsonpath='{.status.podIP}'):$2"; }
+          get postgres 5432 | grep -q postgres-5432
+          get redis 6379 | grep -q redis-6379
+      - id: t24-only
+        description: api reaches nothing else
+        failMessage: The api pod can still reach postgres on 6379, redis on 5432 or vault, or the policy is not named api-egress.
+        wait: 30s
+        script: |
+          kubectl -n orders get networkpolicy api-egress >/dev/null
+          get() { kubectl -n orders exec api -- wget -q -T 3 -O- "http://$(kubectl -n orders get pod "$1" -o jsonpath='{.status.podIP}'):$2"; }
+          get postgres 5432 | grep -q postgres-5432
+          ! get postgres 6379 >/dev/null 2>&1
+          ! get redis 5432 >/dev/null 2>&1
+          ! get vault 5432 >/dev/null 2>&1
+          ! get vault 6379 >/dev/null 2>&1
+
+  - id: t25-etcd
+    title: Back up etcd and restore it
+    cluster: c2
+    weight: 7
+    competency: cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+    doc:
+      title: 'Kubernetes docs: Operating etcd clusters for Kubernetes'
+      url: https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/
+    body: |
+      Use context `c2`: `kubectl config use-context c2`
+
+      On `c2-controlplane` (`ssh c2-controlplane`, then `sudo -i`):
+
+      1. Save a snapshot of the cluster's etcd to `/srv/etcd-backup/snapshot.db`.
+      2. Restore that snapshot into the new data directory `/var/lib/etcd-from-snapshot`.
+      3. Make the cluster's etcd use the restored directory, and confirm the cluster answers again.
+
+      Tip: restoring restarts the control plane, so you may want to leave this task for last.
+    checks:
+      - id: t25-snapshot
+        description: a valid snapshot is saved
+        failMessage: /srv/etcd-backup/snapshot.db on c2-controlplane is not a valid etcd snapshot.
+        script: |
+          ssh c2-controlplane 'sudo etcdutl snapshot status /srv/etcd-backup/snapshot.db -w json' | jq -e '.totalKey > 0' >/dev/null
+      - id: t25-restored
+        description: etcd runs on the restored directory and the cluster keeps its data
+        failMessage: etcd does not use /var/lib/etcd-from-snapshot, the API server does not answer, or the cluster lost its data.
+        wait: 120s
+        script: |
+          ssh c2-controlplane 'sudo grep -q "path: /var/lib/etcd-from-snapshot$" /etc/kubernetes/manifests/etcd.yaml && sudo test -d /var/lib/etcd-from-snapshot/member'
+          [ "$(kubectl get --raw /readyz)" = ok ]
+          [ "$(kubectl -n books get configmap etcd-marker -o jsonpath='{.data.written}')" = before-the-snapshot ]
+
+  - id: e1-evicted-first
+    title: 'Extra: the pods evicted first'
+    cluster: c1
+    weight: 2
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: Pod Quality of Service Classes'
+      url: https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/
+    body: |
+      Use context `c1`: `kubectl config use-context c1`
+
+      When a node runs short of memory, the kubelet evicts some pods before others. Write the names of the pods in the
+      namespace `cash` that would be evicted **first**, one per line, to `/opt/answers/e1-besteffort.txt`. Do not
+      change the pods.
+    checks:
+      - id: e1-answer
+        runIn: workstation
+        description: the answer lists exactly the BestEffort pods of cash
+        failMessage: /opt/answers/e1-besteffort.txt does not list exactly the pods of cash that would be evicted first.
+        script: |
+          export KUBECONFIG=/home/candidate/.kube/config
+          want=$(kubectl --context c1 -n cash get pods -o json | jq -r '.items[] | select(.status.qosClass == "BestEffort") | .metadata.name' | sort)
+          [ -n "$want" ]
+          [ "$(sed 's/^pod\///; s/ *$//; /^$/d' /opt/answers/e1-besteffort.txt | sort)" = "$want" ]
+
+  - id: e2-curl-the-api
+    title: 'Extra: call the API with a service account token'
+    cluster: c1
+    weight: 2
+    competency: cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+    doc:
+      title: 'Kubernetes docs: Accessing the Kubernetes API from a Pod'
+      url: https://kubernetes.io/docs/tasks/run-application/access-api-from-pod/
+    body: |
+      Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `api-check`, create a pod `api-contact` with the image `nginx:1.29-alpine` that runs as the
+      ServiceAccount `secret-reader`. From **inside** the pod, list the Secrets of `api-check` with `curl` against the
+      Kubernetes API, using the pod's service account token and CA certificate. Write the API's JSON answer to
+      `/opt/answers/e2-secrets.json` on your terminal.
+    checks:
+      - id: e2-pod
+        description: api-contact runs as secret-reader
+        failMessage: Pod api-contact in api-check does not run with the ServiceAccount secret-reader.
+        wait: 60s
+        script: |
+          kubectl -n api-check get pod api-contact -o json | jq -e '.spec.serviceAccountName == "secret-reader" and .status.phase == "Running"' >/dev/null
+      - id: e2-answer
+        runIn: workstation
+        description: the answer is the API's list of the Secrets
+        failMessage: /opt/answers/e2-secrets.json is not the API's SecretList of api-check.
+        script: |
+          jq -e '.kind == "SecretList" and ([.items[].metadata.name] | index("vendor-key") != null and index("shipping-token") != null)' /opt/answers/e2-secrets.json >/dev/null
