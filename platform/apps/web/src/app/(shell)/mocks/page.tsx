@@ -118,34 +118,33 @@ export default async function MocksPage({ searchParams }: { searchParams: Promis
                       </Card>
                     </li>
                   ) : null}
-                  {list.map((m) => (
-                    <li key={m.id}>
-                      <Card className="flex h-full flex-col gap-3">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Timer aria-hidden="true" className="size-4 text-primary" />
-                          <h3 className="text-base font-semibold">
-                            <Link href={`/mocks/${m.id}`}>{m.title}</Link>
-                          </h3>
-                        </div>
-                        <p className="text-[15px] text-muted-foreground">{m.summary}</p>
-                        <p className="text-sm">
-                          Hands-on · {m.minutes} min · {m.tasks.length} tasks · {m.clusters.length} cluster{m.clusters.length === 1 ? "" : "s"} · pass mark {m.passPercent ?? 66}%
-                        </p>
-                        <MockTrendLine summary={trends.get(m.id)} passMark={m.passPercent ?? 66} />
-                        <div className="mt-auto">
-                          <Link href={`/mocks/${m.id}`} className={buttonVariants({ variant: "outline" })}>
-                            Details and start
-                          </Link>
-                        </div>
-                      </Card>
-                    </li>
-                  ))}
                   {quizList.map((m) => (
                     <li key={m.id}>
                       <QuizMockCard mock={m} info={quizInfo.get(m.id)!} summary={trends.get(m.id)} />
                     </li>
                   ))}
                 </ul>
+                {list.length > 0 || pools.has(cert) ? (
+                  <div className="mt-6">
+                    <h3 id={`predefined-${cert}`} className="mb-1 text-base font-semibold">
+                      {en.mocks.predefinedTitle}
+                    </h3>
+                    <p className="mb-3 text-sm text-muted-foreground">{en.mocks.predefinedLead}</p>
+                    {list.length === 0 ? (
+                      <Card>
+                        <p className="text-[15px] text-muted-foreground">{en.mocks.predefinedEmpty}</p>
+                      </Card>
+                    ) : (
+                      <ul aria-labelledby={`predefined-${cert}`} className="grid gap-4 lg:grid-cols-2">
+                        {list.map((m) => (
+                          <li key={m.id}>
+                            <FixedMockCard mock={m} summary={trends.get(m.id)} />
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ) : null}
               </section>
             );
           })
@@ -191,6 +190,30 @@ export default async function MocksPage({ searchParams }: { searchParams: Promis
         </Card>
       </div>
     </>
+  );
+}
+
+/** A predefined (fixed) practical mock: always the same tasks, clusters and time. */
+function FixedMockCard({ mock: m, summary }: { mock: Awaited<ReturnType<typeof listMocks>>[number]; summary: ReturnType<typeof trendSummary> | undefined }) {
+  return (
+    <Card className="flex h-full flex-col gap-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Timer aria-hidden="true" className="size-4 text-primary" />
+        <h4 className="text-base font-semibold">
+          <Link href={`/mocks/${m.id}`}>{m.title}</Link>
+        </h4>
+      </div>
+      <p className="text-[15px] text-muted-foreground">{m.summary}</p>
+      <p className="text-sm">
+        Hands-on · {m.minutes} min · {m.tasks.length} tasks · {m.clusters.length} cluster{m.clusters.length === 1 ? "" : "s"} · pass mark {m.passPercent ?? 66}%
+      </p>
+      <MockTrendLine summary={summary} passMark={m.passPercent ?? 66} />
+      <div className="mt-auto">
+        <Link href={`/mocks/${m.id}`} className={buttonVariants({ variant: "outline" })}>
+          Details and start
+        </Link>
+      </div>
+    </Card>
   );
 }
 
