@@ -3,13 +3,14 @@ import { redirect } from "next/navigation";
 import { GithubButton } from "@/components/forms/github-button";
 import { SignInForm } from "@/components/forms/auth-forms";
 import { env } from "@/env";
+import { safeNext } from "@/lib/safe-next";
 import { getUser } from "@/server/session";
 
 export const metadata: Metadata = { title: "Sign in" };
 
 export default async function SignInPage({ searchParams }: { searchParams: Promise<{ next?: string; reset?: string; invited?: string }> }) {
   const { next: rawNext, reset, invited } = await searchParams;
-  const next = rawNext?.startsWith("/") && !rawNext.startsWith("//") ? rawNext : "/today";
+  const next = safeNext(rawNext, "/today");
   if (await getUser()) redirect(next);
   return (
     <div className="flex flex-col gap-6">

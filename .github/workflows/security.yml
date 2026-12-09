@@ -1,0 +1,115 @@
+name: Security
+
+# Static security checks. On every pull request (about a minute): secrets in the git history, known vulnerabilities
+# in the production dependencies, and Dockerfile lint. Each night and on demand: every image the stack builds is
+# scanned for known vulnerabilities, and a passive ZAP scan runs against the running stack. The app's own access
+# rules, XSS and header tests live in the Playwright suite (e2e/access-control.spec.ts, e2e/xss.spec.ts).
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "47 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secrets:
+    name: No secrets in the git history
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # Allowlist for teaching material (example keys in lessons and labs): .gitleaks.toml.
+      - run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.30.1 git /repo --no-banner --redact -c /repo/.gitleaks.toml
+
+  dependencies:
+    name: No high or critical advisories in production dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: pnpm audit --prod --audit-level=high
+      - name: Narrator Python packages (pip-audit)
+        run: |
+          pipx run pip-audit==2.10.0 --requirement platform/narrator/requirements.txt --progress-spinner off
+
+  dockerfiles:
+    name: Dockerfile lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          status=0
+          for f in Dockerfile platform/*/Dockerfile; do
+            echo "::group::$f"
+            docker run --rm -i -v "$PWD/.hadolint.yaml:/.config/hadolint.yaml:ro" hadolint/hadolint:v2.16.1 hadolint - < "$f" || status=1
+            echo "::endgroup::"
+          done
+          exit $status
+
+  images:
+    name: Image vulnerability scan (nightly)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build every image
+        run: docker compose build
+      # Fails on a critical vulnerability that has a fix (rebuild or bump the base image); lists the high ones too.
+      - name: Scan the images with Trivy
+        run: |
+          mkdir -p trivy
+          status=0
+          for image in $(docker image ls --format '{{.Repository}}:{{.Tag}}' --filter reference='lfct-*'); do
+            echo "::group::$image"
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/trivy:/out" -v trivy-cache:/root/.cache \
+              aquasec/trivy:0.77.0 image --quiet --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL \
+              --format table --output "/out/${image%%:*}.txt" "$image"
+            cat "trivy/${image%%:*}.txt"
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache \
+              aquasec/trivy:0.77.0 image --quiet --scanners vuln --ignore-unfixed --severity CRITICAL --exit-code 1 "$image" > /dev/null || status=1
+            echo "::endgroup::"
+          done
+          exit $status
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-reports
+          path: trivy/
+          retention-days: 14
+
+  zap:
+    name: Passive ZAP scan of the running app (nightly, report only)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start the stack
+        run: docker compose up --build --detach --wait --wait-timeout 300 web
+      # Baseline = spider plus passive rules only: it sends no attacks. The report is kept as an artifact.
+      - name: ZAP baseline
+        run: |
+          mkdir -p zap && chmod 777 zap
+          docker run --rm --network host -v "$PWD/zap:/zap/wrk" zaproxy/zap-stable:2.17.1 \
+            zap-baseline.py -t http://localhost:4000 -m 3 -I -r zap-report.html -J zap-report.json
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: zap-report
+          path: zap/
+          retention-days: 14
+      - if: always()
+        run: docker compose down --volumes

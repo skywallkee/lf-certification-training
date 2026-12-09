@@ -5,6 +5,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import * as z from "zod";
 import { getAuth } from "@/lib/auth";
+import { safeNext } from "@/lib/safe-next";
 import { INVITE_ONLY_MESSAGE } from "@/lib/signup";
 import { clear, clientIp, EMAIL_SENDS, EMAIL_SENDS_PER_IP, hit, isBlocked, PASSWORD_ATTEMPTS, PASSWORD_ATTEMPTS_PER_IP } from "@/server/rate-limit";
 
@@ -23,11 +24,6 @@ export interface FormState {
   fields?: Record<string, string>;
 }
 
-/** Only same-site relative paths, so `next` cannot send a learner to another site after sign-in. */
-function safeNext(value: FormDataEntryValue | null, fallback: string): string {
-  const s = typeof value === "string" ? value : "";
-  return s.startsWith("/") && !s.startsWith("//") && !s.startsWith("/\\") ? s : fallback;
-}
 
 const SignIn = z.object({ email: z.email(), password: z.string().min(1) });
 
