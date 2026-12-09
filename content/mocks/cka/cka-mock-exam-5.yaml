@@ -1,0 +1,763 @@
+# A predefined CKA mock exam of 15 original tasks, weighted like the CKA curriculum, with a suggested time per task.
+# c1: k3s, a control plane and two workers, with Larkspur's chart mirror. c2: kubeadm, a control plane and node01
+# (its scheduler is broken).
+id: cka-mock-exam-5
+title: CKA Mock Exam 5
+summary: '15 new exam-style tasks: ConfigMap files, init containers, security contexts, anti-affinity, static
+  volumes, egress policies, ExternalName, Helm upgrades, an OOM kill, a broken scheduler, static pods and join
+  tokens. 2 hours.'
+minutes: 120
+passPercent: 66
+clusters:
+  - name: c1
+    type: k3s
+    workers: 2
+  - name: c2
+    type: kubeadm
+    workers: 1
+competencies:
+  - cka/troubleshooting/troubleshoot-cluster-components
+  - cka/servicing-networking/define-enforce-network-policies
+  - cka/storage/manage-persistent-volumes-persistent-volume
+  - cka/workloads-scheduling/configmaps-secrets-configure-applications
+  - cka/cluster-architecture-installation-configuration/helm-kustomize-install-cluster-components
+docs:
+  - title: 'Kubernetes docs: kubectl Quick Reference'
+    url: https://kubernetes.io/docs/reference/kubectl/quick-reference/
+images:
+  - nginx:1.29-alpine
+  - busybox:1.37
+
+setup: |
+  set -e
+  k1="kubectl --context c1"
+  k2="kubectl --context c2"
+
+  # 1, 2
+  $k1 create namespace media
+  $k1 -n media create configmap player-config \
+    --from-literal=player.conf='volume=7
+  autoplay=false' \
+    --from-literal=theme.css='body { background: #1d3557; }' \
+    --from-literal=legacy.ini='[old]
+  enabled=true'
+  # 3
+  $k1 create namespace secure
+  # 4
+  $k1 create namespace edge
+  # 5
+  $k1 create namespace records
+  $k1 apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata: { name: scratch-pv, labels: { tier: scratch } }
+  spec:
+    capacity: { storage: 2Gi }
+    accessModes: [ReadWriteOnce]
+    storageClassName: ""
+    persistentVolumeReclaimPolicy: Retain
+    hostPath: { path: /srv/scratch, type: DirectoryOrCreate }
+  ---
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata: { name: archive-pv, labels: { tier: archive } }
+  spec:
+    capacity: { storage: 2Gi }
+    accessModes: [ReadWriteOnce]
+    storageClassName: ""
+    persistentVolumeReclaimPolicy: Retain
+    hostPath: { path: /srv/archive, type: DirectoryOrCreate }
+  YAML
+  # 6
+  $k1 create namespace boutique
+  for app in frontend api reports; do
+    $k1 -n boutique run $app --image=nginx:1.29-alpine --labels=app=$app --port=80
+    [ $app = frontend ] || $k1 -n boutique expose pod $app --port=80
+  done
+  # 7
+  $k1 create namespace integrations
+  # 8
+  $k1 create namespace search
+  $k1 -n search apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: search-api }
+  spec:
+    replicas: 2
+    selector: { matchLabels: { app: search-api } }
+    template:
+      metadata: { labels: { app: search-api } }
+      spec:
+        containers:
+          - name: api
+            image: nginx:1.29-alpine
+            ports: [{ name: web, containerPort: 80 }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: search-api }
+  spec:
+    selector: { app: search-api }
+    ports: [{ port: 80, targetPort: http }]
+  YAML
+  # 9
+  $k1 create namespace reporting
+  # 10
+  $k1 create namespace analytics
+  $k1 -n analytics apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: cruncher }
+  spec:
+    selector: { matchLabels: { app: cruncher } }
+    template:
+      metadata: { labels: { app: cruncher } }
+      spec:
+        containers:
+          - name: cruncher
+            image: busybox:1.37
+            command: ["sh", "-c", "dd if=/dev/zero of=/dev/null bs=48M count=1 && echo warmed up && exec sleep 1d"]
+            resources:
+              requests: { memory: 16Mi }
+              limits: { memory: 32Mi }
+  YAML
+  # 13: the chart mirror and the release as it runs today.
+  lab-chart-repo --context c1
+  helm repo add larkspur http://c1:30080 >/dev/null 2>&1 || true
+  helm repo update larkspur >/dev/null
+  helm --kube-context c1 install promo larkspur/storefront --version 1.0.0 -n promo --create-namespace \
+    --set replicaCount=2 --set banner='Spring promo: free shipping on tents' --wait --timeout 120s >/dev/null
+
+  # c2, 12: the scheduler's command is misspelt; then a Deployment waits for it.
+  ssh c2-controlplane 'sed -i -E "s#^(\s*- )kube-scheduler\s*\$#\1kube-schedular#" /etc/kubernetes/manifests/kube-scheduler.yaml && grep -q -- "- kube-schedular" /etc/kubernetes/manifests/kube-scheduler.yaml'
+  timeout 150 sh -c "until $k2 -n kube-system get pod kube-scheduler-c2-controlplane -o json 2>/dev/null | jq -e '(.spec.containers[0].command[0] == \"kube-schedular\") and ((.status.containerStatuses[0].ready // false) | not)' >/dev/null; do sleep 3; done"
+  $k2 create namespace nightly
+  $k2 -n nightly create deployment nightly-report --image=nginx:1.29-alpine --replicas=2
+
+  $k1 -n boutique wait --for=condition=Ready pod --all --timeout=120s
+  $k1 -n search rollout status deployment search-api --timeout=120s
+
+workstationSetup: |
+  helm repo add larkspur http://c1:30080 >/dev/null 2>&1 || true
+
+solution: |
+  set -e
+  kubectl config use-context c1
+  # 1, 2
+  kubectl -n media apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: player }
+  spec:
+    volumes:
+      - name: config
+        configMap:
+          name: player-config
+          items:
+            - { key: player.conf, path: player.conf }
+            - { key: theme.css, path: css/theme.css }
+    containers:
+      - name: player
+        image: nginx:1.29-alpine
+        volumeMounts: [{ name: config, mountPath: /etc/player, readOnly: true }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: welcome }
+  spec:
+    volumes: [{ name: site, emptyDir: {} }]
+    initContainers:
+      - name: render
+        image: busybox:1.37
+        command: ["sh", "-c", "echo 'Welcome to Larkspur' > /work/index.html"]
+        volumeMounts: [{ name: site, mountPath: /work }]
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        volumeMounts: [{ name: site, mountPath: /usr/share/nginx/html }]
+  YAML
+  # 3
+  kubectl -n secure apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: hardened }
+  spec:
+    securityContext: { runAsUser: 1000, runAsGroup: 3000, runAsNonRoot: true }
+    containers:
+      - name: app
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        securityContext:
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities: { drop: [ALL] }
+  YAML
+  # 4
+  kubectl -n edge apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: edge-cache }
+  spec:
+    replicas: 3
+    selector: { matchLabels: { app: edge-cache } }
+    template:
+      metadata: { labels: { app: edge-cache } }
+      spec:
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              - labelSelector: { matchLabels: { app: edge-cache } }
+                topologyKey: kubernetes.io/hostname
+        containers: [{ name: cache, image: nginx:1.29-alpine }]
+  YAML
+  # 5
+  kubectl -n records apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata: { name: archive-claim }
+  spec:
+    storageClassName: ""
+    selector: { matchLabels: { tier: archive } }
+    accessModes: [ReadWriteOnce]
+    resources: { requests: { storage: 1Gi } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: records-reader }
+  spec:
+    volumes: [{ name: archive, persistentVolumeClaim: { claimName: archive-claim } }]
+    containers:
+      - name: reader
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        volumeMounts: [{ name: archive, mountPath: /archive }]
+  YAML
+  # 6
+  kubectl -n boutique apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: frontend-egress }
+  spec:
+    podSelector: { matchLabels: { app: frontend } }
+    policyTypes: [Egress]
+    egress:
+      - to: [{ podSelector: { matchLabels: { app: api } } }]
+        ports: [{ port: 80, protocol: TCP }]
+      - ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+  YAML
+  # 7
+  kubectl -n integrations create service externalname payments-gateway --external-name=gateway.payments.larkspur.example
+  # 8
+  kubectl -n search patch service search-api --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":"web"}]'
+  # 9
+  kubectl -n reporting create serviceaccount report-reader
+  kubectl -n reporting create role configmap-reader --verb=get,list --resource=configmaps
+  kubectl -n reporting create rolebinding report-reader --role=configmap-reader --serviceaccount=reporting:report-reader
+  kubectl -n reporting run reporter --image=nginx:1.29-alpine --overrides='{"spec":{"serviceAccountName":"report-reader"}}'
+  # 10
+  for i in $(seq 1 40); do
+    kubectl -n analytics get pods -l app=cruncher -o jsonpath='{.items[0].status.containerStatuses[0].lastState.terminated.reason}' > /opt/answers/e5-10.txt || true
+    [ -s /opt/answers/e5-10.txt ] && break
+    sleep 3
+  done
+  kubectl -n analytics set resources deployment cruncher --limits=memory=128Mi
+  # 13
+  helm upgrade promo larkspur/storefront --version 1.1.0 -n promo --reuse-values --set replicaCount=3 --wait --timeout 120s
+  # 15
+  kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.status.addresses[?(@.type=="InternalIP")].address} {.status.nodeInfo.kubeletVersion}{"\n"}{end}' | sort > /opt/answers/e5-15.txt
+
+  kubectl config use-context c2
+  # 12
+  ssh c2-controlplane 'sudo sed -i "s#- kube-schedular#- kube-scheduler#" /etc/kubernetes/manifests/kube-scheduler.yaml'
+  # 11
+  ssh c2-node01 'sudo tee /etc/kubernetes/manifests/node-health.yaml >/dev/null' <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: node-health }
+  spec:
+    containers: [{ name: web, image: nginx:1.29-alpine }]
+  YAML
+  # 14
+  ssh c2-controlplane 'sudo kubeadm token create --ttl 3h --description "node02 join" --print-join-command' > /opt/answers/e5-14.txt
+
+wrong:
+  - title: Egress to the API pods only, without DNS
+    fails: e5-06-egress
+    script: |
+      kubectl config use-context c1
+      kubectl -n boutique apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: frontend-egress }
+      spec:
+        podSelector: { matchLabels: { app: frontend } }
+        policyTypes: [Egress]
+        egress:
+          - to: [{ podSelector: { matchLabels: { app: api } } }]
+            ports: [{ port: 80, protocol: TCP }]
+      YAML
+  - title: Upgrade without the release's values
+    fails: e5-13-values
+    script: |
+      kubectl config use-context c1
+      helm upgrade promo larkspur/storefront --version 1.1.0 -n promo --set replicaCount=3 --wait --timeout 120s
+  - title: Claim without a selector, on the default class
+    fails: e5-05-bound
+    script: |
+      kubectl config use-context c1
+      kubectl -n records apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata: { name: archive-claim }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 1Gi } }
+      YAML
+
+tasks:
+  - id: e5-01-configmap-files
+    title: Two files from a ConfigMap
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/configmaps-secrets-configure-applications
+    doc:
+      title: 'Kubernetes docs: Configure a Pod to Use a ConfigMap'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-pod-configmap/#add-configmap-data-to-a-specific-path-in-the-volume
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The ConfigMap `player-config` in the namespace `media` holds three keys. Create a pod `player`
+      (`nginx:1.29-alpine`) in `media` that mounts it read-only under `/etc/player` with **only** these files:
+
+      - the key `player.conf` as `/etc/player/player.conf`,
+      - the key `theme.css` as `/etc/player/css/theme.css`.
+
+      The key `legacy.ini` must not appear in the container.
+    checks:
+      - id: e5-01-files
+        description: player sees player.conf and css/theme.css, and no legacy.ini
+        failMessage: Pod player in media does not show /etc/player/player.conf and /etc/player/css/theme.css from player-config, or still shows legacy.ini.
+        wait: 60s
+        script: |
+          kubectl -n media exec player -- cat /etc/player/player.conf | grep -q 'volume=7'
+          kubectl -n media exec player -- cat /etc/player/css/theme.css | grep -q '#1d3557'
+          ! kubectl -n media exec player -- ls /etc/player/legacy.ini >/dev/null 2>&1 || exit 1
+          kubectl -n media get pod player -o json | jq -e '.spec.containers[0].volumeMounts[] | select(.mountPath == "/etc/player") | .readOnly == true' >/dev/null
+
+  - id: e5-02-init
+    title: A page written before the server starts
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/primitives-used-create-robust-self
+    doc:
+      title: 'Kubernetes docs: Init Containers'
+      url: https://kubernetes.io/docs/concepts/workloads/pods/init-containers/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In `media`, create a pod `welcome` that serves a page written at start-up:
+
+      - An init container `render` (`busybox:1.37`) writes the text `Welcome to Larkspur` to `index.html` in a volume
+        that is not kept when the pod goes, and then exits.
+      - The container `web` (`nginx:1.29-alpine`) serves that volume as its web root, `/usr/share/nginx/html`.
+    checks:
+      - id: e5-02-serves
+        description: render runs to completion first and web serves its page
+        failMessage: Pod welcome in media does not run the init container render before web, or web does not serve "Welcome to Larkspur".
+        wait: 60s
+        script: |
+          kubectl -n media get pod welcome -o json | jq -e '
+            any(.spec.initContainers[]?; .name == "render" and (.restartPolicy // "") != "Always")
+            and any(.spec.volumes[]; .emptyDir != null)
+            and any(.status.initContainerStatuses[]?; .name == "render" and .state.terminated.exitCode == 0)
+            and .status.phase == "Running"' >/dev/null
+          kubectl -n media exec welcome -c web -- wget -q -T 3 -O- http://127.0.0.1/ | grep -q 'Welcome to Larkspur'
+
+  - id: e5-03-security-context
+    title: A locked-down pod
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: Configure a Security Context for a Pod or Container'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `secure`, create a pod `hardened` with one container `app` (`busybox:1.37`, command
+      `sleep 1d`) that:
+
+      - runs as user `1000` and group `3000`, and refuses to start as root;
+      - cannot write to its root filesystem;
+      - cannot gain more privileges than its parent process;
+      - drops all Linux capabilities.
+    checks:
+      - id: e5-03-spec
+        description: hardened runs as 1000:3000, non-root, read-only, no escalation, no capabilities
+        failMessage: Pod hardened in secure does not set runAsUser 1000, runAsGroup 3000, runAsNonRoot, readOnlyRootFilesystem, allowPrivilegeEscalation false and drop ALL.
+        script: |
+          kubectl -n secure get pod hardened -o json | jq -e '
+            .spec.securityContext as $p | .spec.containers[0] as $c | ($c.securityContext // {}) as $s
+            | (($s.runAsUser // $p.runAsUser) == 1000) and (($s.runAsGroup // $p.runAsGroup) == 3000)
+            and (($s.runAsNonRoot // $p.runAsNonRoot) == true) and $s.readOnlyRootFilesystem == true
+            and $s.allowPrivilegeEscalation == false and ($s.capabilities.drop // [] | index("ALL") != null)' >/dev/null
+      - id: e5-03-running
+        description: the container runs as 1000 and cannot write to /
+        failMessage: The container of hardened does not run as user 1000, or can write to its root filesystem.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n secure exec hardened -- id -u)" = 1000 ]
+          [ "$(kubectl -n secure exec hardened -- id -g)" = 3000 ]
+          ! kubectl -n secure exec hardened -- touch /probe >/dev/null 2>&1
+
+  - id: e5-04-anti-affinity
+    title: One cache per node
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: Inter-pod affinity and anti-affinity'
+      url: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#inter-pod-affinity-and-anti-affinity
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `edge`, create a Deployment `edge-cache` with `3` replicas of `nginx:1.29-alpine` (pod label
+      `app: edge-cache`). The scheduler must **never** put two of its pods on the same node. Do not pin pods to node
+      names.
+    checks:
+      - id: e5-04-rule
+        description: edge-cache requires one pod per hostname
+        failMessage: edge-cache does not have a required pod anti-affinity on kubernetes.io/hostname against its own pods, or pins node names.
+        script: |
+          kubectl -n edge get deployment edge-cache -o json | jq -e '
+            .spec.template.spec.nodeName == null
+            and any(.spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution[]?;
+              .topologyKey == "kubernetes.io/hostname" and .labelSelector.matchLabels.app == "edge-cache")' >/dev/null
+      - id: e5-04-spread
+        description: 3 ready pods on 3 different nodes
+        failMessage: edge-cache does not run 3 ready pods on 3 different nodes.
+        wait: 90s
+        script: |
+          kubectl -n edge get deployment edge-cache -o json | jq -e '.spec.replicas == 3 and .status.readyReplicas == 3' >/dev/null
+          [ "$(kubectl -n edge get pods -l app=edge-cache --field-selector status.phase=Running -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort -u | wc -l)" -eq 3 ]
+
+  - id: e5-05-static-volume
+    title: The right volume for the archive
+    cluster: c1
+    weight: 7
+    competency: cka/storage/manage-persistent-volumes-persistent-volume
+    doc:
+      title: 'Kubernetes docs: Persistent Volumes, selector'
+      url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#selector
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The cluster has two free PersistentVolumes of `2Gi` without a StorageClass. Only one, labelled `tier: archive`,
+      belongs to the records team.
+
+      In the namespace `records`, create a PersistentVolumeClaim `archive-claim` of `1Gi` (`ReadWriteOnce`) that
+      binds to that volume **by its label**, without naming the volume and without dynamic provisioning. Then create
+      a pod `records-reader` (`busybox:1.37`, command `sleep 1d`) that mounts the claim at `/archive`.
+    checks:
+      - id: e5-05-bound
+        description: archive-claim selects tier=archive and is bound to archive-pv
+        failMessage: archive-claim in records does not select tier=archive without a StorageClass, or is not bound to archive-pv.
+        wait: 60s
+        script: |
+          kubectl -n records get pvc archive-claim -o json | jq -e '.spec.selector.matchLabels.tier == "archive" and (.spec.storageClassName // "") == "" and .status.phase == "Bound" and .spec.volumeName == "archive-pv"' >/dev/null
+      - id: e5-05-pod
+        description: records-reader runs with the claim at /archive
+        failMessage: records-reader does not run with archive-claim mounted at /archive.
+        wait: 60s
+        script: |
+          kubectl -n records get pod records-reader -o json | jq -e '.status.phase == "Running"
+            and (.spec.volumes[] | select(.persistentVolumeClaim.claimName == "archive-claim") | .name) as $v
+            | any(.spec.containers[0].volumeMounts[]; .name == $v and .mountPath == "/archive")' >/dev/null
+
+  - id: e5-06-egress
+    title: The frontend talks only to the API
+    cluster: c1
+    weight: 8
+    competency: cka/servicing-networking/define-enforce-network-policies
+    doc:
+      title: 'Kubernetes docs: Network Policies'
+      url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `boutique`, create a NetworkPolicy `frontend-egress` that limits the **outgoing** traffic of
+      the pods labelled `app: frontend` to:
+
+      - the pods labelled `app: api`, on TCP port `80`;
+      - DNS (port `53`, UDP and TCP), so that they can still look up the Service `api` by name.
+
+      Everything else the frontend pods send out is refused. Other pods are not affected.
+    checks:
+      - id: e5-06-egress
+        description: frontend reaches the api Service by name and nothing else
+        failMessage: The frontend pod cannot reach http://api by name, or still reaches the reports pod.
+        wait: 30s
+        script: |
+          kubectl -n boutique get networkpolicy frontend-egress >/dev/null
+          kubectl -n boutique exec frontend -- wget -q -T 3 -O- http://api | grep -qi nginx
+          ip=$(kubectl -n boutique get pod reports -o jsonpath='{.status.podIP}')
+          [ "$(kubectl -n boutique exec frontend -- sh -c "wget -q -T 3 -O- http://$ip >/dev/null 2>&1; echo \$?")" -gt 0 ] 2>/dev/null
+      - id: e5-06-others
+        description: other pods still reach reports
+        failMessage: The policy also blocks pods other than the frontend.
+        wait: 30s
+        script: |
+          kubectl -n boutique exec api -- wget -q -T 3 -O- http://reports | grep -qi nginx
+
+  - id: e5-07-external-name
+    title: A local name for an outside service
+    cluster: c1
+    weight: 5
+    competency: cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+    doc:
+      title: 'Kubernetes docs: Service, ExternalName'
+      url: https://kubernetes.io/docs/concepts/services-networking/service/#externalname
+    body: |
+      Time: 5 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Apps in the namespace `integrations` should call the payment provider as `payments-gateway`. Create a Service
+      `payments-gateway` there that answers DNS lookups with the outside name `gateway.payments.larkspur.example`,
+      without any proxying by the cluster.
+    checks:
+      - id: e5-07-service
+        description: payments-gateway is an ExternalName Service for the outside name
+        failMessage: Service payments-gateway in integrations is not of type ExternalName for gateway.payments.larkspur.example.
+        script: |
+          kubectl -n integrations get service payments-gateway -o json | jq -e '.spec.type == "ExternalName" and .spec.externalName == "gateway.payments.larkspur.example"' >/dev/null
+
+  - id: e5-08-endpoints
+    title: A Service with no endpoints
+    cluster: c1
+    weight: 7
+    competency: cka/troubleshooting/troubleshoot-services-networking
+    doc:
+      title: 'Kubernetes docs: Debug Services'
+      url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The pods of the Deployment `search-api` in the namespace `search` are ready, but `http://search-api.search`
+      does not answer. Find the cause and fix the **Service**. Do not change the Deployment.
+    checks:
+      - id: e5-08-deployment
+        guard: true
+        description: the Deployment keeps its named port
+        failMessage: The Deployment search-api was changed; fix the Service instead.
+        script: |
+          kubectl -n search get deployment search-api -o json | jq -e '.spec.template.spec.containers[0].ports == [{"name": "web", "containerPort": 80, "protocol": "TCP"}]' >/dev/null
+      - id: e5-08-reach
+        description: search-api has endpoints and answers
+        failMessage: Service search-api in search still has no endpoints, or does not answer on port 80.
+        wait: 30s
+        script: |
+          [ "$(kubectl -n search get endpointslices -l kubernetes.io/service-name=search-api -o json | jq '[.items[].endpoints[]?] | length')" -ge 2 ]
+          pod=$(kubectl -n search get pods -l app=search-api -o jsonpath='{.items[0].metadata.name}')
+          kubectl -n search exec "$pod" -- wget -q -T 3 -O- http://search-api.search | grep -qi nginx
+
+  - id: e5-09-service-account
+    title: An identity for the report pod
+    cluster: c1
+    weight: 7
+    competency: cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+    doc:
+      title: 'Kubernetes docs: Configure Service Accounts for Pods'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `reporting`:
+
+      1. Create a ServiceAccount `report-reader`.
+      2. Create a Role `configmap-reader` that allows `get` and `list` on ConfigMaps, and a RoleBinding
+         `report-reader` that gives it to the ServiceAccount.
+      3. Run a pod `reporter` (`nginx:1.29-alpine`) as that ServiceAccount.
+    checks:
+      - id: e5-09-access
+        description: report-reader reads ConfigMaps in reporting and nothing more
+        failMessage: The ServiceAccount report-reader cannot get and list ConfigMaps in reporting, or can do more.
+        script: |
+          as=--as=system:serviceaccount:reporting:report-reader
+          [ "$(kubectl -n reporting auth can-i list configmaps $as)" = yes ]
+          [ "$(kubectl -n reporting auth can-i get configmaps $as)" = yes ]
+          [ "$(kubectl -n reporting auth can-i get secrets $as)" = no ]
+          [ "$(kubectl -n reporting auth can-i delete configmaps $as)" = no ]
+          [ "$(kubectl -n default auth can-i list configmaps $as)" = no ]
+          kubectl -n reporting get rolebinding report-reader -o json | jq -e '.roleRef.name == "configmap-reader"' >/dev/null
+      - id: e5-09-pod
+        description: reporter runs as report-reader
+        failMessage: Pod reporter in reporting does not run with the ServiceAccount report-reader.
+        wait: 60s
+        script: |
+          kubectl -n reporting get pod reporter -o json | jq -e '.spec.serviceAccountName == "report-reader" and .status.phase == "Running"' >/dev/null
+
+  - id: e5-10-oom
+    title: A worker that keeps dying
+    cluster: c1
+    weight: 7
+    competency: cka/troubleshooting/monitor-cluster-application-resource-usage
+    doc:
+      title: 'Kubernetes docs: Assign Memory Resources to Containers and Pods'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The Deployment `cruncher` in the namespace `analytics` restarts again and again.
+
+      1. Write the reason Kubernetes gives for the container's last termination to `/opt/answers/e5-10.txt`.
+      2. Fix it by raising the container's memory limit to `128Mi`. Keep its memory request and command.
+    checks:
+      - id: e5-10-answer
+        runIn: workstation
+        description: the termination reason is saved
+        failMessage: /opt/answers/e5-10.txt does not hold the reason of the last termination.
+        script: |
+          [ "$(tr -d ' \r\n' < /opt/answers/e5-10.txt)" = OOMKilled ]
+      - id: e5-10-running
+        description: cruncher runs with a 128Mi limit and the same request and command
+        failMessage: cruncher does not run with a memory limit of 128Mi and its original request and command, or still restarts.
+        wait: 90s
+        script: |
+          kubectl -n analytics get deployment cruncher -o json | jq -e '.spec.template.spec.containers[0] | .resources.limits.memory == "128Mi" and .resources.requests.memory == "16Mi" and (.command | join(" ") | test("bs=48M"))' >/dev/null
+          kubectl -n analytics get pods -l app=cruncher -o json | jq -e '[.items[] | select(.metadata.deletionTimestamp == null)] | length == 1 and all(.[]; .status.containerStatuses[0].ready and .status.containerStatuses[0].restartCount == 0 and .spec.containers[0].resources.limits.memory == "128Mi")' >/dev/null
+
+  - id: e5-11-static-pod
+    title: A static pod on the worker
+    cluster: c2
+    weight: 6
+    competency: cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+    doc:
+      title: 'Kubernetes docs: Create static Pods'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/static-pod/
+    body: |
+      Time: 6 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      Run a pod `node-health` (`nginx:1.29-alpine`) on `c2-node01` that the node's kubelet manages itself, without
+      the API server or the scheduler deciding about it (`ssh c2-node01`, then `sudo -i`). It shows in the cluster as
+      `node-health-c2-node01`.
+    checks:
+      - id: e5-11-static
+        description: node-health-c2-node01 is a running mirror pod
+        failMessage: There is no running static pod node-health-c2-node01 in default.
+        wait: 90s
+        script: |
+          kubectl get pod node-health-c2-node01 -o json | jq -e '.metadata.annotations["kubernetes.io/config.mirror"] != null and .spec.nodeName == "c2-node01" and .status.phase == "Running" and .spec.containers[0].image == "nginx:1.29-alpine"' >/dev/null
+
+  - id: e5-12-scheduler
+    title: Pods that wait for a node forever
+    cluster: c2
+    weight: 8
+    competency: cka/troubleshooting/troubleshoot-cluster-components
+    doc:
+      title: 'Kubernetes docs: Troubleshooting Clusters'
+      url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+    body: |
+      Time: 10 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      On `c2`, the pods of the Deployment `nightly-report` in `nightly` stay `Pending` and are never given a node.
+      Find the failing control plane component (`ssh c2-controlplane`, then `sudo -i`) and repair it so that the
+      Deployment gets its 2 ready pods.
+    checks:
+      - id: e5-12-scheduler
+        description: the scheduler runs from its own binary
+        failMessage: kube-scheduler on c2-controlplane does not run, or its manifest does not start kube-scheduler.
+        wait: 120s
+        script: |
+          kubectl -n kube-system get pod kube-scheduler-c2-controlplane -o json | jq -e '.spec.containers[0].command[0] == "kube-scheduler" and (.status.containerStatuses[0].ready // false)' >/dev/null
+      - id: e5-12-pods
+        description: nightly-report has 2 ready pods
+        failMessage: nightly-report in nightly does not have 2 ready pods.
+        wait: 120s
+        script: |
+          kubectl -n nightly get deployment nightly-report -o json | jq -e '.status.readyReplicas == 2' >/dev/null
+
+  - id: e5-13-helm-upgrade
+    title: A chart upgrade that keeps the settings
+    cluster: c1
+    weight: 8
+    competency: cka/cluster-architecture-installation-configuration/helm-kustomize-install-cluster-components
+    doc:
+      title: 'Helm docs: helm upgrade'
+      url: https://helm.sh/docs/helm/helm_upgrade/
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The Helm release `promo` in the namespace `promo` runs the chart `storefront` `1.0.0` from the repository
+      `larkspur` (`http://c1:30080`, already added on your terminal), with a banner and replica count set at install.
+
+      Upgrade the release to chart version `1.1.0` and `3` replicas. Every other value it was installed with must stay
+      as it is.
+    checks:
+      - id: e5-13-release
+        description: promo runs storefront-1.1.0
+        failMessage: The release promo in promo does not run chart storefront-1.1.0 in a deployed state.
+        script: |
+          helm -n promo list -o json | jq -e 'any(.[]; .name == "promo" and .chart == "storefront-1.1.0" and .status == "deployed")' >/dev/null
+      - id: e5-13-values
+        description: the banner is kept and 3 pods are ready
+        failMessage: The release promo lost its banner, does not set 3 replicas, or its 3 pods are not ready.
+        wait: 90s
+        script: |
+          helm -n promo get values promo -o json | jq -e '.replicaCount == 3 and .banner == "Spring promo: free shipping on tents"' >/dev/null
+          [ "$(kubectl -n promo get deployment promo -o jsonpath='{.status.readyReplicas}')" = 3 ]
+
+  - id: e5-14-join-token
+    title: A join command for a new node
+    cluster: c2
+    weight: 5
+    competency: cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+    doc:
+      title: 'Kubernetes docs: kubeadm token'
+      url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-token/
+    body: |
+      Time: 6 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      A new worker will join `c2` later today. On `c2-controlplane` (`ssh c2-controlplane`, then `sudo -i`), create a
+      bootstrap token that expires in `3` hours, with the description `node02 join`. Write the complete
+      `kubeadm join` command for a worker that uses it to `/opt/answers/e5-14.txt` on your terminal.
+    checks:
+      - id: e5-14-token
+        runIn: workstation
+        description: the join command uses a new 3-hour token with the description
+        failMessage: /opt/answers/e5-14.txt does not hold a kubeadm join command with a token that expires within 3 hours and has the description "node02 join".
+        script: |
+          export KUBECONFIG=/home/candidate/.kube/config
+          grep -q 'kubeadm join' /opt/answers/e5-14.txt
+          grep -q -- '--discovery-token-ca-cert-hash sha256:' /opt/answers/e5-14.txt
+          id=$(grep -oE '[a-z0-9]{6}\.[a-z0-9]{16}' /opt/answers/e5-14.txt | head -n 1 | cut -d. -f1)
+          [ -n "$id" ]
+          kubectl --context c2 -n kube-system get secret "bootstrap-token-$id" -o json | jq -e --argjson now "$(date +%s)" '
+            (.data.description | @base64d) == "node02 join"
+            and (.data["usage-bootstrap-authentication"] | @base64d) == "true"
+            and ((.data.expiration | @base64d | sub("\\.[0-9]+"; "") | fromdateiso8601) as $e | $e > $now and $e <= $now + 3 * 3600 + 600)' >/dev/null
+
+  - id: e5-15-node-report
+    title: A report of the nodes
+    cluster: c1
+    weight: 7
+    competency: cka/troubleshooting/manage-evaluate-container-output-streams
+    doc:
+      title: 'Kubernetes docs: JSONPath Support'
+      url: https://kubernetes.io/docs/reference/kubectl/jsonpath/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Write a report of the nodes of `c1` to `/opt/answers/e5-15.txt`: one line per node, sorted by node name, with
+      the node's name, its internal IP address and its kubelet version, separated by single spaces. For example:
+
+      ```
+      c1-controlplane 10.0.0.2 v1.37.3+k3s1
+      ```
+    checks:
+      - id: e5-15-report
+        runIn: workstation
+        description: the report lists every node with its internal IP and kubelet version
+        failMessage: /opt/answers/e5-15.txt does not list every node of c1, sorted by name, as "name internal-IP kubelet-version".
+        script: |
+          export KUBECONFIG=/home/candidate/.kube/config
+          want=$(kubectl --context c1 get nodes -o json | jq -r '.items[] | "\(.metadata.name) \(.status.addresses[] | select(.type == "InternalIP") | .address) \(.status.nodeInfo.kubeletVersion)"' | sort)
+          [ "$(sed -e 's/[[:space:]]*$//' -e '/^$/d' /opt/answers/e5-15.txt)" = "$want" ]

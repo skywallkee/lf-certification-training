@@ -1,0 +1,739 @@
+# A predefined CKA mock exam of 15 original tasks, weighted like the CKA curriculum, with a suggested time per task.
+# c1: k3s, a control plane and two workers. c2: kubeadm, a control plane and node01 (its container runtime is
+# stopped, and the controller manager is broken).
+id: cka-mock-exam-4
+title: CKA Mock Exam 4
+summary: '15 new exam-style tasks: rollouts, native sidecars, retained storage, Services, NetworkPolicies, CoreDNS,
+  scheduling and probe faults, RBAC, Kustomize, etcd, a broken controller manager and runtime. 2 hours.'
+minutes: 120
+passPercent: 66
+clusters:
+  - name: c1
+    type: k3s
+    workers: 2
+  - name: c2
+    type: kubeadm
+    workers: 1
+competencies:
+  - cka/troubleshooting/troubleshoot-cluster-components
+  - cka/servicing-networking/coredns
+  - cka/servicing-networking/define-enforce-network-policies
+  - cka/storage/implement-storage-classes-dynamic-volume
+  - cka/workloads-scheduling/application-deployments-perform-rolling-update
+docs:
+  - title: 'Kubernetes docs: kubectl Quick Reference'
+    url: https://kubernetes.io/docs/reference/kubectl/quick-reference/
+images:
+  - nginx:1.28-alpine
+  - nginx:1.29-alpine
+  - busybox:1.37
+
+setup: |
+  set -e
+  k1="kubectl --context c1"
+  k2="kubectl --context c2"
+
+  # 1, 2
+  $k1 create namespace support
+  # 3
+  $k1 create namespace ledger
+  # 4
+  $k1 create namespace stock
+  $k1 -n stock create deployment inventory --image=nginx:1.29-alpine --replicas=2
+  # 5
+  $k1 create namespace vault
+  $k1 create namespace platform-tools
+  $k1 label namespace platform-tools team=platform
+  $k1 create namespace guest
+  $k1 -n vault run secrets-api --image=nginx:1.29-alpine --labels=app=secrets-api
+  $k1 -n vault run neighbor --image=nginx:1.29-alpine --labels=app=neighbor
+  $k1 -n platform-tools run toolbox --image=nginx:1.29-alpine
+  $k1 -n guest run visitor --image=nginx:1.29-alpine
+  # 7
+  $k1 create namespace reports
+  $k1 label node c1-node01 disktype=ssd
+  $k1 -n reports apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: report-builder }
+  spec:
+    selector: { matchLabels: { app: report-builder } }
+    template:
+      metadata: { labels: { app: report-builder } }
+      spec:
+        nodeSelector: { disktype: sdd }
+        containers: [{ name: builder, image: nginx:1.29-alpine }]
+  YAML
+  # 8
+  $k1 create namespace orders
+  $k1 -n orders apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: orders-web }
+  spec:
+    replicas: 2
+    selector: { matchLabels: { app: orders-web } }
+    template:
+      metadata: { labels: { app: orders-web } }
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            ports: [{ containerPort: 80 }]
+            readinessProbe: { httpGet: { path: /, port: 8080 }, periodSeconds: 5 }
+  YAML
+  # 9
+  $k1 create namespace batch
+  $k1 -n batch apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: batch-runner }
+  spec:
+    selector: { matchLabels: { app: batch-runner } }
+    template:
+      metadata: { labels: { app: batch-runner } }
+      spec:
+        containers:
+          - name: runner
+            image: busybox:1.37
+            command: ["sh", "-c", "if [ -z \"$BATCH_ID\" ]; then echo 'ERROR: BATCH_ID is not set, refusing to start' >&2; exit 1; fi; echo \"running batch $BATCH_ID\"; exec sleep 1d"]
+  YAML
+  # 11
+  $k1 create namespace kustom
+
+  # c2, 6: a pod to test DNS from, on the control plane node.
+  $k2 run dns-probe --image=busybox:1.37 --overrides='{"spec":{"nodeName":"c2-controlplane","containers":[{"name":"dns-probe","image":"busybox:1.37","command":["sleep","1d"]}]}}'
+  $k2 wait --for=condition=Ready pod/dns-probe --timeout=120s
+  # 13: the controller manager points at a kubeconfig that does not exist; then a Deployment waits for it.
+  ssh c2-controlplane 'sed -i "s#--kubeconfig=/etc/kubernetes/controller-manager.conf#--kubeconfig=/etc/kubernetes/controller-manager.cfg#" /etc/kubernetes/manifests/kube-controller-manager.yaml && grep -q controller-manager.cfg /etc/kubernetes/manifests/kube-controller-manager.yaml'
+  timeout 150 sh -c "until $k2 -n kube-system get pod kube-controller-manager-c2-controlplane -o json 2>/dev/null | jq -e '(.spec.containers[0].command | join(\" \") | test(\"controller-manager.cfg\")) and ((.status.containerStatuses[0].ready // false) | not)' >/dev/null; do sleep 3; done"
+  $k2 create namespace queue
+  $k2 -n queue apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: queue-worker }
+  spec:
+    replicas: 2
+    selector: { matchLabels: { app: queue-worker } }
+    template:
+      metadata: { labels: { app: queue-worker } }
+      spec:
+        tolerations: [{ key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule }]
+        containers: [{ name: worker, image: nginx:1.29-alpine }]
+  YAML
+  # 14: node01's container runtime is stopped and disabled.
+  ssh c2-node01 'systemctl disable --now containerd'
+  timeout 120 sh -c "until $k2 get node c2-node01 -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}' | grep -qv True; do sleep 3; done"
+
+  $k1 -n vault wait --for=condition=Ready pod --all --timeout=120s
+  $k1 -n platform-tools wait --for=condition=Ready pod --all --timeout=120s
+  $k1 -n guest wait --for=condition=Ready pod --all --timeout=120s
+  $k1 -n stock rollout status deployment inventory --timeout=120s
+
+workstationSetup: |
+  mkdir -p ~/e4-11/base
+  cat > ~/e4-11/base/deployment.yaml <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: pricing }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: pricing } }
+    template:
+      metadata: { labels: { app: pricing } }
+      spec:
+        containers: [{ name: pricing, image: nginx:1.29-alpine }]
+  YAML
+  cat > ~/e4-11/base/service.yaml <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata: { name: pricing }
+  spec:
+    selector: { app: pricing }
+    ports: [{ port: 80 }]
+  YAML
+  printf '%s\n' 'resources:' '  - deployment.yaml' '  - service.yaml' > ~/e4-11/base/kustomization.yaml
+
+solution: |
+  set -e
+  kubectl config use-context c1
+  # 1
+  kubectl -n support create deployment ticket-api --image=nginx:1.28-alpine --replicas=3
+  kubectl -n support patch deployment ticket-api -p '{"spec":{"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}}}'
+  kubectl -n support rollout status deployment ticket-api --timeout=120s
+  kubectl -n support set image deployment/ticket-api nginx=nginx:1.29-alpine
+  kubectl -n support rollout status deployment ticket-api --timeout=120s
+  # 2
+  kubectl -n support apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: log-shipper }
+  spec:
+    volumes: [{ name: logs, emptyDir: {} }]
+    initContainers:
+      - name: shipper
+        image: busybox:1.37
+        restartPolicy: Always
+        command: ["sh", "-c", "touch /var/log/app/app.log; tail -F /var/log/app/app.log"]
+        volumeMounts: [{ name: logs, mountPath: /var/log/app }]
+    containers:
+      - name: app
+        image: busybox:1.37
+        command: ["sh", "-c", "while true; do echo \"$(date) order processed\" >> /var/log/app/app.log; sleep 2; done"]
+        volumeMounts: [{ name: logs, mountPath: /var/log/app }]
+  YAML
+  # 3
+  kubectl apply -f - <<'YAML'
+  apiVersion: storage.k8s.io/v1
+  kind: StorageClass
+  metadata: { name: archive-retain }
+  provisioner: rancher.io/local-path
+  reclaimPolicy: Retain
+  volumeBindingMode: WaitForFirstConsumer
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata: { name: ledger-data, namespace: ledger }
+  spec:
+    storageClassName: archive-retain
+    accessModes: [ReadWriteOnce]
+    resources: { requests: { storage: 1Gi } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: ledger-writer, namespace: ledger }
+  spec:
+    volumes: [{ name: data, persistentVolumeClaim: { claimName: ledger-data } }]
+    containers:
+      - name: writer
+        image: nginx:1.29-alpine
+        volumeMounts: [{ name: data, mountPath: /data }]
+  YAML
+  # 4
+  kubectl -n stock expose deployment inventory --name=inventory --port=8080 --target-port=80
+  # 5
+  kubectl -n vault apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: allow-platform }
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress]
+    ingress:
+      - from: [{ namespaceSelector: { matchLabels: { team: platform } } }]
+        ports: [{ port: 80, protocol: TCP }]
+  YAML
+  # 7
+  kubectl -n reports patch deployment report-builder -p '{"spec":{"template":{"spec":{"nodeSelector":{"disktype":"ssd"}}}}}'
+  # 8
+  kubectl -n orders patch deployment orders-web --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/port","value":80}]'
+  # 9
+  for i in $(seq 1 30); do
+    kubectl -n batch logs deployment/batch-runner 2>&1 | grep ERROR | head -n 1 > /opt/answers/e4-09.txt || true
+    [ -s /opt/answers/e4-09.txt ] && break
+    sleep 3
+  done
+  kubectl -n batch set env deployment/batch-runner BATCH_ID=nightly
+  # 10
+  kubectl create clusterrole node-viewer --verb=get,list,watch --resource=nodes
+  kubectl create clusterrolebinding node-viewer --clusterrole=node-viewer --group=ops-team
+  # 11
+  mkdir -p ~/e4-11/overlays/prod
+  cat > ~/e4-11/overlays/prod/kustomization.yaml <<'YAML'
+  resources:
+    - ../../base
+  namespace: kustom
+  namePrefix: prod-
+  labels:
+    - pairs: { env: prod }
+      includeSelectors: false
+      includeTemplates: true
+  replicas:
+    - name: pricing
+      count: 3
+  YAML
+  kubectl apply -k ~/e4-11/overlays/prod
+
+  kubectl config use-context c2
+  # 13
+  ssh c2-controlplane 'sudo sed -i "s#controller-manager.cfg#controller-manager.conf#" /etc/kubernetes/manifests/kube-controller-manager.yaml'
+  # 14
+  ssh c2-node01 'sudo systemctl enable --now containerd && sudo systemctl reset-failed kubelet; sudo systemctl restart kubelet'
+  # 6
+  kubectl -n kube-system get configmap coredns -o json \
+    | jq '.data.Corefile |= sub("(?<i> *)forward \\."; "\(.i)hosts {\n\(.i)   10.96.77.77 legacy-db.larkspur.internal\n\(.i)   fallthrough\n\(.i)}\n\(.i)forward .")' \
+    | kubectl replace -f -
+  # 12
+  ssh c2-controlplane 'sudo mkdir -p /srv/backups && sudo etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key snapshot save /srv/backups/etcd-nightly.db >/dev/null'
+  ssh c2-controlplane 'sudo etcdutl snapshot status /srv/backups/etcd-nightly.db -w json' | jq -r .revision > /opt/answers/e4-12.txt
+  # 15
+  ssh c2-controlplane 'f=/var/lib/kubelet/config.yaml; if sudo grep -q "^maxPods:" $f; then sudo sed -i "s/^maxPods:.*/maxPods: 50/" $f; else echo "maxPods: 50" | sudo tee -a $f >/dev/null; fi; sudo systemctl restart kubelet'
+
+wrong:
+  - title: The policy lets every namespace in on port 80
+    fails: e4-05-denied
+    script: |
+      kubectl config use-context c1
+      kubectl -n vault apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: allow-platform }
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress]
+        ingress:
+          - from: [{ namespaceSelector: {} }]
+            ports: [{ port: 80, protocol: TCP }]
+      YAML
+  - title: Readiness probe removed instead of fixed
+    fails: e4-08-probe
+    script: |
+      kubectl config use-context c1
+      kubectl -n orders patch deployment orders-web --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/readinessProbe"}]'
+  - title: kubelet restarted, the controller manager left broken
+    fails: e4-13-kcm
+    script: |
+      ssh c2-controlplane 'sudo systemctl restart kubelet'
+
+tasks:
+  - id: e4-01-rollout
+    title: A rollout without unavailable pods
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/application-deployments-perform-rolling-update
+    doc:
+      title: 'Kubernetes docs: Deployments, rolling update'
+      url: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-update-deployment
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `support`, create a Deployment `ticket-api` with `3` replicas of `nginx:1.28-alpine`. Its
+      rolling updates must never take a pod away before a new one is ready: at most `1` extra pod and `0` unavailable
+      pods during an update. Then update it to `nginx:1.29-alpine` and wait until the rollout is complete.
+    checks:
+      - id: e4-01-strategy
+        description: ticket-api rolls out with maxSurge 1 and maxUnavailable 0
+        failMessage: Deployment ticket-api in support does not use a RollingUpdate strategy with maxSurge 1 and maxUnavailable 0.
+        script: |
+          kubectl -n support get deployment ticket-api -o json | jq -e '.spec.strategy.type == "RollingUpdate" and (.spec.strategy.rollingUpdate.maxSurge | tostring) == "1" and (.spec.strategy.rollingUpdate.maxUnavailable | tostring) == "0"' >/dev/null
+      - id: e4-01-updated
+        description: ticket-api runs 3 ready pods of nginx:1.29-alpine after an update
+        failMessage: ticket-api does not run 3 ready pods of nginx:1.29-alpine, or was not updated from nginx:1.28-alpine.
+        wait: 90s
+        script: |
+          kubectl -n support get deployment ticket-api -o json | jq -e '.spec.replicas == 3 and .spec.template.spec.containers[0].image == "nginx:1.29-alpine" and .status.readyReplicas == 3 and .status.updatedReplicas == 3 and (.metadata.annotations["deployment.kubernetes.io/revision"] | tonumber) >= 2' >/dev/null
+
+  - id: e4-02-sidecar
+    title: A native sidecar for the logs
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/primitives-used-create-robust-self
+    doc:
+      title: 'Kubernetes docs: Sidecar Containers'
+      url: https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In `support`, create a pod `log-shipper` with a volume shared by its containers at `/var/log/app` that is not
+      kept when the pod goes:
+
+      - The main container `app` (`busybox:1.37`) appends a line containing `order processed` to
+        `/var/log/app/app.log` every 2 seconds.
+      - A container `shipper` (`busybox:1.37`) streams that file to its standard output (`tail -F`). Run it as a
+        **native sidecar**: an init container that keeps running next to the main container.
+    checks:
+      - id: e4-02-sidecar
+        description: shipper is an init container with restartPolicy Always and both containers run
+        failMessage: Pod log-shipper in support does not run shipper as an init container with restartPolicy Always next to the container app.
+        wait: 60s
+        script: |
+          kubectl -n support get pod log-shipper -o json | jq -e '
+            any(.spec.initContainers[]?; .name == "shipper" and .restartPolicy == "Always")
+            and any(.spec.containers[]; .name == "app")
+            and .status.phase == "Running"
+            and all(.status.containerStatuses[]; .ready)
+            and any(.status.initContainerStatuses[]?; .name == "shipper" and .started == true)' >/dev/null
+      - id: e4-02-logs
+        description: the sidecar shows the lines the app writes
+        failMessage: The logs of shipper do not show the lines app writes.
+        wait: 30s
+        script: |
+          [ "$(kubectl -n support logs log-shipper -c shipper --tail=20 | grep -c 'order processed')" -ge 2 ]
+
+  - id: e4-03-retain
+    title: Storage that outlives its claim
+    cluster: c1
+    weight: 8
+    competency: cka/storage/implement-storage-classes-dynamic-volume
+    doc:
+      title: 'Kubernetes docs: Storage Classes'
+      url: https://kubernetes.io/docs/concepts/storage/storage-classes/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      - Create a StorageClass `archive-retain` that uses the cluster's provisioner `rancher.io/local-path`, keeps its
+        volumes when their claim is deleted, and binds a volume only once a pod uses the claim.
+      - In the namespace `ledger`, create a PersistentVolumeClaim `ledger-data` of `1Gi` (`ReadWriteOnce`) of that
+        class, and a pod `ledger-writer` (`nginx:1.29-alpine`) that mounts it at `/data`.
+    checks:
+      - id: e4-03-class
+        description: archive-retain retains volumes and waits for the first consumer
+        failMessage: StorageClass archive-retain does not use rancher.io/local-path with reclaimPolicy Retain and volumeBindingMode WaitForFirstConsumer.
+        script: |
+          kubectl get storageclass archive-retain -o json | jq -e '.provisioner == "rancher.io/local-path" and .reclaimPolicy == "Retain" and .volumeBindingMode == "WaitForFirstConsumer"' >/dev/null
+      - id: e4-03-bound
+        description: ledger-data is bound to a retained volume that ledger-writer mounts at /data
+        failMessage: ledger-data is not bound through archive-retain to a volume with reclaimPolicy Retain, or ledger-writer does not run with it at /data.
+        wait: 90s
+        script: |
+          kubectl -n ledger get pvc ledger-data -o json | jq -e '.status.phase == "Bound" and .spec.storageClassName == "archive-retain" and .spec.resources.requests.storage == "1Gi"' >/dev/null
+          [ "$(kubectl get pv "$(kubectl -n ledger get pvc ledger-data -o jsonpath='{.spec.volumeName}')" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')" = Retain ]
+          kubectl -n ledger get pod ledger-writer -o json | jq -e '.status.phase == "Running"
+            and (.spec.volumes[] | select(.persistentVolumeClaim.claimName == "ledger-data") | .name) as $v
+            | any(.spec.containers[0].volumeMounts[]; .name == $v and .mountPath == "/data")' >/dev/null
+
+  - id: e4-04-service
+    title: A Service on another port
+    cluster: c1
+    weight: 6
+    competency: cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+    doc:
+      title: 'Kubernetes docs: Service'
+      url: https://kubernetes.io/docs/concepts/services-networking/service/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The Deployment `inventory` in the namespace `stock` serves HTTP on port `80`. Create a ClusterIP Service
+      `inventory` in `stock` that clients reach on port `8080` and that forwards to the pods' port `80`. Check it from a
+      pod with `http://inventory.stock:8080`.
+    checks:
+      - id: e4-04-service
+        description: inventory is a ClusterIP Service on 8080 to the pods' port 80
+        failMessage: Service inventory in stock is not a ClusterIP Service with port 8080 forwarding to port 80 of the inventory pods.
+        script: |
+          kubectl -n stock get service inventory -o json | jq -e '.spec.type == "ClusterIP" and .spec.selector.app == "inventory" and any(.spec.ports[]; .port == 8080 and (.targetPort | tostring) == "80")' >/dev/null
+      - id: e4-04-reach
+        description: the Service answers on inventory.stock:8080
+        failMessage: http://inventory.stock:8080 does not answer from inside the cluster.
+        wait: 30s
+        script: |
+          pod=$(kubectl -n stock get pods -l app=inventory -o jsonpath='{.items[0].metadata.name}')
+          kubectl -n stock exec "$pod" -- wget -q -T 3 -O- http://inventory.stock:8080 | grep -qi nginx
+
+  - id: e4-05-namespace-policy
+    title: Only the platform namespaces get in
+    cluster: c1
+    weight: 8
+    competency: cka/servicing-networking/define-enforce-network-policies
+    doc:
+      title: 'Kubernetes docs: Network Policies'
+      url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Create a NetworkPolicy `allow-platform` in the namespace `vault` so that the pods of `vault` accept incoming
+      connections **only** from pods in namespaces labelled `team: platform`, and only on TCP port `80`. Every other
+      ingress to the pods of `vault` is refused, including from other pods in `vault`.
+    checks:
+      - id: e4-05-allowed
+        description: a pod in a team=platform namespace reaches secrets-api on 80
+        failMessage: The pod toolbox in platform-tools cannot reach secrets-api in vault on port 80.
+        wait: 30s
+        script: |
+          ip=$(kubectl -n vault get pod secrets-api -o jsonpath='{.status.podIP}')
+          kubectl -n platform-tools exec toolbox -- wget -q -T 3 -O- "http://$ip:80" | grep -qi nginx
+      - id: e4-05-denied
+        description: other namespaces and vault itself are refused
+        failMessage: A pod outside the team=platform namespaces, or another pod in vault, still reaches secrets-api.
+        wait: 30s
+        script: |
+          kubectl -n vault get networkpolicy allow-platform >/dev/null
+          ip=$(kubectl -n vault get pod secrets-api -o jsonpath='{.status.podIP}')
+          kubectl -n platform-tools exec toolbox -- wget -q -T 3 -O- "http://$ip:80" | grep -qi nginx
+          [ "$(kubectl -n guest exec visitor -- sh -c "wget -q -T 3 -O- http://$ip:80 >/dev/null 2>&1; echo \$?")" -gt 0 ] 2>/dev/null
+          [ "$(kubectl -n vault exec neighbor -- sh -c "wget -q -T 3 -O- http://$ip:80 >/dev/null 2>&1; echo \$?")" -gt 0 ] 2>/dev/null
+
+  - id: e4-06-coredns
+    title: A custom DNS name in CoreDNS
+    cluster: c2
+    weight: 7
+    competency: cka/servicing-networking/coredns
+    doc:
+      title: 'Kubernetes docs: Customizing DNS Service'
+      url: https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/
+    body: |
+      Time: 8 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      Pods of `c2` must resolve the name `legacy-db.larkspur.internal` to `10.96.77.77`. Configure the cluster's
+      CoreDNS to answer it, without breaking any other name. The pod `dns-probe` in `default` has `nslookup` for
+      testing.
+    checks:
+      - id: e4-06-resolves
+        description: legacy-db.larkspur.internal resolves to 10.96.77.77 and cluster names still resolve
+        failMessage: legacy-db.larkspur.internal does not resolve to 10.96.77.77 from a pod, or cluster names such as kubernetes.default stopped resolving.
+        wait: 120s
+        script: |
+          kubectl exec dns-probe -- nslookup legacy-db.larkspur.internal | grep -q '10.96.77.77'
+          kubectl exec dns-probe -- nslookup kubernetes.default.svc.cluster.local >/dev/null
+
+  - id: e4-07-pending
+    title: Pods that find no node
+    cluster: c1
+    weight: 6
+    competency: cka/troubleshooting/troubleshoot-clusters-nodes
+    doc:
+      title: 'Kubernetes docs: Assign Pods to Nodes'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/assign-pods-nodes/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The Deployment `report-builder` in `reports` should run on nodes with SSD disks, but its pod stays `Pending`.
+      Find out why and fix the Deployment. Do not change any node.
+    checks:
+      - id: e4-07-nodes
+        guard: true
+        description: the nodes keep their labels
+        failMessage: A node label was changed; fix the Deployment instead.
+        script: |
+          [ "$(kubectl get nodes -l disktype=ssd -o name)" = node/c1-node01 ]
+          [ -z "$(kubectl get nodes -l disktype=sdd -o name)" ]
+      - id: e4-07-running
+        description: report-builder runs on the SSD node
+        failMessage: report-builder does not select disktype=ssd, or its pod does not run on c1-node01.
+        wait: 90s
+        script: |
+          kubectl -n reports get deployment report-builder -o json | jq -e '.spec.template.spec.nodeSelector.disktype == "ssd" and .status.readyReplicas == 1' >/dev/null
+          [ "$(kubectl -n reports get pods -l app=report-builder --field-selector status.phase=Running -o jsonpath='{.items[*].spec.nodeName}')" = c1-node01 ]
+
+  - id: e4-08-probe
+    title: Running but never ready
+    cluster: c1
+    weight: 6
+    competency: cka/troubleshooting/troubleshoot-clusters-nodes
+    doc:
+      title: 'Kubernetes docs: Configure Liveness, Readiness and Startup Probes'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The pods of the Deployment `orders-web` in `orders` run, but never become ready, so no Service would send them
+      traffic. Find the cause and fix it. The readiness check must stay in place.
+    checks:
+      - id: e4-08-probe
+        guard: true
+        description: orders-web keeps an HTTP readiness probe
+        failMessage: The readiness probe of orders-web was removed; fix it instead.
+        script: |
+          kubectl -n orders get deployment orders-web -o json | jq -e '.spec.template.spec.containers[0].readinessProbe.httpGet != null' >/dev/null
+      - id: e4-08-ready
+        description: orders-web probes port 80 and both pods are ready
+        failMessage: The readiness probe of orders-web does not check port 80, or its 2 pods are not ready.
+        wait: 90s
+        script: |
+          kubectl -n orders get deployment orders-web -o json | jq -e '(.spec.template.spec.containers[0].readinessProbe.httpGet.port | tostring) == "80" and .status.readyReplicas == 2 and (.status.unavailableReplicas // 0) == 0' >/dev/null
+
+  - id: e4-09-logs
+    title: The error in the logs
+    cluster: c1
+    weight: 6
+    competency: cka/troubleshooting/manage-evaluate-container-output-streams
+    doc:
+      title: 'Kubernetes docs: Debug Running Pods'
+      url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The Deployment `batch-runner` in `batch` keeps restarting.
+
+      1. Write the error line its container logs before it exits to `/opt/answers/e4-09.txt`.
+      2. Fix it by giving the container the environment variable it asks for, with the value `nightly`. Do not change
+         its command.
+    checks:
+      - id: e4-09-answer
+        runIn: workstation
+        description: the error line is saved
+        failMessage: /opt/answers/e4-09.txt does not hold the error line of batch-runner.
+        script: |
+          grep -q 'BATCH_ID is not set' /opt/answers/e4-09.txt
+      - id: e4-09-command
+        guard: true
+        description: the command of batch-runner is unchanged
+        failMessage: The command of batch-runner was changed.
+        script: |
+          kubectl -n batch get deployment batch-runner -o json | jq -e '.spec.template.spec.containers[0].command | join(" ") | test("BATCH_ID is not set")' >/dev/null
+      - id: e4-09-running
+        description: batch-runner runs with BATCH_ID=nightly
+        failMessage: batch-runner does not set BATCH_ID=nightly, or its pod is not ready.
+        wait: 90s
+        script: |
+          kubectl -n batch get deployment batch-runner -o json | jq -e 'any(.spec.template.spec.containers[0].env[]?; .name == "BATCH_ID" and .value == "nightly") and .status.readyReplicas == 1 and (.status.unavailableReplicas // 0) == 0' >/dev/null
+
+  - id: e4-10-clusterrole
+    title: Read-only nodes for a group
+    cluster: c1
+    weight: 6
+    competency: cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+    doc:
+      title: 'Kubernetes docs: Using RBAC Authorization'
+      url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Members of the group `ops-team` need to see the cluster's nodes and nothing more. Create a ClusterRole
+      `node-viewer` that allows `get`, `list` and `watch` on nodes, and a ClusterRoleBinding `node-viewer` that gives
+      it to the group `ops-team`.
+    checks:
+      - id: e4-10-objects
+        description: node-viewer is bound to the group ops-team
+        failMessage: There is no ClusterRoleBinding node-viewer giving the ClusterRole node-viewer to the group ops-team.
+        script: |
+          kubectl get clusterrolebinding node-viewer -o json | jq -e '.roleRef.kind == "ClusterRole" and .roleRef.name == "node-viewer" and any(.subjects[]; .kind == "Group" and .name == "ops-team")' >/dev/null
+      - id: e4-10-access
+        description: ops-team members read nodes and nothing else
+        failMessage: A member of ops-team cannot get, list or watch nodes, or can do more.
+        script: |
+          as="--as=alex --as-group=ops-team"
+          for v in get list watch; do [ "$(kubectl auth can-i $v nodes $as)" = yes ]; done
+          [ "$(kubectl auth can-i delete nodes $as)" = no ]
+          [ "$(kubectl auth can-i list pods -A $as)" = no ]
+
+  - id: e4-11-kustomize
+    title: A production overlay with Kustomize
+    cluster: c1
+    weight: 7
+    competency: cka/cluster-architecture-installation-configuration/helm-kustomize-install-cluster-components
+    doc:
+      title: 'Kubernetes docs: Declarative Management with Kustomize'
+      url: https://kubernetes.io/docs/tasks/manage-kubernetes-objects/kustomization/
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      `~/e4-11/base` on your terminal holds a Kustomize base for the app `pricing` (a Deployment and a Service). Create
+      an overlay in `~/e4-11/overlays/prod` that uses the base unchanged and:
+
+      - puts everything in the namespace `kustom`,
+      - prefixes every name with `prod-`,
+      - runs `3` replicas of the Deployment,
+      - adds the label `env: prod` to the objects and the pod template.
+
+      Apply the overlay to the cluster with Kustomize.
+    checks:
+      - id: e4-11-applied
+        description: prod-pricing runs 3 ready pods in kustom with env=prod, next to the Service prod-pricing
+        failMessage: Deployment prod-pricing in kustom does not run 3 ready pods labelled env=prod, or the Service prod-pricing is missing.
+        wait: 90s
+        script: |
+          kubectl -n kustom get deployment prod-pricing -o json | jq -e '.metadata.labels.env == "prod" and .spec.template.metadata.labels.env == "prod" and .spec.replicas == 3 and .status.readyReplicas == 3' >/dev/null
+          kubectl -n kustom get service prod-pricing >/dev/null
+      - id: e4-11-overlay
+        runIn: workstation
+        description: the overlay builds from the base with the prefix and namespace
+        failMessage: ~/e4-11/overlays/prod does not build with kubectl kustomize, or does not use the base with the prod- prefix and the namespace kustom.
+        script: |
+          out=$(kubectl kustomize /home/candidate/e4-11/overlays/prod)
+          echo "$out" | grep -q 'name: prod-pricing'
+          echo "$out" | grep -q 'namespace: kustom'
+          grep -q 'name: pricing' /home/candidate/e4-11/base/deployment.yaml
+
+  - id: e4-12-etcd-backup
+    title: A nightly etcd backup
+    cluster: c2
+    weight: 7
+    competency: cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+    doc:
+      title: 'Kubernetes docs: Backing up an etcd cluster'
+      url: https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/#backing-up-an-etcd-cluster
+    body: |
+      Time: 8 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      On `c2-controlplane` (`ssh c2-controlplane`, then `sudo -i`), save a snapshot of the cluster's etcd to
+      `/srv/backups/etcd-nightly.db`. Then read the snapshot's revision with `etcdutl` and write only that number to
+      `/opt/answers/e4-12.txt` on your terminal.
+    checks:
+      - id: e4-12-snapshot
+        description: the snapshot is valid
+        failMessage: /srv/backups/etcd-nightly.db on c2-controlplane is not a valid etcd snapshot.
+        script: |
+          ssh c2-controlplane 'sudo etcdutl snapshot status /srv/backups/etcd-nightly.db -w json' | jq -e '.totalKey > 0' >/dev/null
+      - id: e4-12-revision
+        runIn: workstation
+        description: the answer is the snapshot's revision
+        failMessage: /opt/answers/e4-12.txt does not hold the revision of /srv/backups/etcd-nightly.db.
+        script: |
+          want=$(ssh c2-controlplane 'sudo etcdutl snapshot status /srv/backups/etcd-nightly.db -w json' | jq -r .revision)
+          [ "$(tr -d ' \r\n' < /opt/answers/e4-12.txt)" = "$want" ]
+
+  - id: e4-13-controller-manager
+    title: Deployments that make no pods
+    cluster: c2
+    weight: 8
+    competency: cka/troubleshooting/troubleshoot-cluster-components
+    doc:
+      title: 'Kubernetes docs: Troubleshooting Clusters'
+      url: https://kubernetes.io/docs/tasks/debug/debug-cluster/
+    body: |
+      Time: 10 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      On `c2`, the Deployment `queue-worker` in `queue` was created but has no pods at all, not even `Pending` ones.
+      Find the control plane component that is failing (`ssh c2-controlplane`, then `sudo -i`) and repair it so that
+      `queue-worker` gets its 2 pods.
+    checks:
+      - id: e4-13-kcm
+        description: the controller manager runs with its own kubeconfig
+        failMessage: kube-controller-manager does not run, or does not use /etc/kubernetes/controller-manager.conf.
+        wait: 120s
+        script: |
+          ssh c2-controlplane 'sudo grep -q -- "--kubeconfig=/etc/kubernetes/controller-manager.conf" /etc/kubernetes/manifests/kube-controller-manager.yaml'
+          kubectl -n kube-system wait --for=condition=Ready pod/kube-controller-manager-c2-controlplane --timeout=2s >/dev/null
+      - id: e4-13-pods
+        description: queue-worker has 2 ready pods
+        failMessage: queue-worker in queue does not have 2 ready pods.
+        wait: 120s
+        script: |
+          kubectl -n queue get deployment queue-worker -o json | jq -e '.status.readyReplicas == 2' >/dev/null
+
+  - id: e4-14-runtime
+    title: A node without its container runtime
+    cluster: c2
+    weight: 6
+    competency: cka/troubleshooting/troubleshoot-clusters-nodes
+    doc:
+      title: 'Kubernetes docs: Container Runtimes'
+      url: https://kubernetes.io/docs/setup/production-environment/container-runtimes/
+    body: |
+      Time: 8 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      `c2-node01` is `NotReady`, although its kubelet service is running. Find the cause on the node
+      (`ssh c2-node01`, then `sudo -i`) and fix it so that the node is `Ready` and stays so after a reboot.
+    checks:
+      - id: e4-14-ready
+        description: c2-node01 is Ready and its container runtime runs at boot
+        failMessage: c2-node01 is not Ready, or containerd does not run or is not enabled on it.
+        wait: 120s
+        script: |
+          ssh c2-node01 'systemctl is-active --quiet containerd' || { echo "containerd is not running on c2-node01"; exit 1; }
+          ssh c2-node01 'systemctl is-enabled --quiet containerd' || { echo "containerd is not enabled on c2-node01: $(ssh c2-node01 systemctl is-enabled containerd)"; exit 1; }
+          kubectl get node c2-node01 -o json | jq -e 'any(.status.conditions[]; .type == "Ready" and .status == "True")' >/dev/null \
+            || { echo "c2-node01: $(kubectl get node c2-node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}')"; ssh c2-node01 'systemctl is-active kubelet; journalctl -u kubelet --no-pager -n 6' 2>&1 | cut -c1-200; exit 1; }
+
+  - id: e4-15-max-pods
+    title: Fewer pods on the control plane node
+    cluster: c2
+    weight: 6
+    competency: cka/cluster-architecture-installation-configuration/create-manage-kubernetes-clusters-kubeadm
+    doc:
+      title: 'Kubernetes docs: Set Kubelet Parameters Via A Configuration File'
+      url: https://kubernetes.io/docs/tasks/administer-cluster/kubelet-config-file/
+    body: |
+      Time: 8 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      Limit `c2-controlplane` to at most `50` pods, through the kubelet's configuration file on the node
+      (`ssh c2-controlplane`, then `sudo -i`). The node must report the new limit.
+    checks:
+      - id: e4-15-max-pods
+        description: c2-controlplane reports 50 allocatable pods from its kubelet config
+        failMessage: c2-controlplane does not report 50 allocatable pods, or the kubelet config file does not set maxPods 50.
+        wait: 90s
+        script: |
+          ssh c2-controlplane 'sudo grep -qE "^maxPods: *50 *$" /var/lib/kubelet/config.yaml && systemctl is-active --quiet kubelet'
+          [ "$(kubectl get node c2-controlplane -o jsonpath='{.status.allocatable.pods}')" = 50 ]
