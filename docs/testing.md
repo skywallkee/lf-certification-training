@@ -16,6 +16,9 @@ What the test suite covers, where each part lives, when CI runs it, and how to r
 | Secrets, dependencies, Dockerfiles | gitleaks over the git history (`.gitleaks.toml`), `pnpm audit --prod` and `pip-audit` at high, hadolint (`.hadolint.yaml`) | `.github/workflows/security.yml` | Every PR |
 | Image vulnerabilities, passive DAST | Trivy on every built image (fails on a fixable critical), ZAP baseline against the running stack (report only) | `.github/workflows/security.yml` | Nightly and on demand |
 | End-to-end and accessibility | Every page in a real browser against a production build, axe on every page | `platform/apps/web/e2e/` | Every PR (`CI / End-to-end and accessibility`) |
+| Bundle size | The browser JavaScript of the production build stays within its gzipped budget (total and largest chunk) | `scripts/check-bundle-size.mjs` | Every PR (in the e2e job) |
+| Load (k6) | Public pages, search, signed-in pages, lab controller health and the terminal WebSocket, narrator, against p95 latency and error budgets; profiles `smoke`, `load`, `stress` | `perf/k6/load.js`, `.github/workflows/perf.yml` | Nightly and on demand |
+| Lighthouse | Performance, accessibility, LCP, CLS and blocking time budgets for the main public pages | `perf/lighthouserc.json`, `.github/workflows/perf.yml` | Nightly and on demand |
 | Docker stack smoke | Every image builds, the stack starts healthy, `scripts/smoke.sh` | `.github/workflows/ci.yml` | Every PR |
 | Lab self-test | Each lab's reference solution scores 100 and each wrong answer fails, on real clusters | `.github/workflows/labs.yml` | Changed labs on PRs, all labs nightly |
 
@@ -46,6 +49,20 @@ python3 -m unittest discover -s platform/narrator/tests -v
 ```
 
 End-to-end tests: see the comment at the top of `platform/apps/web/playwright.config.ts`.
+
+Performance tests run against a running stack (`docker compose up --build -d --wait`). k6 runs in Docker, so nothing
+needs installing; results land in `perf/results/` (git-ignored):
+
+```sh
+mkdir -p perf/results && chmod 777 perf/results
+docker run --rm --network host -v "$PWD/perf:/perf" grafana/k6:1.8.3 run -e PROFILE=smoke /perf/k6/load.js
+# signed-in pages too: add -e EMAIL=... -e PASSWORD=... for an onboarded learner
+npx --yes @lhci/cli@0.16.1 autorun --config=perf/lighthouserc.json
+pnpm --filter @lfct/web build && node scripts/check-bundle-size.mjs
+```
+
+`smoke` is one user for 30 s, `load` ramps to 30 users (the default), `stress` to 100. On the home server, run
+`load` or `stress` at a quiet time, because they share the machine with real learners.
 
 ## Writing integration tests
 

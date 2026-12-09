@@ -1,0 +1,67 @@
+name: Performance
+
+# Load and page-speed checks against the whole stack started with docker compose, each night and on demand (never
+# on pull requests: a run takes about 15 minutes). k6 (perf/k6/load.js) loads public pages, signed-in pages, search,
+# the lab controller and the narrator; Lighthouse (perf/lighthouserc.json) scores the main public pages. Either one
+# failing its budgets fails the run; the reports are kept as artifacts. The same script runs against the home server:
+# see docs/testing.md.
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "k6 profile: smoke, load or stress"
+        default: load
+        type: choice
+        options: [smoke, load, stress]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  perf:
+    name: k6 load test and Lighthouse budgets
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PERF_EMAIL: perf-learner@example.invalid
+      PERF_PASSWORD: perf-password-0123456789
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start the stack (waits for the healthchecks)
+        run: docker compose up --build --detach --wait --wait-timeout 600
+      - name: Make a learner for the signed-in pages
+        run: |
+          curl -fsS -X POST http://localhost:4000/api/auth/sign-up/email -H "content-type: application/json" -H "origin: http://localhost:4000" \
+            -d "{\"name\":\"Perf learner\",\"email\":\"$PERF_EMAIL\",\"password\":\"$PERF_PASSWORD\"}" > /dev/null
+          docker compose exec -T postgres psql -U postgres -d lfct -v ON_ERROR_STOP=1 -c "
+            update \"user\" set email_verified = true where email = '$PERF_EMAIL';
+            insert into profile (user_id, time_zone, goal, hours_per_week, focus_cert, onboarded_at)
+              select id, 'UTC', 'golden', 4, 'CKA', now() from \"user\" where email = '$PERF_EMAIL';"
+      - name: k6 (${{ inputs.profile || 'load' }})
+        run: |
+          mkdir -p perf/results && chmod 777 perf/results
+          docker run --rm --network host -v "$PWD/perf:/perf" grafana/k6:1.8.3 run \
+            -e PROFILE=${{ inputs.profile || 'load' }} -e EMAIL="$PERF_EMAIL" -e PASSWORD="$PERF_PASSWORD" \
+            -e NARRATOR_URL=http://localhost:4880 /perf/k6/load.js
+      - name: Lighthouse
+        if: always()
+        run: npx --yes @lhci/cli@0.16.1 autorun --config=perf/lighthouserc.json --collect.chromePath="$(which google-chrome || which chromium)"
+      - name: Container resource use after the run
+        if: always()
+        run: docker stats --no-stream
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-results
+          path: perf/results/
+          retention-days: 30
+      - if: failure()
+        run: docker compose logs --no-color --tail 200
+      - if: always()
+        run: docker compose down --volumes
