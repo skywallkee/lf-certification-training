@@ -1,0 +1,717 @@
+# A predefined CKA mock exam of 15 original tasks, weighted like the CKA curriculum, with a suggested time per task.
+# c1: k3s, a control plane and two workers (c1-node01 is cordoned), with Larkspur's chart mirror. c2: kubeadm, a
+# control plane and node01 (node01's kubelet cannot start).
+id: cka-mock-exam-9
+title: CKA Mock Exam 9
+summary: '15 new exam-style tasks: minReadySeconds, time-zoned CronJobs, the downward API, pod affinity, claim
+  retention, memory volumes, LoadBalancers, ipBlock egress, CoreDNS stub zones, a cordoned node, a kubelet that cannot
+  start, CRD RBAC and Helm. 2 hours.'
+minutes: 120
+passPercent: 66
+clusters:
+  - name: c1
+    type: k3s
+    workers: 2
+  - name: c2
+    type: kubeadm
+    workers: 1
+competencies:
+  - cka/troubleshooting/troubleshoot-clusters-nodes
+  - cka/servicing-networking/define-enforce-network-policies
+  - cka/servicing-networking/coredns
+  - cka/storage/implement-storage-classes-dynamic-volume
+  - cka/workloads-scheduling/primitives-used-create-robust-self
+docs:
+  - title: 'Kubernetes docs: kubectl Quick Reference'
+    url: https://kubernetes.io/docs/reference/kubectl/quick-reference/
+images:
+  - nginx:1.29-alpine
+  - busybox:1.37
+  # Traefik also brings the k3s load balancer (klipper-lb) image for task 7.
+  - rancher/mirrored-library-traefik:3.7.19
+
+setup: |
+  set -e
+  k1="kubectl --context c1"
+  k2="kubectl --context c2"
+
+  # 15: the chart mirror and the release to retire.
+  lab-chart-repo --context c1
+  helm repo add larkspur http://c1:30080 >/dev/null 2>&1 || true
+  helm repo update larkspur >/dev/null
+  helm --kube-context c1 install old-shop larkspur/storefront --version 1.0.0 -n retired --create-namespace --wait --timeout 120s >/dev/null
+  # 1
+  $k1 create namespace payroll
+  $k1 -n payroll create deployment payroll-api --image=nginx:1.29-alpine --replicas=3
+  # 2
+  $k1 create namespace closing
+  # 3
+  $k1 create namespace meta
+  # 4
+  $k1 create namespace sessions
+  $k1 -n sessions run session-db --image=nginx:1.29-alpine --labels=app=session-db --overrides='{"spec":{"nodeSelector":{"kubernetes.io/hostname":"c1-node02"}}}'
+  # 5
+  $k1 create namespace journal
+  $k1 -n journal create service clusterip journal --clusterip=None
+  # 6
+  $k1 create namespace scratch
+  # 7
+  $k1 create namespace public
+  $k1 -n public create deployment public-web --image=nginx:1.29-alpine
+  # 8
+  $k1 create namespace scrapers
+  $k1 -n scrapers run scraper --image=nginx:1.29-alpine --labels=app=scraper
+  $k1 -n scrapers run target --image=nginx:1.29-alpine --labels=app=target
+  # 11
+  $k1 create namespace auth
+  $k1 -n auth create deployment auth-db --image=nginx:1.29-alpine
+  $k1 -n auth apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: login }
+  spec:
+    selector: { matchLabels: { app: login } }
+    template:
+      metadata: { labels: { app: login } }
+      spec:
+        initContainers:
+          - name: wait-db
+            image: busybox:1.37
+            command: ["sh", "-c", "until nslookup auth-db.auth.svc.cluster.local; do echo waiting for auth-db; sleep 2; done"]
+        containers: [{ name: login, image: nginx:1.29-alpine }]
+  YAML
+  # 14
+  $k1 apply -f - <<'YAML'
+  apiVersion: apiextensions.k8s.io/v1
+  kind: CustomResourceDefinition
+  metadata: { name: backups.larkspur.io }
+  spec:
+    group: larkspur.io
+    scope: Namespaced
+    names: { plural: backups, singular: backup, kind: Backup }
+    versions:
+      - name: v1
+        served: true
+        storage: true
+        schema:
+          openAPIV3Schema:
+            type: object
+            properties:
+              spec:
+                type: object
+                properties:
+                  target: { type: string }
+                  schedule: { type: string }
+  YAML
+  $k1 wait --for=condition=Established crd/backups.larkspur.io --timeout=60s
+  $k1 create namespace dr
+  $k1 -n dr apply -f - <<'YAML'
+  apiVersion: larkspur.io/v1
+  kind: Backup
+  metadata: { name: orders-db-nightly }
+  spec: { target: orders-db, schedule: "0 2 * * *" }
+  YAML
+  $k1 -n sessions wait --for=condition=Ready pod/session-db --timeout=120s
+  $k1 -n scrapers wait --for=condition=Ready pod --all --timeout=120s
+  # 10, last on c1: node01 is cordoned, and a Deployment needs it.
+  $k1 cordon c1-node01
+  $k1 create namespace sensors
+  $k1 -n sensors apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: sensor }
+  spec:
+    selector: { matchLabels: { app: sensor } }
+    template:
+      metadata: { labels: { app: sensor } }
+      spec:
+        nodeSelector: { kubernetes.io/hostname: c1-node01 }
+        containers: [{ name: sensor, image: nginx:1.29-alpine }]
+  YAML
+
+  # c2, 9: a pod to test DNS from, on the control plane node.
+  $k2 run dns-probe --image=busybox:1.37 --overrides='{"spec":{"nodeName":"c2-controlplane","containers":[{"name":"dns-probe","image":"busybox:1.37","command":["sleep","1d"]}]}}'
+  $k2 wait --for=condition=Ready pod/dns-probe --timeout=120s
+  # 12: node01's kubelet points at a CA file that does not exist.
+  ssh c2-node01 'sed -i "s#clientCAFile: /etc/kubernetes/pki/ca.crt#clientCAFile: /etc/kubernetes/pki/cluster-ca.crt#" /var/lib/kubelet/config.yaml && grep -q cluster-ca.crt /var/lib/kubelet/config.yaml && systemctl restart kubelet'
+  timeout 150 sh -c "until $k2 get node c2-node01 -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}' | grep -qv True; do sleep 3; done"
+
+workstationSetup: |
+  helm repo add larkspur http://c1:30080 >/dev/null 2>&1 || true
+  mkdir -p ~/e9-15
+  printf '%s\n' 'replicaCount: 2' 'banner: "Winter catalogue: new boots are in"' > ~/e9-15/values.yaml
+
+solution: |
+  set -e
+  kubectl config use-context c1
+  # 1
+  kubectl -n payroll patch deployment payroll-api -p '{"spec":{"minReadySeconds":10,"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxSurge":0,"maxUnavailable":1}}}}'
+  # 2
+  kubectl -n closing apply -f - <<'YAML'
+  apiVersion: batch/v1
+  kind: CronJob
+  metadata: { name: ledger-close }
+  spec:
+    schedule: "30 23 * * *"
+    timeZone: Europe/Bucharest
+    concurrencyPolicy: Replace
+    successfulJobsHistoryLimit: 1
+    failedJobsHistoryLimit: 2
+    jobTemplate:
+      spec:
+        template:
+          spec:
+            restartPolicy: OnFailure
+            containers:
+              - { name: close, image: busybox:1.37, command: ["sh", "-c", "echo closing the books"] }
+  YAML
+  kubectl -n closing create job ledger-close-manual --from=cronjob/ledger-close
+  # 3, 6
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: whoami, namespace: meta }
+  spec:
+    containers:
+      - name: whoami
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        resources: { limits: { cpu: 250m, memory: 64Mi } }
+        env:
+          - { name: NODE_NAME, valueFrom: { fieldRef: { fieldPath: spec.nodeName } } }
+          - { name: POD_IP, valueFrom: { fieldRef: { fieldPath: status.podIP } } }
+          - { name: CPU_LIMIT, valueFrom: { resourceFieldRef: { containerName: whoami, resource: limits.cpu, divisor: 1m } } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: renderer, namespace: scratch }
+  spec:
+    volumes: [{ name: cache, emptyDir: { medium: Memory, sizeLimit: 64Mi } }]
+    containers:
+      - name: writer
+        image: busybox:1.37
+        command: ["sh", "-c", "while true; do date > /cache/frame.txt; sleep 2; done"]
+        volumeMounts: [{ name: cache, mountPath: /cache }]
+      - name: reader
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        volumeMounts: [{ name: cache, mountPath: /cache }]
+  YAML
+  # 4
+  kubectl -n sessions apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: session-cache }
+  spec:
+    replicas: 2
+    selector: { matchLabels: { app: session-cache } }
+    template:
+      metadata: { labels: { app: session-cache } }
+      spec:
+        affinity:
+          podAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              - labelSelector: { matchLabels: { app: session-db } }
+                topologyKey: kubernetes.io/hostname
+        containers: [{ name: cache, image: nginx:1.29-alpine }]
+  YAML
+  # 5
+  kubectl -n journal apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata: { name: journal }
+  spec:
+    serviceName: journal
+    replicas: 2
+    persistentVolumeClaimRetentionPolicy: { whenScaled: Delete, whenDeleted: Retain }
+    selector: { matchLabels: { app: journal } }
+    template:
+      metadata: { labels: { app: journal } }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: journal
+            image: busybox:1.37
+            command: ["sleep", "1d"]
+            volumeMounts: [{ name: data, mountPath: /data }]
+    volumeClaimTemplates:
+      - metadata: { name: data }
+        spec:
+          storageClassName: local-path
+          accessModes: [ReadWriteOnce]
+          resources: { requests: { storage: 1Gi } }
+  YAML
+  kubectl -n journal rollout status statefulset journal --timeout=150s
+  kubectl -n journal scale statefulset journal --replicas=1
+  # 7
+  kubectl -n public expose deployment public-web --type=LoadBalancer --port=8081 --target-port=80
+  # 8
+  kubectl -n scrapers apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: scraper-egress }
+  spec:
+    podSelector: { matchLabels: { app: scraper } }
+    policyTypes: [Egress]
+    egress:
+      - to: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.42.0.0/16] } }]
+  YAML
+  # 10
+  kubectl uncordon c1-node01
+  # 11
+  kubectl -n auth expose deployment auth-db --port=80
+  # 13
+  kubectl api-resources --api-group=apps --namespaced=true -o name | sort > /opt/answers/e9-13.txt
+  # 14
+  kubectl -n dr create role backup-viewer --verb=get,list,watch --resource=backups.larkspur.io
+  kubectl -n dr create rolebinding dr-team-backup-viewer --role=backup-viewer --group=dr-team
+  # 15
+  helm uninstall old-shop -n retired
+  helm install catalog larkspur/storefront --version 1.1.0 -n catalog --create-namespace -f ~/e9-15/values.yaml --wait --timeout 120s
+
+  kubectl config use-context c2
+  # 12
+  ssh c2-node01 'sudo sed -i "s#/etc/kubernetes/pki/cluster-ca.crt#/etc/kubernetes/pki/ca.crt#" /var/lib/kubelet/config.yaml && sudo systemctl reset-failed kubelet; sudo systemctl restart kubelet'
+  # 9
+  kubectl -n kube-system get configmap coredns -o json \
+    | jq '.data.Corefile += "partners.larkspur.example:53 {\n    errors\n    cache 30\n    forward . 10.96.250.250\n}\n"' \
+    | kubectl replace -f -
+
+wrong:
+  - title: Egress to everything, pods included
+    fails: e9-08-egress
+    script: |
+      kubectl config use-context c1
+      kubectl -n scrapers apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: scraper-egress }
+      spec:
+        podSelector: { matchLabels: { app: scraper } }
+        policyTypes: [Egress]
+        egress:
+          - to: [{ ipBlock: { cidr: 0.0.0.0/0 } }]
+      YAML
+  - title: The sensor moved off the node it needs
+    fails: e9-10-selector
+    script: |
+      kubectl config use-context c1
+      kubectl -n sensors patch deployment sensor --type=json -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector"}]'
+  - title: Release left in place
+    fails: e9-15-retired
+    script: |
+      kubectl config use-context c1
+      helm install catalog larkspur/storefront --version 1.1.0 -n catalog --create-namespace -f ~/e9-15/values.yaml --wait --timeout 120s
+
+tasks:
+  - id: e9-01-min-ready
+    title: Ready for ten seconds before it counts
+    cluster: c1
+    weight: 5
+    competency: cka/workloads-scheduling/application-deployments-perform-rolling-update
+    doc:
+      title: 'Kubernetes docs: Deployments, min ready seconds'
+      url: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#min-ready-seconds
+    body: |
+      Time: 5 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Change the Deployment `payroll-api` in the namespace `payroll` so that:
+
+      - a new pod counts as available only after it has been ready for `10` seconds;
+      - an update never runs more pods than the replica count, and takes down at most `1` pod at a time.
+    checks:
+      - id: e9-01-spec
+        description: payroll-api has minReadySeconds 10, maxSurge 0 and maxUnavailable 1
+        failMessage: payroll-api in payroll does not set minReadySeconds 10 with a rolling update of maxSurge 0 and maxUnavailable 1.
+        script: |
+          kubectl -n payroll get deployment payroll-api -o json | jq -e '.spec.minReadySeconds == 10 and .spec.strategy.type == "RollingUpdate" and (.spec.strategy.rollingUpdate.maxSurge | tostring) == "0" and (.spec.strategy.rollingUpdate.maxUnavailable | tostring) == "1" and .spec.replicas == 3' >/dev/null
+
+  - id: e9-02-cronjob-timezone
+    title: Closing the books at local midnight
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/primitives-used-create-robust-self
+    doc:
+      title: 'Kubernetes docs: CronJob, time zones'
+      url: https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/#time-zones
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `closing`, create a CronJob `ledger-close` (`busybox:1.37`, command
+      `sh -c "echo closing the books"`) that:
+
+      - runs every day at `23:30` **Bucharest time** (`Europe/Bucharest`), whatever the node clocks are set to;
+      - replaces a run that is still going when the next one starts;
+      - keeps `1` successful and `2` failed Jobs.
+
+      Then start one run right away as a Job `ledger-close-manual` made from the CronJob, and let it finish.
+    checks:
+      - id: e9-02-cronjob
+        description: ledger-close runs at 23:30 Bucharest time and replaces running Jobs
+        failMessage: ledger-close in closing does not run at 30 23 * * * in Europe/Bucharest with concurrencyPolicy Replace and history limits 1 and 2.
+        script: |
+          kubectl -n closing get cronjob ledger-close -o json | jq -e '.spec.schedule == "30 23 * * *" and .spec.timeZone == "Europe/Bucharest" and .spec.concurrencyPolicy == "Replace" and .spec.successfulJobsHistoryLimit == 1 and .spec.failedJobsHistoryLimit == 2' >/dev/null
+      - id: e9-02-manual
+        description: ledger-close-manual came from the CronJob and succeeded
+        failMessage: There is no succeeded Job ledger-close-manual created from the CronJob ledger-close.
+        wait: 90s
+        script: |
+          kubectl -n closing get job ledger-close-manual -o json | jq -e '.status.succeeded == 1 and (.metadata.annotations["cronjob.kubernetes.io/instantiate"] == "manual" or any(.metadata.ownerReferences[]?; .kind == "CronJob" and .name == "ledger-close"))' >/dev/null
+
+  - id: e9-03-downward-env
+    title: A pod that knows where it runs
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/configmaps-secrets-configure-applications
+    doc:
+      title: 'Kubernetes docs: Expose Pod Information to Containers Through Environment Variables'
+      url: https://kubernetes.io/docs/tasks/inject-data-application/environment-variable-expose-pod-information/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `meta`, create a pod `whoami` with a container `whoami` (`busybox:1.37`, command `sleep 1d`)
+      with a CPU limit of `250m` and a memory limit of `64Mi`, and these environment variables filled in by
+      Kubernetes:
+
+      - `NODE_NAME`: the node the pod runs on;
+      - `POD_IP`: the pod's IP address;
+      - `CPU_LIMIT`: the container's CPU limit in millicores (so `250`).
+    checks:
+      - id: e9-03-env
+        description: the three variables hold the node, the pod IP and 250
+        failMessage: whoami in meta does not get NODE_NAME, POD_IP and CPU_LIMIT (in millicores) from the downward API.
+        wait: 60s
+        script: |
+          pod=$(kubectl -n meta get pod whoami -o json)
+          [ "$(kubectl -n meta exec whoami -- printenv NODE_NAME)" = "$(echo "$pod" | jq -r .spec.nodeName)" ]
+          [ "$(kubectl -n meta exec whoami -- printenv POD_IP)" = "$(echo "$pod" | jq -r .status.podIP)" ]
+          [ "$(kubectl -n meta exec whoami -- printenv CPU_LIMIT)" = 250 ]
+          echo "$pod" | jq -e '[.spec.containers[0].env[] | select(.valueFrom.fieldRef or .valueFrom.resourceFieldRef)] | length >= 3' >/dev/null
+
+  - id: e9-04-pod-affinity
+    title: The cache next to its database
+    cluster: c1
+    weight: 7
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: Inter-pod affinity and anti-affinity'
+      url: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#inter-pod-affinity-and-anti-affinity
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `sessions`, create a Deployment `session-cache` with `2` replicas of `nginx:1.29-alpine` (pod
+      label `app: session-cache`). Its pods must always run on the **same node** as the pod `session-db` (label
+      `app: session-db`), wherever that pod is. Do not use node names or node labels.
+    checks:
+      - id: e9-04-rule
+        description: session-cache requires the node of session-db
+        failMessage: session-cache does not have a required pod affinity to app=session-db on kubernetes.io/hostname, or pins nodes.
+        script: |
+          kubectl -n sessions get deployment session-cache -o json | jq -e '.spec.template.spec.nodeSelector == null and .spec.template.spec.nodeName == null
+            and any(.spec.template.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[]?; .topologyKey == "kubernetes.io/hostname" and .labelSelector.matchLabels.app == "session-db")' >/dev/null
+      - id: e9-04-pods
+        description: both pods run on the node of session-db
+        failMessage: session-cache does not run 2 ready pods on the node of session-db.
+        wait: 90s
+        script: |
+          node=$(kubectl -n sessions get pod session-db -o jsonpath='{.spec.nodeName}')
+          kubectl -n sessions get deployment session-cache -o json | jq -e '.status.readyReplicas == 2' >/dev/null
+          [ "$(kubectl -n sessions get pods -l app=session-cache --field-selector status.phase=Running -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort -u)" = "$node" ]
+
+  - id: e9-05-claim-retention
+    title: Claims that go with the replicas
+    cluster: c1
+    weight: 8
+    competency: cka/storage/implement-storage-classes-dynamic-volume
+    doc:
+      title: 'Kubernetes docs: StatefulSets, PersistentVolumeClaim retention'
+      url: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#persistentvolumeclaim-retention
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `journal`, create a StatefulSet `journal` (headless Service `journal` exists) with `2` replicas
+      of `busybox:1.37` (command `sleep 1d`). Each replica gets its own `1Gi` volume from the class `local-path`,
+      from a claim template `data` mounted at `/data`.
+
+      - When the StatefulSet is **scaled down**, the claims of the removed replicas are deleted.
+      - When the StatefulSet is **deleted**, every claim is kept.
+
+      Once both replicas run, scale it down to `1`.
+    checks:
+      - id: e9-05-policy
+        description: journal deletes claims on scale-down and keeps them on deletion
+        failMessage: journal does not have the claim template data (1Gi, local-path) with whenScaled Delete and whenDeleted Retain.
+        script: |
+          kubectl -n journal get statefulset journal -o json | jq -e '.spec.persistentVolumeClaimRetentionPolicy == {"whenScaled": "Delete", "whenDeleted": "Retain"}
+            and any(.spec.volumeClaimTemplates[]; .metadata.name == "data" and .spec.storageClassName == "local-path" and .spec.resources.requests.storage == "1Gi")' >/dev/null
+      - id: e9-05-scaled
+        description: one replica runs, data-journal-0 is kept and data-journal-1 is gone
+        failMessage: journal does not run 1 ready replica, data-journal-0 is not bound, or data-journal-1 still exists.
+        wait: 90s
+        script: |
+          kubectl -n journal get statefulset journal -o json | jq -e '.spec.replicas == 1 and .status.readyReplicas == 1' >/dev/null
+          [ "$(kubectl -n journal get pvc data-journal-0 -o jsonpath='{.status.phase}')" = Bound ]
+          ! kubectl -n journal get pvc data-journal-1 >/dev/null 2>&1
+
+  - id: e9-06-memory-volume
+    title: Frames in memory
+    cluster: c1
+    weight: 5
+    competency: cka/storage/configure-volume-types-access-modes
+    doc:
+      title: 'Kubernetes docs: Volumes, emptyDir'
+      url: https://kubernetes.io/docs/concepts/storage/volumes/#emptydir
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `scratch`, create a pod `renderer` with two `busybox:1.37` containers that share a RAM-backed
+      volume of at most `64Mi`, mounted at `/cache` in both:
+
+      - `writer` writes the current date to `/cache/frame.txt` every 2 seconds;
+      - `reader` runs `sleep 1d`.
+    checks:
+      - id: e9-06-volume
+        description: renderer shares a 64Mi memory volume between writer and reader
+        failMessage: renderer in scratch does not share an emptyDir with medium Memory and sizeLimit 64Mi at /cache in writer and reader, or reader cannot read frame.txt.
+        wait: 60s
+        script: |
+          kubectl -n scratch get pod renderer -o json | jq -e '(.spec.volumes[] | select(.emptyDir.medium == "Memory" and .emptyDir.sizeLimit == "64Mi") | .name) as $v
+            | all(.spec.containers[] | select(.name == "writer" or .name == "reader"); any(.volumeMounts[]; .name == $v and .mountPath == "/cache"))
+            and ([.spec.containers[].name] | sort) == ["reader", "writer"]' >/dev/null
+          kubectl -n scratch exec renderer -c reader -- cat /cache/frame.txt | grep -q .
+          kubectl -n scratch exec renderer -c reader -- df /cache | grep -q tmpfs
+
+  - id: e9-07-load-balancer
+    title: The site on its own port
+    cluster: c1
+    weight: 6
+    competency: cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+    doc:
+      title: 'Kubernetes docs: Service, type LoadBalancer'
+      url: https://kubernetes.io/docs/concepts/services-networking/service/#loadbalancer
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Publish the Deployment `public-web` in the namespace `public` outside the cluster through the cluster's load
+      balancer: create a Service `public-web` of type `LoadBalancer` on port `8081` that forwards to the pods' port
+      `80`. Wait until it gets an external address, then try `curl http://c1:8081`.
+    checks:
+      - id: e9-07-lb
+        description: public-web is a LoadBalancer with an address that answers on 8081
+        failMessage: Service public-web in public is not a LoadBalancer on port 8081 with an external address, or http://c1:8081 does not answer.
+        wait: 90s
+        script: |
+          kubectl -n public get service public-web -o json | jq -e '.spec.type == "LoadBalancer" and any(.spec.ports[]; .port == 8081 and (.targetPort | tostring) == "80") and ((.status.loadBalancer.ingress // []) | length > 0)' >/dev/null
+          curl -s -m 5 http://c1:8081 | grep -qi nginx
+
+  - id: e9-08-ip-block
+    title: Out to the world, not to the pods
+    cluster: c1
+    weight: 9
+    competency: cka/servicing-networking/define-enforce-network-policies
+    doc:
+      title: 'Kubernetes docs: Network Policies, ipBlock'
+      url: https://kubernetes.io/docs/concepts/services-networking/network-policies/#networkpolicy-resource
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The pod `scraper` (label `app: scraper`) in the namespace `scrapers` collects data from machines outside the
+      cluster. Create a NetworkPolicy `scraper-egress` in `scrapers` so that it may open connections to any address
+      **except** the addresses of the cluster's pod network. Find that network's range from the cluster.
+    checks:
+      - id: e9-08-egress
+        description: scraper reaches a node but no pod
+        failMessage: scraper cannot reach the API server port of a node, or still reaches a pod.
+        wait: 30s
+        script: |
+          kubectl -n scrapers get networkpolicy scraper-egress >/dev/null
+          node=$(kubectl get node c1-controlplane -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+          kubectl -n scrapers exec scraper -- curl -sk -m 5 -o /dev/null "https://$node:6443/livez"
+          ip=$(kubectl -n scrapers get pod target -o jsonpath='{.status.podIP}')
+          ! kubectl -n scrapers exec scraper -- curl -s -m 3 -o /dev/null "http://$ip"
+
+  - id: e9-09-stub-domain
+    title: A partner's DNS zone
+    cluster: c2
+    weight: 6
+    competency: cka/servicing-networking/coredns
+    doc:
+      title: 'Kubernetes docs: Customizing DNS Service'
+      url: https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/
+    body: |
+      Time: 7 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      Names under `partners.larkspur.example` are served by the partner's DNS server at `10.96.250.250`. Configure the
+      CoreDNS of `c2` with its own server block for that zone, which forwards its queries to `10.96.250.250`. Other
+      names keep resolving as before. The pod `dns-probe` in `default` has `nslookup`.
+    checks:
+      - id: e9-09-zone
+        description: CoreDNS has a server block for the zone that forwards to the partner
+        failMessage: The CoreDNS configuration of c2 has no server block for partners.larkspur.example forwarding to 10.96.250.250, or cluster names stopped resolving.
+        wait: 60s
+        script: |
+          kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}' | tr '\n' ' ' | grep -qE 'partners\.larkspur\.example(:53)? *\{[^}]*forward +\. +10\.96\.250\.250'
+          kubectl exec dns-probe -- nslookup kubernetes.default.svc.cluster.local >/dev/null
+          kubectl -n kube-system get deployment coredns -o json | jq -e '.status.readyReplicas >= 1' >/dev/null
+
+  - id: e9-10-cordoned
+    title: A sensor with nowhere to go
+    cluster: c1
+    weight: 5
+    competency: cka/troubleshooting/troubleshoot-clusters-nodes
+    doc:
+      title: 'Kubernetes docs: Safely Drain a Node'
+      url: https://kubernetes.io/docs/tasks/administer-cluster/safely-drain-node/
+    body: |
+      Time: 5 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The Deployment `sensor` in the namespace `sensors` must run on `c1-node01`, where its hardware is, but its pod
+      stays `Pending`. The node's maintenance is over. Find the cause and fix it, without changing the Deployment.
+    checks:
+      - id: e9-10-selector
+        guard: true
+        description: sensor still targets c1-node01
+        failMessage: The Deployment sensor no longer targets c1-node01; fix the node instead.
+        script: |
+          kubectl -n sensors get deployment sensor -o json | jq -e '.spec.template.spec.nodeSelector == {"kubernetes.io/hostname": "c1-node01"}' >/dev/null
+      - id: e9-10-running
+        description: c1-node01 takes pods again and sensor runs there
+        failMessage: c1-node01 is still unschedulable, or sensor does not run on it.
+        wait: 90s
+        script: |
+          [ "$(kubectl get node c1-node01 -o jsonpath='{.spec.unschedulable}')" != true ]
+          kubectl -n sensors get deployment sensor -o json | jq -e '.status.readyReplicas == 1' >/dev/null
+
+  - id: e9-11-missing-service
+    title: Logins that never start
+    cluster: c1
+    weight: 8
+    competency: cka/troubleshooting/troubleshoot-services-networking
+    doc:
+      title: 'Kubernetes docs: Debug Init Containers'
+      url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-init-containers/
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The pod of the Deployment `login` in the namespace `auth` never gets past its start-up. Find what it waits for
+      and provide it, so that `login` runs. Do not change the `login` Deployment; the database it needs runs in `auth`.
+    checks:
+      - id: e9-11-login
+        guard: true
+        description: login keeps its init container
+        failMessage: The Deployment login was changed; give it what it waits for instead.
+        script: |
+          kubectl -n auth get deployment login -o json | jq -e '.spec.template.spec.initContainers[0].command | join(" ") | test("auth-db.auth.svc.cluster.local")' >/dev/null
+      - id: e9-11-running
+        description: the auth-db Service selects the database and login runs
+        failMessage: There is no Service auth-db in auth that selects the auth-db pods, or login is not ready.
+        wait: 90s
+        script: |
+          kubectl -n auth get service auth-db -o json | jq -e '.spec.selector.app == "auth-db"' >/dev/null
+          kubectl -n auth get deployment login -o json | jq -e '.status.readyReplicas == 1' >/dev/null
+
+  - id: e9-12-kubelet-ca
+    title: A kubelet that will not start
+    cluster: c2
+    weight: 10
+    competency: cka/troubleshooting/troubleshoot-clusters-nodes
+    doc:
+      title: 'Kubernetes docs: Troubleshooting kubelet'
+      url: https://kubernetes.io/docs/tasks/debug/debug-cluster/#troubleshooting-the-kubelet
+    body: |
+      Time: 10 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      `c2-node01` is `NotReady`. On the node (`ssh c2-node01`, then `sudo -i`), find out why its kubelet does not run
+      and fix it, so that the node is `Ready` again with its kubelet running as a service.
+    checks:
+      - id: e9-12-ready
+        description: c2-node01 is Ready and its kubelet trusts the cluster CA
+        failMessage: c2-node01 is not Ready, its kubelet is not active, or the kubelet config does not use /etc/kubernetes/pki/ca.crt as clientCAFile.
+        wait: 120s
+        script: |
+          ssh c2-node01 'sudo grep -qE "clientCAFile: /etc/kubernetes/pki/ca.crt *$" /var/lib/kubelet/config.yaml' || { echo "the kubelet config does not use /etc/kubernetes/pki/ca.crt"; exit 1; }
+          ssh c2-node01 'systemctl is-active --quiet kubelet' || { echo "kubelet: $(ssh c2-node01 'systemctl is-active kubelet; sudo journalctl -u kubelet -n 3 --no-pager' | tr '\n' ' ')"; exit 1; }
+          kubectl get node c2-node01 -o json | jq -e 'any(.status.conditions[]; .type == "Ready" and .status == "True")' >/dev/null \
+            || { echo "c2-node01: $(kubectl get node c2-node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}')"; exit 1; }
+
+  - id: e9-13-api-resources
+    title: What the apps group serves
+    cluster: c1
+    weight: 5
+    competency: cka/cluster-architecture-installation-configuration/crds-install-configure-operators
+    doc:
+      title: 'Kubernetes docs: kubectl api-resources'
+      url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_api-resources/
+    body: |
+      Time: 4 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Write the names of all **namespaced** resource types that the API group `apps` of `c1` serves to
+      `/opt/answers/e9-13.txt`, one per line, sorted alphabetically (for example `deployments.apps`).
+    checks:
+      - id: e9-13-answer
+        runIn: workstation
+        description: the list matches the namespaced resources of apps
+        failMessage: /opt/answers/e9-13.txt does not list every namespaced resource type of the apps group, sorted, one per line.
+        script: |
+          export KUBECONFIG=/home/candidate/.kube/config
+          want=$(kubectl --context c1 api-resources --api-group=apps --namespaced=true -o name | sed 's/\.apps$//' | sort)
+          [ -n "$want" ]
+          [ "$(tr -d ' \r' < /opt/answers/e9-13.txt | sed -e '/^$/d' -e 's/\.apps$//')" = "$want" ]
+
+  - id: e9-14-crd-rbac
+    title: Read access to the backups
+    cluster: c1
+    weight: 7
+    competency: cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+    doc:
+      title: 'Kubernetes docs: RBAC, referring to resources'
+      url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The cluster has a custom resource type for backups, and the namespace `dr` holds some. The group `dr-team` must
+      be able to `get`, `list` and `watch` them in `dr`, and nothing else. Create a Role `backup-viewer` and a
+      RoleBinding `dr-team-backup-viewer` for it.
+    checks:
+      - id: e9-14-access
+        description: dr-team reads backups in dr and nothing more
+        failMessage: The group dr-team cannot get, list and watch backups.larkspur.io in dr, or can do more.
+        script: |
+          as="--as=dana --as-group=dr-team"
+          for v in get list watch; do [ "$(kubectl -n dr auth can-i $v backups.larkspur.io $as)" = yes ]; done
+          [ "$(kubectl -n dr auth can-i delete backups.larkspur.io $as)" = no ]
+          [ "$(kubectl -n dr auth can-i list pods $as)" = no ]
+          [ "$(kubectl -n default auth can-i list backups.larkspur.io $as)" = no ]
+          kubectl -n dr get rolebinding dr-team-backup-viewer -o json | jq -e '.roleRef.kind == "Role" and .roleRef.name == "backup-viewer"' >/dev/null
+
+  - id: e9-15-helm-replace
+    title: A new release from a values file
+    cluster: c1
+    weight: 7
+    competency: cka/cluster-architecture-installation-configuration/helm-kustomize-install-cluster-components
+    doc:
+      title: 'Helm docs: helm install'
+      url: https://helm.sh/docs/helm/helm_install/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The repository `larkspur` (`http://c1:30080`) is already added on your terminal.
+
+      1. Remove the Helm release `old-shop` from the namespace `retired`.
+      2. Install the chart `storefront` version `1.1.0` as the release `catalog` in a new namespace `catalog`, with
+         the values in `~/e9-15/values.yaml`.
+    checks:
+      - id: e9-15-retired
+        description: old-shop is gone
+        failMessage: The release old-shop still exists in retired.
+        script: |
+          ! helm -n retired status old-shop >/dev/null 2>&1 || exit 1
+          ! kubectl -n retired get deployment old-shop >/dev/null 2>&1
+      - id: e9-15-catalog
+        description: catalog runs storefront-1.1.0 with the file's values
+        failMessage: The release catalog in catalog does not run storefront-1.1.0 with the values of ~/e9-15/values.yaml, or its 2 pods are not ready.
+        wait: 90s
+        script: |
+          helm -n catalog list -o json | jq -e 'any(.[]; .name == "catalog" and .chart == "storefront-1.1.0" and .status == "deployed")' >/dev/null
+          helm -n catalog get values catalog -o json | jq -e '.replicaCount == 2 and .banner == "Winter catalogue: new boots are in"' >/dev/null
+          [ "$(kubectl -n catalog get deployment catalog -o jsonpath='{.status.readyReplicas}')" = 2 ]
