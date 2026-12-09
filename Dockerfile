@@ -39,7 +39,9 @@ COPY tsconfig.base.json ./
 COPY scripts scripts
 COPY platform platform
 RUN node scripts/bundle.mjs dist/bundles
-RUN NODE_ENV=production pnpm --filter @lfct/web build
+# Next keeps its compiler cache between builds in a cache mount, so a rebuild after a small edit is incremental.
+RUN --mount=type=cache,id=next-cache,target=/repo/platform/apps/web/.next/cache \
+    NODE_ENV=production pnpm --filter @lfct/web build
 
 # --- Runtime base: Alpine + the node binary and its two shared libraries from the official image ----------------
 # Same Alpine release as the node image, so the copied libstdc++/libgcc match what node was built against.
@@ -47,7 +49,9 @@ FROM node:${NODE_VERSION}-alpine${ALPINE_VERSION} AS node
 FROM alpine:${ALPINE_PATCH} AS runtime
 COPY --from=node /usr/lib/libstdc++.so.6* /usr/lib/libgcc_s.so.1 /usr/lib/
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
+# No package manager at runtime: apk and its database go, so nothing can be installed into a running container.
 RUN addgroup -g 1000 -S node && adduser -u 1000 -S -G node -h /home/node -s /sbin/nologin node \
+ && rm -rf /sbin/apk /etc/apk /lib/apk /usr/share/apk /var/cache/apk \
  && node --version
 ENV NODE_ENV=production
 
@@ -71,20 +75,24 @@ WORKDIR /app
 COPY platform/apps/lab-controller/docker-entrypoint.mjs ./docker-entrypoint.mjs
 COPY --from=build /repo/dist/bundles/lab-controller.mjs ./lab-controller.mjs
 EXPOSE 4001
-HEALTHCHECK --interval=5s --timeout=3s --start-period=5s --retries=20 \
+# Every check starts a node process (~40 MB for a moment), so it runs every 2 s only while starting, then every 30 s.
+HEALTHCHECK --interval=30s --timeout=3s --start-period=60s --start-interval=2s --retries=3 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:4001/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 CMD ["node", "docker-entrypoint.mjs"]
 
 # --- web: Next.js standalone server -----------------------------------------------------------------------------
+# The app's files belong to root, so the server cannot change its own code. It writes only to Next's cache and to
+# the narration cache.
 FROM runtime AS web
 ENV NEXT_TELEMETRY_DISABLED=1 PORT=4000 HOSTNAME=0.0.0.0
 WORKDIR /app
-COPY --from=build --chown=node:node /repo/platform/apps/web/.next/standalone ./
-COPY --from=build --chown=node:node /repo/platform/apps/web/.next/static ./platform/apps/web/.next/static
+COPY --from=build /repo/platform/apps/web/.next/standalone ./
+COPY --from=build /repo/platform/apps/web/.next/static ./platform/apps/web/.next/static
 # Lesson video narration cache (one MP3 per sentence); compose mounts a volume here, which starts owned by node.
-RUN mkdir -p /data/narration && chown node:node /data/narration
+RUN mkdir -p platform/apps/web/.next/cache /data/narration \
+ && chown node:node platform/apps/web/.next/cache /data/narration
 USER node
 EXPOSE 4000
-HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=5 \
+HEALTHCHECK --interval=30s --timeout=3s --start-period=60s --start-interval=2s --retries=3 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:4000/sign-in',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"]
 CMD ["node", "platform/apps/web/server.js"]

@@ -37,7 +37,6 @@ ARG APT_MIRROR=
 RUN --mount=type=bind,source=apt-install.sh,target=/tmp/apt-install.sh \
     sh /tmp/apt-install.sh ca-certificates curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /out
-COPY charts /tmp/chart-src
 RUN --mount=type=secret,id=extra_ca,required=false <<'SH'
 set -eu
 CA=""; [ -s /run/secrets/extra_ca ] && CA="--cacert /run/secrets/extra_ca"
@@ -76,18 +75,16 @@ if [ "$INSTALL_HELM" = "true" ]; then
 
   # Charts and operators: the lab clusters have no internet access, so the Helm labs install from a chart
   # repository that a lab's setup publishes inside the cluster (lab-chart-repo) out of /opt/charts. It holds
-  # Larkspur's own charts, storefront (three versions) and stock-sync (two), from platform/lab-image/charts, and the
-  # upstream metrics-server and cert-manager charts. The operator lab installs the RabbitMQ Cluster Operator from its
-  # release manifest in /opt/operators.
+  # Larkspur's own charts, storefront (three versions) and stock-sync (two), from platform/lab-image/charts (packaged
+  # in the next step), and the upstream metrics-server and cert-manager charts. The operator lab installs the
+  # RabbitMQ Cluster Operator from its release manifest in /opt/operators.
   mkdir -p /lab-opt/charts /lab-opt/operators
-  for chart in /tmp/chart-src/*/; do /out/helm package "$chart" -d /lab-opt/charts >/dev/null; done
   MS="metrics-server-${METRICS_SERVER_CHART_VERSION}.tgz"
   get -o "/lab-opt/charts/$MS" "https://github.com/kubernetes-sigs/metrics-server/releases/download/metrics-server-helm-chart-${METRICS_SERVER_CHART_VERSION}/${MS}"
   echo "${METRICS_SERVER_CHART_SHA256}  /lab-opt/charts/$MS" | sha256sum -c -
   CM="cert-manager-${CERT_MANAGER_CHART_VERSION}.tgz"
   get -o "/lab-opt/charts/$CM" "https://charts.jetstack.io/charts/${CM}"
   echo "${CERT_MANAGER_CHART_SHA256}  /lab-opt/charts/$CM" | sha256sum -c -
-  /out/helm repo index /lab-opt/charts
   RO="/lab-opt/operators/rabbitmq-cluster-operator-${RABBITMQ_OPERATOR_VERSION}.yaml"
   get -o "$RO" "https://github.com/rabbitmq/cluster-operator/releases/download/v${RABBITMQ_OPERATOR_VERSION}/cluster-operator.yml"
   echo "${RABBITMQ_OPERATOR_SHA256}  $RO" | sha256sum -c -
@@ -98,6 +95,15 @@ mkdir -p /lab-opt/crds
 get -o /lab-opt/crds/vpa-crds.yaml "https://raw.githubusercontent.com/kubernetes/autoscaler/vertical-pod-autoscaler-${VPA_VERSION}/vertical-pod-autoscaler/deploy/vpa-v1-crd-gen.yaml"
 echo "${VPA_CRD_SHA256}  /lab-opt/crds/vpa-crds.yaml" | sha256sum -c -
 chmod -R a+rX /lab-opt
+SH
+# Larkspur's own charts change with the labs, so they are packaged after the downloads: editing a chart reuses the
+# downloaded binaries instead of fetching them all again.
+RUN --mount=type=bind,source=charts,target=/tmp/chart-src <<'SH'
+set -eu
+[ -x /out/helm ] || exit 0
+for chart in /tmp/chart-src/*/; do /out/helm package "$chart" -d /lab-opt/charts >/dev/null; done
+/out/helm repo index /lab-opt/charts
+chmod -R a+rX /lab-opt/charts
 SH
 
 # --- Runtime ----------------------------------------------------------------------------------------------------
