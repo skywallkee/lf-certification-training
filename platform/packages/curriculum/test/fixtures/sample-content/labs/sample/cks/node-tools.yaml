@@ -1,0 +1,120 @@
+# Sample lab (mock content for building and testing the app, not study material). It proves the CKS tools of the
+# kubeadm node image: Falco with the modern eBPF probe, gVisor as the runsc RuntimeClass handler, seccomp and
+# AppArmor profiles, kube-bench and Trivy reading containerd's images (ADR 0040).
+# AppArmor needs a host kernel with AppArmor (Ubuntu, Debian; GitHub's runners): on a host without it, such as
+# CentOS, the apparmor task fails. Its profile is loaded into the host kernel, as every AppArmor profile is.
+id: sample-cks-node-tools
+mock: true
+title: "Sample lab: runtime security tools on a kubeadm node"
+summary: "Catch a pod reading /etc/shadow with Falco, sandbox a pod in gVisor, confine one with seccomp and AppArmor, and run kube-bench and Trivy on the node."
+tier: 2
+minutes: 25
+competencies:
+  - cks/monitoring-logging-runtime-security/perform-behavioral-analytics-detect-malicious
+  - cks/minimize-microservice-vulnerabilities/implement-isolation-techniques-multi-tenancy
+  - cks/system-hardening/appropriately-kernel-hardening-tools-such
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+docs:
+  - title: "Kubernetes docs: Runtime Class"
+    url: https://kubernetes.io/docs/concepts/containers/runtime-class/
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+images: [busybox:1.37, nginx:1.29-alpine]
+setup: |
+  # A pod that reads /etc/shadow every few seconds, for Falco to catch.
+  until kubectl -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl -n default run snoop --image=busybox:1.37 --command -- sh -c 'while true; do cat /etc/shadow >/dev/null; sleep 3; done'
+  ssh controlplane 'cat > /etc/apparmor.d/lfct-sample-deny-write' <<'PROFILE'
+  #include <tunables/global>
+  profile lfct-sample-deny-write flags=(attach_disconnected) {
+    #include <abstractions/base>
+    file,
+    deny /** w,
+  }
+  PROFILE
+solution: |
+  ssh controlplane sudo systemctl start falco
+  ssh controlplane sudo apparmor_parser -r /etc/apparmor.d/lfct-sample-deny-write
+  kubectl apply -f - <<'YAML'
+  apiVersion: node.k8s.io/v1
+  kind: RuntimeClass
+  metadata: { name: gvisor }
+  handler: runsc
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: sandboxed, namespace: default }
+  spec:
+    runtimeClassName: gvisor
+    containers: [{ name: c, image: busybox:1.37, command: [sleep, "3600"] }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: hardened, namespace: default }
+  spec:
+    securityContext:
+      seccompProfile: { type: RuntimeDefault }
+      appArmorProfile: { type: Localhost, localhostProfile: lfct-sample-deny-write }
+    containers: [{ name: c, image: busybox:1.37, command: [sleep, "3600"] }]
+  YAML
+  ssh controlplane 'sudo kube-bench run --targets master --json > /tmp/kb.json; sudo mv /tmp/kb.json /opt/kube-bench.json'
+  ssh controlplane 'sudo CONTAINERD_NAMESPACE=k8s.io trivy image --image-src containerd -f json -o /opt/nginx-scan.json docker.io/library/nginx:1.29-alpine'
+tasks:
+  - id: falco
+    title: Catch the snoop
+    weight: 25
+    body: |
+      Start Falco on `controlplane`. A pod reads `/etc/shadow` over and over; Falco's log should name it.
+    checks:
+      - id: falco-saw-shadow
+        description: Falco runs and reported a read of /etc/shadow
+        wait: 90s
+        script: |
+          ssh controlplane 'systemctl is-active --quiet falco-modern-bpf && journalctl -u falco-modern-bpf --no-pager' | grep -q '/etc/shadow'
+  - id: gvisor
+    title: Sandbox a pod in gVisor
+    weight: 25
+    body: |
+      Create a RuntimeClass `gvisor` for the handler `runsc` and run the pod `sandboxed` (busybox, `sleep 3600`) in it.
+    checks:
+      - id: runs-in-gvisor
+        description: Pod sandboxed runs on gVisor's kernel
+        wait: 60s
+        script: |
+          [ "$(kubectl get pod sandboxed -o jsonpath='{.status.phase}')" = Running ]
+          kubectl exec sandboxed -- dmesg | grep -qi gvisor
+  - id: confine
+    title: Confine a pod with seccomp and AppArmor
+    weight: 25
+    body: |
+      Load the AppArmor profile in `/etc/apparmor.d/lfct-sample-deny-write` on `controlplane`, then run the pod
+      `hardened` (busybox, `sleep 3600`) with the runtime's default seccomp profile and that AppArmor profile.
+    checks:
+      - id: seccomp-filter
+        description: The pod's process runs under a seccomp filter
+        wait: 60s
+        script: |
+          kubectl exec hardened -- grep -q '^Seccomp:[[:space:]]*2' /proc/1/status
+      - id: apparmor-denies-writes
+        description: AppArmor confines the pod and stops it writing files
+        script: |
+          kubectl exec hardened -- cat /proc/1/attr/current | grep -q lfct-sample-deny-write
+          [ "$(kubectl exec hardened -- sh -c 'touch /tmp/x 2>/dev/null && echo wrote || echo denied')" = denied ]
+  - id: audit
+    title: Benchmark and scan on the node
+    weight: 25
+    body: |
+      On `controlplane`, save kube-bench's JSON results for the control plane (`master`) checks as
+      `/opt/kube-bench.json`, and Trivy's JSON report of the node's `nginx:1.29-alpine` image as `/opt/nginx-scan.json`.
+    checks:
+      - id: kube-bench-ran
+        description: kube-bench checked the control plane
+        script: |
+          ssh controlplane 'cat /opt/kube-bench.json' | jq -e '.Totals.total_pass > 10'
+      - id: trivy-scanned-nginx
+        description: Trivy scanned the nginx image from containerd
+        script: |
+          ssh controlplane 'cat /opt/nginx-scan.json' | jq -e '.ArtifactName | test("nginx")'
+          ssh controlplane 'cat /opt/nginx-scan.json' | jq -e '.Results | length > 0'

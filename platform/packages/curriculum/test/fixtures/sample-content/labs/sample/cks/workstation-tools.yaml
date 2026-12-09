@@ -1,0 +1,89 @@
+# Sample lab (mock content for building and testing the app, not study material). It proves the CKS tools of the lab
+# tools image on the workstation: Trivy with the shared vulnerability database (ADR 0040), syft, cosign, Kubesec and
+# KubeLinter, all offline (Kubesec reads the JSON schemas baked into the image).
+id: sample-cks-workstation-tools
+mock: true
+title: "Sample lab: scan, sign and lint on the workstation"
+summary: "Scan a root filesystem for CVEs, write an SBOM, sign a release and score a manifest, all from the workstation."
+tier: 1
+minutes: 15
+competencies:
+  - cks/supply-chain-security/supply-chain-sbom-ci-cd
+  - cks/supply-chain-security/secure-supply-chain-permitted-registries
+  - cks/supply-chain-security/perform-static-analysis-user-workloads
+docs:
+  - title: "Trivy docs: Rootfs"
+    url: https://trivy.dev/latest/docs/target/rootfs/
+images: []
+workstationSetup: |
+  # A tiny Alpine 3.12 root filesystem whose package list names an old OpenSSL.
+  mkdir -p old-rootfs/etc old-rootfs/lib/apk/db
+  printf 'ID=alpine\nVERSION_ID=3.12.0\n' > old-rootfs/etc/os-release
+  printf 'P:openssl\nV:1.1.1g-r0\n\n' > old-rootfs/lib/apk/db/installed
+  echo 'release 1.0' > release.tar
+  cat > pod.yaml <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: web }
+  spec:
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        securityContext: { privileged: true }
+  YAML
+solution: |
+  trivy rootfs --scanners vuln -f json -o /opt/answers/trivy.json old-rootfs
+  syft scan dir:old-rootfs -o spdx-json=/opt/answers/sbom.spdx.json -q
+  cd /opt/answers
+  COSIGN_PASSWORD= cosign generate-key-pair
+  COSIGN_PASSWORD= cosign sign-blob --key cosign.key --use-signing-config=false --tlog-upload=false \
+    --bundle /opt/answers/release.bundle ~/release.tar -y
+  kubesec scan ~/pod.yaml > /opt/answers/kubesec.json || true
+  kube-linter lint ~/pod.yaml > /opt/answers/kube-linter.txt 2>&1 || true
+tasks:
+  - id: scan
+    title: Scan and describe the old root filesystem
+    weight: 40
+    body: |
+      Scan `~/old-rootfs` with Trivy for vulnerabilities and save the JSON report as `/opt/answers/trivy.json`.
+      Write an SPDX JSON SBOM of the same folder with syft to `/opt/answers/sbom.spdx.json`.
+    checks:
+      - id: trivy-found-openssl
+        description: The Trivy report lists vulnerabilities of openssl
+        runIn: workstation
+        script: |
+          jq -e '[.Results[].Vulnerabilities[]? | select(.PkgName == "openssl")] | length > 3' /opt/answers/trivy.json
+      - id: sbom
+        description: The SBOM is SPDX JSON and lists openssl
+        runIn: workstation
+        script: |
+          jq -e '.spdxVersion and ([.packages[].name] | index("openssl"))' /opt/answers/sbom.spdx.json
+  - id: sign
+    title: Sign the release
+    weight: 30
+    body: |
+      Make a cosign key pair in `/opt/answers` (no password) and sign `~/release.tar` with it, without a transparency
+      log. Save the signature bundle as `/opt/answers/release.bundle`.
+    checks:
+      - id: signature-verifies
+        description: The bundle verifies release.tar with the public key
+        runIn: workstation
+        script: |
+          cosign verify-blob --key /opt/answers/cosign.pub --bundle /opt/answers/release.bundle --insecure-ignore-tlog=true /home/candidate/release.tar
+  - id: lint
+    title: Score the manifest
+    weight: 30
+    body: |
+      Save Kubesec's JSON verdict on `~/pod.yaml` as `/opt/answers/kubesec.json` and KubeLinter's findings as
+      `/opt/answers/kube-linter.txt`.
+    checks:
+      - id: kubesec-critical
+        description: Kubesec calls the privileged container critical
+        runIn: workstation
+        script: |
+          jq -e '.[0].scoring.critical | map(.id) | index("Privileged")' /opt/answers/kubesec.json
+      - id: kube-linter-privileged
+        description: KubeLinter reports the privileged container
+        runIn: workstation
+        script: |
+          grep -q 'privileged-container' /opt/answers/kube-linter.txt

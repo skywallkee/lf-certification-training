@@ -11,7 +11,11 @@
 #   - the Calico and Flannel release manifests in /opt/cni-manifests, for the labs that install a network add-on;
 #   - a local apt repository with kubeadm, kubelet and kubectl packages of this version and of the next minor
 #     version, plus the next version's control plane images in containerd, so that a cluster upgrade
-#     (apt-get install kubeadm=..., kubeadm upgrade apply, kubelet) works with no internet.
+#     (apt-get install kubeadm=..., kubeadm upgrade apply, kubelet) works with no internet;
+#   - the security tools of the CKS labs, installed and switched off: Falco (systemd unit falco-modern-bpf, not
+#     enabled), gVisor (the runsc runtime handler in containerd, for a RuntimeClass), AppArmor's apparmor_parser,
+#     Trivy (a wrapper that reads the shared vulnerability database the controller mounts, see ADR 0040) and kube-bench with
+#     its CIS benchmark files.
 #
 # The two versions must be tags of kindest/node, one minor version apart.
 # Behind a TLS-inspecting proxy, pass its CA as a build secret:
@@ -19,6 +23,11 @@
 
 ARG KUBERNETES_VERSION=v1.36.4
 ARG NEXT_KUBERNETES_VERSION=v1.37.0
+# Falco comes out of its own image on Docker Hub: the binary links only glibc, which the node has.
+ARG FALCO_VERSION=0.45.2
+
+# --- Falco: binary, rules and its container plugin -----------------------------------------------------------------
+FROM falcosecurity/falco:${FALCO_VERSION} AS falco
 
 # --- The next minor version: its binaries and its control plane images -------------------------------------------
 FROM kindest/node:${NEXT_KUBERNETES_VERSION} AS next
@@ -65,7 +74,7 @@ set -eu
 printf '%s\n' 'Acquire::Retries "5";' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' > /etc/apt/apt.conf.d/80-retries
 attempts=5 n=1 delay=10
 until apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    bash-completion ca-certificates iputils-ping less netcat-openbsd openssh-server sudo vim; do
+    apparmor bash-completion ca-certificates iputils-ping less netcat-openbsd openssh-server sudo vim; do
   [ "$n" -lt "$attempts" ] || { echo "apt: still failing after $attempts attempts" >&2; exit 1; }
   echo "apt: attempt $n/$attempts failed, retrying in ${delay}s" >&2
   rm -rf /var/lib/apt/lists/*; sleep "$delay"; n=$((n + 1)) delay=$((delay * 2))
@@ -92,6 +101,64 @@ tar -xzf "$T" --strip-components=1 -C /usr/local/bin "etcd-${ETCD_VERSION}-linux
 rm -f "$T"
 etcdctl version
 SH
+
+# The CKS security tools. Trivy and kube-bench are checksum-verified GitHub releases; gVisor comes from its own
+# release bucket, with the SHA-512 published next to it. A newer gVisor is a folder name under
+# https://storage.googleapis.com/gvisor/releases/release/ (dates, YYYYMMDD).
+ARG TRIVY_VERSION=0.77.0
+ARG KUBE_BENCH_VERSION=0.17.0
+ARG GVISOR_RELEASE=20261130
+RUN --mount=type=secret,id=extra_ca,required=false <<'SH'
+set -eu
+CA=""; [ -s /run/secrets/extra_ca ] && CA="--cacert /run/secrets/extra_ca"
+get() { curl -fsSL --connect-timeout 20 --retry 5 --retry-delay 3 --retry-all-errors $CA "$@"; }
+cd /tmp
+case "$TARGETARCH" in amd64) TRIVY_ARCH=64bit GVISOR_ARCH=x86_64 ;; arm64) TRIVY_ARCH=ARM64 GVISOR_ARCH=aarch64 ;; *) echo "unsupported arch $TARGETARCH"; exit 1 ;; esac
+
+T="trivy_${TRIVY_VERSION}_Linux-${TRIVY_ARCH}.tar.gz"
+get -o "$T" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/${T}"
+get "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt" | grep " ${T}\$" | sha256sum -c -
+mkdir -p /usr/local/lib/trivy
+tar -xzf "$T" -C /usr/local/lib/trivy trivy
+rm -f "$T"
+
+KB="kube-bench_${KUBE_BENCH_VERSION}_linux_${TARGETARCH}.tar.gz"
+get -o "$KB" "https://github.com/aquasecurity/kube-bench/releases/download/v${KUBE_BENCH_VERSION}/${KB}"
+get "https://github.com/aquasecurity/kube-bench/releases/download/v${KUBE_BENCH_VERSION}/kube-bench_${KUBE_BENCH_VERSION}_checksums.txt" | grep " ${KB}\$" | sha256sum -c -
+mkdir -p /tmp/kb /etc/kube-bench
+tar -xzf "$KB" -C /tmp/kb
+install -m 0755 /tmp/kb/kube-bench /usr/local/bin/kube-bench
+cp -r /tmp/kb/cfg /etc/kube-bench/cfg
+rm -rf /tmp/kb "$KB"
+
+GV="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_RELEASE}/${GVISOR_ARCH}/gvisor.tar.bz2"
+get -o gvisor.tar.bz2 "$GV"
+echo "$(get "${GV}.sha512" | cut -d' ' -f1)  gvisor.tar.bz2" | sha512sum -c -
+tar -xjf gvisor.tar.bz2 -C /usr/local/bin runsc containerd-shim-runsc-v1
+rm -f gvisor.tar.bz2
+/usr/local/lib/trivy/trivy --version >/dev/null && kube-bench version >/dev/null && runsc --version >/dev/null
+SH
+
+# gVisor as a containerd runtime handler named "runsc", as on the exam's nodes: a RuntimeClass with `handler: runsc`
+# runs its pods in gVisor. AppArmor's own service stays off, so that a node never loads the distribution's profiles
+# into the host kernel; the labs load theirs with apparmor_parser.
+RUN <<'SH'
+set -eu
+printf '%s\n' '' '# gVisor, for RuntimeClasses with handler runsc (CKS labs).' \
+  '[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]' \
+  '  runtime_type = "io.containerd.runsc.v1"' >> /etc/containerd/config.toml
+systemctl mask apparmor.service >/dev/null
+SH
+
+# Falco, installed as its Debian package lays it out (binary, /etc/falco, plugins) with the package's systemd unit
+# for the modern eBPF probe, which needs no kernel module. Off until a lab starts it (`systemctl start falco`).
+COPY --from=falco /usr/bin/falco /usr/bin/falco
+COPY --from=falco /etc/falco /etc/falco
+COPY --from=falco /usr/share/falco /usr/share/falco
+COPY --chmod=0644 falco-modern-bpf.service /etc/systemd/system/falco-modern-bpf.service
+# Trivy with the lab defaults: the shared database, never a download (ADR 0040).
+COPY --chmod=0755 trivy-wrapper.sh /usr/local/bin/trivy
+RUN falco --version >/dev/null
 
 # Two network add-on manifests for the labs that install one: Calico (enforces NetworkPolicies) and Flannel (does
 # not). Both are the upstream release manifests, checksum-verified, with their images pointed at Docker Hub (where
