@@ -109,7 +109,8 @@ Needs Node.js 22 and pnpm 10 (`corepack enable`).
 ```sh
 pnpm install
 pnpm curriculum:validate        # schema, weights, ids and content tags
-pnpm test                       # unit tests (set TEST_DATABASE_URL to include the Postgres ingest tests)
+pnpm test                       # unit tests (set TEST_DATABASE_URL to include the integration tests; see docs/testing.md)
+pnpm test:coverage              # the same with the coverage floors CI enforces
 pnpm curriculum:verify-sources  # re-check the YAML against the pinned cncf/curriculum PDFs (needs git and network)
 ```
 

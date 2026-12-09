@@ -156,6 +156,9 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("content-length", "0"))
             if length > 16_000:
                 raise ValueError("request too large")
+            if length < 0:
+                # read(-1) would wait for the caller to hang up, holding this thread.
+                raise ValueError("bad content-length")
             req = json.loads(self.rfile.read(length) or b"{}")
             text = str(req.get("text", "")).strip()
             voice = str(req.get("voice", "af_heart"))

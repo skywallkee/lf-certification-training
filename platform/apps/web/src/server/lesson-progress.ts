@@ -68,6 +68,9 @@ export async function getLastLesson(userId: string, lessonIds: string[]): Promis
 export async function saveLessonActivity(userId: string, lessonId: string, patch: ActivityPatch): Promise<{ activity: LessonActivity; done: boolean }> {
   const db = getDb();
   return db.transaction(async (tx) => {
+    // Make sure the row exists first: FOR UPDATE locks nothing when there is no row yet, so two first reports
+    // (the reading and the video reporter on a lesson's first open) would both start from empty and one would win.
+    await tx.insert(lessonActivity).values({ userId, lessonId }).onConflictDoNothing();
     const [row] = await tx
       .select()
       .from(lessonActivity)
