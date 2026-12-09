@@ -158,7 +158,9 @@ COPY --from=falco /usr/share/falco /usr/share/falco
 COPY --chmod=0644 falco-modern-bpf.service /etc/systemd/system/falco-modern-bpf.service
 # Trivy with the lab defaults: the shared database, never a download (ADR 0040).
 COPY --chmod=0755 trivy-wrapper.sh /usr/local/bin/trivy
-RUN falco --version >/dev/null
+# The package's alias, `falco`, exists only once the unit is enabled; the link makes `systemctl start falco` work
+# while the unit stays off.
+RUN ln -s falco-modern-bpf.service /etc/systemd/system/falco.service && falco --version >/dev/null
 
 # Two network add-on manifests for the labs that install one: Calico (enforces NetworkPolicies) and Flannel (does
 # not). Both are the upstream release manifests, checksum-verified, with their images pointed at Docker Hub (where
