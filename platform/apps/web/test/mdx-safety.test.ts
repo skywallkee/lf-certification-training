@@ -28,7 +28,8 @@ describe("lesson MDX written in the admin editor", () => {
       const text = await readFile(path.join(dir, file), "utf8");
       expect(mdxProblems(text.replace(/^---\n[\s\S]*?\n---\n/, "")), file).toEqual([]);
     }
-  });
+    // Parses every lesson (over 140): more than the default 5 s on a busy CI runner.
+  }, 30_000);
 
   it("rejects code: imports, expressions, other tags, handlers and computed props", () => {
     const one = (src: string) => mdxProblems(src).join("\n");

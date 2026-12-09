@@ -1,0 +1,816 @@
+# A predefined CKA mock exam of 15 original tasks, weighted like the CKA curriculum, with a suggested time per task.
+# c1: k3s, a control plane and two workers (c1-node02 carries a NoExecute taint, and the kube-dns Service lost its
+# pods). c2: kubeadm, a control plane and node01, with an etcd snapshot to restore.
+id: cka-mock-exam-7
+title: CKA Mock Exam 7
+summary: '15 new exam-style tasks: startup probes, immutable ConfigMaps, paused rollouts, local volumes, Gateway
+  routes, Services without selectors, default-deny policies, a broken cluster DNS, scale-only RBAC, an etcd restore,
+  crictl and NoExecute taints. 2 hours.'
+minutes: 120
+passPercent: 66
+clusters:
+  - name: c1
+    type: k3s
+    workers: 2
+  - name: c2
+    type: kubeadm
+    workers: 1
+competencies:
+  - cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+  - cka/troubleshooting/troubleshoot-services-networking
+  - cka/servicing-networking/gateway-api-manage-ingress-traffic
+  - cka/storage/manage-persistent-volumes-persistent-volume
+  - cka/workloads-scheduling/application-deployments-perform-rolling-update
+docs:
+  - title: 'Kubernetes docs: kubectl Quick Reference'
+    url: https://kubernetes.io/docs/reference/kubectl/quick-reference/
+images:
+  - nginx:1.28-alpine
+  - nginx:1.29-alpine
+  - busybox:1.37
+  # Traefik, with the Gateway API, for the HTTPRoute task.
+  - rancher/mirrored-library-traefik:3.7.19
+
+setup: |
+  set -e
+  k1="kubectl --context c1"
+  k2="kubectl --context c2"
+
+  # 14 first, so that no other pod of the exam lands on the tainted node.
+  $k1 taint node c1-node02 maintenance=planned:NoExecute
+  $k1 create namespace telemetry
+  $k1 -n telemetry apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: metrics-relay }
+  spec:
+    selector: { matchLabels: { app: metrics-relay } }
+    template:
+      metadata: { labels: { app: metrics-relay } }
+      spec:
+        nodeSelector: { kubernetes.io/hostname: c1-node02 }
+        containers: [{ name: relay, image: nginx:1.29-alpine }]
+  YAML
+  # 1, 2
+  $k1 create namespace probes
+  # 3
+  $k1 create namespace storefront
+  $k1 -n storefront create deployment shop-front --image=nginx:1.28-alpine --replicas=2
+  # 4
+  $k1 create namespace reports
+  $k1 -n reports apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: report-gen }
+  spec:
+    selector: { matchLabels: { app: report-gen } }
+    template:
+      metadata: { labels: { app: report-gen } }
+      spec:
+        containers:
+          - name: gen
+            image: nginx:1.29-alpine
+            resources: { requests: { cpu: "64", memory: 64Mi }, limits: { memory: 128Mi } }
+  YAML
+  # 5
+  $k1 create namespace fastdata
+  $k1 -n fastdata apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: disk-prep }
+  spec:
+    nodeName: c1-node01
+    restartPolicy: Never
+    volumes: [{ name: mnt, hostPath: { path: /mnt, type: DirectoryOrCreate } }]
+    containers:
+      - name: prep
+        image: busybox:1.37
+        command: ["sh", "-c", "mkdir -p /host-mnt/fast-disk && echo 'fast disk of c1-node01' > /host-mnt/fast-disk/README"]
+        volumeMounts: [{ name: mnt, mountPath: /host-mnt }]
+  YAML
+  $k1 -n fastdata wait --for=jsonpath='{.status.phase}'=Succeeded pod/disk-prep --timeout=120s
+  $k1 -n fastdata delete pod disk-prep --wait=false
+  # 6
+  $k1 create namespace cache
+  $k1 -n cache apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata: { name: shared-cache }
+  spec:
+    storageClassName: local-path
+    accessModes: [ReadWriteMany]
+    resources: { requests: { storage: 1Gi } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: cache-user }
+  spec:
+    volumes: [{ name: cache, persistentVolumeClaim: { claimName: shared-cache } }]
+    containers:
+      - name: user
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        volumeMounts: [{ name: cache, mountPath: /cache }]
+  YAML
+  # 7
+  $k1 create namespace shop
+  for app in web api; do
+  $k1 -n shop apply -f - <<YAML
+  apiVersion: v1
+  kind: ConfigMap
+  metadata: { name: $app-echo }
+  data:
+    default.conf.template: |
+      server {
+        listen 80;
+        location / {
+          default_type text/plain;
+          return 200 "app=$app path=\$request_uri\n";
+        }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: $app }
+  spec:
+    selector: { matchLabels: { app: $app } }
+    template:
+      metadata: { labels: { app: $app } }
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+            volumeMounts: [{ name: echo, mountPath: /etc/nginx/templates }]
+        volumes: [{ name: echo, configMap: { name: $app-echo } }]
+  YAML
+  done
+  $k1 -n shop expose deployment web --port=80
+  $k1 -n shop expose deployment api --port=8080 --target-port=80
+  $k1 -n shop apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: Gateway
+  metadata: { name: shop-gw }
+  spec:
+    gatewayClassName: traefik
+    listeners:
+      - name: http
+        protocol: HTTP
+        port: 80
+        allowedRoutes: { namespaces: { from: Same } }
+  YAML
+  # 8: a pod that stands in for the old billing VM; its address is in a ConfigMap.
+  $k1 create namespace legacy
+  $k1 -n legacy run billing-vm --image=nginx:1.29-alpine
+  $k1 -n legacy wait --for=condition=Ready pod/billing-vm --timeout=120s
+  $k1 -n legacy create configmap billing-vm-address --from-literal=ip="$($k1 -n legacy get pod billing-vm -o jsonpath='{.status.podIP}')" --from-literal=port=80
+  $k1 -n legacy run client --image=nginx:1.29-alpine
+  # 9
+  $k1 create namespace quarantine
+  $k1 create namespace observer
+  $k1 -n quarantine run suspect --image=nginx:1.29-alpine --labels=app=suspect
+  $k1 -n observer run watcher --image=nginx:1.29-alpine
+  $k1 -n observer run peer --image=nginx:1.29-alpine
+  # 11
+  $k1 create namespace releases
+  $k1 -n releases create deployment checkout --image=nginx:1.29-alpine
+  # 15
+  $k1 create namespace frontdesk
+  $k1 -n frontdesk create deployment reception --image=nginx:1.29-alpne
+
+  $k1 -n shop rollout status deployment web --timeout=120s
+  $k1 -n shop rollout status deployment api --timeout=120s
+  $k1 -n storefront rollout status deployment shop-front --timeout=120s
+  $k1 -n quarantine wait --for=condition=Ready pod --all --timeout=120s
+  $k1 -n observer wait --for=condition=Ready pod --all --timeout=120s
+  $k1 -n legacy wait --for=condition=Ready pod/client --timeout=120s
+  # 10, last on c1: the kube-dns Service selects no pods.
+  $k1 -n kube-system patch service kube-dns -p '{"spec":{"selector":{"k8s-app":"kube-dns-v2"}}}'
+
+  # c2, 13: a pod on node01 to find with crictl.
+  $k2 run ledger-sync --image=busybox:1.37 --overrides='{"spec":{"nodeName":"c2-node01","containers":[{"name":"sync","image":"busybox:1.37","command":["sleep","1d"]}]}}'
+  $k2 wait --for=condition=Ready pod/ledger-sync --timeout=120s
+  # 12: a snapshot between two ConfigMaps.
+  $k2 create configmap before-backup --from-literal=state=kept
+  ssh c2-controlplane 'mkdir -p /opt/backups && ETCDCTL_API=3 etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key snapshot save /opt/backups/etcd-before-change.db >/dev/null'
+  $k2 create configmap after-backup --from-literal=state=lost
+
+solution: |
+  set -e
+  kubectl config use-context c1
+  # 10 first: the other tasks are easier with DNS.
+  kubectl -n kube-system patch service kube-dns -p '{"spec":{"selector":{"k8s-app":"kube-dns"}}}'
+  # 1, 2
+  kubectl -n probes create configmap release-flags --from-literal=FEATURE_CHECKOUT=on --from-literal=LOG_LEVEL=warn
+  kubectl -n probes patch configmap release-flags -p '{"immutable":true}'
+  kubectl -n probes apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: slow-start }
+  spec:
+    containers:
+      - name: web
+        image: nginx:1.29-alpine
+        command: ["sh", "-c", "sleep 20; exec nginx -g 'daemon off;'"]
+        startupProbe: { httpGet: { path: /, port: 80 }, periodSeconds: 5, failureThreshold: 12 }
+        livenessProbe: { httpGet: { path: /, port: 80 }, periodSeconds: 10 }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: flagged }
+  spec:
+    containers:
+      - name: app
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        envFrom: [{ prefix: APP_, configMapRef: { name: release-flags } }]
+  YAML
+  # 3
+  kubectl -n storefront rollout pause deployment shop-front
+  kubectl -n storefront set image deployment/shop-front nginx=nginx:1.29-alpine
+  kubectl -n storefront set resources deployment shop-front --requests=cpu=50m
+  kubectl -n storefront rollout resume deployment shop-front
+  kubectl -n storefront rollout status deployment shop-front --timeout=120s
+  # 4
+  kubectl -n reports set resources deployment report-gen --requests=cpu=250m,memory=64Mi
+  # 5
+  kubectl apply -f - <<'YAML'
+  apiVersion: storage.k8s.io/v1
+  kind: StorageClass
+  metadata: { name: local-disks }
+  provisioner: kubernetes.io/no-provisioner
+  volumeBindingMode: WaitForFirstConsumer
+  ---
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata: { name: fast-disk-node01 }
+  spec:
+    capacity: { storage: 5Gi }
+    accessModes: [ReadWriteOnce]
+    storageClassName: local-disks
+    local: { path: /mnt/fast-disk }
+    nodeAffinity:
+      required:
+        nodeSelectorTerms:
+          - matchExpressions: [{ key: kubernetes.io/hostname, operator: In, values: [c1-node01] }]
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata: { name: fast-data, namespace: fastdata }
+  spec:
+    storageClassName: local-disks
+    accessModes: [ReadWriteOnce]
+    resources: { requests: { storage: 5Gi } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: indexer, namespace: fastdata }
+  spec:
+    volumes: [{ name: data, persistentVolumeClaim: { claimName: fast-data } }]
+    containers:
+      - name: indexer
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        volumeMounts: [{ name: data, mountPath: /data }]
+  YAML
+  # 6
+  kubectl -n cache delete pod cache-user --grace-period=1
+  kubectl -n cache delete pvc shared-cache
+  kubectl -n cache apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata: { name: shared-cache }
+  spec:
+    storageClassName: local-path
+    accessModes: [ReadWriteOnce]
+    resources: { requests: { storage: 1Gi } }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: cache-user }
+  spec:
+    volumes: [{ name: cache, persistentVolumeClaim: { claimName: shared-cache } }]
+    containers:
+      - name: user
+        image: busybox:1.37
+        command: ["sleep", "1d"]
+        volumeMounts: [{ name: cache, mountPath: /cache }]
+  YAML
+  # 7
+  kubectl -n shop apply -f - <<'YAML'
+  apiVersion: gateway.networking.k8s.io/v1
+  kind: HTTPRoute
+  metadata: { name: shop-routes }
+  spec:
+    parentRefs: [{ name: shop-gw }]
+    hostnames: [shop.larkspur.example]
+    rules:
+      - matches: [{ path: { type: PathPrefix, value: /api } }]
+        backendRefs: [{ name: api, port: 8080 }]
+      - matches: [{ path: { type: PathPrefix, value: / } }]
+        backendRefs: [{ name: web, port: 80 }]
+  YAML
+  # 8
+  ip=$(kubectl -n legacy get configmap billing-vm-address -o jsonpath='{.data.ip}')
+  kubectl -n legacy apply -f - <<YAML
+  apiVersion: v1
+  kind: Service
+  metadata: { name: legacy-billing }
+  spec:
+    ports: [{ name: http, port: 8080, targetPort: 80, protocol: TCP }]
+  ---
+  apiVersion: discovery.k8s.io/v1
+  kind: EndpointSlice
+  metadata:
+    name: legacy-billing-1
+    labels: { kubernetes.io/service-name: legacy-billing }
+  addressType: IPv4
+  ports: [{ name: http, port: 80, protocol: TCP }]
+  endpoints: [{ addresses: ["$ip"] }]
+  YAML
+  # 9
+  kubectl -n quarantine apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: deny-all }
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress, Egress]
+  YAML
+  # 11
+  kubectl -n releases apply -f - <<'YAML'
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: Role
+  metadata: { name: scaler }
+  rules:
+    - apiGroups: [apps]
+      resources: [deployments]
+      verbs: [get, list]
+    - apiGroups: [apps]
+      resources: [deployments/scale]
+      verbs: [get, update, patch]
+  YAML
+  kubectl -n releases create rolebinding release-bot-scaler --role=scaler --user=release-bot
+  # 14
+  kubectl -n telemetry patch deployment metrics-relay -p '{"spec":{"template":{"spec":{"tolerations":[{"key":"maintenance","operator":"Equal","value":"planned","effect":"NoExecute","tolerationSeconds":3600}]}}}}'
+  # 15
+  kubectl -n frontdesk set image deployment/reception nginx=nginx:1.29-alpine
+
+  kubectl config use-context c2
+  # 13
+  ssh c2-node01 'sudo crictl ps --name "^sync$" --label io.kubernetes.pod.name=ledger-sync -q --no-trunc' > /opt/answers/e7-13.txt
+  # 12
+  ssh c2-controlplane 'bash -s' <<'SH'
+  set -e
+  sudo etcdutl snapshot restore /opt/backups/etcd-before-change.db --data-dir /var/lib/etcd-restore
+  sudo sed -i 's#path: /var/lib/etcd$#path: /var/lib/etcd-restore#' /etc/kubernetes/manifests/etcd.yaml
+  SH
+  sleep 20
+  timeout 240 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+
+wrong:
+  - title: Two changes, two rollouts
+    fails: e7-03-single
+    script: |
+      kubectl config use-context c1
+      kubectl -n storefront set image deployment/shop-front nginx=nginx:1.29-alpine
+      kubectl -n storefront rollout status deployment shop-front --timeout=120s
+      kubectl -n storefront set resources deployment shop-front --requests=cpu=50m
+      kubectl -n storefront rollout status deployment shop-front --timeout=120s
+  - title: Only ingress denied
+    fails: e7-09-deny
+    script: |
+      kubectl config use-context c1
+      kubectl -n quarantine apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: deny-all }
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress]
+      YAML
+  - title: Full rights on Deployments
+    fails: e7-11-scale
+    script: |
+      kubectl config use-context c1
+      kubectl -n releases create role scaler --verb=get,list,update,patch --resource=deployments,deployments/scale
+      kubectl -n releases create rolebinding release-bot-scaler --role=scaler --user=release-bot
+
+tasks:
+  - id: e7-01-startup-probe
+    title: Patience for a slow start
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/primitives-used-create-robust-self
+    doc:
+      title: 'Kubernetes docs: Protect slow starting containers with startup probes'
+      url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-startup-probes
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `probes`, create a pod `slow-start` with a container `web` (`nginx:1.29-alpine`) that runs
+      `sh -c "sleep 20; exec nginx -g 'daemon off;'"`, so it takes 20 seconds to start serving.
+
+      - A liveness probe checks `GET /` on port `80` every `10` seconds.
+      - A startup probe on the same request, every `5` seconds, gives the container up to `60` seconds before the
+        liveness probe takes over.
+
+      The container must start without being restarted.
+    checks:
+      - id: e7-01-probes
+        description: slow-start has the startup and liveness probes
+        failMessage: slow-start does not have an HTTP startup probe on port 80 every 5 s with 60 s in total, and an HTTP liveness probe every 10 s.
+        script: |
+          kubectl -n probes get pod slow-start -o json | jq -e '.spec.containers[0] as $c
+            | ($c.startupProbe.httpGet.path == "/") and (($c.startupProbe.httpGet.port | tostring) == "80")
+            and $c.startupProbe.periodSeconds == 5 and ($c.startupProbe.periodSeconds * ($c.startupProbe.failureThreshold // 3)) >= 60
+            and ($c.livenessProbe.httpGet.path == "/") and (($c.livenessProbe.httpGet.port | tostring) == "80") and $c.livenessProbe.periodSeconds == 10' >/dev/null
+      - id: e7-01-running
+        description: slow-start is ready without restarts
+        failMessage: slow-start is not ready, or was restarted.
+        wait: 90s
+        script: |
+          kubectl -n probes get pod slow-start -o json | jq -e '.status.containerStatuses[0].ready and .status.containerStatuses[0].restartCount == 0' >/dev/null
+
+  - id: e7-02-immutable
+    title: Flags that nobody changes
+    cluster: c1
+    weight: 5
+    competency: cka/workloads-scheduling/configmaps-secrets-configure-applications
+    doc:
+      title: 'Kubernetes docs: Immutable ConfigMaps'
+      url: https://kubernetes.io/docs/concepts/configuration/configmap/#configmap-immutable
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      In the namespace `probes`:
+
+      1. Create a ConfigMap `release-flags` with `FEATURE_CHECKOUT=on` and `LOG_LEVEL=warn` that can never be changed
+         after creation.
+      2. Create a pod `flagged` (`busybox:1.37`, command `sleep 1d`) that gets every key of it as an environment
+         variable with the prefix `APP_` (for example `APP_LOG_LEVEL`), without listing the keys one by one.
+    checks:
+      - id: e7-02-immutable
+        description: release-flags is immutable with both keys
+        failMessage: release-flags in probes is not immutable, or does not hold FEATURE_CHECKOUT=on and LOG_LEVEL=warn.
+        script: |
+          kubectl -n probes get configmap release-flags -o json | jq -e '.immutable == true and .data.FEATURE_CHECKOUT == "on" and .data.LOG_LEVEL == "warn"' >/dev/null
+      - id: e7-02-env
+        description: flagged sees APP_ variables through envFrom
+        failMessage: flagged does not load release-flags with envFrom and the prefix APP_.
+        wait: 60s
+        script: |
+          kubectl -n probes get pod flagged -o json | jq -e 'any(.spec.containers[0].envFrom[]?; .prefix == "APP_" and .configMapRef.name == "release-flags")' >/dev/null
+          [ "$(kubectl -n probes exec flagged -- printenv APP_LOG_LEVEL)" = warn ]
+          [ "$(kubectl -n probes exec flagged -- printenv APP_FEATURE_CHECKOUT)" = on ]
+
+  - id: e7-03-paused-rollout
+    title: Two changes in one rollout
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/application-deployments-perform-rolling-update
+    doc:
+      title: 'Kubernetes docs: Pausing and Resuming a rollout of a Deployment'
+      url: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#pausing-and-resuming-a-deployment
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The Deployment `shop-front` in the namespace `storefront` needs two changes: the image `nginx:1.29-alpine` and
+      a CPU request of `50m`. Make both so that they go out as **a single** rollout (one new ReplicaSet), and let it
+      finish.
+    checks:
+      - id: e7-03-single
+        description: shop-front has both changes in one new revision
+        failMessage: shop-front does not run nginx:1.29-alpine with a 50m CPU request, is still paused, or took more than one rollout.
+        wait: 90s
+        script: |
+          kubectl -n storefront get deployment shop-front -o json | jq -e '(.spec.paused // false) == false
+            and .spec.template.spec.containers[0].image == "nginx:1.29-alpine"
+            and .spec.template.spec.containers[0].resources.requests.cpu == "50m"
+            and .metadata.annotations["deployment.kubernetes.io/revision"] == "2"
+            and .status.readyReplicas == 2 and .status.updatedReplicas == 2' >/dev/null
+          [ "$(kubectl -n storefront get rs -l app=shop-front -o name | wc -l)" -eq 2 ]
+
+  - id: e7-04-insufficient-cpu
+    title: A pod that asks too much
+    cluster: c1
+    weight: 6
+    competency: cka/troubleshooting/troubleshoot-clusters-nodes
+    doc:
+      title: 'Kubernetes docs: Resource Management for Pods and Containers'
+      url: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The pod of the Deployment `report-gen` in the namespace `reports` stays `Pending`. Find out why, and fix the
+      Deployment by setting the CPU request of its container to `250m`. Keep its memory request and limit.
+    checks:
+      - id: e7-04-running
+        description: report-gen requests 250m and runs
+        failMessage: report-gen does not request 250m CPU with its original memory settings, or its pod is not ready.
+        wait: 90s
+        script: |
+          kubectl -n reports get deployment report-gen -o json | jq -e '.spec.template.spec.containers[0].resources as $r | $r.requests.cpu == "250m" and $r.requests.memory == "64Mi" and $r.limits.memory == "128Mi" and .status.readyReplicas == 1' >/dev/null
+
+  - id: e7-05-local-volume
+    title: The fast disk of one node
+    cluster: c1
+    weight: 8
+    competency: cka/storage/manage-persistent-volumes-persistent-volume
+    doc:
+      title: 'Kubernetes docs: Persistent Volumes, local'
+      url: https://kubernetes.io/docs/concepts/storage/volumes/#local
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      `c1-node01` has a fast disk mounted at `/mnt/fast-disk`. Make it usable for the namespace `fastdata`:
+
+      - a StorageClass `local-disks` without a provisioner that binds only when a pod uses the claim;
+      - a **local** PersistentVolume `fast-disk-node01` of `5Gi` (`ReadWriteOnce`, class `local-disks`) for that
+        path, usable only on `c1-node01`;
+      - a PersistentVolumeClaim `fast-data` in `fastdata` for it, and a pod `indexer` (`busybox:1.37`, command
+        `sleep 1d`) that mounts the claim at `/data`.
+    checks:
+      - id: e7-05-volume
+        description: fast-disk-node01 is a local volume of c1-node01 in class local-disks
+        failMessage: fast-disk-node01 is not a local volume at /mnt/fast-disk restricted to c1-node01, or local-disks does not wait for the first consumer without a provisioner.
+        script: |
+          kubectl get storageclass local-disks -o json | jq -e '.provisioner == "kubernetes.io/no-provisioner" and .volumeBindingMode == "WaitForFirstConsumer"' >/dev/null
+          kubectl get pv fast-disk-node01 -o json | jq -e '.spec.local.path == "/mnt/fast-disk" and .spec.storageClassName == "local-disks" and .spec.capacity.storage == "5Gi"
+            and any(.spec.nodeAffinity.required.nodeSelectorTerms[].matchExpressions[]; .key == "kubernetes.io/hostname" and .values == ["c1-node01"])' >/dev/null
+      - id: e7-05-pod
+        description: indexer runs on c1-node01 and sees the disk
+        failMessage: fast-data is not bound to fast-disk-node01, or indexer does not run on c1-node01 with the disk at /data.
+        wait: 90s
+        script: |
+          kubectl -n fastdata get pvc fast-data -o json | jq -e '.status.phase == "Bound" and .spec.volumeName == "fast-disk-node01"' >/dev/null
+          kubectl -n fastdata get pod indexer -o json | jq -e '.status.phase == "Running" and .spec.nodeName == "c1-node01"' >/dev/null
+          kubectl -n fastdata exec indexer -- cat /data/README | grep -q 'fast disk of c1-node01'
+
+  - id: e7-06-access-mode
+    title: A claim that never binds
+    cluster: c1
+    weight: 6
+    competency: cka/storage/configure-volume-types-access-modes
+    doc:
+      title: 'Kubernetes docs: Persistent Volumes, access modes'
+      url: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes
+    body: |
+      Time: 7 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The pod `cache-user` in the namespace `cache` stays `Pending` because its claim `shared-cache` is never
+      provisioned. Find out why from the claim, and fix it so that `cache-user` runs with a claim `shared-cache` of
+      `1Gi` from the class `local-path`. The pod is the only user of the claim.
+    checks:
+      - id: e7-06-bound
+        description: shared-cache is a bound ReadWriteOnce claim used by cache-user
+        failMessage: shared-cache in cache is not a bound 1Gi local-path claim with an access mode local-path supports, or cache-user does not run with it.
+        wait: 90s
+        script: |
+          kubectl -n cache get pvc shared-cache -o json | jq -e '.status.phase == "Bound" and .spec.storageClassName == "local-path" and .spec.resources.requests.storage == "1Gi" and (.spec.accessModes - ["ReadWriteOnce", "ReadWriteOncePod"] | length == 0)' >/dev/null
+          kubectl -n cache get pod cache-user -o json | jq -e '.status.phase == "Running" and any(.spec.volumes[]; .persistentVolumeClaim.claimName == "shared-cache")' >/dev/null
+
+  - id: e7-07-httproute
+    title: One host, two backends
+    cluster: c1
+    weight: 8
+    competency: cka/servicing-networking/gateway-api-manage-ingress-traffic
+    doc:
+      title: 'Gateway API docs: HTTP routing'
+      url: https://gateway-api.sigs.k8s.io/guides/http-routing/
+    body: |
+      Time: 9 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The Gateway `shop-gw` in the namespace `shop` accepts HTTP on port 80. Create an HTTPRoute `shop-routes` in `shop`
+      for the host `shop.larkspur.example` that sends:
+
+      - requests whose path starts with `/api` to the Service `api` on port `8080`;
+      - all other requests to the Service `web` on port `80`.
+
+      The Gateway answers on the cluster's address: `curl -H 'Host: shop.larkspur.example' http://c1/api/orders`.
+    checks:
+      - id: e7-07-accepted
+        description: shop-routes is accepted by shop-gw
+        failMessage: There is no HTTPRoute shop-routes in shop accepted by the Gateway shop-gw.
+        wait: 30s
+        script: |
+          kubectl -n shop get httproute shop-routes -o jsonpath='{range .status.parents[*]}{.parentRef.name}={.conditions[?(@.type=="Accepted")].status}{"\n"}{end}' | grep -qx 'shop-gw=True'
+      - id: e7-07-paths
+        description: /api goes to api and the rest to web
+        failMessage: Through the Gateway, shop.larkspur.example/api/... does not reach api, or other paths do not reach web.
+        wait: 30s
+        script: |
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://c1/api/orders | grep -qx 'app=api path=/api/orders'
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://c1/cart | grep -qx 'app=web path=/cart'
+          curl -s -m 5 -H 'Host: shop.larkspur.example' http://c1/ | grep -qx 'app=web path=/'
+
+  - id: e7-08-selectorless
+    title: A Service for a machine outside the cluster
+    cluster: c1
+    weight: 7
+    competency: cka/servicing-networking/clusterip-nodeport-loadbalancer-service-types
+    doc:
+      title: 'Kubernetes docs: Services without selectors'
+      url: https://kubernetes.io/docs/concepts/services-networking/service/#services-without-selectors
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The old billing server is not a Kubernetes workload; its address and port are in the ConfigMap
+      `billing-vm-address` in the namespace `legacy`. Give it a name in the cluster: create a Service
+      `legacy-billing` in `legacy` **without a selector**, on port `8080`, and an EndpointSlice that sends its
+      traffic to that address and port. Pods then reach the server at `legacy-billing.legacy:8080`.
+    checks:
+      - id: e7-08-objects
+        description: legacy-billing has no selector and an EndpointSlice with the server's address
+        failMessage: legacy-billing in legacy has a selector, is not on port 8080, or has no EndpointSlice with the address from billing-vm-address.
+        script: |
+          kubectl -n legacy get service legacy-billing -o json | jq -e '(.spec.selector // {}) == {} and any(.spec.ports[]; .port == 8080)' >/dev/null
+          ip=$(kubectl -n legacy get configmap billing-vm-address -o jsonpath='{.data.ip}')
+          kubectl -n legacy get endpointslices -l kubernetes.io/service-name=legacy-billing -o json | jq -e --arg ip "$ip" 'any(.items[].endpoints[]?; .addresses | index($ip))' >/dev/null
+      - id: e7-08-reach
+        description: the Service reaches the server
+        failMessage: The Service legacy-billing does not reach the billing server on port 8080.
+        wait: 30s
+        script: |
+          vip=$(kubectl -n legacy get service legacy-billing -o jsonpath='{.spec.clusterIP}')
+          kubectl -n legacy exec client -- wget -q -T 3 -O- "http://$vip:8080" | grep -qi nginx
+
+  - id: e7-09-quarantine
+    title: Cut a namespace off
+    cluster: c1
+    weight: 7
+    competency: cka/servicing-networking/define-enforce-network-policies
+    doc:
+      title: 'Kubernetes docs: Network Policies, default policies'
+      url: https://kubernetes.io/docs/concepts/services-networking/network-policies/#default-policies
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The pods of the namespace `quarantine` must be cut off: create a NetworkPolicy `deny-all` there so that they
+      can neither receive any connection nor open one, including to each other and to DNS. Other namespaces keep
+      their traffic.
+    checks:
+      - id: e7-09-deny
+        description: nothing gets in or out of quarantine, and observer still works
+        failMessage: A pod in quarantine still receives or opens connections, or traffic between other namespaces is blocked.
+        wait: 30s
+        script: |
+          kubectl -n quarantine get networkpolicy deny-all >/dev/null
+          peer=$(kubectl -n observer get pod peer -o jsonpath='{.status.podIP}')
+          suspect=$(kubectl -n quarantine get pod suspect -o jsonpath='{.status.podIP}')
+          kubectl -n observer exec watcher -- wget -q -T 3 -O- "http://$peer" | grep -qi nginx
+          [ "$(kubectl -n observer exec watcher -- sh -c "wget -q -T 3 -O- http://$suspect >/dev/null 2>&1; echo \$?")" -gt 0 ] 2>/dev/null
+          [ "$(kubectl -n quarantine exec suspect -- sh -c "wget -q -T 3 -O- http://$peer >/dev/null 2>&1; echo \$?")" -gt 0 ] 2>/dev/null
+
+  - id: e7-10-cluster-dns
+    title: No names resolve any more
+    cluster: c1
+    weight: 8
+    competency: cka/troubleshooting/troubleshoot-services-networking
+    doc:
+      title: 'Kubernetes docs: Debugging DNS Resolution'
+      url: https://kubernetes.io/docs/tasks/administer-cluster/dns-debugging-resolution/
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      Since this morning, no pod of `c1` can resolve any name, not even `kubernetes.default`. The CoreDNS pods run and
+      look healthy. Find the cause and fix it. Do not restart or replace the CoreDNS pods.
+    checks:
+      - id: e7-10-dns
+        description: the kube-dns Service has endpoints and names resolve
+        failMessage: The kube-dns Service has no CoreDNS endpoints, or pods still cannot resolve kubernetes.default.
+        wait: 60s
+        script: |
+          kubectl -n kube-system get service kube-dns -o json | jq -e '.spec.selector == {"k8s-app": "kube-dns"}' >/dev/null
+          kubectl -n legacy exec client -- nslookup kubernetes.default.svc.cluster.local >/dev/null
+
+  - id: e7-11-scale-only
+    title: A bot that may only scale
+    cluster: c1
+    weight: 7
+    competency: cka/cluster-architecture-installation-configuration/manage-role-based-access-control
+    doc:
+      title: 'Kubernetes docs: RBAC, referring to resources'
+      url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources
+    body: |
+      Time: 8 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The user `release-bot` must be able to change the number of replicas of Deployments in the namespace `releases`
+      (`kubectl scale`), and to get and list them, but must not change anything else about them. Create a Role
+      `scaler` and a RoleBinding `release-bot-scaler` for it.
+    checks:
+      - id: e7-11-scale
+        description: release-bot scales Deployments in releases and edits nothing else
+        failMessage: release-bot cannot get, list and scale Deployments in releases, or can also update or patch them.
+        script: |
+          as="--as=release-bot -n releases"
+          [ "$(kubectl auth can-i get deployments.apps $as)" = yes ]
+          [ "$(kubectl auth can-i list deployments.apps $as)" = yes ]
+          [ "$(kubectl auth can-i update deployments.apps --subresource=scale $as)" = yes ]
+          [ "$(kubectl auth can-i patch deployments.apps --subresource=scale $as)" = yes ]
+          [ "$(kubectl auth can-i update deployments.apps $as)" = no ]
+          [ "$(kubectl auth can-i patch deployments.apps $as)" = no ]
+          [ "$(kubectl auth can-i delete deployments.apps $as)" = no ]
+          [ "$(kubectl auth can-i get deployments.apps --as=release-bot -n default)" = no ]
+          kubectl -n releases get rolebinding release-bot-scaler -o json | jq -e '.roleRef.kind == "Role" and .roleRef.name == "scaler"' >/dev/null
+
+  - id: e7-12-etcd-restore
+    title: Back to this morning's etcd
+    cluster: c2
+    weight: 10
+    competency: cka/cluster-architecture-installation-configuration/manage-lifecycle-kubernetes-clusters
+    doc:
+      title: 'Kubernetes docs: Restoring an etcd cluster'
+      url: https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/#restoring-an-etcd-cluster
+    body: |
+      Time: 12 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      A change to `c2` went wrong. A snapshot of its etcd from before the change is on `c2-controlplane` at
+      `/opt/backups/etcd-before-change.db` (`ssh c2-controlplane`, then `sudo -i`).
+
+      Restore the cluster to that snapshot: restore it into the new data directory `/var/lib/etcd-restore` and make the
+      cluster's etcd run from it. The API server must answer again afterwards.
+    checks:
+      - id: e7-12-restored
+        description: etcd runs from the restored data and the cluster is back to the snapshot
+        failMessage: The API server of c2 does not answer, etcd does not use /var/lib/etcd-restore, or the cluster does not show the snapshot's state (before-backup present, after-backup gone).
+        wait: 120s
+        script: |
+          ssh c2-controlplane 'sudo grep -q "/var/lib/etcd-restore" /etc/kubernetes/manifests/etcd.yaml && sudo test -d /var/lib/etcd-restore/member'
+          [ "$(kubectl get --raw /readyz)" = ok ]
+          kubectl get configmap before-backup >/dev/null
+          ! kubectl get configmap after-backup >/dev/null 2>&1
+
+  - id: e7-13-crictl
+    title: The container behind a pod
+    cluster: c2
+    weight: 5
+    competency: cka/cluster-architecture-installation-configuration/extension-interfaces-cni-csi-cri
+    doc:
+      title: 'Kubernetes docs: Debugging Kubernetes nodes with crictl'
+      url: https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/
+    body: |
+      Time: 5 minutes. Use context `c2`: `kubectl config use-context c2`
+
+      The pod `ledger-sync` in `default` runs on `c2-node01`. On that node (`ssh c2-node01`, then `sudo -i`), use the
+      container runtime's tools to find the **full** ID of its container `sync`, and write it to
+      `/opt/answers/e7-13.txt` on your terminal.
+    checks:
+      - id: e7-13-answer
+        runIn: workstation
+        description: the answer is the full container ID
+        failMessage: /opt/answers/e7-13.txt does not hold the full ID of the container sync of ledger-sync.
+        script: |
+          want=$(ssh c2-node01 'sudo crictl ps --name "^sync$" --label io.kubernetes.pod.name=ledger-sync -q --no-trunc' | head -n 1)
+          [ ${#want} -eq 64 ]
+          [ "$(tr -d ' \r\n' < /opt/answers/e7-13.txt)" = "$want" ]
+
+  - id: e7-14-no-execute
+    title: Staying through the maintenance
+    cluster: c1
+    weight: 6
+    competency: cka/workloads-scheduling/configure-pod-admission-scheduling-limits
+    doc:
+      title: 'Kubernetes docs: Taints and Tolerations'
+      url: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
+    body: |
+      Time: 6 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      `c1-node02` is in maintenance and carries a taint that evicts pods. The Deployment `metrics-relay` in the
+      namespace `telemetry` must still run on that node, but only for up to one hour of the maintenance. Change the
+      Deployment so that its pod runs there and would be evicted after `3600` seconds. Do not change the node.
+    checks:
+      - id: e7-14-taint
+        guard: true
+        description: c1-node02 keeps its maintenance taint
+        failMessage: The taint maintenance=planned:NoExecute was removed from c1-node02; change the Deployment instead.
+        script: |
+          kubectl get node c1-node02 -o json | jq -e 'any(.spec.taints[]?; .key == "maintenance" and .value == "planned" and .effect == "NoExecute")' >/dev/null
+      - id: e7-14-running
+        description: metrics-relay tolerates the taint for 3600 s and runs on c1-node02
+        failMessage: metrics-relay does not tolerate maintenance=planned:NoExecute for 3600 seconds, or its pod does not run on c1-node02.
+        wait: 90s
+        script: |
+          kubectl -n telemetry get deployment metrics-relay -o json | jq -e 'any(.spec.template.spec.tolerations[]?; .key == "maintenance" and (.operator == "Exists" or .value == "planned") and .effect == "NoExecute" and .tolerationSeconds == 3600) and .status.readyReplicas == 1' >/dev/null
+          [ "$(kubectl -n telemetry get pods -l app=metrics-relay --field-selector status.phase=Running -o jsonpath='{.items[*].spec.nodeName}')" = c1-node02 ]
+
+  - id: e7-15-image
+    title: A front desk that never opens
+    cluster: c1
+    weight: 5
+    competency: cka/troubleshooting/troubleshoot-clusters-nodes
+    doc:
+      title: 'Kubernetes docs: Debug Pods'
+      url: https://kubernetes.io/docs/tasks/debug/debug-application/debug-pods/
+    body: |
+      Time: 5 minutes. Use context `c1`: `kubectl config use-context c1`
+
+      The Deployment `reception` in the namespace `frontdesk` should run `nginx` `1.29` on Alpine, but its pod never
+      starts. Find the cause and fix it.
+    checks:
+      - id: e7-15-running
+        description: reception runs nginx:1.29-alpine
+        failMessage: reception in frontdesk does not run a ready pod of nginx:1.29-alpine.
+        wait: 90s
+        script: |
+          kubectl -n frontdesk get deployment reception -o json | jq -e '.spec.template.spec.containers[0].image == "nginx:1.29-alpine" and .status.readyReplicas == 1' >/dev/null
