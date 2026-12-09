@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { compareMockTitles } from "@/lib/mock-order";
 import Link from "next/link";
 import { LocalTime } from "@/components/local-time";
 import { ListChecks, SlidersHorizontal, Timer } from "lucide-react";
@@ -85,7 +86,7 @@ export default async function MocksPage({ searchParams }: { searchParams: Promis
           </Card>
         ) : (
           certs.map((cert) => {
-            const list = mocks.filter((m) => m.certCode === cert);
+            const list = mocks.filter((m) => m.certCode === cert).sort((a, b) => compareMockTitles(a.title, b.title));
             const quizList = quizMocks.filter((m) => m.certCode === cert);
             return (
               <section key={cert} aria-labelledby={`cert-${cert}`}>
