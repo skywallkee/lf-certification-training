@@ -20,6 +20,8 @@ What the test suite covers, where each part lives, when CI runs it, and how to r
 | Load (k6) | Public pages, search, signed-in pages, lab controller health and the terminal WebSocket, narrator, against p95 latency and error budgets; profiles `smoke`, `load`, `stress` | `perf/k6/load.js`, `.github/workflows/perf.yml` | Nightly and on demand |
 | Lighthouse | Performance, accessibility, LCP, CLS and blocking time budgets for the main public pages | `perf/lighthouserc.json`, `.github/workflows/perf.yml` | Nightly and on demand |
 | Docker stack smoke | Every image builds, the stack starts healthy, `scripts/smoke.sh` | `.github/workflows/ci.yml` | Every PR |
+| Image rules | Who each image runs as (non-root, or the controller dropping root), healthchecks, size budgets, no credentials in layers or ENV, the web app cannot rewrite its own code | `scripts/test-images.sh` | Every PR (in the Docker job) |
+| Content quality | Over the real `content/`: no duplicate question stems or options, "choose N" matches the correct answers, the correct answer's position is not predictable, https sources, lesson links resolve, every lab and mock task lists the images it runs | `platform/packages/curriculum/test/content-quality.test.ts` | Every PR |
 | Lab self-test | Each lab's reference solution scores 100 and each wrong answer fails, on real clusters | `.github/workflows/labs.yml` | Changed labs on PRs, all labs nightly |
 
 ## Running it locally
