@@ -90,6 +90,13 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  */
 export const TOOLS_LIMITS: { SecurityOpt: string[]; PidsLimit: number } = { SecurityOpt: ["no-new-privileges"], PidsLimit: 1024 };
 
+/** What a node prints when a kubeadm step failed on it: the kubelet's and containerd's recent errors, the containers. */
+const KUBEADM_FAILURE_DIAGNOSTICS = [
+  "echo '--- kubelet errors'; journalctl -u kubelet --no-pager -o cat 2>&1 | grep -E '^[EF][0-9]' | grep -v 'mirror pod\\|not found' | tail -n 12 | cut -c1-400",
+  "echo '--- containerd errors'; journalctl -u containerd --no-pager -o cat 2>&1 | grep -iE 'level=(error|fatal)' | tail -n 12 | cut -c1-400",
+  "echo '--- containers'; crictl ps -a 2>&1 | head -n 12",
+].join("; ");
+
 export class DockerProvider implements LabProvider {
   readonly name = "local-docker";
   private readonly docker: Docker;
@@ -286,11 +293,11 @@ export class DockerProvider implements LabProvider {
       const run = async (id: string, script: string, what: string, stdin?: string) => {
         const out = await this.execRaw(id, ["bash", "-c", script], { timeoutMs: 300_000, ...(stdin !== undefined ? { stdin } : {}) });
         if (out.exitCode !== 0) {
-          // A kubeadm step that fails usually fails on the kubelet: its last words say why.
+          // A kubeadm step that fails usually fails on the kubelet or the container runtime: their last errors say why.
           const kubelet = what.startsWith("kubeadm")
-            ? (await this.execRaw(id, ["bash", "-c", "journalctl -u kubelet --no-pager -n 25 -o cat 2>&1 | cut -c1-300"], { timeoutMs: 15_000 }).catch(() => ({ output: "" }))).output.trim()
+            ? (await this.execRaw(id, ["bash", "-c", KUBEADM_FAILURE_DIAGNOSTICS], { timeoutMs: 15_000 }).catch(() => ({ output: "" }))).output.trim()
             : "";
-          throw new Error(`${what} failed on cluster ${name}: ${out.output.trim().slice(-800)}${kubelet ? `\nkubelet:\n${kubelet.slice(-2500)}` : ""}`);
+          throw new Error(`${what} failed on cluster ${name}: ${out.output.trim().slice(-800)}${kubelet ? `\n${kubelet.slice(-4000)}` : ""}`);
         }
         return out.output;
       };
