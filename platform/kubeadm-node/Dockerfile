@@ -134,7 +134,7 @@ rm -rf /tmp/kb "$KB"
 GV="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_RELEASE}/${GVISOR_ARCH}/gvisor.tar.bz2"
 get -o gvisor.tar.bz2 "$GV"
 echo "$(get "${GV}.sha512" | cut -d' ' -f1)  gvisor.tar.bz2" | sha512sum -c -
-tar -xjf gvisor.tar.bz2 -C /usr/local/bin runsc containerd-shim-runsc-v1
+tar -xjf gvisor.tar.bz2 -C /usr/local/bin runsc containerd-shim-runsc-v1 gvisor-bin
 rm -f gvisor.tar.bz2
 /usr/local/lib/trivy/trivy --version >/dev/null && kube-bench version >/dev/null && runsc --version >/dev/null
 SH
