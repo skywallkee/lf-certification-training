@@ -242,3 +242,47 @@ export function nodeContainerOptions(opts: {
     NetworkingConfig: { EndpointsConfig: { [opts.network]: { Aliases: opts.aliases } } },
   };
 }
+
+/** Label of a microVM node container (`vm: true`): its commands run in the VM, through `lfct-vm-exec`. */
+export const LABEL_VM = "lfct.vm";
+
+/**
+ * How a microVM node container is created (platform/kubeadm-vm, ADR 0043). Privileged, for /dev/kvm, the tap
+ * devices and the traffic redirect that give the VM the container's address. The container's bind mounts reach
+ * the VM over 9p at the same paths (LFCT_VM_SHARES); the VM's disk overlay sits on an anonymous volume.
+ */
+export function vmNodeContainerOptions(opts: {
+  containerName: string;
+  hostname: string;
+  image: string;
+  network: string;
+  aliases: string[];
+  labels: Record<string, string>;
+  binds: string[];
+  memoryMb: number;
+}): Docker.ContainerCreateOptions {
+  const shares = opts.binds.map((bind) => {
+    const [, path, mode] = bind.split(":");
+    return `${path}:${mode === "ro" ? "ro" : "rw"}`;
+  });
+  return {
+    name: opts.containerName,
+    Hostname: opts.hostname,
+    Image: opts.image,
+    Env: [`LFCT_VM_MEMORY_MB=${opts.memoryMb}`, `LFCT_VM_SHARES=${shares.join(" ")}`],
+    Labels: { ...opts.labels, [LABEL_VM]: "true" },
+    Volumes: { "/var/lib/lfct-vm": {} },
+    HostConfig: {
+      Privileged: true,
+      SecurityOpt: ["seccomp=unconfined", "apparmor=unconfined"],
+      Binds: opts.binds,
+      NetworkMode: opts.network,
+    },
+    NetworkingConfig: { EndpointsConfig: { [opts.network]: { Aliases: opts.aliases } } },
+  };
+}
+
+/** The `docker exec` command line that runs `cmd` in a microVM node's VM, with `env` set (ssh carries no environment). */
+export function vmExecCommand(cmd: string[], env?: string[]): string[] {
+  return ["lfct-vm-exec", ...(env && env.length > 0 ? ["env", ...env] : []), ...cmd];
+}

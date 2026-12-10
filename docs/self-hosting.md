@@ -354,6 +354,12 @@ plane counts 2 and every two worker nodes count 1, so the largest lab cluster (k
 2 GB under load) counts 3. With the defaults, two of those run side by side. The kubeadm node image is built with
 the rest by `docker compose up --build`; the first build downloads about 2.5 GB.
 
+**AppArmor labs (CKS)** boot their nodes as small virtual machines with a kernel of their own (`vm: true`,
+[ADR 0043](adr/0043-microvm-nodes-for-kubeadm-labs.md)), since CentOS and RHEL kernels have no AppArmor. They need
+KVM on the host (`ls -l /dev/kvm`; on a machine that is itself a VM, nested virtualisation) and their node image,
+which `up --build` skips: build it once with `docker compose build kubeadm-vm` (about 5 minutes and 3.5 GB). Each
+such node holds 2 GB (`LAB_VM_MEMORY_MB`) and counts 3 units.
+
 Each learner's lab time and mock exams are limited in the app, not in `.env`: Admin > Users sets the default for
 everyone (300 lab minutes and 5 mock exams a day to start) and, per user, their own limit: unlimited, or a number
 per day, week or month (UTC; weeks start on Monday).

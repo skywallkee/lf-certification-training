@@ -97,6 +97,12 @@ export function loadConfig() {
       toolsImage: process.env.LAB_TOOLS_IMAGE ?? "lfct-lab-tools:local",
       /** The node image of kubeadm clusters, built from platform/kubeadm-node (docker compose build kubeadm-node). */
       kubeadmImage: process.env.LAB_KUBEADM_IMAGE ?? "lfct-kubeadm-node:local",
+      /**
+       * The microVM node image of kubeadm clusters with `vm: true`, built from platform/kubeadm-vm (docker compose
+       * build kubeadm-vm) on top of the node image (ADR 0043), and the memory each such node's VM gets.
+       */
+      kubeadmVmImage: process.env.LAB_KUBEADM_VM_IMAGE ?? "lfct-kubeadm-vm:local",
+      vmMemoryMb: int("LAB_VM_MEMORY_MB", 2048),
       /** The load balancer in front of a kubeadm cluster with `loadBalancer: true` (pulled like a lab image). */
       loadBalancerImage: process.env.LAB_LOAD_BALANCER_IMAGE ?? "haproxy:3.2-alpine",
       /**

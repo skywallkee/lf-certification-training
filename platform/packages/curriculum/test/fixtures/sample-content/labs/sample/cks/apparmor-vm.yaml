@@ -1,0 +1,79 @@
+# Sample lab (mock content for building and testing the app, not study material). It proves the microVM node type
+# (`vm: true`, ADR 0043): the node boots its own Ubuntu kernel with AppArmor, whatever the host runs, so a profile
+# loads on the node and the container runtime confines pods with it.
+id: sample-cks-apparmor-vm
+mock: true
+title: "Sample lab: AppArmor on a virtual machine node"
+summary: "Load an AppArmor profile on a node that runs its own kernel, confine a pod with it, and see the runtime's default profile on every other pod."
+tier: 2
+minutes: 15
+competencies:
+  - cks/system-hardening/appropriately-kernel-hardening-tools-such
+docs:
+  - title: "Kubernetes docs: Restrict a Container's Access to Resources with AppArmor"
+    url: https://kubernetes.io/docs/tutorials/security/apparmor/
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+    vm: true
+images: [busybox:1.37]
+setup: |
+  until kubectl -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl -n default run plain --image=busybox:1.37 --command -- sleep 3600
+  ssh controlplane 'cat > /etc/apparmor.d/lfct-deny-write' <<'PROFILE'
+  #include <tunables/global>
+  profile lfct-deny-write flags=(attach_disconnected) {
+    #include <abstractions/base>
+    file,
+    deny /** w,
+  }
+  PROFILE
+solution: |
+  ssh controlplane sudo apparmor_parser -r /etc/apparmor.d/lfct-deny-write
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: hardened, namespace: default }
+  spec:
+    securityContext:
+      appArmorProfile: { type: Localhost, localhostProfile: lfct-deny-write }
+    containers: [{ name: c, image: busybox:1.37, command: [sleep, "3600"] }]
+  YAML
+tasks:
+  - id: confine
+    title: Confine a pod with AppArmor
+    weight: 100
+    body: |
+      Load the AppArmor profile in `/etc/apparmor.d/lfct-deny-write` on `controlplane`, then run the pod `hardened`
+      (busybox, `sleep 3600`) in it. The pod `plain` shows what a pod gets without a profile of its own.
+    checks:
+      - id: node-kernel
+        description: The node's own kernel runs AppArmor, and the runtime confines plain pods with its default profile
+        wait: 60s
+        script: |
+          [ "$(ssh controlplane cat /sys/module/apparmor/parameters/enabled)" = Y ]
+          kubectl exec plain -- cat /proc/1/attr/current | grep cri-containerd.apparmor.d >/dev/null
+      - id: profile-confines
+        description: The pod hardened runs in lfct-deny-write and cannot write files
+        wait: 60s
+        script: |
+          if [ "$(kubectl get pod hardened -o jsonpath='{.status.phase}')" != Running ]; then
+            kubectl describe pod hardened | tail -n 15
+            exit 1
+          fi
+          kubectl exec hardened -- cat /proc/1/attr/current | grep lfct-deny-write >/dev/null
+          [ "$(kubectl exec hardened -- sh -c 'touch /tmp/x 2>/dev/null && echo wrote || echo denied')" = denied ]
+wrong:
+  - title: The pod without loading the profile first
+    fails: profile-confines
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata: { name: hardened, namespace: default }
+      spec:
+        securityContext:
+          appArmorProfile: { type: Localhost, localhostProfile: lfct-deny-write }
+        containers: [{ name: c, image: busybox:1.37, command: [sleep, "3600"] }]
+      YAML
