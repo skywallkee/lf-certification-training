@@ -15,7 +15,9 @@
 #   - the security tools of the CKS labs, installed and switched off: Falco (systemd unit falco-modern-bpf, not
 #     enabled), gVisor (the runsc runtime handler in containerd, for a RuntimeClass), AppArmor's apparmor_parser,
 #     Trivy (a wrapper that reads the shared vulnerability database the controller mounts, see ADR 0040) and kube-bench with
-#     its CIS benchmark files.
+#     its CIS benchmark files;
+#   - lfct-labsvc, the services some CKS labs start: an ImagePolicyWebhook backend and a cloud-style instance
+#     metadata service on 169.254.169.254 (ADR 0042).
 #
 # The two versions must be tags of kindest/node, one minor version apart.
 # Behind a TLS-inspecting proxy, pass its CA as a build secret:
@@ -30,6 +32,8 @@ ARG FALCO_VERSION=0.45.2
 # CILIUM_VERSION and CILIUM_IMAGES name the same version and images).
 ARG CILIUM_VERSION=v1.20.5
 ARG HELM_IMAGE=alpine/helm:4.3.3
+# Go for lfct-labsvc (labsvc/), the lab services the node runs on demand: standard library only, so no module download.
+ARG GO_IMAGE=golang:1.27-alpine
 
 # --- Cilium: the release's chart rendered for a kubeadm lab cluster -------------------------------------------------
 FROM ${HELM_IMAGE} AS cilium
@@ -59,6 +63,12 @@ grep -q "image: \"quay.io/cilium/cilium:${CILIUM_VERSION}\"" "/cilium-${CILIUM_V
 SH
 
 # --- Falco: binary, rules and its container plugin -----------------------------------------------------------------
+# --- lfct-labsvc: ImagePolicyWebhook backend and instance metadata service, tested while it is built ----------------
+FROM ${GO_IMAGE} AS labsvc
+WORKDIR /src
+COPY labsvc/ ./
+RUN CGO_ENABLED=0 go test ./... && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /lfct-labsvc .
+
 FROM falcosecurity/falco:${FALCO_VERSION} AS falco
 
 # --- The next minor version: its binaries and its control plane images -------------------------------------------
@@ -196,6 +206,11 @@ COPY --chmod=0644 falco-modern-bpf.service /etc/systemd/system/falco-modern-bpf.
 COPY --chmod=0644 lfct-securityfs.service /etc/systemd/system/lfct-securityfs.service
 # Trivy with the lab defaults: the shared database, never a download (ADR 0040).
 COPY --chmod=0755 trivy-wrapper.sh /usr/local/bin/trivy
+# The lab services, off until a lab starts them (ADR 0042): `systemctl start lfct-image-policy` (ImagePolicyWebhook
+# backend on https://localhost:8443/image_policy) and `systemctl start lfct-metadata` (metadata on 169.254.169.254).
+COPY --from=labsvc /lfct-labsvc /usr/local/bin/lfct-labsvc
+COPY --chmod=0644 lfct-image-policy.service lfct-metadata.service /etc/systemd/system/
+COPY --chmod=0755 metadata-netns.sh /usr/local/lib/lfct/metadata-netns
 # The package's alias, `falco`, exists only once the unit is enabled; the link makes `systemctl start falco` work
 # while the unit stays off.
 RUN ln -s falco-modern-bpf.service /etc/systemd/system/falco.service && systemctl enable lfct-securityfs.service >/dev/null && falco --version >/dev/null

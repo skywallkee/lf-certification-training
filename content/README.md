@@ -505,6 +505,8 @@ The CKS tools are installed in the images and switched off until a lab uses them
 | Trivy 0.77 | kubeadm nodes, workstation, grader | Reads one shared vulnerability database. On a node, `trivy image --image-src containerd` scans the lab's preloaded images (set `CONTAINERD_NAMESPACE=k8s.io`). |
 | bom 0.8, Cilium CLI 0.20 | workstation, grader | `bom generate` writes SPDX SBOMs (bom's docs are on the exam's list); `cilium status` and `cilium encryption status` read a `cni: cilium` cluster. |
 | Kyverno 1.20, Gatekeeper 3.24 | workstation, grader | Release manifests in `/opt/policy-engines`; install with `kubectl apply --server-side -f` (Kyverno's CRDs are too big for a client-side apply). Kyverno 1.20 runs only its CEL policy types (`ValidatingPolicy` and the others in `policies.kyverno.io`); a `ClusterPolicy` is refused. List their images in the lab: `ghcr.io/kyverno/{kyverno,kyvernopre,background-controller,cleanup-controller,reports-controller}:v1.20.0` and `openpolicyagent/gatekeeper:v3.24.0`. |
+| ImagePolicyWebhook backend (`lfct-labsvc`) | every kubeadm node | `systemctl start lfct-image-policy` on `controlplane`: HTTPS on `localhost:8443/image_policy`, certificate (its own CA) in `/etc/kubernetes/image-policy/webhook.crt`, made on the first start. It reads `/etc/kubernetes/image-policy/rules` on every request: one `deny <regexp>` or `allow <regexp>` per line, matched against each image, first match wins, no match allows. The lab writes the admission configuration and its kubeconfig; the API server needs a hostPath mount for that folder ([ADR 0042](../docs/adr/0042-lab-services-image-policy-webhook-and-metadata.md)). |
+| Instance metadata (`lfct-labsvc`) | every kubeadm node | `systemctl start lfct-metadata` on each node: AWS-style `/latest/meta-data/` (with fake IAM credentials under `iam/security-credentials/`) on `169.254.169.254`, in a network namespace of its own, so that Cilium and NetworkPolicies see an outside host. It answers on `169.254.169.10` too, an outside address a lab can leave open. |
 | syft, cosign, Kubesec, KubeLinter | workstation, grader | Offline: Kubesec reads the Kubernetes JSON schemas baked into the image. cosign signs without a transparency log with `--use-signing-config=false --tlog-upload=false` and verifies with `--insecure-ignore-tlog=true`. |
 
 **Trivy's database** is about 2 GB, so the controller keeps one copy in the Docker volume `lfct-trivy-db` and mounts it
@@ -515,10 +517,11 @@ by default; a database that changes less often keeps scan results, and so checks
 `trivy` command is a wrapper with these defaults; a check should still ask for an outcome that a newer database
 cannot change (a package is gone, a CRITICAL count dropped to zero), never an exact number of findings.
 
-Four fixture labs prove every tool:
+Five fixture labs prove every tool:
 [`workstation-tools.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/workstation-tools.yaml),
 [`node-tools.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/node-tools.yaml),
-[`cilium.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/cilium.yaml) and
+[`cilium.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/cilium.yaml),
+[`node-services.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/node-services.yaml) and
 [`policy-engines.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/policy-engines.yaml).
 
 **The docs pane** serves every site the CKS exam allows besides Kubernetes and Helm: Falco, etcd, Cilium, Istio,
