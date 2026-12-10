@@ -421,6 +421,9 @@ export class DockerProvider implements LabProvider {
             `export KUBECONFIG=$HOME/.kube/clusters/${name}.yaml; kubectl -n kube-system rollout status deployment/traefik --timeout=5s >/dev/null 2>&1 && kubectl wait --for=condition=Accepted gatewayclass/traefik --timeout=5s >/dev/null 2>&1`,
             300_000,
             `the ingress controller of ${name} did not start`,
+            "grader",
+            // What Traefik's install got to, so a failed boot says why.
+            `export KUBECONFIG=$HOME/.kube/clusters/${name}.yaml; kubectl -n kube-system get pods,jobs --no-headers 2>&1 | grep -Ei 'traefik|helm' ; kubectl get gatewayclass --no-headers 2>&1`,
           ),
         ),
       );
