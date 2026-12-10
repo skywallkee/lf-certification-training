@@ -20,6 +20,12 @@ ip addr replace 10.255.0.2/30 dev eth1
 hostname "$host"
 printf '%s\n' "$host" > /etc/hostname
 printf '%s\n' '127.0.0.1 localhost' '::1 localhost ip6-localhost ip6-loopback' "${ip%/*} $host" > /etc/hosts
+# containerd's OCI hook from kind (mount-product-files.sh) copies these into every container; kind's entrypoint,
+# which a VM does not run, writes them. The VM's own DMI values are already unique.
+mkdir -p /kind
+cat /sys/class/dmi/id/product_name > /kind/product_name 2>/dev/null || echo kvm > /kind/product_name
+cat /sys/class/dmi/id/product_uuid > /kind/product_uuid 2>/dev/null || cat /proc/sys/kernel/random/uuid > /kind/product_uuid
+
 # The container forwards DNS to Docker's resolver, which knows the lab's names (controlplane, node01, the cluster).
 rm -f /etc/resolv.conf
 printf '%s\n' 'nameserver 10.255.0.1' > /etc/resolv.conf
