@@ -153,9 +153,9 @@ describe("content in the repository", { timeout: 30_000 }, () => {
     ]);
   });
 
-  it("loads the eight fixture labs, one of them with three clusters, with weights adding up to 100 and a reference solution", async () => {
+  it("loads the ten fixture labs, one of them with three clusters, with weights adding up to 100 and a reference solution", async () => {
     const labs = (await loadContent(curriculum, { testFixtures: true })).labs.filter((l) => l.kind === "lab" && l.mock);
-    expect(labs.map((l) => l.cert).sort()).toEqual(["CKA", "CKA", "CKA", "CKA", "CKAD", "CKNE", "CKS", "CKS"]);
+    expect(labs.map((l) => l.cert).sort()).toEqual(["CKA", "CKA", "CKA", "CKA", "CKAD", "CKNE", "CKS", "CKS", "CKS", "CKS"]);
     const multi = labs.find((l) => l.id === "sample-cka-three-clusters")!;
     expect(multi.clusters).toEqual(["c1", "c2", "c3"]);
     expect(multi.tasks.map((t) => t.cluster)).toEqual(["c1", "c2", "c3"]);
@@ -196,6 +196,9 @@ describe("content in the repository", { timeout: 30_000 }, () => {
     expect(clusterSpecs({ clusters: [ClusterSpecSchema.parse({ name: "k8s", type: "kubeadm", workers: 1 })] })).toEqual({ k8s: { type: "kubeadm", workers: 1 } });
     expect(ClusterSpecSchema.safeParse({ name: "k8s", workers: 1, bare: 1 }).success).toBe(false);
     expect(ClusterSpecSchema.safeParse({ name: "k8s", type: "kubeadm", workers: 1, bare: 3 }).success).toBe(false);
+    expect(clusterSpecs({ clusters: [ClusterSpecSchema.parse({ name: "k8s", type: "kubeadm", workers: 1, cni: "cilium" })] })).toEqual({ k8s: { type: "kubeadm", workers: 1, cni: "cilium" } });
+    expect(ClusterSpecSchema.safeParse({ name: "k8s", workers: 1, cni: "cilium" }).success).toBe(false);
+    expect(ClusterSpecSchema.safeParse({ name: "k8s", type: "kubeadm", workers: 1, cni: "calico" }).success).toBe(false);
     expect(isBareCluster({ type: "kubeadm", workers: 1, bare: 2 })).toBe(true);
     expect(isBareCluster({ type: "kubeadm", workers: 2, bare: 2 })).toBe(false);
     expect(isBareCluster({ type: "kubeadm", workers: 0 })).toBe(false);

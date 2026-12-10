@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseAllDocuments } from "yaml";
 import { METRICS_SERVER_IMAGE, TRAEFIK_IMAGE } from "../src/config.ts";
 import { describeClusters, k3sDisabledAddons, mirrorReference, qualifiedImage } from "../src/provider/docker.ts";
-import { AUTHORIZE_KEY_SCRIPT, bareNodeScript, initScript, joinScript, kubeadmConfig, loadBalancerConfig, nodeContainerOptions, POD_SUBNET, STARTER_CONFIG, STARTER_CONFIG_PATH } from "../src/provider/kubeadm.ts";
+import { AUTHORIZE_KEY_SCRIPT, bareNodeScript, ciliumScript, initScript, joinScript, kubeadmConfig, loadBalancerConfig, nodeContainerOptions, POD_SUBNET, STARTER_CONFIG, STARTER_CONFIG_PATH } from "../src/provider/kubeadm.ts";
 
 describe("qualifiedImage", () => {
   it("names images the way containerd lists them", () => {
@@ -54,6 +54,10 @@ describe("kubeadm clusters", () => {
   it("lets pods onto the control plane node only when the cluster has no workers", () => {
     expect(initScript({ cluster: "k8s", nodeName: "controlplane", workers: 0 })).toContain("taint nodes controlplane node-role.kubernetes.io/control-plane:NoSchedule-");
     expect(initScript({ cluster: "k8s", nodeName: "controlplane", workers: 2 })).not.toContain("taint nodes");
+    // kindnet unless the cluster asks for Cilium, which goes in later, once every node holds its images.
+    expect(initScript({ cluster: "k8s", nodeName: "controlplane", workers: 1 })).toContain("default-cni.yaml");
+    expect(initScript({ cluster: "k8s", nodeName: "controlplane", workers: 1, cni: "cilium" })).not.toContain("default-cni.yaml");
+    expect(ciliumScript("v1.20.5")).toContain("apply -f /opt/cni-manifests/cilium-v1.20.5.yaml");
   });
 
   it("hands the admin kubeconfig over under the names the tools image expects, in one move", () => {

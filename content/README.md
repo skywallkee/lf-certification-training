@@ -478,6 +478,14 @@ clusters:
   ([`labs/cka/154-three-control-planes-behind-one-address.yaml`](labs/cka/154-three-control-planes-behind-one-address.yaml)).
   The load balancer has no shell; the scenario describes it.
 
+**Labs that need NetworkPolicies enforced** (kindnet, the default pod network, ignores them), Cilium's L7 policies or
+its WireGuard encryption give a kubeadm cluster `cni: cilium`. The controller loads Cilium's images into every node
+and applies the manifest the node image carries (`/opt/cni-manifests/cilium-v1.20.5.yaml`, rendered from the release
+chart with kube-proxy kept and Hubble without TLS) once the nodes have joined; the lab lists only its own images.
+Cilium's settings live in the ConfigMap `cilium-config` of `kube-system` (`enable-wireguard: "true"`, then restart
+the `cilium` DaemonSet), and `cilium-dbg` runs in the agent pods (container `cilium-agent`).
+[`cilium.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/cilium.yaml) shows all three.
+
 Two fixture labs show both types end to end:
 [`two-workers.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cka/two-workers.yaml) and
 [`kubeadm-nodes.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cka/kubeadm-nodes.yaml).
@@ -495,6 +503,8 @@ The CKS tools are installed in the images and switched off until a lab uses them
 | AppArmor (`apparmor_parser`) | every kubeadm node | Only on a host whose kernel has AppArmor (Ubuntu, Debian, GitHub's runners; not CentOS or RHEL). A profile is loaded into the host's kernel, which all sessions share, so give each lab's profile a name of its own. |
 | kube-bench 0.17 | every kubeadm node | `kube-bench run --targets master` on `controlplane`; benchmark files in `/etc/kube-bench/cfg`. |
 | Trivy 0.77 | kubeadm nodes, workstation, grader | Reads one shared vulnerability database. On a node, `trivy image --image-src containerd` scans the lab's preloaded images (set `CONTAINERD_NAMESPACE=k8s.io`). |
+| bom 0.8, Cilium CLI 0.20 | workstation, grader | `bom generate` writes SPDX SBOMs (bom's docs are on the exam's list); `cilium status` and `cilium encryption status` read a `cni: cilium` cluster. |
+| Kyverno 1.20, Gatekeeper 3.24 | workstation, grader | Release manifests in `/opt/policy-engines`; install with `kubectl apply --server-side -f` (Kyverno's CRDs are too big for a client-side apply). Kyverno 1.20 runs only its CEL policy types (`ValidatingPolicy` and the others in `policies.kyverno.io`); a `ClusterPolicy` is refused. List their images in the lab: `ghcr.io/kyverno/{kyverno,kyvernopre,background-controller,cleanup-controller,reports-controller}:v1.20.0` and `openpolicyagent/gatekeeper:v3.24.0`. |
 | syft, cosign, Kubesec, KubeLinter | workstation, grader | Offline: Kubesec reads the Kubernetes JSON schemas baked into the image. cosign signs without a transparency log with `--use-signing-config=false --tlog-upload=false` and verifies with `--insecure-ignore-tlog=true`. |
 
 **Trivy's database** is about 2 GB, so the controller keeps one copy in the Docker volume `lfct-trivy-db` and mounts it
@@ -505,9 +515,16 @@ by default; a database that changes less often keeps scan results, and so checks
 `trivy` command is a wrapper with these defaults; a check should still ask for an outcome that a newer database
 cannot change (a package is gone, a CRITICAL count dropped to zero), never an exact number of findings.
 
-Two fixture labs prove every tool:
-[`workstation-tools.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/workstation-tools.yaml) and
-[`node-tools.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/node-tools.yaml).
+Four fixture labs prove every tool:
+[`workstation-tools.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/workstation-tools.yaml),
+[`node-tools.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/node-tools.yaml),
+[`cilium.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/cilium.yaml) and
+[`policy-engines.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/policy-engines.yaml).
+
+**The docs pane** serves every site the CKS exam allows besides Kubernetes and Helm: Falco, etcd, Cilium, Istio,
+bom (`kubernetes-sigs.github.io`) and the NGINX ingress controller (`kubernetes.github.io`). Link a lab's `docs` to
+them as usual. A self-hosted server serves only the sites it has a port for (Kubernetes and Helm); the others open in
+a new window there.
 
 ### The theme
 

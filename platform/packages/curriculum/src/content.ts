@@ -223,8 +223,14 @@ export const ClusterSpecSchema = z
      * cluster is built with that name as its `controlPlaneEndpoint`, so more control plane nodes can join.
      */
     loadBalancer: z.boolean().optional(),
+    /**
+     * kubeadm only: the pod network the cluster boots with. Unset, kindnet (light, no NetworkPolicy enforcement);
+     * `cilium` for labs that need NetworkPolicies enforced, Cilium's L7 policies or its WireGuard encryption (CKS).
+     * The controller loads Cilium's images into the nodes by itself; the lab does not list them.
+     */
+    cni: z.enum(["cilium"]).optional(),
   })
-  .refine((c) => c.type === "kubeadm" || (c.bare === undefined && c.loadBalancer === undefined), "bare and loadBalancer need type: kubeadm")
+  .refine((c) => c.type === "kubeadm" || (c.bare === undefined && c.loadBalancer === undefined && c.cni === undefined), "bare, loadBalancer and cni need type: kubeadm")
   .refine((c) => (c.bare ?? 0) <= c.workers + 1, "bare cannot be more than the cluster's nodes (workers + 1)");
 
 type ClusterEntry = string | z.infer<typeof ClusterSpecSchema>;
@@ -246,7 +252,7 @@ export function clusterSpecs(lab: { clusters: readonly ClusterEntry[] }): Record
       clusterName(c),
       typeof c === "string"
         ? { type: "k3s" as const, workers: 0 }
-        : { type: c.type, workers: c.workers, ...(c.bare ? { bare: c.bare } : {}), ...(c.loadBalancer ? { loadBalancer: true } : {}) },
+        : { type: c.type, workers: c.workers, ...(c.bare ? { bare: c.bare } : {}), ...(c.loadBalancer ? { loadBalancer: true } : {}), ...(c.cni ? { cni: c.cni } : {}) },
     ]),
   );
 }

@@ -4,7 +4,21 @@
  * under a `<site>.localhost` host name (browsers resolve every `*.localhost` name to this machine), or on a port
  * of its own on a self-hosted server, and drops the headers that block framing. Only these sites are served.
  */
-export const DEFAULT_DOCS_HOSTS = ["kubernetes.io", "helm.sh"] as const;
+/**
+ * Kubernetes and Helm (CKA, CKAD), and the other sites the CKS exam allows: Falco, etcd, Cilium, Istio, bom
+ * (kubernetes-sigs.github.io) and the NGINX ingress controller (kubernetes.github.io). A self-hosted server with one
+ * port per site serves only the sites it has ports for (compose.selfhost.yaml); the rest open in a new window.
+ */
+export const DEFAULT_DOCS_HOSTS = [
+  "kubernetes.io",
+  "helm.sh",
+  "falco.org",
+  "etcd.io",
+  "docs.cilium.io",
+  "istio.io",
+  "kubernetes-sigs.github.io",
+  "kubernetes.github.io",
+] as const;
 
 /** Parses a comma-separated host list, falling back to the defaults. */
 export function parseDocsHosts(raw: string | undefined): string[] {

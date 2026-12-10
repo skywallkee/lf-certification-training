@@ -26,6 +26,38 @@ ARG NEXT_KUBERNETES_VERSION=v1.37.0
 # Falco comes out of its own image on Docker Hub: the binary links only glibc, which the node has.
 ARG FALCO_VERSION=0.45.2
 
+# Cilium's chart, rendered once here into the manifest a cluster with `cni: cilium` applies (lab-controller config.ts
+# CILIUM_VERSION and CILIUM_IMAGES name the same version and images).
+ARG CILIUM_VERSION=v1.20.5
+ARG HELM_IMAGE=alpine/helm:4.3.3
+
+# --- Cilium: the release's chart rendered for a kubeadm lab cluster -------------------------------------------------
+FROM ${HELM_IMAGE} AS cilium
+ARG CILIUM_VERSION
+# Images by tag (the controller loads them by tag; nodes are offline), never pulled, and no Hubble TLS (helm would
+# bake one random CA into the image). kube-proxy stays: Cilium runs beside it, as on most exam clusters.
+RUN --mount=type=secret,id=extra_ca,required=false <<'SH'
+set -eu
+[ -s /run/secrets/extra_ca ] && export GIT_SSL_CAINFO=/run/secrets/extra_ca
+for attempt in 1 2 3 4; do
+  rm -rf /src
+  git clone -q --depth 1 --filter=blob:none --sparse --branch "${CILIUM_VERSION}" https://github.com/cilium/cilium.git /src \
+    && git -C /src sparse-checkout set install/kubernetes/cilium && break
+  [ "$attempt" -lt 4 ] || exit 1
+  sleep $((attempt * 5))
+done
+helm template cilium /src/install/kubernetes/cilium --namespace kube-system \
+  --set ipam.mode=kubernetes \
+  --set operator.replicas=1 \
+  --set hubble.tls.enabled=false \
+  --set image.useDigest=false --set image.pullPolicy=IfNotPresent \
+  --set operator.image.useDigest=false --set operator.image.pullPolicy=IfNotPresent \
+  --set envoy.image.useDigest=false --set envoy.image.pullPolicy=IfNotPresent \
+  > "/cilium-${CILIUM_VERSION}.yaml"
+grep -q "image: \"quay.io/cilium/cilium:${CILIUM_VERSION}\"" "/cilium-${CILIUM_VERSION}.yaml"
+! grep -E 'image: .*@sha256' "/cilium-${CILIUM_VERSION}.yaml"
+SH
+
 # --- Falco: binary, rules and its container plugin -----------------------------------------------------------------
 FROM falcosecurity/falco:${FALCO_VERSION} AS falco
 
@@ -189,6 +221,10 @@ sed 's#image: ghcr.io/flannel-io/#image: docker.io/flannel/#' /tmp/flannel.yml >
 rm -f /tmp/calico.yaml /tmp/flannel.yml
 ! grep -E 'image: (quay|ghcr)\.io' /opt/cni-manifests/*
 SH
+# Cilium, for clusters with `cni: cilium` (the controller applies it) and for labs that install it by hand. Its
+# images stay on quay.io: Docker Hub lacks cilium-envoy.
+ARG CILIUM_VERSION
+COPY --from=cilium /cilium-${CILIUM_VERSION}.yaml /opt/cni-manifests/
 
 # The local package repository. Each minor version has a folder shaped like the real one
 # (pkgs.k8s.io/core:/stable:/v1.36/deb/), and /etc/apt/sources.list.d/kubernetes.list points at this version's

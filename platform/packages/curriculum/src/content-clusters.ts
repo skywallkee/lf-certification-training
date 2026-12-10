@@ -8,6 +8,8 @@ export interface ClusterSpec {
   bare?: number;
   /** kubeadm only: an HAProxy in front of every node's API server answers to the cluster's name. */
   loadBalancer?: boolean;
+  /** kubeadm only: the pod network, when it is not kindnet. */
+  cni?: "cilium";
 }
 
 /** The node names of one cluster, control plane first. See ClusterSpecSchema for the naming. */

@@ -1,0 +1,143 @@
+# Sample lab (mock content for building and testing the app, not study material). It proves the policy engines of
+# the lab tools image: Kyverno and Gatekeeper installed offline from the release manifests in /opt/policy-engines,
+# with the images the lab lists (Kyverno's from ghcr.io).
+id: sample-cks-policy-engines
+mock: true
+title: "Sample lab: admission policies with Kyverno and Gatekeeper"
+summary: "Install Kyverno and Gatekeeper from their release manifests, refuse :latest images in one namespace, and require a team label on new namespaces."
+tier: 2
+minutes: 20
+competencies:
+  - cks/supply-chain-security/secure-supply-chain-permitted-registries
+  - cks/minimize-microservice-vulnerabilities/appropriate-pod-security-standards
+docs:
+  - title: "Kyverno docs: Migrating to CEL policies"
+    url: https://kyverno.io/docs/guides/migration-to-cel/
+  - title: "Gatekeeper docs: How to use Gatekeeper"
+    url: https://open-policy-agent.github.io/gatekeeper/website/docs/howto/
+images:
+  - busybox:1.37
+  - ghcr.io/kyverno/kyverno:v1.20.0
+  - ghcr.io/kyverno/kyvernopre:v1.20.0
+  - ghcr.io/kyverno/background-controller:v1.20.0
+  - ghcr.io/kyverno/cleanup-controller:v1.20.0
+  - ghcr.io/kyverno/reports-controller:v1.20.0
+  - openpolicyagent/gatekeeper:v3.24.0
+setup: |
+  until kubectl -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl create namespace payments
+solution: |
+  # Kyverno's CRDs are too big for a client-side apply.
+  kubectl apply --server-side -f /opt/policy-engines/kyverno-v1.20.0.yaml >/dev/null
+  kubectl apply -f /opt/policy-engines/gatekeeper-v3.24.0.yaml >/dev/null
+  kubectl -n gatekeeper-system scale deployment gatekeeper-controller-manager --replicas=1
+  kubectl -n kyverno wait --for=condition=Available deployment --all --timeout=300s
+  kubectl -n gatekeeper-system wait --for=condition=Available deployment --all --timeout=300s
+  kubectl apply -f - <<'YAML'
+  apiVersion: policies.kyverno.io/v1
+  kind: ValidatingPolicy
+  metadata: { name: no-latest }
+  spec:
+    validationActions: [Deny]
+    matchConstraints:
+      namespaceSelector:
+        matchLabels: { kubernetes.io/metadata.name: payments }
+      resourceRules:
+        - apiGroups: [""]
+          apiVersions: [v1]
+          operations: [CREATE, UPDATE]
+          resources: [pods]
+    validations:
+      - expression: "!object.spec.containers.exists(c, c.image.endsWith(':latest'))"
+        message: "Images in payments need a pinned tag."
+  ---
+  apiVersion: templates.gatekeeper.sh/v1
+  kind: ConstraintTemplate
+  metadata: { name: k8srequiredlabels }
+  spec:
+    crd:
+      spec:
+        names: { kind: K8sRequiredLabels }
+        validation:
+          openAPIV3Schema:
+            type: object
+            properties:
+              labels: { type: array, items: { type: string } }
+    targets:
+      - target: admission.k8s.gatekeeper.sh
+        rego: |
+          package k8srequiredlabels
+          violation[{"msg": msg}] {
+            required := {label | label := input.parameters.labels[_]}
+            provided := {label | input.review.object.metadata.labels[label]}
+            missing := required - provided
+            count(missing) > 0
+            msg := sprintf("missing labels: %v", [missing])
+          }
+  YAML
+  until kubectl get crd k8srequiredlabels.constraints.gatekeeper.sh >/dev/null 2>&1; do sleep 2; done
+  kubectl apply -f - <<'YAML'
+  apiVersion: constraints.gatekeeper.sh/v1beta1
+  kind: K8sRequiredLabels
+  metadata: { name: namespaces-need-team }
+  spec:
+    match:
+      kinds: [{ apiGroups: [""], kinds: [Namespace] }]
+    parameters: { labels: [team] }
+  YAML
+tasks:
+  - id: kyverno
+    title: Pinned tags in payments
+    weight: 50
+    body: |
+      Install Kyverno from `/opt/policy-engines/kyverno-v1.20.0.yaml`, then refuse pods in the namespace `payments`
+      whose image uses the `latest` tag, with a ValidatingPolicy `no-latest` that denies them (Kyverno 1.20 accepts
+      only the CEL policy types of `policies.kyverno.io`; `ClusterPolicy` is read-only there).
+    checks:
+      - id: latest-refused
+        description: A pod with a :latest image is refused in payments, a pinned one is allowed
+        wait: 90s
+        script: |
+          kubectl -n payments run pinned --image=busybox:1.37 --dry-run=server -o name >/dev/null
+          if kubectl -n payments run floating --image=busybox:latest --dry-run=server -o name >/dev/null 2>&1; then exit 1; fi
+  - id: gatekeeper
+    title: Namespaces name their team
+    weight: 50
+    body: |
+      Install Gatekeeper from `/opt/policy-engines/gatekeeper-v3.24.0.yaml` and require the label `team` on every
+      new namespace, with a ConstraintTemplate `k8srequiredlabels` and a constraint `namespaces-need-team`.
+    checks:
+      - id: team-required
+        description: A namespace without a team label is refused, one with it is allowed
+        wait: 90s
+        script: |
+          kubectl create --dry-run=server -o name -f - >/dev/null <<'YAML'
+          apiVersion: v1
+          kind: Namespace
+          metadata: { name: labelled, labels: { team: shop } }
+          YAML
+          if kubectl create namespace unlabelled --dry-run=server -o name >/dev/null 2>&1; then exit 1; fi
+wrong:
+  - title: The policy only audits
+    fails: latest-refused
+    script: |
+      kubectl apply --server-side -f /opt/policy-engines/kyverno-v1.20.0.yaml >/dev/null
+      kubectl -n kyverno wait --for=condition=Available deployment --all --timeout=300s
+      kubectl apply -f - <<'YAML'
+      apiVersion: policies.kyverno.io/v1
+      kind: ValidatingPolicy
+      metadata: { name: no-latest }
+      spec:
+        validationActions: [Audit]
+        matchConstraints:
+          namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: payments }
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: [v1]
+              operations: [CREATE, UPDATE]
+              resources: [pods]
+        validations:
+          - expression: "!object.spec.containers.exists(c, c.image.endsWith(':latest'))"
+            message: "Images in payments need a pinned tag."
+      YAML

@@ -56,7 +56,9 @@ describeDb("discussions against the database", () => {
     expect(verifyUnsubscribe(uParam, tParam, "reminders")).toBeNull();
     const other = Buffer.from("someone-else").toString("base64url");
     expect(verifyUnsubscribe(other, tParam, "discussions")).toBeNull();
-    expect(verifyUnsubscribe(uParam, `${tParam!.slice(0, -1)}A`, "discussions")).toBeNull();
+    // A token with its last character changed (to "A", or to "E" when it already ends in "A": a 32-byte HMAC's last
+    // base64url character is one of 16, so a fixed "A" left the token unchanged 1 time in 16).
+    expect(verifyUnsubscribe(uParam, `${tParam!.slice(0, -1)}${tParam!.endsWith("A") ? "E" : "A"}`, "discussions")).toBeNull();
     expect(verifyUnsubscribe(uParam, "x".repeat(65), "discussions")).toBeNull();
 
     await unsubscribe(u, "reminders");
