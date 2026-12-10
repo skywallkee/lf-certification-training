@@ -153,9 +153,9 @@ describe("content in the repository", { timeout: 30_000 }, () => {
     ]);
   });
 
-  it("loads the six fixture labs, one of them with three clusters, with weights adding up to 100 and a reference solution", async () => {
+  it("loads the eight fixture labs, one of them with three clusters, with weights adding up to 100 and a reference solution", async () => {
     const labs = (await loadContent(curriculum, { testFixtures: true })).labs.filter((l) => l.kind === "lab" && l.mock);
-    expect(labs.map((l) => l.cert).sort()).toEqual(["CKA", "CKA", "CKA", "CKA", "CKAD", "CKNE"]);
+    expect(labs.map((l) => l.cert).sort()).toEqual(["CKA", "CKA", "CKA", "CKA", "CKAD", "CKNE", "CKS", "CKS"]);
     const multi = labs.find((l) => l.id === "sample-cka-three-clusters")!;
     expect(multi.clusters).toEqual(["c1", "c2", "c3"]);
     expect(multi.tasks.map((t) => t.cluster)).toEqual(["c1", "c2", "c3"]);

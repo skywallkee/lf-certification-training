@@ -482,6 +482,33 @@ Two fixture labs show both types end to end:
 [`two-workers.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cka/two-workers.yaml) and
 [`kubeadm-nodes.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cka/kubeadm-nodes.yaml).
 
+### Security tools (CKS labs)
+
+The CKS tools are installed in the images and switched off until a lab uses them
+([ADR 0040](../docs/adr/0040-security-tools-for-cks-labs.md)):
+
+| Tool | Where | How a lab uses it |
+|---|---|---|
+| Falco 0.45 (modern eBPF probe, no kernel module) | every kubeadm node | `systemctl start falco` (unit `falco-modern-bpf`); alerts in `journalctl -u falco-modern-bpf`, rules in `/etc/falco`. It sees the whole host's system calls, so a check names the lab's pod or file. |
+| gVisor (`runsc`) | every kubeadm node | containerd has a runtime handler `runsc`: a RuntimeClass with `handler: runsc` runs its pods in gVisor (`dmesg` in the pod shows it). |
+| seccomp | every node | `seccompProfile: RuntimeDefault` works anywhere; Localhost profiles go in `/var/lib/kubelet/seccomp/` on the node. |
+| AppArmor (`apparmor_parser`) | every kubeadm node | Only on a host whose kernel has AppArmor (Ubuntu, Debian, GitHub's runners; not CentOS or RHEL). A profile is loaded into the host's kernel, which all sessions share, so give each lab's profile a name of its own. |
+| kube-bench 0.17 | every kubeadm node | `kube-bench run --targets master` on `controlplane`; benchmark files in `/etc/kube-bench/cfg`. |
+| Trivy 0.77 | kubeadm nodes, workstation, grader | Reads one shared vulnerability database. On a node, `trivy image --image-src containerd` scans the lab's preloaded images (set `CONTAINERD_NAMESPACE=k8s.io`). |
+| syft, cosign, Kubesec, KubeLinter | workstation, grader | Offline: Kubesec reads the Kubernetes JSON schemas baked into the image. cosign signs without a transparency log with `--use-signing-config=false --tlog-upload=false` and verifies with `--insecure-ignore-tlog=true`. |
+
+**Trivy's database** is about 2 GB, so the controller keeps one copy in the Docker volume `lfct-trivy-db` and mounts it
+read-only at `/var/lib/trivy` into the workstation, the grader and every kubeadm node of a lab whose text names
+Trivy (setup, story, tasks, solutions or wrong answers): no field is needed. The first such lab downloads it (about
+150 MB, so that boot takes a minute longer), and it is refreshed when older than `LAB_TRIVY_DB_MAX_AGE_HOURS` (a week
+by default; a database that changes less often keeps scan results, and so checks, the same between sessions). The
+`trivy` command is a wrapper with these defaults; a check should still ask for an outcome that a newer database
+cannot change (a package is gone, a CRITICAL count dropped to zero), never an exact number of findings.
+
+Two fixture labs prove every tool:
+[`workstation-tools.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/workstation-tools.yaml) and
+[`node-tools.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/node-tools.yaml).
+
 ### The theme
 
 Lesson labs share one invented company, Larkspur Outfitters, an online shop for outdoor gear. Its teams map to

@@ -5,6 +5,7 @@ import Docker from "dockerode";
 import WebSocket from "ws";
 import { type Config, METRICS_SERVER_IMAGE, TRAEFIK_IMAGE, TRAEFIK_SUPPORT_IMAGES } from "../config.ts";
 import { AUTHORIZE_KEY_SCRIPT, bareNodeScript, importCacheScript, initScript, JOIN_COMMAND_SCRIPT, joinScript, kubeadmConfig, loadBalancerConfig, NODE_IMAGE_CACHE_DIR, NODE_OUTPUT_DIR, nodeContainerOptions, STARTER_CONFIG } from "./kubeadm.ts";
+import { refreshScript, TRIVY_DB_MOUNT, TRIVY_DB_VOLUME, usesTrivy } from "./trivy-db.ts";
 import type { ExecOptions, ExecResult, LabProvider, ProvisionContext, Resources, TerminalConnection } from "./types.ts";
 
 /**
@@ -94,6 +95,8 @@ export class DockerProvider implements LabProvider {
   private readonly docker: Docker;
   /** Image cache folders being built or known to exist, by key; one build per key at a time. */
   private readonly cacheBuilds = new Map<string, Promise<string | null>>();
+  /** The running refresh of the shared Trivy database, so that sessions booting together wait for one download. */
+  private trivyRefresh: Promise<void> | null = null;
 
   constructor(private readonly config: Config["docker"], docker?: Docker) {
     this.docker = docker ?? new Docker();
@@ -168,6 +171,10 @@ export class DockerProvider implements LabProvider {
     await ctx.onStep("images", "Checking the cluster, tools and task images on this machine");
     if (kubeadm) await this.requireKubeadmImage();
     const loadBalancer = plans.some((p) => p.spec.loadBalancer);
+    // Labs that use Trivy get the shared vulnerability database, downloaded or refreshed first when needed.
+    const trivy = usesTrivy(lab);
+    const trivyBinds = trivy ? [`${TRIVY_DB_VOLUME}:${TRIVY_DB_MOUNT}:ro`] : [];
+    if (trivy) await this.ensureTrivyDb();
     await Promise.all([...(k3s ? [this.config.k3sImage] : []), ...(loadBalancer ? [this.config.loadBalancerImage] : []), this.config.toolsImage, ...new Set([...k3sImages, ...kubeadmImages])].map((image) => this.ensureImage(image)));
     // Saved once per set of images and imported by each node while it boots, instead of streamed into every node
     // after its API is up. Null when the cache is off or could not be built: the images are streamed in later.
@@ -261,7 +268,7 @@ export class DockerProvider implements LabProvider {
               network,
               aliases: first && nameOnNode ? [name, nodeName] : [nodeName],
               labels: this.labels(sessionId, deleteAfter, first ? "cluster" : "node"),
-              binds: [...(first && built > 0 ? [`${volume}:${NODE_OUTPUT_DIR}`] : []), ...(kubeadmCache ? [`${IMAGE_CACHE_VOLUME}:${NODE_IMAGE_CACHE_DIR}:ro`] : [])],
+              binds: [...(first && built > 0 ? [`${volume}:${NODE_OUTPUT_DIR}`] : []), ...(kubeadmCache ? [`${IMAGE_CACHE_VOLUME}:${NODE_IMAGE_CACHE_DIR}:ro`] : []), ...trivyBinds],
             }),
           );
           await node.start();
@@ -312,7 +319,7 @@ export class DockerProvider implements LabProvider {
         Cmd: ["grader"],
         Env: [clusterEnv],
         Labels: this.labels(sessionId, deleteAfter, "grader"),
-        HostConfig: { Binds: [`${volume}:/lab:ro`], NetworkMode: network, ...TOOLS_LIMITS },
+        HostConfig: { Binds: [`${volume}:/lab:ro`, ...trivyBinds], NetworkMode: network, ...TOOLS_LIMITS },
       });
       await grader.start();
       return grader;
@@ -327,7 +334,7 @@ export class DockerProvider implements LabProvider {
         Labels: this.labels(sessionId, deleteAfter, "workstation"),
         ExposedPorts: { [`${TTYD_PORT}/tcp`]: {} },
         HostConfig: {
-          Binds: [`${volume}:/lab:ro`],
+          Binds: [`${volume}:/lab:ro`, ...trivyBinds],
           NetworkMode: network,
           ...TOOLS_LIMITS,
           ...(this.config.reach === "host" ? { PortBindings: { [`${TTYD_PORT}/tcp`]: [{ HostIp: "127.0.0.1", HostPort: "" }] } } : {}),
@@ -586,6 +593,36 @@ export class DockerProvider implements LabProvider {
       if (done.exitCode !== 0) throw new Error(done.output.trim().slice(-300));
       console.log(`[labs] cached ${saved} image(s) for fast boots (${key})`);
       return key;
+    } finally {
+      await helper.remove({ force: true }).catch(() => undefined);
+    }
+  }
+
+  /** Makes sure the shared Trivy database exists and is no older than LAB_TRIVY_DB_MAX_AGE_HOURS (ADR 0040). */
+  private ensureTrivyDb(): Promise<void> {
+    this.trivyRefresh ??= this.refreshTrivyDb().finally(() => {
+      this.trivyRefresh = null;
+    });
+    return this.trivyRefresh;
+  }
+
+  private async refreshTrivyDb(): Promise<void> {
+    await this.docker.createVolume({ Name: TRIVY_DB_VOLUME, Labels: { [LABEL_MANAGED]: "true", [LABEL_ROLE]: "trivy-db" } });
+    // On Docker's default network: the download is the one step of a lab that needs the internet.
+    const helper = await this.docker.createContainer({
+      Image: this.config.toolsImage,
+      Entrypoint: ["sleep", "900"],
+      User: "root",
+      Labels: { [LABEL_MANAGED]: "true", [LABEL_ROLE]: "trivy-db" },
+      HostConfig: { Binds: [`${TRIVY_DB_VOLUME}:/store`], AutoRemove: true },
+    });
+    await helper.start();
+    try {
+      const out = await this.execRaw(helper.id, ["bash", "-c", refreshScript(this.config.trivyDbMaxAgeHours)], { timeoutMs: 600_000, user: "root" });
+      const result = out.output.trim().split("\n").pop() ?? "";
+      if (out.exitCode !== 0) throw new Error(`the Trivy vulnerability database could not be downloaded: ${out.output.trim().slice(-400)}`);
+      if (result === "downloaded") console.log("[labs] downloaded the Trivy vulnerability database");
+      if (result === "stale") console.warn("[labs] could not refresh the Trivy vulnerability database; using the older copy");
     } finally {
       await helper.remove({ force: true }).catch(() => undefined);
     }

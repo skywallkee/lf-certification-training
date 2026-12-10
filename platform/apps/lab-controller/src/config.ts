@@ -108,6 +108,12 @@ export function loadConfig() {
        * A registry that mirrors Docker Hub, such as mirror.gcr.io. Used only when Docker Hub itself refuses a
        * pull (its limit on anonymous pulls, HTTP 429); the image is then tagged with its Docker Hub name.
        */
+      /**
+       * How old the shared Trivy vulnerability database may get before a lab that uses Trivy downloads a fresh one
+       * (ADR 0040). A week by default: a database that changes less often keeps scan results, and so the labs'
+       * checks, the same from one session to the next.
+       */
+      trivyDbMaxAgeHours: int("LAB_TRIVY_DB_MAX_AGE_HOURS", 168),
       imageMirror: (process.env.LAB_IMAGE_MIRROR ?? "").replace(/^https?:\/\//, "").replace(/\/+$/, ""),
     },
   };

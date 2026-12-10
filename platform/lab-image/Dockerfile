@@ -32,6 +32,20 @@ ARG RABBITMQ_OPERATOR_SHA256=e2f1a41fb8c5be2c64fa891c50d5db16e25dd077ccb8cd48064
 ARG VPA_VERSION=1.8.1
 ARG VPA_CRD_SHA256=2916e9b8e0699375ed8eca8af81e00c5a8cf9d68a70b4796e24d43794838d623
 ARG KUBECTX_VERSION=v0.9.5
+# The CKS tools on the workstation: image scanning and SBOMs (Trivy, syft), signing (cosign), static analysis of
+# manifests (Kubesec, KubeLinter). KubeLinter publishes no checksum file, so its archive hashes are pinned here.
+ARG TRIVY_VERSION=0.77.0
+ARG SYFT_VERSION=1.57.2
+ARG COSIGN_VERSION=v3.1.6
+ARG KUBESEC_VERSION=v2.15.0
+ARG KUBE_LINTER_VERSION=v0.8.3
+ARG KUBE_LINTER_SHA256_AMD64=1a6d8419b11971372971fdbc22682b684ebfb7cf1c39591662d1b6ca736c41df
+ARG KUBE_LINTER_SHA256_ARM64=802e1b09eabd08f6f0a060a6b8ab2bf7bc7e6bf4f673bb2692303704c84b3e22
+# Kubesec validates each manifest against the Kubernetes JSON schemas, which it would fetch from GitHub: the workload
+# kinds are baked in from this commit of yannh/kubernetes-json-schema (the hash covers the files in KUBESEC_KINDS order).
+ARG KUBESEC_SCHEMA_COMMIT=e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1
+ARG KUBESEC_KINDS="pod-v1 deployment-apps-v1 statefulset-apps-v1 daemonset-apps-v1 replicaset-apps-v1 job-batch-v1 cronjob-batch-v1 replicationcontroller-v1"
+ARG KUBESEC_SCHEMAS_SHA256=d3b58bdb3e8bde098980a872718032e165b8f85b00fef254ae176a97dff99387
 ARG INSTALL_HELM=true
 ARG APT_MIRROR=
 RUN --mount=type=bind,source=apt-install.sh,target=/tmp/apt-install.sh \
@@ -65,6 +79,35 @@ for tool in kubectx kubens; do
   grep " ${KT}\$" kubectx-checksums.txt | sha256sum -c -
   tar -xzf "$KT" "$tool"
 done
+
+case "$TARGETARCH" in amd64) TRIVY_ARCH=64bit KL_SUFFIX="" KL_SHA="$KUBE_LINTER_SHA256_AMD64" ;; arm64) TRIVY_ARCH=ARM64 KL_SUFFIX=_arm64 KL_SHA="$KUBE_LINTER_SHA256_ARM64" ;; esac
+TV="trivy_${TRIVY_VERSION}_Linux-${TRIVY_ARCH}.tar.gz"
+get -o "$TV" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/${TV}"
+get "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt" | grep " ${TV}\$" | sha256sum -c -
+tar -xzf "$TV" trivy
+SY="syft_${SYFT_VERSION}_linux_${TARGETARCH}.tar.gz"
+get -o "$SY" "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/${SY}"
+get "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_checksums.txt" | grep " ${SY}\$" | sha256sum -c -
+tar -xzf "$SY" syft
+get -o cosign "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-${TARGETARCH}"
+get "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign_checksums.txt" | grep -E " cosign-linux-${TARGETARCH}\$" | sed "s# cosign-linux-${TARGETARCH}\$# cosign#" | sha256sum -c -
+KS="kubesec_linux_${TARGETARCH}.tar.gz"
+get -o "$KS" "https://github.com/controlplaneio/kubesec/releases/download/${KUBESEC_VERSION}/${KS}"
+get "https://github.com/controlplaneio/kubesec/releases/download/${KUBESEC_VERSION}/kubesec_checksums.txt" | grep " ${KS}\$" | sha256sum -c -
+tar -xzf "$KS" kubesec
+mkdir -p /lab-opt/kubesec-schemas/master-standalone-strict
+for kind in $KUBESEC_KINDS; do
+  get -o "/lab-opt/kubesec-schemas/master-standalone-strict/$kind.json" \
+    "https://raw.githubusercontent.com/yannh/kubernetes-json-schema/${KUBESEC_SCHEMA_COMMIT}/master-standalone-strict/$kind.json"
+done
+echo "${KUBESEC_SCHEMAS_SHA256}  -" > /tmp/kubesec-schemas.sha256
+(cd /lab-opt/kubesec-schemas/master-standalone-strict && for kind in $KUBESEC_KINDS; do cat "$kind.json"; done) | sha256sum -c /tmp/kubesec-schemas.sha256
+KL="kube-linter-linux${KL_SUFFIX}.tar.gz"
+get -o "$KL" "https://github.com/stackrox/kube-linter/releases/download/${KUBE_LINTER_VERSION}/${KL}"
+echo "${KL_SHA}  ${KL}" | sha256sum -c -
+tar -xzf "$KL" kube-linter
+install -m 0755 syft cosign kube-linter /out/
+mkdir -p /lab-lib/trivy /lab-lib/kubesec && install -m 0755 trivy /lab-lib/trivy/trivy && install -m 0755 kubesec /lab-lib/kubesec/kubesec
 
 if [ "$INSTALL_HELM" = "true" ]; then
   HT="helm-${HELM_VERSION}-linux-${TARGETARCH}.tar.gz"
@@ -122,9 +165,14 @@ rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/log/apt/* /var/log/dpkg.log
 SH
 COPY --from=downloads /lab-opt/ /opt/
 COPY --from=downloads /out/ /usr/local/bin/
+# Trivy with the lab defaults: the database the controller shares read-only at /var/lib/trivy, never a download (ADR 0040).
+COPY --from=downloads /lab-lib/ /usr/local/lib/
+COPY --chmod=0755 trivy-wrapper.sh /usr/local/bin/trivy
+COPY --chmod=0755 kubesec-wrapper.sh /usr/local/bin/kubesec
 RUN useradd --create-home --shell /bin/bash candidate \
  && mkdir -p /etc/bash_completion.d && kubectl completion bash > /etc/bash_completion.d/kubectl \
  && if command -v helm >/dev/null; then helm completion bash > /etc/bash_completion.d/helm; fi \
+ && for t in trivy syft cosign; do "$t" completion bash > "/etc/bash_completion.d/$t"; done \
  && printf '%s\n' 'source /etc/bash_completion' 'alias k=kubectl' 'complete -o default -F __start_kubectl k' \
       'export KUBECONFIG=$HOME/.kube/config' 'export EDITOR=vim' >> /home/candidate/.bashrc
 # ssh to the nodes of a kubeadm lab cluster (`ssh node01`), with the key the controller installs per session. The
@@ -134,6 +182,7 @@ COPY --chmod=0755 entrypoint.sh /usr/local/bin/lab-entrypoint
 COPY --chmod=0755 lab-chart-repo.sh /usr/local/bin/lab-chart-repo
 COPY --chmod=0755 lab-probe.sh /usr/local/bin/lab-probe
 COPY --chmod=0644 tmux.conf /etc/tmux.conf
+
 # Line editing keys (Home/End, Ctrl+Left/Right, Ctrl+Delete...) as a desktop terminal on Ubuntu has them.
 COPY --chmod=0644 inputrc /etc/inputrc
 # Starts as root: the entrypoint installs the kubeconfigs for both users, then ttyd runs the learner's shell as
