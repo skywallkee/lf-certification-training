@@ -146,7 +146,12 @@ RUN <<'SH'
 set -eu
 printf '%s\n' '' '# gVisor, for RuntimeClasses with handler runsc (CKS labs).' \
   '[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]' \
-  '  runtime_type = "io.containerd.runsc.v1"' >> /etc/containerd/config.toml
+  '  runtime_type = "io.containerd.runsc.v1"' \
+  '[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc.options]' \
+  '  TypeUrl = "io.containerd.runsc.v1.options"' \
+  '  ConfigPath = "/etc/containerd/runsc.toml"' >> /etc/containerd/config.toml
+# The kubelet uses the systemd cgroup driver, so its pods' cgroup paths are systemd slices: runsc must use it too.
+printf '%s\n' '[runsc_config]' '  systemd-cgroup = "true"' > /etc/containerd/runsc.toml
 systemctl mask apparmor.service >/dev/null
 SH
 
