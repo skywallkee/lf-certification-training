@@ -1,0 +1,145 @@
+# Sample lab (mock content for building and testing the app, not study material). It proves the lab services of the
+# kubeadm node image (lfct-labsvc, ADR 0042): the ImagePolicyWebhook backend, which the learner wires into the API
+# server, and the cloud-style instance metadata service on 169.254.169.254, which a NetworkPolicy keeps from pods.
+id: sample-cks-node-services
+mock: true
+title: "Sample lab: image policy webhook and the metadata endpoint"
+summary: "Turn on the ImagePolicyWebhook admission plugin so that untagged and latest images are refused even when the backend is down, and keep one namespace's pods away from the node metadata endpoint."
+tier: 2
+minutes: 25
+competencies:
+  - cks/supply-chain-security/secure-supply-chain-permitted-registries
+  - cks/cluster-setup/protect-node-metadata-endpoints
+docs:
+  - title: "Kubernetes docs: ImagePolicyWebhook"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/#imagepolicywebhook
+  - title: "Kubernetes docs: Network Policies"
+    url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    cni: cilium
+images: [busybox:1.37, nginx:1.29-alpine]
+setup: |
+  until kubectl -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  # The metadata endpoint on every node, as on a cloud VM.
+  for node in controlplane node01; do ssh "$node" systemctl start lfct-metadata; done
+  # The webhook backend, with its rules and the files of an admission configuration the learner finishes.
+  ssh controlplane 'systemctl start lfct-image-policy && cd /etc/kubernetes/image-policy && cat > rules' <<'RULES'
+  # Images with no tag or the tag latest are refused; every other image is allowed.
+  deny ^[^:@]*$
+  deny :latest$
+  RULES
+  ssh controlplane 'cat > /etc/kubernetes/image-policy/admission-config.yaml' <<'YAML'
+  apiVersion: apiserver.config.k8s.io/v1
+  kind: AdmissionConfiguration
+  plugins:
+    - name: ImagePolicyWebhook
+      configuration:
+        imagePolicy:
+          kubeConfigFile: /etc/kubernetes/image-policy/kubeconfig.yaml
+          allowTTL: 50
+          denyTTL: 50
+          retryBackoff: 500
+          defaultAllow: true
+  YAML
+  ssh controlplane 'cat > /etc/kubernetes/image-policy/kubeconfig.yaml' <<'YAML'
+  apiVersion: v1
+  kind: Config
+  clusters:
+    - name: image-checker
+      cluster:
+        certificate-authority: /etc/kubernetes/image-policy/webhook.crt
+        server: https://localhost:8443/image_policy
+  users:
+    - name: api-server
+      user:
+        client-certificate: /etc/kubernetes/pki/apiserver-kubelet-client.crt
+        client-key: /etc/kubernetes/pki/apiserver-kubelet-client.key
+  contexts:
+    - name: image-checker
+      context: { cluster: image-checker, user: api-server }
+  current-context: image-checker
+  YAML
+  kubectl create namespace shop
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: deny-metadata, namespace: shop }
+  spec:
+    podSelector: {}
+    policyTypes: [Egress]
+    egress:
+      - to:
+          - ipBlock: { cidr: 0.0.0.0/0, except: [169.254.169.254/32] }
+  YAML
+  ssh controlplane 'sed -i "s/defaultAllow: true/defaultAllow: false/" /etc/kubernetes/image-policy/admission-config.yaml'
+  ssh controlplane 'sed -i -e "s#--enable-admission-plugins=NodeRestriction#&,ImagePolicyWebhook\n    - --admission-control-config-file=/etc/kubernetes/image-policy/admission-config.yaml#" -e "s#^    volumeMounts:#&\n    - { mountPath: /etc/kubernetes/image-policy, name: image-policy, readOnly: true }#" -e "s#^  volumes:#&\n  - { hostPath: { path: /etc/kubernetes/image-policy, type: Directory }, name: image-policy }#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+tasks:
+  - id: image-policy
+    title: Refuse latest images
+    weight: 50
+    body: |
+      A webhook backend on `controlplane` answers image reviews on `https://localhost:8443/image_policy`, and the files
+      of an admission configuration for it wait in `/etc/kubernetes/image-policy`. Turn on the `ImagePolicyWebhook`
+      admission plugin in the API server with that configuration, so that pods with untagged or `latest` images are
+      refused. If the backend cannot be reached, pods must be refused too.
+    checks:
+      - id: latest-refused
+        description: The API server refuses nginx:latest and admits nginx:1.29-alpine
+        wait: 120s
+        script: |
+          kubectl get --raw /readyz >/dev/null
+          if kubectl -n default run latest-probe --image=nginx:latest --dry-run=server -o name >/dev/null 2>&1; then
+            echo "a pod with nginx:latest was admitted"
+            exit 1
+          fi
+          kubectl -n default run pinned-probe --image=nginx:1.29-alpine --dry-run=server -o name >/dev/null
+      - id: fails-closed
+        description: With the backend down, pods are refused
+        wait: 60s
+        script: |
+          kubectl get --raw /readyz >/dev/null
+          ssh controlplane systemctl stop lfct-image-policy
+          trap 'ssh controlplane systemctl start lfct-image-policy' EXIT
+          # A tag the API server has not reviewed yet, so that no cached answer decides.
+          if kubectl -n default run closed-probe --image="nginx:1.29-closed-$RANDOM" --dry-run=server -o name >/dev/null 2>&1; then
+            echo "a pod was admitted while the backend was down"
+            exit 1
+          fi
+  - id: metadata
+    title: Keep pods away from the metadata endpoint
+    weight: 50
+    body: |
+      Every node answers instance metadata, with credentials, on `169.254.169.254`. With a NetworkPolicy
+      `deny-metadata`, stop the pods of the namespace `shop` from reaching it, while they still reach every other
+      outside address, such as `169.254.169.10`.
+    checks:
+      - id: metadata-blocked
+        description: Pods of shop reach 169.254.169.10 but not 169.254.169.254; other namespaces still do
+        wait: 60s
+        script: |
+          lab-probe -n default probe-metadata busybox:1.37 -- wget -q -T 5 -O- http://169.254.169.254/latest/meta-data/iam/security-credentials/ >/dev/null
+          lab-probe -n shop probe-outside busybox:1.37 -- wget -q -T 5 -O- http://169.254.169.10/latest/meta-data/hostname >/dev/null
+          if lab-probe -n shop probe-metadata busybox:1.37 -- wget -q -T 5 -O- http://169.254.169.254/latest/meta-data/iam/security-credentials/ >/dev/null 2>&1; then
+            echo "a pod of shop read the metadata endpoint"
+            exit 1
+          fi
+wrong:
+  - title: The plugin on, with defaultAllow left true
+    fails: fails-closed
+    script: |
+      ssh controlplane 'sed -i -e "s#--enable-admission-plugins=NodeRestriction#&,ImagePolicyWebhook\n    - --admission-control-config-file=/etc/kubernetes/image-policy/admission-config.yaml#" -e "s#^    volumeMounts:#&\n    - { mountPath: /etc/kubernetes/image-policy, name: image-policy, readOnly: true }#" -e "s#^  volumes:#&\n  - { hostPath: { path: /etc/kubernetes/image-policy, type: Directory }, name: image-policy }#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  - title: Every outside address blocked
+    fails: metadata-blocked
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: deny-metadata, namespace: shop }
+      spec:
+        podSelector: {}
+        policyTypes: [Egress]
+      YAML

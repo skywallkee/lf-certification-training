@@ -44,3 +44,4 @@ in the code. To change a decision, add a new record that supersedes the old one.
 | [0039](0039-no-sample-data-in-the-app.md) | No sample data in the app: sample learners, cohort and discussions become e2e fixtures, and a cleanup removes them from older databases | Accepted |
 | [0040](0040-security-tools-for-cks-labs.md) | Security tools for CKS labs: Falco, gVisor, AppArmor, kube-bench and Trivy on kubeadm nodes, scanners and signers in the tools image, one shared Trivy database | Accepted |
 | [0041](0041-cilium-policy-engines-and-cks-docs.md) | Cilium as a pod network option (`cni: cilium`), Kyverno and Gatekeeper manifests and bom in the tools image, and the CKS exam's docs sites in the docs pane | Accepted |
+| [0042](0042-lab-services-image-policy-webhook-and-metadata.md) | Lab services on kubeadm nodes (`lfct-labsvc`): an ImagePolicyWebhook backend and a cloud-style instance metadata endpoint on 169.254.169.254 | Accepted |
