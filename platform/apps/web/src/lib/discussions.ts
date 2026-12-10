@@ -1,3 +1,4 @@
+import { safeNext } from "./safe-next";
 /**
  * Community discussion rules that need no database (ADR 0022): which targets exist, how a discussion is ordered,
  * what a viewer may see of each post, when a discussion starts folded away as a spoiler, and the notification text.
@@ -47,8 +48,7 @@ export function discussPath(type: TargetType, id: string): string {
 
 /** A `back` path from a form: same-site paths only. */
 export function safeBack(value: unknown, fallback = "/today"): string {
-  const s = typeof value === "string" ? value : "";
-  return s.startsWith("/") && !s.startsWith("//") && !s.includes("\\") && s.length <= 300 ? s : fallback;
+  return typeof value === "string" && value.length <= 300 ? safeNext(value, fallback) : fallback;
 }
 
 export interface PostRow {
