@@ -48,6 +48,7 @@ COPY --from=node / /rootfs/
 COPY --from=kernel /out/modules/ /rootfs/usr/lib/modules/
 COPY --chmod=0755 guest/lfct-vm-boot.sh /rootfs/usr/local/lib/lfct/vm-boot
 COPY --chmod=0644 guest/lfct-vm-boot.service /rootfs/etc/systemd/system/lfct-vm-boot.service
+COPY --chmod=0755 guest/kubelet-cgroups.sh /rootfs/usr/local/lib/lfct/kubelet-cgroups
 WORKDIR /rootfs
 RUN <<'SH'
 set -eu
@@ -56,6 +57,8 @@ rm -f etc/hostname etc/hosts etc/resolv.conf .dockerenv
 : > etc/machine-id
 printf '%s\n' '/dev/vda / ext4 rw,relatime 0 1' > etc/fstab
 [ -L lib ] || { echo "expected a merged /usr in the node image"; exit 1; }
+# kind's kubelet drop-in makes the kubelet's cgroups in a way only a container allows: replace its steps.
+printf '%s\n' '[Service]' 'ExecStartPre=' 'ExecStartPre=/usr/local/lib/lfct/kubelet-cgroups' > etc/systemd/system/kubelet.service.d/20-lfct-vm.conf
 install -d etc/systemd/system/multi-user.target.wants
 ln -sf /etc/systemd/system/lfct-vm-boot.service etc/systemd/system/multi-user.target.wants/lfct-vm-boot.service
 # The controller's key, accepted only over the private link from the container.

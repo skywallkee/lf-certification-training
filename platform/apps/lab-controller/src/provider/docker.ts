@@ -285,7 +285,13 @@ export class DockerProvider implements LabProvider {
       );
       const run = async (id: string, script: string, what: string, stdin?: string) => {
         const out = await this.execRaw(id, ["bash", "-c", script], { timeoutMs: 300_000, ...(stdin !== undefined ? { stdin } : {}) });
-        if (out.exitCode !== 0) throw new Error(`${what} failed on cluster ${name}: ${out.output.trim().slice(-800)}`);
+        if (out.exitCode !== 0) {
+          // A kubeadm step that fails usually fails on the kubelet: its last words say why.
+          const kubelet = what.startsWith("kubeadm")
+            ? (await this.execRaw(id, ["bash", "-c", "journalctl -u kubelet --no-pager -n 25 -o cat 2>&1 | cut -c1-300"], { timeoutMs: 15_000 }).catch(() => ({ output: "" }))).output.trim()
+            : "";
+          throw new Error(`${what} failed on cluster ${name}: ${out.output.trim().slice(-800)}${kubelet ? `\nkubelet:\n${kubelet.slice(-2500)}` : ""}`);
+        }
         return out.output;
       };
       if (spec.loadBalancer) {
