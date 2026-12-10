@@ -46,6 +46,15 @@ ARG KUBE_LINTER_SHA256_ARM64=802e1b09eabd08f6f0a060a6b8ab2bf7bc7e6bf4f673bb26923
 ARG KUBESEC_SCHEMA_COMMIT=e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1
 ARG KUBESEC_KINDS="pod-v1 deployment-apps-v1 statefulset-apps-v1 daemonset-apps-v1 replicaset-apps-v1 job-batch-v1 cronjob-batch-v1 replicationcontroller-v1"
 ARG KUBESEC_SCHEMAS_SHA256=d3b58bdb3e8bde098980a872718032e165b8f85b00fef254ae176a97dff99387
+# SBOMs the Kubernetes way (bom, on the CKS exam's allowed docs) and the Cilium CLI (cilium status, encryption status).
+ARG BOM_VERSION=v0.8.0
+ARG CILIUM_CLI_VERSION=v0.20.3
+# Policy engines a CKS lab installs from these release manifests (images: the lab lists them; Kyverno's point at ghcr.io,
+# where it publishes the same images as at reg.kyverno.io, so the image cache and mirrors handle them like any other).
+ARG KYVERNO_VERSION=v1.20.0
+ARG KYVERNO_SHA256=a93cbe980ce77142f6a5b2c0fdee72a2aaa7b1d0434116d2adbed1909dc9483e
+ARG GATEKEEPER_VERSION=v3.24.0
+ARG GATEKEEPER_SHA256=1ac4138e0a115f0b72685dd0cc7ff9eed2612bb0880fb5e435a3b73019c1de8b
 ARG INSTALL_HELM=true
 ARG APT_MIRROR=
 RUN --mount=type=bind,source=apt-install.sh,target=/tmp/apt-install.sh \
@@ -106,7 +115,20 @@ KL="kube-linter-linux${KL_SUFFIX}.tar.gz"
 get -o "$KL" "https://github.com/stackrox/kube-linter/releases/download/${KUBE_LINTER_VERSION}/${KL}"
 echo "${KL_SHA}  ${KL}" | sha256sum -c -
 tar -xzf "$KL" kube-linter
-install -m 0755 syft cosign kube-linter /out/
+get -o bom "https://github.com/kubernetes-sigs/bom/releases/download/${BOM_VERSION}/bom-${TARGETARCH}-linux"
+get "https://github.com/kubernetes-sigs/bom/releases/download/${BOM_VERSION}/checksums.txt" | grep -E " bom-${TARGETARCH}-linux\$" | sed "s# bom-${TARGETARCH}-linux\$# bom#" | sha256sum -c -
+CC="cilium-linux-${TARGETARCH}.tar.gz"
+get -o "$CC" "https://github.com/cilium/cilium-cli/releases/download/${CILIUM_CLI_VERSION}/${CC}"
+get "https://github.com/cilium/cilium-cli/releases/download/${CILIUM_CLI_VERSION}/${CC}.sha256sum" | sha256sum -c -
+tar -xzf "$CC" cilium
+install -m 0755 syft cosign kube-linter bom cilium /out/
+mkdir -p /lab-opt/policy-engines
+get -o /tmp/kyverno.yaml "https://github.com/kyverno/kyverno/releases/download/${KYVERNO_VERSION}/install.yaml"
+echo "${KYVERNO_SHA256}  /tmp/kyverno.yaml" | sha256sum -c -
+sed 's#image: "reg.kyverno.io/kyverno/#image: "ghcr.io/kyverno/#' /tmp/kyverno.yaml > "/lab-opt/policy-engines/kyverno-${KYVERNO_VERSION}.yaml"
+get -o "/lab-opt/policy-engines/gatekeeper-${GATEKEEPER_VERSION}.yaml" "https://raw.githubusercontent.com/open-policy-agent/gatekeeper/${GATEKEEPER_VERSION}/deploy/gatekeeper.yaml"
+echo "${GATEKEEPER_SHA256}  /lab-opt/policy-engines/gatekeeper-${GATEKEEPER_VERSION}.yaml" | sha256sum -c -
+if grep -q 'image: "reg.kyverno.io' /lab-opt/policy-engines/*; then echo 'a Kyverno image still points at reg.kyverno.io'; exit 1; fi
 mkdir -p /lab-lib/trivy /lab-lib/kubesec && install -m 0755 trivy /lab-lib/trivy/trivy && install -m 0755 kubesec /lab-lib/kubesec/kubesec
 
 if [ "$INSTALL_HELM" = "true" ]; then
@@ -172,7 +194,7 @@ COPY --chmod=0755 kubesec-wrapper.sh /usr/local/bin/kubesec
 RUN useradd --create-home --shell /bin/bash candidate \
  && mkdir -p /etc/bash_completion.d && kubectl completion bash > /etc/bash_completion.d/kubectl \
  && if command -v helm >/dev/null; then helm completion bash > /etc/bash_completion.d/helm; fi \
- && for t in trivy syft cosign; do "$t" completion bash > "/etc/bash_completion.d/$t"; done \
+ && for t in trivy syft cosign cilium bom; do "$t" completion bash > "/etc/bash_completion.d/$t"; done \
  && printf '%s\n' 'source /etc/bash_completion' 'alias k=kubectl' 'complete -o default -F __start_kubectl k' \
       'export KUBECONFIG=$HOME/.kube/config' 'export EDITOR=vim' >> /home/candidate/.bashrc
 # ssh to the nodes of a kubeadm lab cluster (`ssh node01`), with the key the controller installs per session. The

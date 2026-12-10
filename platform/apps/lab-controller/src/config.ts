@@ -36,6 +36,18 @@ export const TRAEFIK_IMAGE = "rancher/mirrored-library-traefik:3.7.19";
 /** What k3s needs besides Traefik itself: the job that installs its chart, and the pod that opens ports 80 and 443 on the node. */
 export const TRAEFIK_SUPPORT_IMAGES = ["rancher/klipper-helm:v0.14.0-build20261106", "rancher/klipper-lb:v0.4.18"];
 
+/**
+ * Cilium, the pod network of a kubeadm cluster with `cni: cilium`. The kubeadm node image renders its manifest
+ * (platform/kubeadm-node, CILIUM_VERSION) with these images, by tag; the controller loads them into the nodes.
+ * Bump both together.
+ */
+export const CILIUM_VERSION = "v1.20.5";
+export const CILIUM_IMAGES = [
+  `quay.io/cilium/cilium:${CILIUM_VERSION}`,
+  `quay.io/cilium/operator-generic:${CILIUM_VERSION}`,
+  "quay.io/cilium/cilium-envoy:v1.39.6-1794557904-dee711ff0e84b106edd0abcdd71961af1b870359",
+];
+
 /** "kubernetes.io=4011,helm.sh=4012" -> [["kubernetes.io", 4011], ["helm.sh", 4012]] */
 export function parseDocsPorts(raw: string | undefined): [string, number][] {
   const out: [string, number][] = [];

@@ -64,19 +64,29 @@ conntrack:
  * session volume under the names the tools image expects (k3s writes "default" for cluster, user and context).
  * A cluster without workers lets ordinary pods onto its only node.
  */
-export function initScript(opts: { cluster: string; nodeName: string; workers: number }): string {
+export function initScript(opts: { cluster: string; nodeName: string; workers: number; cni?: "cilium" | undefined }): string {
   const kubectl = "kubectl --kubeconfig /etc/kubernetes/admin.conf";
   return [
     "set -e",
     "version=$(kubeadm version -o short)",
     'sed "s/__VERSION__/$version/" > /kind/kubeadm.conf',
     "kubeadm init --skip-phases=preflight --config /kind/kubeadm.conf --skip-token-print >/tmp/kubeadm-init.log 2>&1 || { tail -n 40 /tmp/kubeadm-init.log; exit 1; }",
-    `sed 's#{{ .PodSubnet }}#${POD_SUBNET}#' /kind/manifests/default-cni.yaml | ${kubectl} apply -f - >/dev/null`,
+    // Cilium goes in later (ciliumScript), once the nodes have joined and hold its images.
+    ...(opts.cni ? [] : [`sed 's#{{ .PodSubnet }}#${POD_SUBNET}#' /kind/manifests/default-cni.yaml | ${kubectl} apply -f - >/dev/null`]),
     `${kubectl} apply -f /kind/manifests/default-storage.yaml >/dev/null`,
     ...(opts.workers === 0 ? [`${kubectl} taint nodes ${opts.nodeName} node-role.kubernetes.io/control-plane:NoSchedule- >/dev/null`] : []),
     `sed -e 's/kubernetes-admin@kubernetes/default/' -e 's/: kubernetes-admin$/: default/' -e 's/: kubernetes$/: default/' /etc/kubernetes/admin.conf > ${NODE_OUTPUT_DIR}/.${opts.cluster}.yaml`,
     `chmod 644 ${NODE_OUTPUT_DIR}/.${opts.cluster}.yaml && mv ${NODE_OUTPUT_DIR}/.${opts.cluster}.yaml ${NODE_OUTPUT_DIR}/${opts.cluster}.yaml`,
   ].join("\n");
+}
+
+/**
+ * Shell for the control plane node of a cluster with `cni: cilium`: applies the Cilium manifest the node image
+ * carries. Run after every node joined and imported the images, so that no Cilium pod starts on a node without
+ * them (the nodes are offline, and a failed pull would back off for minutes).
+ */
+export function ciliumScript(version: string): string {
+  return `kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /opt/cni-manifests/cilium-${version}.yaml >/dev/null`;
 }
 
 /** Where the first node of a cluster with no built node finds the kubeadm settings to start from. */

@@ -1,0 +1,121 @@
+# Sample lab (mock content for building and testing the app, not study material). It proves a kubeadm cluster on
+# Cilium (`cni: cilium`): NetworkPolicies enforced, a CiliumNetworkPolicy filtering HTTP paths through Cilium's
+# Envoy, and WireGuard encryption between the nodes switched on in Cilium's ConfigMap. WireGuard needs the host
+# kernel's wireguard module (Linux 5.6 and later have it).
+id: sample-cks-cilium
+mock: true
+title: "Sample lab: Cilium policies and WireGuard"
+summary: "Lock a namespace down with a NetworkPolicy, allow only one HTTP path with a CiliumNetworkPolicy, and encrypt pod traffic between the nodes with WireGuard."
+tier: 2
+minutes: 25
+competencies:
+  - cks/cluster-setup/network-security-policies-restrict-cluster
+  - cks/minimize-microservice-vulnerabilities/implement-pod-pod-encryption-cilium
+docs:
+  - title: "Cilium docs: Layer 7 examples"
+    url: https://docs.cilium.io/en/stable/security/policy/language/#layer-7-examples
+  - title: "Cilium docs: WireGuard transparent encryption"
+    url: https://docs.cilium.io/en/stable/security/network/encryption-wireguard/
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    cni: cilium
+images: [busybox:1.37, nginx:1.29-alpine]
+setup: |
+  until kubectl -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  for ns in open secure api; do
+    kubectl create namespace "$ns"
+    kubectl -n "$ns" create deployment web --image=nginx:1.29-alpine --port=80
+    kubectl -n "$ns" expose deployment web --port=80
+  done
+  for ns in open secure api; do kubectl -n "$ns" rollout status deployment/web --timeout=180s; done
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: deny-ingress, namespace: secure }
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress]
+  ---
+  apiVersion: cilium.io/v2
+  kind: CiliumNetworkPolicy
+  metadata: { name: public-only, namespace: api }
+  spec:
+    endpointSelector: { matchLabels: { app: web } }
+    ingress:
+      - toPorts:
+          - ports: [{ port: "80", protocol: TCP }]
+            rules:
+              http: [{ method: GET, path: "/public.*" }]
+  YAML
+  kubectl -n kube-system patch configmap cilium-config --type merge -p '{"data":{"enable-wireguard":"true"}}'
+  kubectl -n kube-system rollout restart daemonset/cilium
+  kubectl -n kube-system rollout status daemonset/cilium --timeout=240s
+tasks:
+  - id: deny
+    title: Lock down a namespace
+    weight: 30
+    body: |
+      Stop every incoming connection to the pods of the namespace `secure` with a NetworkPolicy `deny-ingress`.
+      The namespace `open` stays reachable.
+    checks:
+      - id: secure-closed
+        description: Pods of secure refuse connections, pods of open still answer
+        wait: 60s
+        script: |
+          lab-probe -n default probe-open busybox:1.37 -- wget -q -T 5 -O- http://web.open >/dev/null
+          if lab-probe -n default probe-secure busybox:1.37 -- wget -q -T 5 -O- http://web.secure >/dev/null 2>&1; then exit 1; fi
+  - id: l7
+    title: One HTTP path only
+    weight: 35
+    body: |
+      In the namespace `api`, let clients reach the `web` pods only with `GET` requests for paths under `/public`,
+      with a CiliumNetworkPolicy `public-only`. Other paths get Cilium's `403 Forbidden`.
+    checks:
+      - id: path-filtered
+        description: /secret is refused with 403, /public reaches nginx
+        wait: 60s
+        script: |
+          lab-probe -n default probe-secret busybox:1.37 -- wget -q -T 5 -O- http://web.api/secret 2>&1 | grep 403 >/dev/null
+          lab-probe -n default probe-public busybox:1.37 -- wget -q -T 5 -O- http://web.api/public 2>&1 | grep 404 >/dev/null
+  - id: wireguard
+    title: Encrypt pod traffic
+    weight: 35
+    body: |
+      Turn on Cilium's WireGuard encryption (`enable-wireguard` in the ConfigMap `cilium-config` of `kube-system`)
+      and restart the Cilium agents so that they use it.
+    checks:
+      - id: wireguard-on
+        description: Every Cilium agent encrypts with WireGuard
+        wait: 90s
+        script: |
+          for pod in $(kubectl -n kube-system get pods -l k8s-app=cilium -o name); do
+            kubectl -n kube-system exec "$pod" -c cilium-agent -- cilium-dbg encrypt status | grep -i wireguard >/dev/null
+          done
+wrong:
+  - title: The deny policy in the wrong namespace
+    fails: secure-closed
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: deny-ingress, namespace: open }
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress]
+      YAML
+  - title: Port 80 only, with no HTTP rule
+    fails: path-filtered
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: public-only, namespace: api }
+      spec:
+        endpointSelector: { matchLabels: { app: web } }
+        ingress:
+          - toPorts:
+              - ports: [{ port: "80", protocol: TCP }]
+      YAML

@@ -42,3 +42,5 @@ in the code. To change a decision, add a new record that supersedes the old one.
 | [0037](0037-bare-kubeadm-nodes-and-a-load-balancer.md) | Bare kubeadm nodes and an HAProxy load balancer, so labs can build a cluster from scratch and join more control plane nodes | Accepted |
 | [0038](0038-configurable-mock-exams-from-a-task-pool.md) | Configurable mock exams: a setup screen (time mode, difficulty, domain weights) and exams drawn per attempt from a pool of tasks | Accepted |
 | [0039](0039-no-sample-data-in-the-app.md) | No sample data in the app: sample learners, cohort and discussions become e2e fixtures, and a cleanup removes them from older databases | Accepted |
+| [0040](0040-security-tools-for-cks-labs.md) | Security tools for CKS labs: Falco, gVisor, AppArmor, kube-bench and Trivy on kubeadm nodes, scanners and signers in the tools image, one shared Trivy database | Accepted |
+| [0041](0041-cilium-policy-engines-and-cks-docs.md) | Cilium as a pod network option (`cni: cilium`), Kyverno and Gatekeeper manifests and bom in the tools image, and the CKS exam's docs sites in the docs pane | Accepted |

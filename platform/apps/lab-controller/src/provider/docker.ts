@@ -3,8 +3,8 @@ import type { Duplex } from "node:stream";
 import { clusterNodeNames, type ClusterSpec, isBareCluster } from "@lfct/curriculum";
 import Docker from "dockerode";
 import WebSocket from "ws";
-import { type Config, METRICS_SERVER_IMAGE, TRAEFIK_IMAGE, TRAEFIK_SUPPORT_IMAGES } from "../config.ts";
-import { AUTHORIZE_KEY_SCRIPT, bareNodeScript, importCacheScript, initScript, JOIN_COMMAND_SCRIPT, joinScript, kubeadmConfig, loadBalancerConfig, NODE_IMAGE_CACHE_DIR, NODE_OUTPUT_DIR, nodeContainerOptions, STARTER_CONFIG } from "./kubeadm.ts";
+import { CILIUM_IMAGES, CILIUM_VERSION, type Config, METRICS_SERVER_IMAGE, TRAEFIK_IMAGE, TRAEFIK_SUPPORT_IMAGES } from "../config.ts";
+import { AUTHORIZE_KEY_SCRIPT, bareNodeScript, ciliumScript, importCacheScript, initScript, JOIN_COMMAND_SCRIPT, joinScript, kubeadmConfig, loadBalancerConfig, NODE_IMAGE_CACHE_DIR, NODE_OUTPUT_DIR, nodeContainerOptions, STARTER_CONFIG } from "./kubeadm.ts";
 import { refreshScript, TRIVY_DB_MOUNT, TRIVY_DB_VOLUME, usesTrivy } from "./trivy-db.ts";
 import type { ExecOptions, ExecResult, LabProvider, ProvisionContext, Resources, TerminalConnection } from "./types.ts";
 
@@ -165,7 +165,8 @@ export class DockerProvider implements LabProvider {
     // What each type of cluster needs in its nodes: k3s its own system images, a kubeadm node only the lab's (its
     // image carries the rest).
     const k3sImages = k3s ? [...new Set([...this.config.preloadImages, ...lab.images, ...(traefik ? TRAEFIK_SUPPORT_IMAGES : [])])] : [];
-    const kubeadmImages = kubeadm ? [...new Set(lab.images)] : [];
+    const cilium = plans.some((p) => p.spec.type === "kubeadm" && p.spec.cni === "cilium");
+    const kubeadmImages = kubeadm ? [...new Set([...lab.images, ...(cilium ? CILIUM_IMAGES : [])])] : [];
     const imagesFor = (type: ClusterSpec["type"]) => (type === "kubeadm" ? kubeadmImages : k3sImages);
 
     await ctx.onStep("images", "Checking the cluster, tools and task images on this machine");
@@ -301,13 +302,21 @@ export class DockerProvider implements LabProvider {
       const imported = kubeadmCache ? Promise.all(ids.map((id) => this.execRaw(id, ["bash", "-c", importCacheScript(kubeadmCache)], { timeoutMs: 600_000 }))) : Promise.resolve([]);
       await Promise.all(ids.map((id, i) => (i < built ? null : i === 0 ? run(id, bareNodeScript({ starter: true }), "preparing a bare node", STARTER_CONFIG) : run(id, bareNodeScript({ starter: false }), "preparing a bare node"))));
       if (built > 0) {
-        await run(ids[0]!, initScript({ cluster: name, nodeName: nodeNames[0]!, workers: spec.workers }), "kubeadm init", kubeadmConfig({ cluster: name, version: "__VERSION__", nodeName: nodeNames[0]! }));
+        await run(ids[0]!, initScript({ cluster: name, nodeName: nodeNames[0]!, workers: spec.workers, cni: spec.cni }), "kubeadm init", kubeadmConfig({ cluster: name, version: "__VERSION__", nodeName: nodeNames[0]! }));
       }
       if (built > 1) {
         const join = await run(ids[0]!, JOIN_COMMAND_SCRIPT, "creating the join token");
         await Promise.all(ids.slice(1, built).map((id, i) => run(id, joinScript(join, nodeNames[i + 1]!), "kubeadm join")));
       }
       await imported;
+      if (built > 0 && spec.cni === "cilium") {
+        // Every node needs Cilium's images before its pods start; stream in what the cache did not bring.
+        await Promise.all(ids.slice(0, built).map(async (id) => {
+          const missing = await this.missingImages(id, CILIUM_IMAGES);
+          if (missing.length > 0) await this.importImages(id, missing);
+        }));
+        await run(ids[0]!, ciliumScript(CILIUM_VERSION), "installing Cilium");
+      }
       return [name, ids];
     };
     const startCluster = (plan: Plan) => (plan.spec.type === "kubeadm" ? startKubeadm(plan) : startK3s(plan));
