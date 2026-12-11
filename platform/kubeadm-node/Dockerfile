@@ -71,6 +71,48 @@ RUN CGO_ENABLED=0 go test ./... && CGO_ENABLED=0 go build -trimpath -ldflags='-s
 
 FROM falcosecurity/falco:${FALCO_VERSION} AS falco
 
+# --- Sysdig, built from source with one probe fix (ADR 0044) ------------------------------------------------------
+# Sysdig 0.41.4 (the latest release) on its own falcosecurity/libs 0.21.0, with upstream libs commit acaf2de applied:
+# kernels with "bpf: Mark signal tracepoint siginfo arguments as scalar" (Ubuntu 24.04's 6.8 among them) reject the
+# released probe's signal_deliver program, and with it the whole modern eBPF probe. Built on Ubuntu 24.04 (its
+# archive works behind the same proxies as the node build); every library but glibc goes along in
+# /usr/local/lib/sysdig, so the binaries run on the node's Debian.
+FROM ubuntu:24.04 AS sysdig
+ARG SYSDIG_COMMIT=7f09646f010f257f3854bc7a6cfbf432c85897d3
+ARG LIBS_COMMIT=1dcb369c20625db51f6cdca3e62435f61449eacb
+RUN sed -i 's|https://|http://|g' /etc/apt/sources.list.d/ubuntu.sources \
+ && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    build-essential cmake git ca-certificates pkg-config clang llvm linux-tools-common linux-tools-generic patchelf \
+    libbpf-dev libelf-dev zlib1g-dev libjsoncpp-dev libtbb-dev libre2-dev libluajit-5.1-dev libyaml-cpp-dev \
+    libncurses-dev libssl-dev libcurl4-openssl-dev nlohmann-json3-dev libzstd-dev uthash-dev libcxxopts-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY sysdig/signal-deliver-core-read.patch /src/
+RUN --mount=type=secret,id=extra_ca,required=false <<'SH'
+set -eu
+[ -s /run/secrets/extra_ca ] && git config --global http.sslCAInfo /run/secrets/extra_ca
+cd /src
+fetch() { mkdir "$1" && git -C "$1" init -q && git -C "$1" fetch -q --depth 1 "$2" "$3" && git -C "$1" checkout -q FETCH_HEAD; }
+fetch sysdig https://github.com/draios/sysdig.git "$SYSDIG_COMMIT"
+fetch libs https://github.com/falcosecurity/libs.git "$LIBS_COMMIT"
+git -C libs apply /src/signal-deliver-core-read.patch
+mkdir build
+cmake -S sysdig -B build -DCMAKE_BUILD_TYPE=Release -DSYSDIG_VERSION=0.41.4 \
+  -DUSE_BUNDLED_DEPS=OFF -DUSE_BUNDLED_FALCOSECURITY_LIBS=ON -DFALCOSECURITY_LIBS_SOURCE_DIR=/src/libs \
+  -DDRIVER_SOURCE_DIR=/src/libs/driver -DBUILD_DRIVER=OFF -DBUILD_SYSDIG_MODERN_BPF=ON \
+  -DBUILD_LIBSCAP_EXAMPLES=OFF -DBUILD_LIBSINSP_EXAMPLES=OFF -DCREATE_TEST_TARGETS=OFF \
+  -DMODERN_BPFTOOL_EXE="$(ls /usr/lib/linux-tools/*/bpftool | head -n 1)" >/dev/null
+make -C build -j"$(nproc)" sysdig csysdig >/dev/null
+mkdir -p /out/bin /out/lib
+cp build/userspace/sysdig/sysdig build/userspace/sysdig/csysdig /out/bin/
+for b in /out/bin/*; do
+  ldd "$b" | awk '/=> \//{ print $3 }' | grep -vE '/(libc|libm|libpthread|libdl|librt|ld-linux-x86-64)\.so' \
+    | xargs -r cp -Lu -t /out/lib/
+  patchelf --set-rpath /usr/local/lib/sysdig "$b"
+done
+/out/bin/sysdig --version
+rm -rf /src/build
+SH
+
 # --- The next minor version: its binaries and its control plane images -------------------------------------------
 FROM kindest/node:${NEXT_KUBERNETES_VERSION} AS next
 RUN <<'SH'
@@ -185,10 +227,12 @@ rm -f gvisor.tar.bz2
 SH
 
 # Sysdig and Docker Engine for the CKS labs, both off until a lab uses them (ADR 0044):
-#   - sysdig and csysdig with their chisels, from the release's .deb without its packaging (which would pull in
-#     dkms to build a kernel module): labs run `sysdig --modern-bpf`, which needs none;
+#   - sysdig and csysdig from the stage above; the chisels and the container plugin from the release's .deb, without
+#     its packaging (which would pull in dkms to build a kernel module): labs run `sysdig --modern-bpf`, which needs none;
 #   - Docker Engine's static binaries and the buildx plugin, on the node's own containerd and runc
 #     (`systemctl start docker`), for the labs on image builds, the Docker socket and container hardening.
+COPY --from=sysdig /out/bin/ /usr/local/bin/
+COPY --from=sysdig /out/lib/ /usr/local/lib/sysdig/
 ARG SYSDIG_VERSION=0.41.4
 ARG SYSDIG_SHA256=efbd2ac6ebb155d68bc2a2509d02b70d6496ba6d0f11b6e9f0c9f3bd6c41f89d
 ARG DOCKER_VERSION=29.10.2
@@ -204,7 +248,6 @@ cd /tmp
 get -o sysdig.deb "https://github.com/draios/sysdig/releases/download/${SYSDIG_VERSION}/sysdig-${SYSDIG_VERSION}-x86_64.deb"
 echo "${SYSDIG_SHA256}  sysdig.deb" | sha256sum -c -
 dpkg-deb -x sysdig.deb /tmp/sysdig
-install -m 0755 /tmp/sysdig/usr/bin/sysdig /tmp/sysdig/usr/bin/csysdig /usr/local/bin/
 cp -r /tmp/sysdig/usr/share/sysdig /usr/share/sysdig
 rm -rf /tmp/sysdig sysdig.deb
 

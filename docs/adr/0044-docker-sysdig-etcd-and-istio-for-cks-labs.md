@@ -17,13 +17,18 @@ lesson only). Lab clusters are offline and kubeadm nodes already run containerd 
    `docker.service`. dockerd uses the node's containerd (namespace `moby`) and runc rather than its own, so a node
    never runs two containerds. Its bridge and networks use 10.249/16 and 10.250/16, clear of the pod, service and
    lab networks. Docker's packages are not used: `docker-ce` pulls in `containerd.io`, which would replace the node's.
-2. **Sysdig on every kubeadm node**: `sysdig`, `csysdig` and the chisels out of the release's `.deb`, without the
-   package (which depends on dkms to build a kernel module). Labs use `--modern-bpf`, as Falco does. Its probe needs more
-   locked memory than the 8 MiB default, so the node's systemd gives every unit (sshd and its sessions too) no
-   memlock limit. Sysdig 0.41.4 (the latest release) bundles driver 9.0.0, whose probe the verifier rejects on
-   Linux 6.19 and later (fixed in driver 10.x, which Sysdig's code does not build with). So a Sysdig lab runs on
-   microVM nodes (`vm: true`, ADR 0043), whose Ubuntu 24.04 kernel the probe supports whatever the host runs.
-   When Sysdig ships a release on a newer driver, labs can drop `vm: true`.
+2. **Sysdig on every kubeadm node**, built from source: Sysdig 0.41.4 (the latest release) on its own
+   falcosecurity/libs 0.21.0, plus upstream libs commit acaf2de. Kernels with "bpf: Mark signal tracepoint siginfo
+   arguments as scalar" (Ubuntu 24.04's 6.8 among them) reject the released probe's `signal_deliver` program, and
+   with it the whole modern eBPF probe; the commit reads those fields with `BPF_CORE_READ`. The build (about three
+   minutes, an Ubuntu 24.04 stage of the node image) takes every library but glibc along in `/usr/local/lib/sysdig`.
+   The chisels and the container plugin still come from the release's `.deb`, without its packaging (which depends
+   on dkms). The probe needs more locked memory than the 8 MiB default, so the node's systemd gives every unit (sshd
+   and its sessions too) no memlock limit.
+   Even patched, Sysdig 0.41's probe does not load on Linux 6.19 and later (other verifier changes, fixed only in
+   libs releases whose API Sysdig's code does not build with). So a Sysdig lab runs on microVM nodes (`vm: true`,
+   ADR 0043), whose Ubuntu 24.04 kernel it supports whatever the host runs. When Sysdig ships a release on newer
+   libs, the patch and `vm: true` can go.
 3. **The etcd server binary** from the same checksum-verified release as `etcdctl`.
 4. **Istio in the tools image**: `istioctl` and the release's samples and manifests in `/opt/istio` (`/opt/istio-1.32.1`).
    A lab installs Istio with `istioctl install`, from `docker.io/istio/pilot` and `proxyv2`, which it lists as
