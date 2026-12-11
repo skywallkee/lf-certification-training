@@ -222,6 +222,7 @@ groupadd --system docker
 sysdig --version && docker --version && dockerd --version && docker buildx version
 SH
 COPY --chmod=0644 docker.service docker.socket /etc/systemd/system/
+COPY --chmod=0644 lfct-memlock.conf /etc/systemd/system.conf.d/lfct-memlock.conf
 
 # gVisor as a containerd runtime handler named "runsc", as on the exam's nodes: a RuntimeClass with `handler: runsc`
 # runs its pods in gVisor. AppArmor's own service stays off, so that a node never loads the distribution's profiles

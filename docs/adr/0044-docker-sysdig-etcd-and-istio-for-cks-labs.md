@@ -18,7 +18,9 @@ lesson only). Lab clusters are offline and kubeadm nodes already run containerd 
    never runs two containerds. Its bridge and networks use 10.249/16 and 10.250/16, clear of the pod, service and
    lab networks. Docker's packages are not used: `docker-ce` pulls in `containerd.io`, which would replace the node's.
 2. **Sysdig on every kubeadm node**: `sysdig`, `csysdig` and the chisels out of the release's `.deb`, without the
-   package (which depends on dkms to build a kernel module). Labs use `--modern-bpf`, as Falco does.
+   package (which depends on dkms to build a kernel module). Labs use `--modern-bpf`, as Falco does. Its probe needs more
+   locked memory than the 8 MiB default, so the node's systemd gives every unit (sshd and its sessions too) no
+   memlock limit.
 3. **The etcd server binary** from the same checksum-verified release as `etcdctl`.
 4. **Istio in the tools image**: `istioctl` and the release's samples and manifests in `/opt/istio` (`/opt/istio-1.32.1`).
    A lab installs Istio with `istioctl install`, from `docker.io/istio/pilot` and `proxyv2`, which it lists as
