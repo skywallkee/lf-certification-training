@@ -15,7 +15,7 @@
 #   - the security tools of the CKS labs, installed and switched off: Falco (systemd unit falco-modern-bpf, not
 #     enabled), gVisor (the runsc runtime handler in containerd, for a RuntimeClass), AppArmor's apparmor_parser,
 #     Trivy (a wrapper that reads the shared vulnerability database the controller mounts, see ADR 0040) and kube-bench with
-#     its CIS benchmark files;
+#     its CIS benchmark files; Sysdig, and Docker Engine on the node's containerd (ADR 0044);
 #   - lfct-labsvc, the services some CKS labs start: an ImagePolicyWebhook backend and a cloud-style instance
 #     metadata service on 169.254.169.254 (ADR 0042).
 #
@@ -111,7 +111,7 @@ SH
 # --- The node ----------------------------------------------------------------------------------------------------
 FROM kindest/node:${KUBERNETES_VERSION}
 ARG TARGETARCH=amd64
-# The etcd client tools, matching the etcd that kubeadm runs for these Kubernetes versions.
+# The etcd client tools and the etcd server binary, matching the etcd that kubeadm runs for these Kubernetes versions.
 ARG ETCD_VERSION=v3.6.8
 
 RUN <<'SH'
@@ -142,9 +142,9 @@ T="etcd-${ETCD_VERSION}-linux-${TARGETARCH}.tar.gz"
 get() { curl -fsSL --connect-timeout 20 --retry 5 --retry-delay 3 --retry-all-errors $CA "$@"; }
 get -o "$T" "https://github.com/etcd-io/etcd/releases/download/${ETCD_VERSION}/${T}"
 get "https://github.com/etcd-io/etcd/releases/download/${ETCD_VERSION}/SHA256SUMS" | grep " ${T}\$" | sha256sum -c -
-tar -xzf "$T" --strip-components=1 -C /usr/local/bin "etcd-${ETCD_VERSION}-linux-${TARGETARCH}/etcdctl" "etcd-${ETCD_VERSION}-linux-${TARGETARCH}/etcdutl"
+tar -xzf "$T" --strip-components=1 -C /usr/local/bin "etcd-${ETCD_VERSION}-linux-${TARGETARCH}/etcdctl" "etcd-${ETCD_VERSION}-linux-${TARGETARCH}/etcdutl" "etcd-${ETCD_VERSION}-linux-${TARGETARCH}/etcd"
 rm -f "$T"
-etcdctl version
+etcdctl version && etcd --version >/dev/null
 SH
 
 # The CKS security tools. Trivy and kube-bench are checksum-verified GitHub releases; gVisor comes from its own
@@ -183,6 +183,45 @@ tar -xjf gvisor.tar.bz2 -C /usr/local/bin runsc containerd-shim-runsc-v1 gvisor-
 rm -f gvisor.tar.bz2
 /usr/local/lib/trivy/trivy --version >/dev/null && kube-bench version >/dev/null && runsc --version >/dev/null
 SH
+
+# Sysdig and Docker Engine for the CKS labs, both off until a lab uses them (ADR 0044):
+#   - sysdig and csysdig with their chisels, from the release's .deb without its packaging (which would pull in
+#     dkms to build a kernel module): labs run `sysdig --modern-bpf`, which needs none;
+#   - Docker Engine's static binaries and the buildx plugin, on the node's own containerd and runc
+#     (`systemctl start docker`), for the labs on image builds, the Docker socket and container hardening.
+ARG SYSDIG_VERSION=0.41.4
+ARG SYSDIG_SHA256=efbd2ac6ebb155d68bc2a2509d02b70d6496ba6d0f11b6e9f0c9f3bd6c41f89d
+ARG DOCKER_VERSION=29.10.2
+ARG DOCKER_SHA256=6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9
+ARG BUILDX_VERSION=v0.39.1
+RUN --mount=type=secret,id=extra_ca,required=false <<'SH'
+set -eu
+CA=""; [ -s /run/secrets/extra_ca ] && CA="--cacert /run/secrets/extra_ca"
+get() { curl -fsSL --connect-timeout 20 --retry 5 --retry-delay 3 --retry-all-errors $CA "$@"; }
+[ "$TARGETARCH" = amd64 ] || { echo "Sysdig and Docker are pinned for amd64 only"; exit 1; }
+cd /tmp
+
+get -o sysdig.deb "https://github.com/draios/sysdig/releases/download/${SYSDIG_VERSION}/sysdig-${SYSDIG_VERSION}-x86_64.deb"
+echo "${SYSDIG_SHA256}  sysdig.deb" | sha256sum -c -
+dpkg-deb -x sysdig.deb /tmp/sysdig
+install -m 0755 /tmp/sysdig/usr/bin/sysdig /tmp/sysdig/usr/bin/csysdig /usr/local/bin/
+cp -r /tmp/sysdig/usr/share/sysdig /usr/share/sysdig
+rm -rf /tmp/sysdig sysdig.deb
+
+get -o docker.tgz "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_VERSION}.tgz"
+echo "${DOCKER_SHA256}  docker.tgz" | sha256sum -c -
+# Only Docker's own binaries: containerd and runc are the node's.
+tar -xzf docker.tgz --strip-components=1 -C /usr/local/bin docker/docker docker/dockerd docker/docker-init docker/docker-proxy
+rm -f docker.tgz
+B="buildx-${BUILDX_VERSION}.linux-amd64"
+get -o "$B" "https://github.com/docker/buildx/releases/download/${BUILDX_VERSION}/${B}"
+get "https://github.com/docker/buildx/releases/download/${BUILDX_VERSION}/checksums.txt" | grep " \*${B}\$" | sed 's/ \*/  /' | sha256sum -c -
+install -D -m 0755 "$B" /usr/local/lib/docker/cli-plugins/docker-buildx
+rm -f "$B"
+groupadd --system docker
+sysdig --version && docker --version && dockerd --version && docker buildx version
+SH
+COPY --chmod=0644 docker.service docker.socket /etc/systemd/system/
 
 # gVisor as a containerd runtime handler named "runsc", as on the exam's nodes: a RuntimeClass with `handler: runsc`
 # runs its pods in gVisor. AppArmor's own service stays off, so that a node never loads the distribution's profiles

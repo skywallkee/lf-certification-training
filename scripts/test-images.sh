@@ -16,7 +16,7 @@ lfct-web:local|nonroot|yes|300
 lfct-setup:local|nonroot|no|280
 lfct-lab-controller:local|drops|yes|280
 lfct-narrator:local|nonroot|yes|800
-lfct-lab-tools:local|any|no|900
+lfct-lab-tools:local|any|no|1000
 lfct-kubeadm-node:local|any|no|2700
 "
 

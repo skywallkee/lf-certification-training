@@ -1,0 +1,73 @@
+# Sample lab (mock content for building and testing the app, not study material). It proves Istio in the tools
+# image (istioctl, /opt/istio; ADR 0044): install it offline from the lab's images, put a namespace in the mesh and
+# make its traffic mutual TLS only.
+id: sample-cks-istio
+mock: true
+title: "Sample lab: mutual TLS with Istio"
+summary: "Install Istio, put the namespace mesh in it, and require mutual TLS so that clients outside the mesh are turned away."
+tier: 2
+minutes: 25
+competencies:
+  - cks/minimize-microservice-vulnerabilities/implement-pod-pod-encryption-cilium
+docs:
+  - title: "Istio docs: Mutual TLS migration"
+    url: https://istio.io/latest/docs/tasks/security/authentication/mtls-migration/
+clusters:
+  - name: k8s
+    type: k3s
+    workers: 1
+images: [docker.io/istio/pilot:1.32.1, docker.io/istio/proxyv2:1.32.1, nginx:1.29-alpine, busybox:1.37]
+setup: |
+  until kubectl -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl create namespace mesh
+  kubectl -n mesh create deployment web --image=nginx:1.29-alpine --port=80
+  kubectl -n mesh expose deployment web --port=80
+  kubectl -n mesh create deployment client --image=busybox:1.37 -- sleep 1d
+  kubectl create namespace outside
+  kubectl -n mesh rollout status deployment/web --timeout=120s
+solution: |
+  istioctl install --set profile=minimal -y
+  kubectl label namespace mesh istio-injection=enabled
+  kubectl -n mesh rollout restart deployment/web deployment/client
+  kubectl -n mesh rollout status deployment/web --timeout=180s
+  kubectl -n mesh rollout status deployment/client --timeout=180s
+  kubectl apply -f - <<'YAML'
+  apiVersion: security.istio.io/v1
+  kind: PeerAuthentication
+  metadata: { name: default, namespace: mesh }
+  spec:
+    mtls: { mode: STRICT }
+  YAML
+tasks:
+  - id: mesh
+    title: Mutual TLS only
+    weight: 100
+    body: |
+      Install Istio with the `minimal` profile (`istioctl`, release files in `/opt/istio`), give every pod of the
+      namespace `mesh` a sidecar, and require mutual TLS for all traffic to it. The `client` pod in `mesh` must
+      still reach `web`; a pod in `outside` must not.
+    checks:
+      - id: sidecars
+        description: The pods of mesh run Istio's proxy
+        wait: 60s
+        script: |
+          for pod in $(kubectl -n mesh get pods -l 'app in (web, client)' -o name); do
+            kubectl -n mesh get "$pod" -o jsonpath='{.spec.containers[*].name} {.spec.initContainers[*].name}' | grep istio-proxy >/dev/null
+          done
+      - id: strict-mtls
+        description: The client in the mesh reaches web, a pod outside the mesh is refused
+        wait: 90s
+        script: |
+          kubectl -n mesh exec deploy/client -c client -- wget -q -T 5 -O- http://web.mesh >/dev/null
+          if lab-probe -n outside probe-plain busybox:1.37 -- wget -q -T 5 -O- http://web.mesh >/dev/null 2>&1; then
+            echo "a pod outside the mesh reached web in plain text"
+            exit 1
+          fi
+wrong:
+  - title: Sidecars, but mutual TLS left permissive
+    fails: strict-mtls
+    script: |
+      istioctl install --set profile=minimal -y
+      kubectl label namespace mesh istio-injection=enabled
+      kubectl -n mesh rollout restart deployment/web deployment/client
+      kubectl -n mesh rollout status deployment/web --timeout=180s
