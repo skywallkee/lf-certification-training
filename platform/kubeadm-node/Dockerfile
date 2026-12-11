@@ -86,8 +86,11 @@ images=$(ctr -n k8s.io images ls -q | grep -E '^registry\.k8s\.io/(kube-(apiserv
 # ("short read") that only failed later, when the node stage imported it. A damaged archive is exported again.
 intact() {
   dir=$(mktemp -d)
-  tar -xf /next/images.tar -C "$dir" blobs
   ok=0
+  # A cut-off archive ("Unexpected EOF") counts as damaged too: the blobs that did come out can all be intact.
+  tar -xf /next/images.tar -C "$dir" || { echo "the archive is cut off"; ok=1; }
+  # ctr import reads index.json first ("unrecognized image format" without it, seen once in CI).
+  grep -q '"manifests"' "$dir/index.json" 2>/dev/null || { echo "no index.json in the archive"; ok=1; }
   for blob in "$dir"/blobs/sha256/*; do
     [ "$(sha256sum "$blob" | cut -d' ' -f1)" = "${blob##*/}" ] || { echo "damaged blob ${blob##*/}"; ok=1; }
   done

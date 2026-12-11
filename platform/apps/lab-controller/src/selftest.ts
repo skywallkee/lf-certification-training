@@ -50,7 +50,7 @@ type LabInput = (typeof content.labs)[number];
 /** Whether this run tests the lab's wrong answers. The fake provider cannot tell answers apart. */
 const testsWrong = (l: LabInput) => config.provider !== "fake" && (wrongFiles === undefined || labInFiles(l, wrongFiles));
 /** Rough seconds one boot of the lab's clusters takes on a CI runner (measured: k3s about 15 s, kubeadm about 65 s). */
-const bootSeconds = (specs: ClusterSpec[]) => specs.reduce((sum, s) => sum + (s.type === "kubeadm" ? 65 + 20 * s.workers : 15 + 5 * s.workers), 0);
+const bootSeconds = (specs: ClusterSpec[]) => specs.reduce((sum, s) => sum + (s.type === "kubeadm" ? 65 + (s.vm ? 30 : 0) + 20 * s.workers : 15 + 5 * s.workers), 0);
 /** Estimated seconds to test a lab: a boot per attempt, plus the script and the grading. */
 const labCost = (l: LabInput) => {
   const boot = bootSeconds(Object.values(clusterSpecs(l)));
@@ -70,7 +70,8 @@ if (args.list) {
   process.exit(0);
 }
 if (args.clusterTypes) {
-  for (const type of new Set(labs.flatMap((l) => Object.values(clusterSpecs(l)).map((s) => s.type)))) console.log(type);
+  // "kubeadm-vm" as well when a kubeadm cluster boots microVM nodes, whose image CI builds only then.
+  for (const type of new Set(labs.flatMap((l) => Object.values(clusterSpecs(l)).flatMap((s) => (s.vm ? [s.type, "kubeadm-vm"] : [s.type]))))) console.log(type);
   process.exit(0);
 }
 if (labs.length === 0) {

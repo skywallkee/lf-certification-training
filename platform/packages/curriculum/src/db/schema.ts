@@ -224,6 +224,7 @@ export interface ClusterSpecJson {
   bare?: number;
   loadBalancer?: boolean;
   cni?: "cilium";
+  vm?: boolean;
 }
 
 /** A named script: a reference solution, or (with `fails`) a wrong answer the self-test expects a check to reject. */

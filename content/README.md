@@ -486,6 +486,13 @@ Cilium's settings live in the ConfigMap `cilium-config` of `kube-system` (`enabl
 the `cilium` DaemonSet), and `cilium-dbg` runs in the agent pods (container `cilium-agent`).
 [`cilium.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/cilium.yaml) shows all three.
 
+**Labs that need the node's own kernel**, above all AppArmor (the home server's CentOS kernel has none), give a
+kubeadm cluster `vm: true`: each node is a QEMU/KVM microVM inside its container, booting an Ubuntu kernel on a disk
+made from the kubeadm node image, so everything else (tools, ssh, `ssh controlplane`, checks) works as on any kubeadm
+node ([ADR 0043](../docs/adr/0043-microvm-nodes-for-kubeadm-labs.md)). A node holds 2 GB and boots about 30 s slower,
+so use it only where the host's kernel will not do; the host needs `/dev/kvm`.
+[`apparmor-vm.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/apparmor-vm.yaml) shows it.
+
 Two fixture labs show both types end to end:
 [`two-workers.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cka/two-workers.yaml) and
 [`kubeadm-nodes.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cka/kubeadm-nodes.yaml).
@@ -500,7 +507,7 @@ The CKS tools are installed in the images and switched off until a lab uses them
 | Falco 0.45 (modern eBPF probe, no kernel module) | every kubeadm node | `systemctl start falco` (unit `falco-modern-bpf`); alerts in `journalctl -u falco-modern-bpf`, rules in `/etc/falco`. It sees the whole host's system calls, so a check names the lab's pod or file. |
 | gVisor (`runsc`) | every kubeadm node | containerd has a runtime handler `runsc`: a RuntimeClass with `handler: runsc` runs its pods in gVisor (`dmesg` in the pod shows it). |
 | seccomp | every node | `seccompProfile: RuntimeDefault` works anywhere; Localhost profiles go in `/var/lib/kubelet/seccomp/` on the node. |
-| AppArmor (`apparmor_parser`) | every kubeadm node | Only on a host whose kernel has AppArmor (Ubuntu, Debian, GitHub's runners; not CentOS or RHEL). A profile is loaded into the host's kernel, which all sessions share, so give each lab's profile a name of its own. |
+| AppArmor (`apparmor_parser`) | every kubeadm node | On a container node, only on a host whose kernel has AppArmor (Ubuntu, Debian, GitHub's runners; not CentOS or RHEL), and a profile is loaded into the host's kernel, which all sessions share, so give each lab's profile a name of its own. Labs for every host use `vm: true` nodes, whose kernel is their own and has AppArmor. |
 | kube-bench 0.17 | every kubeadm node | `kube-bench run --targets master` on `controlplane`; benchmark files in `/etc/kube-bench/cfg`. |
 | Trivy 0.77 | kubeadm nodes, workstation, grader | Reads one shared vulnerability database. On a node, `trivy image --image-src containerd` scans the lab's preloaded images (set `CONTAINERD_NAMESPACE=k8s.io`). |
 | bom 0.8, Cilium CLI 0.20 | workstation, grader | `bom generate` writes SPDX SBOMs (bom's docs are on the exam's list); `cilium status` and `cilium encryption status` read a `cni: cilium` cluster. |
@@ -517,11 +524,12 @@ by default; a database that changes less often keeps scan results, and so checks
 `trivy` command is a wrapper with these defaults; a check should still ask for an outcome that a newer database
 cannot change (a package is gone, a CRITICAL count dropped to zero), never an exact number of findings.
 
-Five fixture labs prove every tool:
+Six fixture labs prove every tool:
 [`workstation-tools.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/workstation-tools.yaml),
 [`node-tools.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/node-tools.yaml),
 [`cilium.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/cilium.yaml),
-[`node-services.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/node-services.yaml) and
+[`node-services.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/node-services.yaml),
+[`apparmor-vm.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/apparmor-vm.yaml) and
 [`policy-engines.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/policy-engines.yaml).
 
 **The docs pane** serves every site the CKS exam allows besides Kubernetes and Helm: Falco, etcd, Cilium, Istio,

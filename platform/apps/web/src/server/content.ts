@@ -88,7 +88,7 @@ export function labEditOf(row: LabRow): LabEdit {
     // A cluster that is one k3s node reads as its name, as it was written.
     clusters: row.clusters.map((name) => {
       const spec = row.clusterSpecs[name];
-      return spec && (spec.type !== "k3s" || spec.workers > 0) ? { name, type: spec.type, workers: spec.workers, ...(spec.bare ? { bare: spec.bare } : {}), ...(spec.loadBalancer ? { loadBalancer: true } : {}), ...(spec.cni ? { cni: spec.cni } : {}) } : name;
+      return spec && (spec.type !== "k3s" || spec.workers > 0) ? { name, type: spec.type, workers: spec.workers, ...(spec.bare ? { bare: spec.bare } : {}), ...(spec.loadBalancer ? { loadBalancer: true } : {}), ...(spec.cni ? { cni: spec.cni } : {}), ...(spec.vm ? { vm: true } : {}) } : name;
     }),
     images: row.images,
     lessons: row.lessons,

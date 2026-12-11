@@ -10,6 +10,8 @@ export interface ClusterSpec {
   loadBalancer?: boolean;
   /** kubeadm only: the pod network, when it is not kindnet. */
   cni?: "cilium";
+  /** kubeadm only: every node is a microVM with a kernel of its own (AppArmor on any host). */
+  vm?: boolean;
 }
 
 /** The node names of one cluster, control plane first. See ClusterSpecSchema for the naming. */

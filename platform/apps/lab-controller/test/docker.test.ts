@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseAllDocuments } from "yaml";
 import { METRICS_SERVER_IMAGE, TRAEFIK_IMAGE } from "../src/config.ts";
 import { describeClusters, k3sDisabledAddons, mirrorReference, qualifiedImage } from "../src/provider/docker.ts";
-import { AUTHORIZE_KEY_SCRIPT, bareNodeScript, ciliumScript, initScript, joinScript, kubeadmConfig, loadBalancerConfig, nodeContainerOptions, POD_SUBNET, STARTER_CONFIG, STARTER_CONFIG_PATH } from "../src/provider/kubeadm.ts";
+import { AUTHORIZE_KEY_SCRIPT, bareNodeScript, ciliumScript, initScript, joinScript, kubeadmConfig, LABEL_VM, loadBalancerConfig, nodeContainerOptions, POD_SUBNET, STARTER_CONFIG, STARTER_CONFIG_PATH, vmExecCommand, vmNodeContainerOptions } from "../src/provider/kubeadm.ts";
 
 describe("qualifiedImage", () => {
   it("names images the way containerd lists them", () => {
@@ -97,6 +97,19 @@ describe("kubeadm clusters", () => {
     const options = nodeContainerOptions({ containerName: "c", hostname: "node01", image: "node:local", network: "net", aliases: ["node01"], labels: {}, binds: ["vol:/lfct/output"] });
     expect(options.HostConfig).toMatchObject({ Privileged: true, CgroupnsMode: "private", Tmpfs: { "/tmp": "", "/run": "" }, Binds: ["/lib/modules:/lib/modules:ro", "vol:/lfct/output"] });
     expect(options).toMatchObject({ Hostname: "node01", Tty: true, Volumes: { "/var": {} } });
+  });
+
+  it("creates a microVM node that passes its bind mounts on to the VM and is labelled as one", () => {
+    const options = vmNodeContainerOptions({ containerName: "c", hostname: "controlplane", image: "vm:local", network: "net", aliases: ["controlplane"], labels: { a: "b" }, binds: ["vol:/lfct/output", "cache:/lfct/image-cache:ro"], memoryMb: 2048 });
+    expect(options.Env).toEqual(["LFCT_VM_MEMORY_MB=2048", "LFCT_VM_SHARES=/lfct/output:rw /lfct/image-cache:ro"]);
+    expect(options.Labels).toEqual({ a: "b", [LABEL_VM]: "true" });
+    expect(options.HostConfig).toMatchObject({ Privileged: true, Binds: ["vol:/lfct/output", "cache:/lfct/image-cache:ro"] });
+    expect(options.HostConfig?.Binds).not.toContain("/lib/modules:/lib/modules:ro");
+  });
+
+  it("runs a command in a microVM node through lfct-vm-exec, with its environment", () => {
+    expect(vmExecCommand(["bash", "-c", "echo hi"])).toEqual(["lfct-vm-exec", "bash", "-c", "echo hi"]);
+    expect(vmExecCommand(["ctr", "version"], ["A=1"])).toEqual(["lfct-vm-exec", "env", "A=1", "ctr", "version"]);
   });
 });
 

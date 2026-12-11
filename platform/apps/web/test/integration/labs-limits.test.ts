@@ -50,13 +50,17 @@ describeDb("lab sessions, the waiting line and limits", () => {
 
   it("counts lab minutes from ready to end, and only lab sessions, in the limit's period", async () => {
     const u = await learner();
+    // The last noon (UTC) that has passed: every session below falls in that day, whatever time the test runs at.
     const now = new Date();
+    now.setUTCHours(12, 0, 0, 0);
+    if (now.getTime() > Date.now()) now.setUTCDate(now.getUTCDate() - 1);
+    const ago = (m: number) => minutesAgo(m, now.getTime());
     await getDb().insert(labSession).values([
-      { userId: u, labId: LAB, certCode: "CKA", provider: "fake", minutes: 40, mode: "lab", status: "finished", readyAt: minutesAgo(50), startedAt: minutesAgo(50), endedAt: minutesAgo(20) },
+      { userId: u, labId: LAB, certCode: "CKA", provider: "fake", minutes: 40, mode: "lab", status: "finished", readyAt: ago(50), startedAt: ago(50), endedAt: ago(20) },
       // A mock exam uses attempts, not minutes.
-      { userId: u, labId: LAB, certCode: "CKA", provider: "fake", minutes: 120, mode: "exam", status: "finished", readyAt: minutesAgo(200), startedAt: minutesAgo(200), endedAt: minutesAgo(100) },
+      { userId: u, labId: LAB, certCode: "CKA", provider: "fake", minutes: 120, mode: "exam", status: "finished", readyAt: ago(200), startedAt: ago(200), endedAt: ago(100) },
       // A failed boot never became ready, so it is free.
-      { userId: u, labId: LAB, certCode: "CKA", provider: "fake", minutes: 40, mode: "lab", status: "failed", endedAt: minutesAgo(5) },
+      { userId: u, labId: LAB, certCode: "CKA", provider: "fake", minutes: 40, mode: "lab", status: "failed", endedAt: ago(5) },
     ]);
     const usage = await getUsage(u, now);
     expect(usage.minutesUsed).toBe(30);

@@ -229,8 +229,14 @@ export const ClusterSpecSchema = z
      * The controller loads Cilium's images into the nodes by itself; the lab does not list them.
      */
     cni: z.enum(["cilium"]).optional(),
+    /**
+     * kubeadm only: every node is a microVM (QEMU/KVM inside the node container) with a kernel of its own, for labs
+     * the host's kernel cannot serve, such as AppArmor on a CentOS host (ADR 0043). Needs /dev/kvm on the host; a
+     * node takes about 2 GB and boots 20 to 40 s slower.
+     */
+    vm: z.boolean().optional(),
   })
-  .refine((c) => c.type === "kubeadm" || (c.bare === undefined && c.loadBalancer === undefined && c.cni === undefined), "bare, loadBalancer and cni need type: kubeadm")
+  .refine((c) => c.type === "kubeadm" || (c.bare === undefined && c.loadBalancer === undefined && c.cni === undefined && c.vm === undefined), "bare, loadBalancer, cni and vm need type: kubeadm")
   .refine((c) => (c.bare ?? 0) <= c.workers + 1, "bare cannot be more than the cluster's nodes (workers + 1)");
 
 type ClusterEntry = string | z.infer<typeof ClusterSpecSchema>;
@@ -252,16 +258,18 @@ export function clusterSpecs(lab: { clusters: readonly ClusterEntry[] }): Record
       clusterName(c),
       typeof c === "string"
         ? { type: "k3s" as const, workers: 0 }
-        : { type: c.type, workers: c.workers, ...(c.bare ? { bare: c.bare } : {}), ...(c.loadBalancer ? { loadBalancer: true } : {}), ...(c.cni ? { cni: c.cni } : {}) },
+        : { type: c.type, workers: c.workers, ...(c.bare ? { bare: c.bare } : {}), ...(c.loadBalancer ? { loadBalancer: true } : {}), ...(c.cni ? { cni: c.cni } : {}), ...(c.vm ? { vm: true } : {}) },
     ]),
   );
 }
 
 /**
  * Room a cluster takes on the machine, in the units LAB_MAX_CLUSTERS counts: a k3s node is 1 (about 600 MB), a
- * kubeadm control plane 2, each worker half a unit, rounded up per cluster.
+ * kubeadm control plane 2, each worker half a unit, rounded up per cluster. A microVM node holds its memory (2 GB)
+ * from boot, so each one is 3 units.
  */
 export function clusterUnits(spec: ClusterSpec): number {
+  if (spec.vm) return 3 * (1 + spec.workers);
   return Math.ceil((spec.type === "kubeadm" ? 2 : 1) + spec.workers / 2);
 }
 

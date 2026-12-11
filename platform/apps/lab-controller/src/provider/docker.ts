@@ -4,7 +4,7 @@ import { clusterNodeNames, type ClusterSpec, isBareCluster } from "@lfct/curricu
 import Docker from "dockerode";
 import WebSocket from "ws";
 import { CILIUM_IMAGES, CILIUM_VERSION, type Config, METRICS_SERVER_IMAGE, TRAEFIK_IMAGE, TRAEFIK_SUPPORT_IMAGES } from "../config.ts";
-import { AUTHORIZE_KEY_SCRIPT, bareNodeScript, ciliumScript, importCacheScript, initScript, JOIN_COMMAND_SCRIPT, joinScript, kubeadmConfig, loadBalancerConfig, NODE_IMAGE_CACHE_DIR, NODE_OUTPUT_DIR, nodeContainerOptions, STARTER_CONFIG } from "./kubeadm.ts";
+import { AUTHORIZE_KEY_SCRIPT, bareNodeScript, ciliumScript, importCacheScript, initScript, JOIN_COMMAND_SCRIPT, joinScript, kubeadmConfig, LABEL_VM, loadBalancerConfig, NODE_IMAGE_CACHE_DIR, NODE_OUTPUT_DIR, nodeContainerOptions, STARTER_CONFIG, vmExecCommand, vmNodeContainerOptions } from "./kubeadm.ts";
 import { refreshScript, TRIVY_DB_MOUNT, TRIVY_DB_VOLUME, usesTrivy } from "./trivy-db.ts";
 import type { ExecOptions, ExecResult, LabProvider, ProvisionContext, Resources, TerminalConnection } from "./types.ts";
 
@@ -90,6 +90,13 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  */
 export const TOOLS_LIMITS: { SecurityOpt: string[]; PidsLimit: number } = { SecurityOpt: ["no-new-privileges"], PidsLimit: 1024 };
 
+/** What a node prints when a kubeadm step failed on it: the kubelet's and containerd's recent errors, the containers. */
+const KUBEADM_FAILURE_DIAGNOSTICS = [
+  "echo '--- kubelet errors'; journalctl -u kubelet --no-pager -o cat 2>&1 | grep -E '^[EF][0-9]' | grep -v 'mirror pod\\|not found' | tail -n 12 | cut -c1-400",
+  "echo '--- containerd errors'; journalctl -u containerd --no-pager -o cat 2>&1 | grep -iE 'level=(error|fatal)' | tail -n 12 | cut -c1-400",
+  "echo '--- containers'; crictl ps -a 2>&1 | head -n 12",
+].join("; ");
+
 export class DockerProvider implements LabProvider {
   readonly name = "local-docker";
   private readonly docker: Docker;
@@ -97,6 +104,10 @@ export class DockerProvider implements LabProvider {
   private readonly cacheBuilds = new Map<string, Promise<string | null>>();
   /** The running refresh of the shared Trivy database, so that sessions booting together wait for one download. */
   private trivyRefresh: Promise<void> | null = null;
+  /** Node containers that run their node in a microVM (`vm: true`), whose commands go through `lfct-vm-exec`. */
+  private readonly vmNodes = new Set<string>();
+  /** What a container's labels said about it, for containers this process did not create (after a restart). */
+  private readonly vmChecked = new Map<string, boolean>();
 
   constructor(private readonly config: Config["docker"], docker?: Docker) {
     this.docker = docker ?? new Docker();
@@ -170,7 +181,7 @@ export class DockerProvider implements LabProvider {
     const imagesFor = (type: ClusterSpec["type"]) => (type === "kubeadm" ? kubeadmImages : k3sImages);
 
     await ctx.onStep("images", "Checking the cluster, tools and task images on this machine");
-    if (kubeadm) await this.requireKubeadmImage();
+    if (kubeadm) await this.requireKubeadmImage(plans.some((p) => p.spec.type === "kubeadm" && p.spec.vm));
     const loadBalancer = plans.some((p) => p.spec.loadBalancer);
     // Labs that use Trivy get the shared vulnerability database, downloaded or refreshed first when needed.
     const trivy = usesTrivy(lab);
@@ -261,24 +272,33 @@ export class DockerProvider implements LabProvider {
       const ids = await Promise.all(
         nodeNames.map(async (nodeName, index) => {
           const first = index === 0;
+          const options = {
+            containerName: `${base}-${name}-${index}`,
+            hostname: nodeName,
+            network,
+            aliases: first && nameOnNode ? [name, nodeName] : [nodeName],
+            labels: this.labels(sessionId, deleteAfter, first ? "cluster" : "node"),
+            binds: [...(first && built > 0 ? [`${volume}:${NODE_OUTPUT_DIR}`] : []), ...(kubeadmCache ? [`${IMAGE_CACHE_VOLUME}:${NODE_IMAGE_CACHE_DIR}:ro`] : []), ...trivyBinds],
+          };
           const node = await this.docker.createContainer(
-            nodeContainerOptions({
-              containerName: `${base}-${name}-${index}`,
-              hostname: nodeName,
-              image: this.config.kubeadmImage,
-              network,
-              aliases: first && nameOnNode ? [name, nodeName] : [nodeName],
-              labels: this.labels(sessionId, deleteAfter, first ? "cluster" : "node"),
-              binds: [...(first && built > 0 ? [`${volume}:${NODE_OUTPUT_DIR}`] : []), ...(kubeadmCache ? [`${IMAGE_CACHE_VOLUME}:${NODE_IMAGE_CACHE_DIR}:ro`] : []), ...trivyBinds],
-            }),
+            spec.vm
+              ? vmNodeContainerOptions({ ...options, image: this.config.kubeadmVmImage, memoryMb: this.config.vmMemoryMb })
+              : nodeContainerOptions({ ...options, image: this.config.kubeadmImage }),
           );
           await node.start();
+          if (spec.vm) this.vmNodes.add(node.id);
           return node.id;
         }),
       );
       const run = async (id: string, script: string, what: string, stdin?: string) => {
         const out = await this.execRaw(id, ["bash", "-c", script], { timeoutMs: 300_000, ...(stdin !== undefined ? { stdin } : {}) });
-        if (out.exitCode !== 0) throw new Error(`${what} failed on cluster ${name}: ${out.output.trim().slice(-800)}`);
+        if (out.exitCode !== 0) {
+          // A kubeadm step that fails usually fails on the kubelet or the container runtime: their last errors say why.
+          const kubelet = what.startsWith("kubeadm")
+            ? (await this.execRaw(id, ["bash", "-c", KUBEADM_FAILURE_DIAGNOSTICS], { timeoutMs: 15_000 }).catch(() => ({ output: "" }))).output.trim()
+            : "";
+          throw new Error(`${what} failed on cluster ${name}: ${out.output.trim().slice(-800)}${kubelet ? `\n${kubelet.slice(-4000)}` : ""}`);
+        }
         return out.output;
       };
       if (spec.loadBalancer) {
@@ -476,12 +496,13 @@ export class DockerProvider implements LabProvider {
     return resources;
   }
 
-  /** The kubeadm node image is built on this machine (docker compose build kubeadm-node); it cannot be pulled. */
-  private async requireKubeadmImage(): Promise<void> {
+  /** The kubeadm node images are built on this machine (docker compose build kubeadm-node kubeadm-vm); they cannot be pulled. */
+  private async requireKubeadmImage(vm: boolean): Promise<void> {
+    const [image, service] = vm ? [this.config.kubeadmVmImage, "kubeadm-vm"] : [this.config.kubeadmImage, "kubeadm-node"];
     try {
-      await this.docker.getImage(this.config.kubeadmImage).inspect();
+      await this.docker.getImage(image).inspect();
     } catch {
-      throw new Error(`this lab needs the kubeadm node image ${this.config.kubeadmImage}, which is not on this machine. Build it with: docker compose build kubeadm-node`);
+      throw new Error(`this lab needs the kubeadm node image ${image}, which is not on this machine. Build it with: docker compose build ${service}`);
     }
   }
 
@@ -722,20 +743,35 @@ export class DockerProvider implements LabProvider {
     });
   }
 
+  /** True for a microVM node container: its node is the VM inside, which `docker exec` does not reach. */
+  private async isVmNode(containerId: string): Promise<boolean> {
+    if (this.vmNodes.has(containerId)) return true;
+    let known = this.vmChecked.get(containerId);
+    if (known === undefined) {
+      const info = await this.docker.getContainer(containerId).inspect().catch(() => null);
+      known = info?.Config?.Labels?.[LABEL_VM] === "true";
+      this.vmChecked.set(containerId, known);
+    }
+    return known;
+  }
+
   private async execRaw(
     containerId: string,
-    cmd: string[],
+    command: string[],
     opts: { stdin?: string; stdinStream?: NodeJS.ReadableStream; timeoutMs: number; user?: string; env?: string[] },
   ): Promise<ExecResult> {
     const container = this.docker.getContainer(containerId);
+    // In a microVM node the command runs in the VM, as root, over the container's private link to it.
+    const vm = await this.isVmNode(containerId);
+    const cmd = vm ? vmExecCommand(command, opts.env) : command;
     const withStdin = opts.stdin !== undefined || opts.stdinStream !== undefined;
     const exec = await container.exec({
       Cmd: cmd,
       AttachStdout: true,
       AttachStderr: true,
       AttachStdin: withStdin,
-      ...(opts.user ? { User: opts.user } : {}),
-      ...(opts.env ? { Env: opts.env } : {}),
+      ...(opts.user && !vm ? { User: opts.user } : {}),
+      ...(opts.env && !vm ? { Env: opts.env } : {}),
     });
     const stream = (await exec.start({ hijack: true, stdin: withStdin })) as Duplex;
     const chunks: Buffer[] = [];

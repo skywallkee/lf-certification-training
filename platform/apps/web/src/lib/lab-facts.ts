@@ -32,7 +32,7 @@ export function timeNote(targetMinutes: number): string {
 
 interface ClusterFacts {
   clusters: string[];
-  clusterSpecs: Record<string, { type: "k3s" | "kubeadm"; workers: number; bare?: number; loadBalancer?: boolean; cni?: "cilium" }>;
+  clusterSpecs: Record<string, { type: "k3s" | "kubeadm"; workers: number; bare?: number; loadBalancer?: boolean; cni?: "cilium"; vm?: boolean }>;
 }
 
 /** "a fresh three-node kubeadm cluster with ssh to its nodes" or "2 fresh clusters (blue, green), one kubectl context each": what the lab boots. */
@@ -40,7 +40,7 @@ export function clustersNote(lab: ClusterFacts): string {
   const count = ["", "single-node", "two-node", "three-node"];
   const one = (name: string) => {
     const spec = lab.clusterSpecs[name] ?? { type: "k3s" as const, workers: 0 };
-    return { nodes: count[1 + spec.workers] ?? `${1 + spec.workers}-node`, kubeadm: spec.type === "kubeadm", cilium: spec.cni === "cilium" };
+    return { nodes: count[1 + spec.workers] ?? `${1 + spec.workers}-node`, kubeadm: spec.type === "kubeadm", cilium: spec.cni === "cilium", vm: spec.vm === true };
   };
   if (lab.clusters.length <= 1) {
     const spec = lab.clusterSpecs[lab.clusters[0] ?? "k8s"];
@@ -53,7 +53,7 @@ export function clustersNote(lab: ClusterFacts): string {
       return `a fresh ${count[total - bare]} kubeadm cluster${lb}, ${bare === 1 ? "one more machine" : `${bare} more machines`} ready to join, and ssh to every node`;
     }
     const c = one(lab.clusters[0] ?? "k8s");
-    return `a fresh ${c.nodes} ${c.kubeadm ? `kubeadm cluster${c.cilium ? " on Cilium" : ""} with ssh to its nodes` : "cluster"}`;
+    return `a fresh ${c.nodes} ${c.kubeadm ? `kubeadm cluster${c.cilium ? " on Cilium" : ""}${c.vm ? " of virtual machines" : ""} with ssh to its nodes` : "cluster"}`;
   }
   const parts = lab.clusters.map((name) => {
     const c = one(name);
