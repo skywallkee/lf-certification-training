@@ -96,7 +96,8 @@ fetch sysdig https://github.com/draios/sysdig.git "$SYSDIG_COMMIT"
 fetch libs https://github.com/falcosecurity/libs.git "$LIBS_COMMIT"
 git -C libs apply /src/signal-deliver-core-read.patch
 mkdir build
-cmake -S sysdig -B build -DCMAKE_BUILD_TYPE=Release -DSYSDIG_VERSION=0.41.4 \
+# Prefix /usr: the binaries look for the chisels and plugins (the .deb's, below) in /usr/share/sysdig.
+cmake -S sysdig -B build -DCMAKE_BUILD_TYPE=Release -DSYSDIG_VERSION=0.41.4 -DCMAKE_INSTALL_PREFIX=/usr \
   -DUSE_BUNDLED_DEPS=OFF -DUSE_BUNDLED_FALCOSECURITY_LIBS=ON -DFALCOSECURITY_LIBS_SOURCE_DIR=/src/libs \
   -DDRIVER_SOURCE_DIR=/src/libs/driver -DBUILD_DRIVER=OFF -DBUILD_SYSDIG_MODERN_BPF=ON \
   -DBUILD_LIBSCAP_EXAMPLES=OFF -DBUILD_LIBSINSP_EXAMPLES=OFF -DCREATE_TEST_TARGETS=OFF \
@@ -107,7 +108,8 @@ cp build/userspace/sysdig/sysdig build/userspace/sysdig/csysdig /out/bin/
 for b in /out/bin/*; do
   ldd "$b" | awk '/=> \//{ print $3 }' | grep -vE '/(libc|libm|libpthread|libdl|librt|ld-linux-x86-64)\.so' \
     | xargs -r cp -Lu -t /out/lib/
-  patchelf --set-rpath /usr/local/lib/sysdig "$b"
+  # DT_RPATH rather than RUNPATH: it also finds the libraries that the bundled libraries load (libelf's libzstd).
+  patchelf --force-rpath --set-rpath /usr/local/lib/sysdig "$b"
 done
 /out/bin/sysdig --version
 rm -rf /src/build
