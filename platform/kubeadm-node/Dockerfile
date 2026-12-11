@@ -229,7 +229,7 @@ rm -f gvisor.tar.bz2
 SH
 
 # Sysdig and Docker Engine for the CKS labs, both off until a lab uses them (ADR 0044):
-#   - sysdig and csysdig from the stage above; the chisels and the container plugin from the release's .deb, without
+#   - sysdig and csysdig from the stage above, the chisels from the release's .deb, without
 #     its packaging (which would pull in dkms to build a kernel module): labs run `sysdig --modern-bpf`, which needs none;
 #   - Docker Engine's static binaries and the buildx plugin, on the node's own containerd and runc
 #     (`systemctl start docker`), for the labs on image builds, the Docker socket and container hardening.
@@ -302,6 +302,10 @@ COPY --chmod=0755 metadata-netns.sh /usr/local/lib/lfct/metadata-netns
 # The package's alias, `falco`, exists only once the unit is enabled; the link makes `systemctl start falco` work
 # while the unit stays off.
 RUN ln -s falco-modern-bpf.service /etc/systemd/system/falco.service && systemctl enable lfct-securityfs.service >/dev/null && falco --version >/dev/null
+# Sysdig's container plugin: the .deb's panics reading this containerd's CRI answers; Falco's newer one works with
+# the Sysdig build and gives it the container and pod fields (ADR 0044).
+RUN ln -sf /usr/share/falco/plugins/libcontainer.so /usr/share/sysdig/plugins/libcontainer.so \
+ && sysdig -l 2>/dev/null | grep 'container.id' >/dev/null
 
 # Two network add-on manifests for the labs that install one: Calico (enforces NetworkPolicies) and Flannel (does
 # not). Both are the upstream release manifests, checksum-verified, with their images pointed at Docker Hub (where

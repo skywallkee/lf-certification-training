@@ -22,8 +22,8 @@ lesson only). Lab clusters are offline and kubeadm nodes already run containerd 
    arguments as scalar" (Ubuntu 24.04's 6.8 among them) reject the released probe's `signal_deliver` program, and
    with it the whole modern eBPF probe; the commit reads those fields with `BPF_CORE_READ`. The build (about three
    minutes, an Ubuntu 24.04 stage of the node image) takes every library but glibc along in `/usr/local/lib/sysdig`.
-   The chisels and the container plugin still come from the release's `.deb`, without its packaging (which depends
-   on dkms). The probe needs more locked memory than the 8 MiB default, so the node's systemd gives every unit (sshd
+   The chisels still come from the release's `.deb`, without its packaging (which depends on dkms); its container
+   plugin panics on this containerd's CRI answers, so Sysdig uses Falco's newer one, already on the node. The probe needs more locked memory than the 8 MiB default, so the node's systemd gives every unit (sshd
    and its sessions too) no memlock limit.
    Even patched, Sysdig 0.41's probe does not load on Linux 6.19 and later (other verifier changes, fixed only in
    libs releases whose API Sysdig's code does not build with). So a Sysdig lab runs on microVM nodes (`vm: true`,
