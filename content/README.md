@@ -515,7 +515,7 @@ The CKS tools are installed in the images and switched off until a lab uses them
 | ImagePolicyWebhook backend (`lfct-labsvc`) | every kubeadm node | `systemctl start lfct-image-policy` on `controlplane`: HTTPS on `localhost:8443/image_policy`, certificate (its own CA) in `/etc/kubernetes/image-policy/webhook.crt`, made on the first start. It reads `/etc/kubernetes/image-policy/rules` on every request: one `deny <regexp>` or `allow <regexp>` per line, matched against each image, first match wins, no match allows. The lab writes the admission configuration and its kubeconfig; the API server needs a hostPath mount for that folder ([ADR 0042](../docs/adr/0042-lab-services-image-policy-webhook-and-metadata.md)). |
 | Instance metadata (`lfct-labsvc`) | every kubeadm node | `systemctl start lfct-metadata` on each node: AWS-style `/latest/meta-data/` (with fake IAM credentials under `iam/security-credentials/`) on `169.254.169.254`, in a network namespace of its own, so that Cilium and NetworkPolicies see an outside host. It answers on `169.254.169.10` too, an outside address a lab can leave open. |
 | Docker Engine 29 (with buildx) | every kubeadm node | `systemctl start docker` (or first use of `/run/docker.sock`, root and the `docker` group). It runs on the node's containerd in its own namespace (`moby`), so it does not see the cluster's images: load one across with `ctr -n k8s.io images export` and `docker load`. Lab nodes are offline: build `FROM scratch` or from a loaded image. ([ADR 0044](../docs/adr/0044-docker-sysdig-etcd-and-istio-for-cks-labs.md)) |
-| Sysdig 0.41 (`sysdig`, `csysdig`) | every kubeadm node | Always with `--modern-bpf` (no kernel module is installed); `sysdig -r` reads a capture back. Like Falco it sees the whole host, so filter on the lab's pod or file. |
+| Sysdig 0.41 (`sysdig`, `csysdig`) | every kubeadm node | Always with `--modern-bpf` (no kernel module is installed); `sysdig -r` reads a capture back. Its probe does not load on Linux 6.19 or later, so a Sysdig lab sets `vm: true` on its cluster (the node then runs Ubuntu's kernel, whatever the host runs). |
 | etcd 3.6 server binary | every kubeadm node | `etcd` next to `etcdctl` and `etcdutl`, for labs that run or inspect the server's flags. |
 | Istio 1.32 (`istioctl`) | workstation, grader | Release samples and manifests in `/opt/istio`. `istioctl install --set profile=minimal -y` installs from `docker.io/istio/pilot:1.32.1` and `docker.io/istio/proxyv2:1.32.1`: list both in the lab's images. |
 | syft, cosign, Kubesec, KubeLinter | workstation, grader | Offline: Kubesec reads the Kubernetes JSON schemas baked into the image. cosign signs without a transparency log with `--use-signing-config=false --tlog-upload=false` and verifies with `--insecure-ignore-tlog=true`. |
@@ -528,13 +528,14 @@ by default; a database that changes less often keeps scan results, and so checks
 `trivy` command is a wrapper with these defaults; a check should still ask for an outcome that a newer database
 cannot change (a package is gone, a CRITICAL count dropped to zero), never an exact number of findings.
 
-Eight fixture labs prove every tool:
+Nine fixture labs prove every tool:
 [`workstation-tools.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/workstation-tools.yaml),
 [`node-tools.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/node-tools.yaml),
 [`cilium.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/cilium.yaml),
 [`node-services.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/node-services.yaml),
 [`apparmor-vm.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/apparmor-vm.yaml),
 [`node-engines.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/node-engines.yaml),
+[`sysdig-vm.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/sysdig-vm.yaml),
 [`istio.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/istio.yaml) and
 [`policy-engines.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/policy-engines.yaml).
 

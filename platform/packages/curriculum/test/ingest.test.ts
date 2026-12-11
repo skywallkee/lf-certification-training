@@ -84,7 +84,7 @@ describe.skipIf(!url)("content ingest", () => {
 
   // The test fixtures (the old sample questions, labs and mock exams, all `mock: true`) are counted on their own, so
   // real content can be added without touching these tests. They have no lessons: real CKA lessons replaced those.
-  const SAMPLE = { lessons: 0, questions: 74, labs: 18, quizMocks: 3 };
+  const SAMPLE = { lessons: 0, questions: 74, labs: 19, quizMocks: 3 };
   const sizes = (c: Awaited<ReturnType<typeof loadContent>>) => ({
     lessons: c.lessons.length,
     questions: c.questions.length,

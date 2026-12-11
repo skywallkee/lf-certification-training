@@ -1,0 +1,55 @@
+# Sample lab (mock content for building and testing the app, not study material). It proves Sysdig (ADR 0044) on a
+# virtual machine node: Sysdig 0.41's modern eBPF probe does not load on Linux 6.19 and later (the verifier rejects
+# it), so Sysdig labs run on a `vm: true` node, whose own Ubuntu kernel it supports, whatever the host runs.
+id: sample-cks-sysdig-vm
+mock: true
+title: "Sample lab: Sysdig on a virtual machine node"
+summary: "Record a pod reading /etc/shadow with Sysdig's modern eBPF probe on a node that runs its own kernel, then read the capture back."
+tier: 2
+minutes: 15
+competencies:
+  - cks/monitoring-logging-runtime-security/perform-behavioral-analytics-detect-malicious
+docs:
+  - title: "Falco docs: Falco and Sysdig event fields"
+    url: https://falco.org/docs/reference/rules/supported-fields/
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+    vm: true
+images: [busybox:1.37]
+setup: |
+  until kubectl -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl -n default run snoop --image=busybox:1.37 --command -- sh -c 'while true; do cat /etc/shadow >/dev/null; sleep 1; done'
+  kubectl -n default wait --for=condition=Ready pod/snoop --timeout=120s
+solution: |
+  ssh controlplane 'sudo sysdig --modern-bpf -M 8 -w /opt/shadow.scap "fd.name=/etc/shadow"'
+  ssh controlplane 'sudo sysdig -r /opt/shadow.scap -p "%proc.name" "evt.type in (open,openat,openat2) and fd.name=/etc/shadow" | sort -u | sudo tee /opt/shadow-readers.txt >/dev/null'
+tasks:
+  - id: capture
+    title: Record a pod reading /etc/shadow
+    weight: 60
+    body: |
+      With Sysdig's modern eBPF probe, record 8 seconds of the events on `/etc/shadow` on `controlplane` into
+      `/opt/shadow.scap`. The pod `snoop` reads it every second.
+    checks:
+      - id: capture-has-reads
+        description: The capture holds reads of /etc/shadow by cat
+        script: |
+          [ "$(ssh controlplane 'sudo sysdig -r /opt/shadow.scap "proc.name=cat and fd.name=/etc/shadow" | wc -l')" -gt 0 ]
+  - id: readers
+    title: Name the readers
+    weight: 40
+    body: |
+      From the capture, save the names of the processes that opened `/etc/shadow`, one per line, in
+      `/opt/shadow-readers.txt` on `controlplane`.
+    checks:
+      - id: readers-named
+        description: The file names cat
+        script: |
+          ssh controlplane cat /opt/shadow-readers.txt | grep -x cat >/dev/null
+wrong:
+  - title: A capture without the probe's events
+    fails: capture-has-reads
+    script: |
+      ssh controlplane 'sudo sysdig --modern-bpf -M 2 -w /opt/shadow.scap "fd.name=/nothing-reads-this"'
