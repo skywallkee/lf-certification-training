@@ -191,6 +191,10 @@ grep -q '^ENABLED=no' /etc/ufw/ufw.conf
 # guides for Kubernetes nodes set it; the labs filter what reaches the node itself.
 sed -i 's/^DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
 grep -q '^DEFAULT_FORWARD_POLICY="ACCEPT"' /etc/default/ufw
+# The base image's policy-rc.d (exit 101) keeps package scripts from starting or stopping services during an image
+# build. On a running node it would also keep `apt-get purge vsftpd` from stopping the server it removes, which a
+# real server's apt does: the node behaves like one.
+rm -f /usr/sbin/policy-rc.d
 SH
 
 RUN --mount=type=secret,id=extra_ca,required=false <<'SH'
