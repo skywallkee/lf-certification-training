@@ -372,6 +372,21 @@ Things to know when writing checks:
   `rewrite-target`) and `traefik`, and the GatewayClass `traefik` with no Gateway created. The node answers on ports
   80 and 443, so checks and learners reach it with `curl -H 'Host: shop.larkspur.example' http://k8s/`. The lab
   starts once the controller is ready; such a cluster takes about half a minute longer to boot.
+- **The NGINX Ingress controller itself** (CKS labs: the exam allows its docs, and its annotations such as
+  `nginx.ingress.kubernetes.io/ssl-redirect` are its own) installs from the release manifest in the lab tools image:
+  `kubectl apply -f /opt/ingress-nginx/ingress-nginx-v1.15.1.yaml`, on k3s or kubeadm, IngressClass `nginx`. It serves
+  HTTP on node port `30880` and HTTPS on `30443` of every node. List `registry.k8s.io/ingress-nginx/controller:v1.15.1`
+  and `registry.k8s.io/ingress-nginx/kube-webhook-certgen:v1.6.9` in `images`, and don't list Traefik as well (both
+  would claim the class `nginx`). The project retired the controller in March 2026; v1.15.1 is its last release
+  ([ADR 0045](../docs/adr/0045-ingress-nginx-registry-host-hardening-latest-version.md)).
+- **A container registry**: a lab that lists `registry:3.1.4` in `images` gets an empty registry at `registry:5000`,
+  plain HTTP, no login, as a container beside the clusters. Every node of every cluster pulls from it (pods use
+  `image: registry:5000/<repo>:<tag>`), pods resolve its name (Kyverno can verify signatures there with
+  `credentials: {allowInsecureRegistry: true}`), Docker on a kubeadm node pushes to it, and the grader and the
+  workstation reach it with `crane --insecure`, `cosign --allow-http-registry` and `trivy image --insecure`. To fill
+  it in `setup`, push an image the lab lists from a kubeadm node:
+  `ssh controlplane 'ctr -n k8s.io images tag docker.io/library/busybox:1.37 registry:5000/shop:v1 && ctr -n k8s.io images push --plain-http registry:5000/shop:v1'`,
+  or build one with `crane append` ([ADR 0045](../docs/adr/0045-ingress-nginx-registry-host-hardening-latest-version.md)).
 
 - `setup` runs in the grader and cannot reach the learner's files. Put the files a task starts from on the
   workstation with `workstationSetup` ([ADR 0036](../docs/adr/0036-workstation-files-charts-and-operators-for-labs.md)).
@@ -481,9 +496,10 @@ clusters:
 **Labs that need NetworkPolicies enforced** (kindnet, the default pod network, ignores them), Cilium's L7 policies or
 its WireGuard encryption give a kubeadm cluster `cni: cilium`. The controller loads Cilium's images into every node
 and applies the manifest the node image carries (`/opt/cni-manifests/cilium-v1.20.5.yaml`, rendered from the release
-chart with kube-proxy kept and Hubble without TLS) once the nodes have joined; the lab lists only its own images.
+chart with kube-proxy kept and Hubble on, without TLS) once the nodes have joined; the lab lists only its own images.
 Cilium's settings live in the ConfigMap `cilium-config` of `kube-system` (`enable-wireguard: "true"`, then restart
-the `cilium` DaemonSet), and `cilium-dbg` runs in the agent pods (container `cilium-agent`).
+the `cilium` DaemonSet), and `cilium-dbg` and `hubble observe` (that node's flows, with their policy verdicts) run in
+the agent pods (container `cilium-agent`).
 [`cilium.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/cilium.yaml) shows all three.
 
 **Labs that need the node's own kernel**, above all AppArmor (the home server's CentOS kernel has none), give a
@@ -492,6 +508,12 @@ made from the kubeadm node image, so everything else (tools, ssh, `ssh controlpl
 node ([ADR 0043](../docs/adr/0043-microvm-nodes-for-kubeadm-labs.md)). A node holds 2 GB and boots about 30 s slower,
 so use it only where the host's kernel will not do; the host needs `/dev/kvm`.
 [`apparmor-vm.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/apparmor-vm.yaml) shows it.
+
+**Labs that need the exam's Kubernetes version** give a kubeadm cluster `version: latest`: every node installs the
+newest kubeadm, kubelet and kubectl of its offline package repository before kubeadm runs (v1.37 today, while the
+default stays v1.36 so that upgrade labs have a version to upgrade to). Such a cluster cannot be upgraded, and boots
+about 15 s slower. A new default comes with Kubernetes v1.38, once kind publishes its node image.
+[`hubble-latest.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/hubble-latest.yaml) shows it.
 
 Two fixture labs show both types end to end:
 [`two-workers.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cka/two-workers.yaml) and
@@ -518,7 +540,9 @@ The CKS tools are installed in the images and switched off until a lab uses them
 | Sysdig 0.41 (`sysdig`, `csysdig`) | every kubeadm node | Always with `--modern-bpf` (no kernel module is installed); `sysdig -r` reads a capture back. A capture filtered on a file alone loses the process names: keep the process events (`or evt.type in (execve, clone, ...)`) or capture unfiltered. Its probe does not load on Linux 6.19 or later, so a Sysdig lab sets `vm: true` on its cluster (the node then runs Ubuntu's kernel, whatever the host runs). |
 | etcd 3.6 server binary | every kubeadm node | `etcd` next to `etcdctl` and `etcdutl`, for labs that run or inspect the server's flags. |
 | Istio 1.32 (`istioctl`) | workstation, grader | Release samples and manifests in `/opt/istio`. `istioctl install --set profile=minimal -y` installs from `docker.io/istio/pilot:1.32.1` and `docker.io/istio/proxyv2:1.32.1`: list both in the lab's images. |
-| syft, cosign, Kubesec, KubeLinter | workstation, grader | Offline: Kubesec reads the Kubernetes JSON schemas baked into the image. cosign signs without a transparency log with `--use-signing-config=false --tlog-upload=false` and verifies with `--insecure-ignore-tlog=true`. |
+| Host hardening targets | every kubeadm node | vsftpd (FTP), telnet (`inetutils-telnetd` under `inetutils-inetd`) and rpcbind are installed and off: `systemctl enable --now vsftpd.service inetutils-inetd.service rpcbind.socket` in `setup` gives the learner something to find (`ss -ltnp`) and remove (`apt-get purge` works offline). ufw is installed and off, with forwarding allowed so that pods keep working once it is on ([ADR 0045](../docs/adr/0045-ingress-nginx-registry-host-hardening-latest-version.md)). |
+| crane | workstation, grader | Copies, lists and inspects images in the lab registry (`crane ls --insecure registry:5000/shop`, `crane digest`), and builds small images with `crane append`. |
+| syft, cosign, Kubesec, KubeLinter | workstation, grader | Offline: Kubesec reads the Kubernetes JSON schemas baked into the image. cosign signs without a transparency log with `--use-signing-config=false --tlog-upload=false` and verifies with `--insecure-ignore-tlog=true`. Add `--new-bundle-format=false` when Kyverno must verify the signature: Kyverno 1.20 looks for the classic `sha256-<digest>.sig` tag, which cosign v3 no longer writes by default. |
 
 **Trivy's database** is about 2 GB, so the controller keeps one copy in the Docker volume `lfct-trivy-db` and mounts it
 read-only at `/var/lib/trivy` into the workstation, the grader and every kubeadm node of a lab whose text names
@@ -528,7 +552,7 @@ by default; a database that changes less often keeps scan results, and so checks
 `trivy` command is a wrapper with these defaults; a check should still ask for an outcome that a newer database
 cannot change (a package is gone, a CRITICAL count dropped to zero), never an exact number of findings.
 
-Nine fixture labs prove every tool:
+Thirteen fixture labs prove every tool:
 [`workstation-tools.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/workstation-tools.yaml),
 [`node-tools.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/node-tools.yaml),
 [`cilium.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/cilium.yaml),
@@ -536,8 +560,12 @@ Nine fixture labs prove every tool:
 [`apparmor-vm.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/apparmor-vm.yaml),
 [`node-engines.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/node-engines.yaml),
 [`sysdig-vm.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/sysdig-vm.yaml),
-[`istio.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/istio.yaml) and
-[`policy-engines.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/policy-engines.yaml).
+[`istio.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/istio.yaml),
+[`policy-engines.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/policy-engines.yaml),
+[`ingress-nginx.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/ingress-nginx.yaml),
+[`registry.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/registry.yaml),
+[`node-hardening.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/node-hardening.yaml) and
+[`hubble-latest.yaml`](../platform/packages/curriculum/test/fixtures/sample-content/labs/sample/cks/hubble-latest.yaml).
 
 **The docs pane** serves every site the CKS exam allows besides Kubernetes and Helm: Falco, etcd, Cilium, Istio,
 bom (`kubernetes-sigs.github.io`) and the NGINX ingress controller (`kubernetes.github.io`). Link a lab's `docs` to

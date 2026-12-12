@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { parseAllDocuments } from "yaml";
 import { METRICS_SERVER_IMAGE, TRAEFIK_IMAGE } from "../src/config.ts";
-import { describeClusters, k3sDisabledAddons, mirrorReference, qualifiedImage } from "../src/provider/docker.ts";
-import { AUTHORIZE_KEY_SCRIPT, bareNodeScript, ciliumScript, initScript, joinScript, kubeadmConfig, LABEL_VM, loadBalancerConfig, nodeContainerOptions, POD_SUBNET, STARTER_CONFIG, STARTER_CONFIG_PATH, vmExecCommand, vmNodeContainerOptions } from "../src/provider/kubeadm.ts";
+import { describeClusters, k3sDisabledAddons, k3sNodeFiles, mirrorReference, qualifiedImage, registryCoreDnsManifest } from "../src/provider/docker.ts";
+import { AUTHORIZE_KEY_SCRIPT, bareNodeScript, ciliumScript, initScript, LATEST_VERSION_SCRIPT, joinScript, kubeadmConfig, LABEL_VM, loadBalancerConfig, nodeContainerOptions, POD_SUBNET, STARTER_CONFIG, STARTER_CONFIG_PATH, vmExecCommand, vmNodeContainerOptions } from "../src/provider/kubeadm.ts";
 
 describe("qualifiedImage", () => {
   it("names images the way containerd lists them", () => {
@@ -23,6 +23,29 @@ describe("k3sDisabledAddons", () => {
   it("starts clusters without Traefik unless the lab lists its image", () => {
     expect(k3sDisabledAddons(["nginx:1.29-alpine", TRAEFIK_IMAGE])).toEqual(["metrics-server"]);
     expect(k3sDisabledAddons([TRAEFIK_IMAGE, METRICS_SERVER_IMAGE])).toEqual([]);
+  });
+});
+
+describe("k3sNodeFiles", () => {
+  it("writes nothing for a plain k3s node", () => {
+    expect(k3sNodeFiles({ cache: null, traefik: false, registryIp: undefined, coreDnsCustom: false })).toEqual({ script: [], env: [] });
+  });
+  it("links the image cache and writes Traefik's settings", () => {
+    const files = k3sNodeFiles({ cache: "abc", traefik: true, registryIp: undefined, coreDnsCustom: false });
+    expect(files.script.join(" && ")).toContain("/image-cache/abc/*.tar");
+    expect(files.script.join(" && ")).toContain("lfct-traefik.yaml");
+    expect(files.env.some((e) => e.startsWith("LFCT_TRAEFIK_MANIFEST="))).toBe(true);
+  });
+  it("lets every node pull from the lab registry and gives the server its DNS name", () => {
+    const agent = k3sNodeFiles({ cache: null, traefik: false, registryIp: "172.18.0.5", coreDnsCustom: false });
+    expect(agent.script).toContain(`printf '%s' "$LFCT_REGISTRIES" > /etc/rancher/k3s/registries.yaml`);
+    expect(agent.env).toEqual(['LFCT_REGISTRIES=mirrors:\n  "registry:5000":\n    endpoint:\n      - "http://registry:5000"\n']);
+    const server = k3sNodeFiles({ cache: null, traefik: false, registryIp: "172.18.0.5", coreDnsCustom: true });
+    expect(server.script.join(" && ")).toContain("lfct-coredns-custom.yaml");
+    expect(server.env.find((e) => e.startsWith("LFCT_COREDNS_CUSTOM="))).toContain("172.18.0.5 registry");
+  });
+  it("answers the registry's name in a CoreDNS server block of its own", () => {
+    expect(registryCoreDnsManifest("10.0.0.9")).toContain("lfct-registry.server: |\n    registry:53 {\n      hosts {\n        10.0.0.9 registry\n");
   });
 });
 
@@ -110,6 +133,15 @@ describe("kubeadm clusters", () => {
   it("runs a command in a microVM node through lfct-vm-exec, with its environment", () => {
     expect(vmExecCommand(["bash", "-c", "echo hi"])).toEqual(["lfct-vm-exec", "bash", "-c", "echo hi"]);
     expect(vmExecCommand(["ctr", "version"], ["A=1"])).toEqual(["lfct-vm-exec", "env", "A=1", "ctr", "version"]);
+  });
+});
+
+describe("LATEST_VERSION_SCRIPT", () => {
+  it("installs the newest minor of the offline repository and points apt at it", () => {
+    expect(LATEST_VERSION_SCRIPT).toContain('minor=$(ls "$repo" | sort -V | tail -n 1)');
+    expect(LATEST_VERSION_SCRIPT).toContain('file:$repo/$minor/deb/ /" > /etc/apt/sources.list.d/kubernetes.list');
+    expect(LATEST_VERSION_SCRIPT).toContain("apt-mark hold kubeadm kubelet kubectl");
+    expect(LATEST_VERSION_SCRIPT.startsWith("set -e\n")).toBe(true);
   });
 });
 

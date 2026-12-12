@@ -235,8 +235,14 @@ export const ClusterSpecSchema = z
      * node takes about 2 GB and boots 20 to 40 s slower.
      */
     vm: z.boolean().optional(),
+    /**
+     * kubeadm only: `latest` builds the cluster at the newest Kubernetes version the node image carries, the one its
+     * upgrade labs upgrade to (v1.37 while the default is v1.36), for labs that need the exam's version. Such a
+     * cluster has no newer version to upgrade to. Boots about 15 s slower (each node installs the packages first).
+     */
+    version: z.enum(["latest"]).optional(),
   })
-  .refine((c) => c.type === "kubeadm" || (c.bare === undefined && c.loadBalancer === undefined && c.cni === undefined && c.vm === undefined), "bare, loadBalancer, cni and vm need type: kubeadm")
+  .refine((c) => c.type === "kubeadm" || (c.bare === undefined && c.loadBalancer === undefined && c.cni === undefined && c.vm === undefined && c.version === undefined), "bare, loadBalancer, cni, vm and version need type: kubeadm")
   .refine((c) => (c.bare ?? 0) <= c.workers + 1, "bare cannot be more than the cluster's nodes (workers + 1)");
 
 type ClusterEntry = string | z.infer<typeof ClusterSpecSchema>;
@@ -258,7 +264,7 @@ export function clusterSpecs(lab: { clusters: readonly ClusterEntry[] }): Record
       clusterName(c),
       typeof c === "string"
         ? { type: "k3s" as const, workers: 0 }
-        : { type: c.type, workers: c.workers, ...(c.bare ? { bare: c.bare } : {}), ...(c.loadBalancer ? { loadBalancer: true } : {}), ...(c.cni ? { cni: c.cni } : {}), ...(c.vm ? { vm: true } : {}) },
+        : { type: c.type, workers: c.workers, ...(c.bare ? { bare: c.bare } : {}), ...(c.loadBalancer ? { loadBalancer: true } : {}), ...(c.cni ? { cni: c.cni } : {}), ...(c.vm ? { vm: true } : {}), ...(c.version ? { version: c.version } : {}) },
     ]),
   );
 }

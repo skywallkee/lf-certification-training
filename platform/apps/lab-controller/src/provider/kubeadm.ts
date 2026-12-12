@@ -89,6 +89,26 @@ export function ciliumScript(version: string): string {
   return `kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /opt/cni-manifests/cilium-${version}.yaml >/dev/null`;
 }
 
+/**
+ * Shell for every node of a cluster with `version: latest`, run before kubeadm: installs the newest kubeadm, kubelet and
+ * kubectl of the node's offline package repository (the version an upgrade lab upgrades to, whose control plane images
+ * the node image already holds) and points apt at that version's folder, as after an upgrade. kubeadm then builds the
+ * cluster at that version.
+ */
+export const LATEST_VERSION_SCRIPT = [
+  "set -e",
+  "repo=/opt/pkgs.k8s.io/core/stable",
+  'minor=$(ls "$repo" | sort -V | tail -n 1)',
+  'echo "deb [trusted=yes] file:$repo/$minor/deb/ /" > /etc/apt/sources.list.d/kubernetes.list',
+  "apt-get update -qq >/dev/null",
+  "apt-mark unhold kubeadm kubelet kubectl >/dev/null",
+  "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq kubeadm kubelet kubectl >/dev/null",
+  "apt-mark hold kubeadm kubelet kubectl >/dev/null",
+  "rm -rf /var/cache/apt/archives/*.deb",
+  "systemctl restart kubelet",
+  'case "$(kubeadm version -o short)" in "$minor".*) ;; *) echo "kubeadm is $(kubeadm version -o short), not $minor"; exit 1 ;; esac',
+].join("\n");
+
 /** Where the first node of a cluster with no built node finds the kubeadm settings to start from. */
 export const STARTER_CONFIG_PATH = "/root/kubeadm-config.yaml";
 

@@ -58,6 +58,13 @@ ARG KYVERNO_VERSION=v1.20.0
 ARG KYVERNO_SHA256=a93cbe980ce77142f6a5b2c0fdee72a2aaa7b1d0434116d2adbed1909dc9483e
 ARG GATEKEEPER_VERSION=v3.24.0
 ARG GATEKEEPER_SHA256=1ac4138e0a115f0b72685dd0cc7ff9eed2612bb0880fb5e435a3b73019c1de8b
+# The NGINX Ingress controller, whose docs the CKS exam allows, for the labs on Ingress TLS and its annotations (ADR 0045):
+# the bare-metal release manifest (a NodePort Service, fixed at 30880 for HTTP and 30443 for HTTPS), images by tag.
+# The project retired the controller in March 2026; v1.15.1 is its last release. A lab lists its two images.
+ARG INGRESS_NGINX_VERSION=v1.15.1
+ARG INGRESS_NGINX_SHA256=16b9b62df45b8ed8f1ecaed0341d583b3360e4b63c41fe00413f6a1fa2f95bec
+# crane, for the labs with a container registry (ADR 0045): copy, push, list and inspect images in it.
+ARG CRANE_VERSION=v0.22.1
 ARG INSTALL_HELM=true
 ARG APT_MIRROR=
 RUN --mount=type=bind,source=apt-install.sh,target=/tmp/apt-install.sh \
@@ -132,7 +139,21 @@ mv "istio-${ISTIO_VERSION}/bin/istioctl" istioctl
 rm -rf "istio-${ISTIO_VERSION}/bin" "istio-${ISTIO_VERSION}/tools"
 mv "istio-${ISTIO_VERSION}" "/lab-opt/istio-${ISTIO_VERSION}"
 ln -s "istio-${ISTIO_VERSION}" /lab-opt/istio
-install -m 0755 syft cosign kube-linter bom cilium istioctl /out/
+case "$TARGETARCH" in amd64) GCR_ARCH=x86_64 ;; *) GCR_ARCH=$TARGETARCH ;; esac
+GCR="go-containerregistry_Linux_${GCR_ARCH}.tar.gz"
+get -o "$GCR" "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/${GCR}"
+get "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/checksums.txt" | grep " ${GCR}\$" | sha256sum -c -
+tar -xzf "$GCR" crane
+install -m 0755 syft cosign kube-linter bom cilium istioctl crane /out/
+mkdir -p /lab-opt/ingress-nginx
+get -o /tmp/ingress-nginx.yaml "https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-${INGRESS_NGINX_VERSION}/deploy/static/provider/baremetal/deploy.yaml"
+echo "${INGRESS_NGINX_SHA256}  /tmp/ingress-nginx.yaml" | sha256sum -c -
+# Images by tag, as the controller loads them; fixed node ports, so that a lab's text can name them.
+sed -E -e 's#(image: [^@]+)@sha256:[0-9a-f]+#\1#' \
+  -e 's#^(    targetPort: http)$#\1\n    nodePort: 30880#' -e 's#^(    targetPort: https)$#\1\n    nodePort: 30443#' \
+  /tmp/ingress-nginx.yaml > "/lab-opt/ingress-nginx/ingress-nginx-${INGRESS_NGINX_VERSION}.yaml"
+if grep -q '@sha256' /lab-opt/ingress-nginx/*.yaml; then echo 'an ingress-nginx image is still pinned by digest'; exit 1; fi
+[ "$(grep -cE 'nodePort: 30(880|443)$' "/lab-opt/ingress-nginx/ingress-nginx-${INGRESS_NGINX_VERSION}.yaml")" = 2 ] || { echo 'ingress-nginx node ports not set'; exit 1; }
 mkdir -p /lab-opt/policy-engines
 get -o /tmp/kyverno.yaml "https://github.com/kyverno/kyverno/releases/download/${KYVERNO_VERSION}/install.yaml"
 echo "${KYVERNO_SHA256}  /tmp/kyverno.yaml" | sha256sum -c -
@@ -205,7 +226,7 @@ COPY --chmod=0755 kubesec-wrapper.sh /usr/local/bin/kubesec
 RUN useradd --create-home --shell /bin/bash candidate \
  && mkdir -p /etc/bash_completion.d && kubectl completion bash > /etc/bash_completion.d/kubectl \
  && if command -v helm >/dev/null; then helm completion bash > /etc/bash_completion.d/helm; fi \
- && for t in trivy syft cosign cilium bom istioctl; do "$t" completion bash > "/etc/bash_completion.d/$t"; done \
+ && for t in trivy syft cosign cilium bom istioctl crane; do "$t" completion bash > "/etc/bash_completion.d/$t"; done \
  && printf '%s\n' 'source /etc/bash_completion' 'alias k=kubectl' 'complete -o default -F __start_kubectl k' \
       'export KUBECONFIG=$HOME/.kube/config' 'export EDITOR=vim' >> /home/candidate/.bashrc
 # ssh to the nodes of a kubeadm lab cluster (`ssh node01`), with the key the controller installs per session. The

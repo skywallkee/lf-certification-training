@@ -1,0 +1,76 @@
+# Sample lab (mock content for building and testing the app, not study material). It proves two kubeadm cluster
+# options of ADR 0045: `version: latest`, which builds the cluster at the newest version the node image carries (its
+# upgrade target) instead of the default, and Hubble in the Cilium agents, whose `hubble observe` shows the flows a
+# NetworkPolicy drops.
+id: sample-cks-hubble-latest
+mock: true
+title: "Sample lab: see dropped traffic with Hubble"
+summary: "On a cluster at the newest Kubernetes version, lock a namespace down and find the dropped connections in Hubble's flow log."
+tier: 2
+minutes: 20
+competencies:
+  - cks/monitoring-logging-runtime-security/detect-threats-physical-infrastructure-apps
+  - cks/cluster-setup/network-security-policies-restrict-cluster
+docs:
+  - title: "Cilium docs: Inspecting network flows with the CLI"
+    url: https://docs.cilium.io/en/stable/observability/hubble/hubble-cli/
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+    cni: cilium
+    version: latest
+images: [busybox:1.37, nginx:1.29-alpine]
+setup: |
+  until kubectl -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl create namespace payments
+  kubectl -n payments create deployment ledger --image=nginx:1.29-alpine --port=80
+  kubectl -n payments expose deployment ledger --port=80
+  kubectl create namespace shop
+  kubectl -n shop create deployment client --image=busybox:1.37 -- sh -c 'while true; do wget -q -T 2 -O /dev/null http://ledger.payments; sleep 2; done'
+  kubectl -n payments rollout status deployment/ledger --timeout=180s
+  kubectl -n shop rollout status deployment/client --timeout=180s
+solution: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: deny-ingress, namespace: payments }
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress]
+  YAML
+  sleep 10
+  kubectl -n kube-system exec ds/cilium -c cilium-agent -- hubble observe --verdict DROPPED --to-namespace payments --last 20 > ~/drops.txt
+  kubectl create configmap drops -n default --from-file=drops.txt=$HOME/drops.txt
+tasks:
+  - id: version
+    title: The newest version
+    weight: 20
+    body: |
+      Nothing to do: the cluster runs the newest Kubernetes version of the lab image.
+    checks:
+      - id: latest-version
+        description: The node and the API server run the newest version the node image carries
+        script: |
+          newest=$(ssh controlplane 'ls /opt/pkgs.k8s.io/core/stable | sort -V | tail -n 1')
+          kubectl get nodes -o jsonpath='{.items[0].status.nodeInfo.kubeletVersion}' | grep -q "^$newest\."
+          kubectl version -o json | jq -r .serverVersion.gitVersion | grep -q "^$newest\."
+  - id: drops
+    title: Find the dropped connections
+    weight: 80
+    body: |
+      Refuse every incoming connection to the pods of the namespace `payments` with a NetworkPolicy `deny-ingress`.
+      Then save the dropped flows into `payments` that Hubble shows (`hubble observe` in a Cilium agent) in a
+      ConfigMap `drops` of the namespace `default`, under the key `drops.txt`.
+    checks:
+      - id: drops-seen
+        description: Hubble's dropped flows from shop to payments are saved
+        wait: 60s
+        script: |
+          kubectl -n default get configmap drops -o jsonpath='{.data.drops\.txt}' | grep 'shop/client' | grep 'payments/ledger' | grep -q DROPPED
+wrong:
+  - title: The flow log saved without the policy
+    fails: drops-seen
+    script: |
+      kubectl -n kube-system exec ds/cilium -c cilium-agent -- hubble observe --to-namespace payments --last 20 > ~/drops.txt
+      kubectl create configmap drops -n default --from-file=drops.txt=$HOME/drops.txt
