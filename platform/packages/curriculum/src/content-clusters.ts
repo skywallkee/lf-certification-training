@@ -12,6 +12,8 @@ export interface ClusterSpec {
   cni?: "cilium";
   /** kubeadm only: every node is a microVM with a kernel of its own (AppArmor on any host). */
   vm?: boolean;
+  /** kubeadm only: "latest" builds the cluster at the newest version the node image carries (its upgrade target). */
+  version?: "latest";
 }
 
 /** The node names of one cluster, control plane first. See ClusterSpecSchema for the naming. */

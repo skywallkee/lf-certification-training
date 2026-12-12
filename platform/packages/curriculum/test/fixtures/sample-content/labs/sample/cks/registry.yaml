@@ -1,0 +1,139 @@
+# Sample lab (mock content for building and testing the app, not study material). It proves the lab registry of
+# ADR 0045: listing registry:3.1.4 gives the lab a registry at registry:5000 (plain HTTP). A kubeadm node pushes an
+# image into it with ctr; both a kubeadm and a k3s cluster pull from it; cosign signs and verifies there; and
+# Kyverno, whose pods resolve the registry's name, refuses unsigned images from it. Kyverno looks for the
+# classic sha256-<digest>.sig tag, so cosign v3 signs with --new-bundle-format=false.
+id: sample-cks-registry
+mock: true
+title: "Sample lab: sign and enforce images in the lab registry"
+summary: "Run an image from the lab registry on two clusters, sign it with cosign, and let Kyverno admit only signed images from that registry."
+tier: 2
+minutes: 30
+competencies:
+  - cks/supply-chain-security/supply-chain-sbom-ci-cd
+  - cks/supply-chain-security/secure-supply-chain-permitted-registries
+docs:
+  - title: "Kubernetes docs: Images"
+    url: https://kubernetes.io/docs/concepts/containers/images/
+  - title: "Kyverno docs: ImageValidatingPolicy"
+    url: https://kyverno.io/docs/policy-types/image-validating-policy/
+clusters:
+  - name: secure
+    type: kubeadm
+    workers: 0
+  - name: shop
+    type: k3s
+    workers: 0
+images:
+  - registry:3.1.4
+  - busybox:1.37
+  - ghcr.io/kyverno/kyverno:v1.20.0
+  - ghcr.io/kyverno/kyvernopre:v1.20.0
+  - ghcr.io/kyverno/background-controller:v1.20.0
+  - ghcr.io/kyverno/cleanup-controller:v1.20.0
+  - ghcr.io/kyverno/reports-controller:v1.20.0
+setup: |
+  until kubectl --context secure -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  until kubectl --context shop -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  # The node's images are in containerd's k8s.io namespace: tag busybox twice and push both into the registry.
+  ssh secure-controlplane 'for repo in shop unsigned; do
+    ctr -n k8s.io images tag --force docker.io/library/busybox:1.37 registry:5000/larkspur/$repo:v1 >/dev/null
+    ctr -n k8s.io images push --plain-http registry:5000/larkspur/$repo:v1 >/dev/null
+  done'
+  [ "$(crane ls --insecure registry:5000/larkspur/shop)" = v1 ]
+solution: |
+  for ctx in secure shop; do
+    kubectl --context "$ctx" run shop --image=registry:5000/larkspur/shop:v1 --command -- sleep 3600
+  done
+  cd ~
+  COSIGN_PASSWORD= cosign generate-key-pair >/dev/null
+  COSIGN_PASSWORD= cosign sign --yes --key cosign.key --use-signing-config=false --tlog-upload=false --new-bundle-format=false --allow-http-registry \
+    "registry:5000/larkspur/shop@$(crane digest --insecure registry:5000/larkspur/shop:v1)"
+  kubectl --context secure create configmap signing-key --from-file=cosign.pub
+  kubectl --context secure apply --server-side -f /opt/policy-engines/kyverno-v1.20.0.yaml >/dev/null
+  kubectl --context secure -n kyverno wait --for=condition=Available deployment --all --timeout=300s
+  key=$(sed 's/^/            /' cosign.pub)
+  kubectl --context secure apply -f - <<YAML
+  apiVersion: policies.kyverno.io/v1
+  kind: ImageValidatingPolicy
+  metadata: { name: signed-images }
+  spec:
+    validationActions: [Deny]
+    matchConstraints:
+      resourceRules:
+        - apiGroups: [""]
+          apiVersions: [v1]
+          operations: [CREATE, UPDATE]
+          resources: [pods]
+    matchImageReferences:
+      - glob: "registry:5000/*"
+    credentials:
+      allowInsecureRegistry: true
+    attestors:
+      - name: cosign
+        cosign:
+          key:
+            data: |
+  $key
+          ctlog:
+            insecureIgnoreTlog: true
+    validations:
+      - expression: "images.containers.map(image, verifyImageSignatures(image, [attestors.cosign])).all(e, e > 0)"
+        message: "Images from registry:5000 must be signed with the shop's key."
+  YAML
+tasks:
+  - id: pull
+    title: Run the shop from the registry
+    weight: 30
+    cluster: shop
+    body: |
+      On both clusters, `secure` and `shop`, run a pod `shop` in the namespace `default` from the image
+      `registry:5000/larkspur/shop:v1`, with the command `sleep 3600`.
+    checks:
+      - id: pulled-everywhere
+        description: The pod shop runs from the lab registry on both clusters
+        wait: 120s
+        script: |
+          # Checks see only their own cluster's kubeconfig, so name each cluster's file.
+          for ctx in secure shop; do
+            [ "$(kubectl --kubeconfig "$HOME/.kube/clusters/$ctx.yaml" get pod shop -o jsonpath='{.spec.containers[0].image} {.status.phase}')" = "registry:5000/larkspur/shop:v1 Running" ]
+          done
+  - id: sign
+    title: Sign the shop's image
+    weight: 30
+    cluster: secure
+    body: |
+      Make a cosign key pair with an empty password and sign `registry:5000/larkspur/shop:v1` with it (by digest, no
+      transparency log: the lab is offline). Save the public key in a ConfigMap `signing-key` of the namespace
+      `default` on `secure`, under the key `cosign.pub`.
+    checks:
+      - id: shop-signed
+        description: The shop's image carries a signature the saved public key verifies
+        script: |
+          pub=$(mktemp)
+          kubectl --context secure get configmap signing-key -o jsonpath='{.data.cosign\.pub}' > "$pub"
+          cosign verify --key "$pub" --insecure-ignore-tlog=true --allow-http-registry registry:5000/larkspur/shop:v1 >/dev/null 2>&1
+  - id: enforce
+    title: Admit only signed images
+    weight: 40
+    cluster: secure
+    body: |
+      On `secure`, install Kyverno from `/opt/policy-engines/kyverno-v1.20.0.yaml` and refuse pods whose images come
+      from `registry:5000` without a signature from that key, with an ImageValidatingPolicy `signed-images`. The
+      registry speaks plain HTTP.
+    checks:
+      - id: unsigned-refused
+        description: A pod from an unsigned image of the registry is refused, the signed one is admitted
+        wait: 120s
+        script: |
+          kubectl --context secure run signed --image=registry:5000/larkspur/shop:v1 --dry-run=server -o name >/dev/null
+          if kubectl --context secure run unsigned --image=registry:5000/larkspur/unsigned:v1 --dry-run=server -o name >/dev/null 2>&1; then exit 1; fi
+wrong:
+  - title: The other image signed
+    fails: shop-signed
+    script: |
+      cd ~
+      COSIGN_PASSWORD= cosign generate-key-pair >/dev/null
+      COSIGN_PASSWORD= cosign sign --yes --key cosign.key --use-signing-config=false --tlog-upload=false --new-bundle-format=false --allow-http-registry \
+        "registry:5000/larkspur/unsigned@$(crane digest --insecure registry:5000/larkspur/unsigned:v1)"
+      kubectl --context secure create configmap signing-key --from-file=cosign.pub

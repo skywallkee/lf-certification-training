@@ -1,0 +1,104 @@
+# Sample lab (mock content for building and testing the app, not study material). It proves the NGINX Ingress
+# controller of the lab tools image (ADR 0045): installed offline from /opt/ingress-nginx with the two images the lab
+# lists, an Ingress with TLS served on NodePort 30443, and plain HTTP on 30880 redirected to HTTPS.
+id: sample-cks-ingress-nginx
+mock: true
+title: "Sample lab: Ingress with TLS on the NGINX Ingress controller"
+summary: "Install the NGINX Ingress controller, serve a shop over HTTPS with its own certificate and send plain HTTP to HTTPS."
+tier: 2
+minutes: 20
+competencies:
+  - cks/cluster-setup/properly-set-up-ingress-objects
+docs:
+  - title: "Kubernetes docs: Ingress TLS"
+    url: https://kubernetes.io/docs/concepts/services-networking/ingress/#tls
+  - title: "NGINX Ingress controller: annotations"
+    url: https://kubernetes.github.io/ingress-nginx/user-guide/nginx-configuration/annotations/
+images:
+  - nginx:1.29-alpine
+  - registry.k8s.io/ingress-nginx/controller:v1.15.1
+  - registry.k8s.io/ingress-nginx/kube-webhook-certgen:v1.6.9
+setup: |
+  until kubectl -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl create namespace shop
+  kubectl -n shop create deployment web --image=nginx:1.29-alpine --port=80
+  kubectl -n shop expose deployment web --port=80
+  d=$(mktemp -d)
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$d/tls.key" -out "$d/tls.crt" -days 30 \
+    -subj "/CN=shop.larkspur.test" -addext "subjectAltName=DNS:shop.larkspur.test" 2>/dev/null
+  kubectl -n shop create secret tls shop-tls --cert="$d/tls.crt" --key="$d/tls.key"
+  rm -rf "$d"
+  kubectl -n shop rollout status deployment/web --timeout=180s
+solution: |
+  kubectl apply -f /opt/ingress-nginx/ingress-nginx-v1.15.1.yaml >/dev/null
+  kubectl -n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=300s
+  # The admission jobs delete themselves once done (ttlSecondsAfterFinished), so do not wait on them: the
+  # controller waits for the webhook certificate, and the loop retries until the webhook answers.
+  for _ in $(seq 1 30); do
+    kubectl apply -f - <<'YAML' && break
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata:
+    name: shop
+    namespace: shop
+    annotations:
+      nginx.ingress.kubernetes.io/ssl-redirect: "true"
+  spec:
+    ingressClassName: nginx
+    tls:
+      - hosts: [shop.larkspur.test]
+        secretName: shop-tls
+    rules:
+      - host: shop.larkspur.test
+        http:
+          paths:
+            - path: /
+              pathType: Prefix
+              backend: { service: { name: web, port: { number: 80 } } }
+  YAML
+    sleep 3
+  done
+tasks:
+  - id: controller
+    title: Install the controller
+    weight: 30
+    body: |
+      Install the NGINX Ingress controller from `/opt/ingress-nginx/ingress-nginx-v1.15.1.yaml`. It serves HTTP on
+      node port `30880` and HTTPS on `30443`.
+    checks:
+      - id: controller-ready
+        description: The ingress-nginx controller is ready
+        wait: 120s
+        script: |
+          [ "$(kubectl -n ingress-nginx get deployment ingress-nginx-controller -o jsonpath='{.status.readyReplicas}' 2>/dev/null)" = 1 ]
+  - id: tls
+    title: The shop over HTTPS
+    weight: 70
+    body: |
+      Publish the Service `web` of the namespace `shop` at `https://shop.larkspur.test` with an Ingress `shop` of the
+      class `nginx` and the certificate in the Secret `shop-tls`. Plain HTTP must be redirected to HTTPS.
+    checks:
+      - id: https-own-cert
+        description: HTTPS answers with the shop's certificate
+        wait: 90s
+        script: |
+          ip=$(getent hosts k8s | awk '{print $1; exit}')
+          curl -sk -o /dev/null -w '%{http_code}' --resolve "shop.larkspur.test:30443:$ip" https://shop.larkspur.test:30443/ | grep -qx 200
+          openssl s_client -connect "$ip:30443" -servername shop.larkspur.test </dev/null 2>/dev/null | openssl x509 -noout -subject | grep -q 'CN *= *shop.larkspur.test'
+      - id: http-redirected
+        description: Plain HTTP is redirected to HTTPS
+        wait: 60s
+        script: |
+          ip=$(getent hosts k8s | awk '{print $1; exit}')
+          out=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --resolve "shop.larkspur.test:30880:$ip" http://shop.larkspur.test:30880/)
+          case "$out" in 30[18]\ https://shop.larkspur.test*) ;; *) echo "HTTP answered: $out"; exit 1 ;; esac
+wrong:
+  - title: An Ingress without TLS
+    fails: https-own-cert
+    script: |
+      kubectl apply -f /opt/ingress-nginx/ingress-nginx-v1.15.1.yaml >/dev/null
+      kubectl -n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=300s
+      for _ in $(seq 1 30); do
+        kubectl -n shop create ingress shop --class=nginx --rule='shop.larkspur.test/*=web:80' && break
+        sleep 3
+      done

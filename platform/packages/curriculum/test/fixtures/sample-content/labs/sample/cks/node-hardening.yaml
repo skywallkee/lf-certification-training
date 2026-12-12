@@ -1,0 +1,97 @@
+# Sample lab (mock content for building and testing the app, not study material). It proves the host hardening
+# extras of the kubeadm node image (ADR 0045): services a lab turns on for the learner to find (vsftpd, telnet under
+# inetd, rpcbind), purged offline with dpkg, a user taken out of sudo, and ufw firewalling a node while the cluster
+# keeps working.
+id: sample-cks-node-hardening
+mock: true
+title: "Sample lab: shrink a node's attack surface"
+summary: "Remove FTP and telnet from a node, stop rpcbind, take an old account out of sudo and firewall the node with ufw."
+tier: 2
+minutes: 25
+competencies:
+  - cks/system-hardening/minimize-host-os-footprint-reduce
+  - cks/system-hardening/least-privilege-identity-access-management
+  - cks/system-hardening/minimize-external-access-network
+docs:
+  - title: "Kubernetes docs: Ports and Protocols"
+    url: https://kubernetes.io/docs/reference/networking/ports-and-protocols/
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+images: [busybox:1.37]
+setup: |
+  until kubectl -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  ssh controlplane 'set -e
+    sed -i "s/^#<off># telnet/telnet/" /etc/inetd.conf 2>/dev/null || true
+    systemctl enable --now vsftpd.service inetutils-inetd.service rpcbind.socket rpcbind.service >/dev/null 2>&1
+    useradd --create-home --shell /bin/bash --groups sudo olddev
+    systemd-run --unit=legacy-report --property=Restart=always nc -lk 8081 >/dev/null 2>&1'
+  # Every listener answers before the task starts.
+  ssh controlplane 'for p in 21 23 111 8081; do timeout 30 sh -c "until ss -ltnH | grep -q \":$p \"; do sleep 1; done" || { echo "nothing listens on $p"; ss -ltn; exit 1; }; done'
+solution: |
+  ssh controlplane 'sudo sh -c "
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq vsftpd inetutils-telnetd >/dev/null
+    systemctl disable --now rpcbind.socket rpcbind.service inetutils-inetd.service >/dev/null 2>&1
+    gpasswd -d olddev sudo >/dev/null
+    ufw default deny incoming >/dev/null
+    for port in 22 6443 10250; do ufw allow \$port/tcp >/dev/null; done
+    ufw --force enable >/dev/null
+  "'
+tasks:
+  - id: services
+    title: Fewer services
+    weight: 40
+    body: |
+      On `controlplane`, remove the packages of the FTP server (`vsftpd`) and the telnet server (`inetutils-telnetd`),
+      and stop and disable rpcbind (its service and its socket) and inetd.
+    checks:
+      - id: ports-closed
+        description: Nothing listens on ports 21, 23 and 111, and vsftpd is no longer installed
+        wait: 30s
+        script: |
+          listening=$(ssh controlplane ss -ltnH | awk '{print $4}')
+          if printf '%s\n' "$listening" | grep -E ':(21|23|111)$'; then exit 1; fi
+          if ssh controlplane dpkg -s vsftpd 2>/dev/null | grep -q '^Status: install ok installed'; then exit 1; fi
+          ! ssh controlplane systemctl is-enabled --quiet rpcbind.socket
+  - id: sudo
+    title: No sudo for the old account
+    weight: 20
+    body: |
+      The account `olddev` stays, but must no longer be a member of the group `sudo`.
+    checks:
+      - id: olddev-no-sudo
+        description: olddev exists and is not in the sudo group
+        script: |
+          groups=$(ssh controlplane id -nG olddev)
+          ! printf '%s\n' $groups | grep -qx sudo
+  - id: firewall
+    title: Firewall the node
+    weight: 40
+    body: |
+      Turn on ufw on `controlplane`: incoming connections are refused, except ssh (`22`), the API server (`6443`) and
+      the kubelet (`10250`). The cluster keeps working.
+    checks:
+      - id: ufw-filters
+        description: ufw is active and refuses port 8081, while ssh and the API server answer
+        wait: 30s
+        script: |
+          ssh controlplane sudo ufw status | grep -q '^Status: active'
+          nc -z -w 3 controlplane 6443
+          ssh controlplane ss -ltnH | grep -q ':8081 '
+          if nc -z -w 3 controlplane 8081; then exit 1; fi
+      - id: cluster-works
+        description: Pods still start and resolve cluster names
+        guard: true
+        wait: 60s
+        script: |
+          lab-probe -n default dns-probe busybox:1.37 -- nslookup kubernetes.default.svc.cluster.local >/dev/null
+wrong:
+  - title: Services stopped but FTP left installed and enabled
+    fails: ports-closed
+    script: |
+      ssh controlplane 'sudo systemctl stop vsftpd.service rpcbind.socket rpcbind.service inetutils-inetd.service'
+  - title: ufw rules added but ufw never enabled
+    fails: ufw-filters
+    script: |
+      ssh controlplane 'sudo sh -c "ufw default deny incoming >/dev/null; for port in 22 6443 10250; do ufw allow \$port/tcp >/dev/null; done"'
