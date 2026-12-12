@@ -39,7 +39,8 @@ ARG GO_IMAGE=golang:1.27-alpine
 FROM ${HELM_IMAGE} AS cilium
 ARG CILIUM_VERSION
 # Images by tag (the controller loads them by tag; nodes are offline), never pulled, and no Hubble TLS (helm would
-# bake one random CA into the image). kube-proxy stays: Cilium runs beside it, as on most exam clusters.
+# bake one random CA into the image). Hubble is on, so `hubble observe` in a Cilium agent shows its node's flows (ADR 0045).
+# kube-proxy stays: Cilium runs beside it, as on most exam clusters.
 RUN --mount=type=secret,id=extra_ca,required=false <<'SH'
 set -eu
 [ -s /run/secrets/extra_ca ] && export GIT_SSL_CAINFO=/run/secrets/extra_ca
@@ -53,7 +54,7 @@ done
 helm template cilium /src/install/kubernetes/cilium --namespace kube-system \
   --set ipam.mode=kubernetes \
   --set operator.replicas=1 \
-  --set hubble.tls.enabled=false \
+  --set hubble.enabled=true --set hubble.tls.enabled=false \
   --set image.useDigest=false --set image.pullPolicy=IfNotPresent \
   --set operator.image.useDigest=false --set operator.image.pullPolicy=IfNotPresent \
   --set envoy.image.useDigest=false --set envoy.image.pullPolicy=IfNotPresent \
@@ -163,7 +164,8 @@ set -eu
 printf '%s\n' 'Acquire::Retries "5";' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' > /etc/apt/apt.conf.d/80-retries
 attempts=5 n=1 delay=10
 until apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    apparmor bash-completion bzip2 ca-certificates iputils-ping less netcat-openbsd openssh-server sudo vim; do
+    apparmor bash-completion bzip2 ca-certificates iputils-ping less netcat-openbsd openssh-server sudo vim \
+    inetutils-inetd inetutils-telnetd rpcbind ufw vsftpd; do
   [ "$n" -lt "$attempts" ] || { echo "apt: still failing after $attempts attempts" >&2; exit 1; }
   echo "apt: attempt $n/$attempts failed, retrying in ${delay}s" >&2
   rm -rf /var/lib/apt/lists/*; sleep "$delay"; n=$((n + 1)) delay=$((delay * 2))
@@ -176,6 +178,19 @@ cp -n /tmp/cni-deb/usr/lib/cni/bridge /opt/cni/bin/bridge
 rm -rf /tmp/cni-deb /tmp/containernetworking-plugins_*.deb
 apt-get clean
 rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/log/apt/* /var/log/dpkg.log
+# Services a hardened node should not run, for the CKS labs on the host OS footprint and open ports (ADR 0045): FTP
+# (vsftpd), telnet (inetutils-telnetd under inetd) and rpcbind. Installed and off: a lab turns on the ones it wants
+# the learner to find (`systemctl enable --now vsftpd`), and the learner stops, disables or purges them (dpkg needs no
+# network). ufw is there to firewall a node, off as on a fresh Ubuntu server.
+systemctl disable vsftpd.service inetutils-inetd.service rpcbind.service rpcbind.socket >/dev/null 2>&1
+for unit in vsftpd.service inetutils-inetd.service rpcbind.service rpcbind.socket; do
+  if systemctl is-enabled --quiet "$unit" 2>/dev/null; then echo "$unit is still enabled"; exit 1; fi
+done
+grep -q '^ENABLED=no' /etc/ufw/ufw.conf
+# Pod traffic is routed through the node: ufw's default would drop it once enabled. Forwarding stays allowed, as
+# guides for Kubernetes nodes set it; the labs filter what reaches the node itself.
+sed -i 's/^DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
+grep -q '^DEFAULT_FORWARD_POLICY="ACCEPT"' /etc/default/ufw
 SH
 
 RUN --mount=type=secret,id=extra_ca,required=false <<'SH'
@@ -279,7 +294,15 @@ printf '%s\n' '' '# gVisor, for RuntimeClasses with handler runsc (CKS labs).' \
   '  runtime_type = "io.containerd.runsc.v1"' \
   '[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc.options]' \
   '  TypeUrl = "io.containerd.runsc.v1.options"' \
-  '  ConfigPath = "/etc/containerd/runsc.toml"' >> /etc/containerd/config.toml
+  '  ConfigPath = "/etc/containerd/runsc.toml"' \
+  '' '# Per-registry settings in certs.d, such as the plain-HTTP lab registry below (ADR 0045).' \
+  '[plugins."io.containerd.grpc.v1.cri".registry]' \
+  '  config_path = "/etc/containerd/certs.d"' >> /etc/containerd/config.toml
+# A lab that lists the registry image gets a registry at registry:5000 on its network (ADR 0045). It speaks plain
+# HTTP, so containerd must be told; the name resolves on every node through Docker's DNS.
+mkdir -p /etc/containerd/certs.d/registry:5000
+printf '%s\n' 'server = "http://registry:5000"' '' '[host."http://registry:5000"]' '  capabilities = ["pull", "resolve", "push"]' \
+  > /etc/containerd/certs.d/registry:5000/hosts.toml
 # The kubelet uses the systemd cgroup driver, so its pods' cgroup paths are systemd slices: runsc must use it too.
 printf '%s\n' '[runsc_config]' '  systemd-cgroup = "true"' > /etc/containerd/runsc.toml
 systemctl mask apparmor.service >/dev/null

@@ -3,8 +3,8 @@ import type { Duplex } from "node:stream";
 import { clusterNodeNames, type ClusterSpec, isBareCluster } from "@lfct/curriculum";
 import Docker from "dockerode";
 import WebSocket from "ws";
-import { CILIUM_IMAGES, CILIUM_VERSION, type Config, METRICS_SERVER_IMAGE, TRAEFIK_IMAGE, TRAEFIK_SUPPORT_IMAGES } from "../config.ts";
-import { AUTHORIZE_KEY_SCRIPT, bareNodeScript, ciliumScript, importCacheScript, initScript, JOIN_COMMAND_SCRIPT, joinScript, kubeadmConfig, LABEL_VM, loadBalancerConfig, NODE_IMAGE_CACHE_DIR, NODE_OUTPUT_DIR, nodeContainerOptions, STARTER_CONFIG, vmExecCommand, vmNodeContainerOptions } from "./kubeadm.ts";
+import { CILIUM_IMAGES, CILIUM_VERSION, type Config, METRICS_SERVER_IMAGE, REGISTRY_HOST, REGISTRY_IMAGE, TRAEFIK_IMAGE, TRAEFIK_SUPPORT_IMAGES } from "../config.ts";
+import { AUTHORIZE_KEY_SCRIPT, bareNodeScript, LATEST_VERSION_SCRIPT, ciliumScript, importCacheScript, initScript, JOIN_COMMAND_SCRIPT, joinScript, kubeadmConfig, LABEL_VM, loadBalancerConfig, NODE_IMAGE_CACHE_DIR, NODE_OUTPUT_DIR, nodeContainerOptions, STARTER_CONFIG, vmExecCommand, vmNodeContainerOptions } from "./kubeadm.ts";
 import { refreshScript, TRIVY_DB_MOUNT, TRIVY_DB_VOLUME, usesTrivy } from "./trivy-db.ts";
 import type { ExecOptions, ExecResult, LabProvider, ProvisionContext, Resources, TerminalConnection } from "./types.ts";
 
@@ -166,6 +166,9 @@ export class DockerProvider implements LabProvider {
     const { sessionId, lab, deleteAfter } = ctx;
     const base = this.base(sessionId);
     const traefik = lab.images.includes(TRAEFIK_IMAGE);
+    // The registry runs beside the clusters, not in them: no node needs its image.
+    const registry = lab.images.includes(REGISTRY_IMAGE);
+    const nodeImages = lab.images.filter((image) => image !== REGISTRY_IMAGE);
     const clusterNames = lab.clusters.length > 0 ? lab.clusters : ["k8s"];
     const plans = clusterNames.map((name) => {
       const spec: ClusterSpec = lab.clusterSpecs?.[name] ?? { type: "k3s", workers: 0 };
@@ -175,9 +178,9 @@ export class DockerProvider implements LabProvider {
     const kubeadm = plans.some((p) => p.spec.type === "kubeadm");
     // What each type of cluster needs in its nodes: k3s its own system images, a kubeadm node only the lab's (its
     // image carries the rest).
-    const k3sImages = k3s ? [...new Set([...this.config.preloadImages, ...lab.images, ...(traefik ? TRAEFIK_SUPPORT_IMAGES : [])])] : [];
+    const k3sImages = k3s ? [...new Set([...this.config.preloadImages, ...nodeImages, ...(traefik ? TRAEFIK_SUPPORT_IMAGES : [])])] : [];
     const cilium = plans.some((p) => p.spec.type === "kubeadm" && p.spec.cni === "cilium");
-    const kubeadmImages = kubeadm ? [...new Set([...lab.images, ...(cilium ? CILIUM_IMAGES : [])])] : [];
+    const kubeadmImages = kubeadm ? [...new Set([...nodeImages, ...(cilium ? CILIUM_IMAGES : [])])] : [];
     const imagesFor = (type: ClusterSpec["type"]) => (type === "kubeadm" ? kubeadmImages : k3sImages);
 
     await ctx.onStep("images", "Checking the cluster, tools and task images on this machine");
@@ -187,7 +190,7 @@ export class DockerProvider implements LabProvider {
     const trivy = usesTrivy(lab);
     const trivyBinds = trivy ? [`${TRIVY_DB_VOLUME}:${TRIVY_DB_MOUNT}:ro`] : [];
     if (trivy) await this.ensureTrivyDb();
-    await Promise.all([...(k3s ? [this.config.k3sImage] : []), ...(loadBalancer ? [this.config.loadBalancerImage] : []), this.config.toolsImage, ...new Set([...k3sImages, ...kubeadmImages])].map((image) => this.ensureImage(image)));
+    await Promise.all([...(k3s ? [this.config.k3sImage] : []), ...(loadBalancer ? [this.config.loadBalancerImage] : []), ...(registry ? [REGISTRY_IMAGE] : []), this.config.toolsImage, ...new Set([...k3sImages, ...kubeadmImages])].map((image) => this.ensureImage(image)));
     // Saved once per set of images and imported by each node while it boots, instead of streamed into every node
     // after its API is up. Null when the cache is off or could not be built: the images are streamed in later.
     const [k3sCache, kubeadmCache] = await Promise.all([this.imageCache(k3sImages), this.imageCache(kubeadmImages)]);
@@ -201,6 +204,24 @@ export class DockerProvider implements LabProvider {
       this.docker.createNetwork({ Name: network, Driver: "bridge", Labels: this.labels(sessionId, deleteAfter) }),
       this.docker.createVolume({ Name: volume, Labels: this.labels(sessionId, deleteAfter) }),
     ]);
+
+    // The lab's registry starts first: k3s nodes need its address for their DNS settings when they boot.
+    let registryIp: string | undefined;
+    if (registry) {
+      const [host, port] = REGISTRY_HOST.split(":");
+      const container = await this.docker.createContainer({
+        name: `${base}-registry`,
+        Hostname: host,
+        Image: REGISTRY_IMAGE,
+        Env: [`REGISTRY_HTTP_ADDR=0.0.0.0:${port}`, "REGISTRY_STORAGE_DELETE_ENABLED=true", "OTEL_TRACES_EXPORTER=none"],
+        Labels: this.labels(sessionId, deleteAfter, "node"),
+        HostConfig: { NetworkMode: network, Memory: 256 * 1024 * 1024 },
+        NetworkingConfig: { EndpointsConfig: { [network]: { Aliases: [host!] } } },
+      });
+      await container.start();
+      registryIp = (await container.inspect()).NetworkSettings.Networks[network]?.IPAddress;
+      if (!registryIp) throw new Error("the lab registry has no address on the session network");
+    }
 
     // A cluster nobody has built yet has no kubeconfig to wait for: the grader and the workstation leave it out.
     const builtNames = plans.filter((p) => !isBareCluster(p.spec)).map((p) => p.name);
@@ -227,27 +248,16 @@ export class DockerProvider implements LabProvider {
         const server = index === 0;
         const nodeName = nodeNames[index]!;
         const manifest = server && traefik;
+        const coreDnsCustom = server && registryIp !== undefined;
+        const files = k3sNodeFiles({ cache, traefik: manifest, registryIp: registryIp, coreDnsCustom });
         const node = await this.docker.createContainer({
           name: server ? `${base}-${name}` : `${base}-${name}-${index}`,
           Hostname: nodeName,
           Image: this.config.k3sImage,
           // With the cache, link its archives into k3s's airgap image folder first; k3s imports them as it starts.
           // Traefik's settings are a manifest k3s must find when it starts, or it would install Traefik twice.
-          ...(cache || manifest
-            ? {
-                Entrypoint: [
-                  "/bin/sh",
-                  "-c",
-                  [
-                    ...(cache ? [`mkdir -p ${K3S_IMAGES_DIR}`, `ln -sf /image-cache/${cache}/*.tar ${K3S_IMAGES_DIR}/`] : []),
-                    ...(manifest ? [`mkdir -p ${K3S_MANIFESTS_DIR}`, `printf '%s' "$LFCT_TRAEFIK_MANIFEST" > ${K3S_MANIFESTS_DIR}/lfct-traefik.yaml`] : []),
-                    'exec /bin/k3s "$@"',
-                  ].join(" && "),
-                  "k3s",
-                ],
-              }
-            : {}),
-          ...(manifest ? { Env: [`LFCT_TRAEFIK_MANIFEST=${TRAEFIK_MANIFEST}`] } : {}),
+          ...(files.script.length > 0 ? { Entrypoint: ["/bin/sh", "-c", [...files.script, 'exec /bin/k3s "$@"'].join(" && "), "k3s"] } : {}),
+          ...(files.env.length > 0 ? { Env: files.env } : {}),
           Cmd: server ? serverArgs : ["agent", `--server=https://${name}:6443`, `--token=${token}`],
           Labels: this.labels(sessionId, deleteAfter, server ? "cluster" : "node"),
           HostConfig: {
@@ -319,6 +329,8 @@ export class DockerProvider implements LabProvider {
       // systemd starts containerd; nothing works on a node before that.
       await Promise.all(ids.map((id) => this.waitForContainer(id, "systemctl is-active containerd >/dev/null 2>&1 && ctr version >/dev/null 2>&1", 120_000, `a node of ${name} did not start`)));
       // The lab's images go into every node while kubeadm works; the image step later fills in what is missing.
+      // A cluster on the newest version the node image carries installs it on every node before kubeadm runs.
+      if (spec.version === "latest") await Promise.all(ids.map((id) => run(id, LATEST_VERSION_SCRIPT, "installing the latest Kubernetes version")));
       const imported = kubeadmCache ? Promise.all(ids.map((id) => this.execRaw(id, ["bash", "-c", importCacheScript(kubeadmCache)], { timeoutMs: 600_000 }))) : Promise.resolve([]);
       await Promise.all(ids.map((id, i) => (i < built ? null : i === 0 ? run(id, bareNodeScript({ starter: true }), "preparing a bare node", STARTER_CONFIG) : run(id, bareNodeScript({ starter: false }), "preparing a bare node"))));
       if (built > 0) {
@@ -903,6 +915,59 @@ export function k3sDisabledAddons(labImages: string[]): string[] {
     ...(labImages.includes(TRAEFIK_IMAGE) ? [] : ["traefik", "gateway-api-crd"]),
     ...(labImages.includes(METRICS_SERVER_IMAGE) ? [] : ["metrics-server"]),
   ];
+}
+
+/**
+ * What a k3s node writes before k3s starts, as shell steps and the environment they read: links to the image cache's
+ * archives (k3s imports them as it boots), Traefik's settings (a manifest k3s must find when it starts, or it would
+ * install Traefik twice), and for a lab with a registry (ADR 0045) a registries.yaml that lets containerd pull from it
+ * over plain HTTP, plus, on the server, a CoreDNS server block that gives pods the registry's name: k3s's pods cannot
+ * use Docker's DNS, which answers only inside each container.
+ */
+export function k3sNodeFiles(opts: { cache: string | null; traefik: boolean; registryIp: string | undefined; coreDnsCustom: boolean }): { script: string[]; env: string[] } {
+  const script: string[] = [];
+  const env: string[] = [];
+  if (opts.cache) script.push(`mkdir -p ${K3S_IMAGES_DIR}`, `ln -sf /image-cache/${opts.cache}/*.tar ${K3S_IMAGES_DIR}/`);
+  if (opts.traefik || opts.coreDnsCustom) script.push(`mkdir -p ${K3S_MANIFESTS_DIR}`);
+  if (opts.traefik) {
+    script.push(`printf '%s' "$LFCT_TRAEFIK_MANIFEST" > ${K3S_MANIFESTS_DIR}/lfct-traefik.yaml`);
+    env.push(`LFCT_TRAEFIK_MANIFEST=${TRAEFIK_MANIFEST}`);
+  }
+  if (opts.registryIp) {
+    script.push("mkdir -p /etc/rancher/k3s", `printf '%s' "$LFCT_REGISTRIES" > /etc/rancher/k3s/registries.yaml`);
+    env.push(`LFCT_REGISTRIES=${k3sRegistries()}`);
+    if (opts.coreDnsCustom) {
+      script.push(`printf '%s' "$LFCT_COREDNS_CUSTOM" > ${K3S_MANIFESTS_DIR}/lfct-coredns-custom.yaml`);
+      env.push(`LFCT_COREDNS_CUSTOM=${registryCoreDnsManifest(opts.registryIp)}`);
+    }
+  }
+  return { script, env };
+}
+
+/** k3s's registries.yaml for the lab registry: plain HTTP, no credentials. */
+export function k3sRegistries(): string {
+  return `mirrors:\n  "${REGISTRY_HOST}":\n    endpoint:\n      - "http://${REGISTRY_HOST}"\n`;
+}
+
+/**
+ * The coredns-custom ConfigMap k3s's CoreDNS reads (`import /etc/coredns/custom/*.server`): a server block of its own
+ * that answers the registry's name with its address on the session network.
+ */
+export function registryCoreDnsManifest(ip: string): string {
+  const host = REGISTRY_HOST.split(":")[0];
+  return `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns-custom
+  namespace: kube-system
+data:
+  lfct-registry.server: |
+    ${host}:53 {
+      hosts {
+        ${ip} ${host}
+      }
+    }
+`;
 }
 
 /** "nginx:1.27" -> "docker.io/library/nginx:1.27", as containerd lists it. */

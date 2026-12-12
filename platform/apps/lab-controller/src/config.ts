@@ -37,6 +37,15 @@ export const TRAEFIK_IMAGE = "rancher/mirrored-library-traefik:3.7.19";
 export const TRAEFIK_SUPPORT_IMAGES = ["rancher/klipper-helm:v0.14.0-build20261106", "rancher/klipper-lb:v0.4.18"];
 
 /**
+ * A container registry for the lab (ADR 0045): a lab that lists this image gets it as a container of its own on the
+ * session network, at REGISTRY_HOST, empty, plain HTTP and without authentication. Every node pulls from it (the kubeadm
+ * node image trusts it in containerd and Docker; k3s gets a registries.yaml), pods resolve its name, and the grader and
+ * the workstation push to it (crane, cosign, `ctr images push --plain-http` on a node). It never runs in the cluster.
+ */
+export const REGISTRY_IMAGE = "registry:3.1.4";
+export const REGISTRY_HOST = "registry:5000";
+
+/**
  * Cilium, the pod network of a kubeadm cluster with `cni: cilium`. The kubeadm node image renders its manifest
  * (platform/kubeadm-node, CILIUM_VERSION) with these images, by tag; the controller loads them into the nodes.
  * Bump both together.
