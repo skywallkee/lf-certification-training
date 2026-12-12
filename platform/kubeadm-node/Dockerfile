@@ -15,7 +15,7 @@
 #   - the security tools of the CKS labs, installed and switched off: Falco (systemd unit falco-modern-bpf, not
 #     enabled), gVisor (the runsc runtime handler in containerd, for a RuntimeClass), AppArmor's apparmor_parser,
 #     Trivy (a wrapper that reads the shared vulnerability database the controller mounts, see ADR 0040) and kube-bench with
-#     its CIS benchmark files;
+#     its CIS benchmark files; Sysdig, and Docker Engine on the node's containerd (ADR 0044);
 #   - lfct-labsvc, the services some CKS labs start: an ImagePolicyWebhook backend and a cloud-style instance
 #     metadata service on 169.254.169.254 (ADR 0042).
 #
@@ -71,6 +71,50 @@ RUN CGO_ENABLED=0 go test ./... && CGO_ENABLED=0 go build -trimpath -ldflags='-s
 
 FROM falcosecurity/falco:${FALCO_VERSION} AS falco
 
+# --- Sysdig, built from source with one probe fix (ADR 0044) ------------------------------------------------------
+# Sysdig 0.41.4 (the latest release) on its own falcosecurity/libs 0.21.0, with upstream libs commit acaf2de applied:
+# kernels with "bpf: Mark signal tracepoint siginfo arguments as scalar" (Ubuntu 24.04's 6.8 among them) reject the
+# released probe's signal_deliver program, and with it the whole modern eBPF probe. Built on Ubuntu 24.04 (its
+# archive works behind the same proxies as the node build); every library but glibc goes along in
+# /usr/local/lib/sysdig, so the binaries run on the node's Debian.
+FROM ubuntu:24.04 AS sysdig
+ARG SYSDIG_COMMIT=7f09646f010f257f3854bc7a6cfbf432c85897d3
+ARG LIBS_COMMIT=1dcb369c20625db51f6cdca3e62435f61449eacb
+RUN sed -i 's|https://|http://|g' /etc/apt/sources.list.d/ubuntu.sources \
+ && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    build-essential cmake git ca-certificates pkg-config clang llvm linux-tools-common linux-tools-generic patchelf \
+    libbpf-dev libelf-dev zlib1g-dev libjsoncpp-dev libtbb-dev libre2-dev libluajit-5.1-dev libyaml-cpp-dev \
+    libncurses-dev libssl-dev libcurl4-openssl-dev nlohmann-json3-dev libzstd-dev uthash-dev libcxxopts-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY sysdig/signal-deliver-core-read.patch /src/
+RUN --mount=type=secret,id=extra_ca,required=false <<'SH'
+set -eu
+[ -s /run/secrets/extra_ca ] && git config --global http.sslCAInfo /run/secrets/extra_ca
+cd /src
+fetch() { mkdir "$1" && git -C "$1" init -q && git -C "$1" fetch -q --depth 1 "$2" "$3" && git -C "$1" checkout -q FETCH_HEAD; }
+fetch sysdig https://github.com/draios/sysdig.git "$SYSDIG_COMMIT"
+fetch libs https://github.com/falcosecurity/libs.git "$LIBS_COMMIT"
+git -C libs apply /src/signal-deliver-core-read.patch
+mkdir build
+# Prefix /usr: the binaries look for the chisels and plugins (the .deb's, below) in /usr/share/sysdig.
+cmake -S sysdig -B build -DCMAKE_BUILD_TYPE=Release -DSYSDIG_VERSION=0.41.4 -DCMAKE_INSTALL_PREFIX=/usr \
+  -DUSE_BUNDLED_DEPS=OFF -DUSE_BUNDLED_FALCOSECURITY_LIBS=ON -DFALCOSECURITY_LIBS_SOURCE_DIR=/src/libs \
+  -DDRIVER_SOURCE_DIR=/src/libs/driver -DBUILD_DRIVER=OFF -DBUILD_SYSDIG_MODERN_BPF=ON \
+  -DBUILD_LIBSCAP_EXAMPLES=OFF -DBUILD_LIBSINSP_EXAMPLES=OFF -DCREATE_TEST_TARGETS=OFF \
+  -DMODERN_BPFTOOL_EXE="$(ls /usr/lib/linux-tools/*/bpftool | head -n 1)" >/dev/null
+make -C build -j"$(nproc)" sysdig csysdig >/dev/null
+mkdir -p /out/bin /out/lib
+cp build/userspace/sysdig/sysdig build/userspace/sysdig/csysdig /out/bin/
+for b in /out/bin/*; do
+  ldd "$b" | awk '/=> \//{ print $3 }' | grep -vE '/(libc|libm|libpthread|libdl|librt|ld-linux-x86-64)\.so' \
+    | xargs -r cp -Lu -t /out/lib/
+  # DT_RPATH rather than RUNPATH: it also finds the libraries that the bundled libraries load (libelf's libzstd).
+  patchelf --force-rpath --set-rpath /usr/local/lib/sysdig "$b"
+done
+/out/bin/sysdig --version
+rm -rf /src/build
+SH
+
 # --- The next minor version: its binaries and its control plane images -------------------------------------------
 FROM kindest/node:${NEXT_KUBERNETES_VERSION} AS next
 RUN <<'SH'
@@ -111,7 +155,7 @@ SH
 # --- The node ----------------------------------------------------------------------------------------------------
 FROM kindest/node:${KUBERNETES_VERSION}
 ARG TARGETARCH=amd64
-# The etcd client tools, matching the etcd that kubeadm runs for these Kubernetes versions.
+# The etcd client tools and the etcd server binary, matching the etcd that kubeadm runs for these Kubernetes versions.
 ARG ETCD_VERSION=v3.6.8
 
 RUN <<'SH'
@@ -142,9 +186,9 @@ T="etcd-${ETCD_VERSION}-linux-${TARGETARCH}.tar.gz"
 get() { curl -fsSL --connect-timeout 20 --retry 5 --retry-delay 3 --retry-all-errors $CA "$@"; }
 get -o "$T" "https://github.com/etcd-io/etcd/releases/download/${ETCD_VERSION}/${T}"
 get "https://github.com/etcd-io/etcd/releases/download/${ETCD_VERSION}/SHA256SUMS" | grep " ${T}\$" | sha256sum -c -
-tar -xzf "$T" --strip-components=1 -C /usr/local/bin "etcd-${ETCD_VERSION}-linux-${TARGETARCH}/etcdctl" "etcd-${ETCD_VERSION}-linux-${TARGETARCH}/etcdutl"
+tar -xzf "$T" --strip-components=1 -C /usr/local/bin "etcd-${ETCD_VERSION}-linux-${TARGETARCH}/etcdctl" "etcd-${ETCD_VERSION}-linux-${TARGETARCH}/etcdutl" "etcd-${ETCD_VERSION}-linux-${TARGETARCH}/etcd"
 rm -f "$T"
-etcdctl version
+etcdctl version && etcd --version >/dev/null
 SH
 
 # The CKS security tools. Trivy and kube-bench are checksum-verified GitHub releases; gVisor comes from its own
@@ -184,6 +228,47 @@ rm -f gvisor.tar.bz2
 /usr/local/lib/trivy/trivy --version >/dev/null && kube-bench version >/dev/null && runsc --version >/dev/null
 SH
 
+# Sysdig and Docker Engine for the CKS labs, both off until a lab uses them (ADR 0044):
+#   - sysdig and csysdig from the stage above, the chisels from the release's .deb, without
+#     its packaging (which would pull in dkms to build a kernel module): labs run `sysdig --modern-bpf`, which needs none;
+#   - Docker Engine's static binaries and the buildx plugin, on the node's own containerd and runc
+#     (`systemctl start docker`), for the labs on image builds, the Docker socket and container hardening.
+COPY --from=sysdig /out/bin/ /usr/local/bin/
+COPY --from=sysdig /out/lib/ /usr/local/lib/sysdig/
+ARG SYSDIG_VERSION=0.41.4
+ARG SYSDIG_SHA256=efbd2ac6ebb155d68bc2a2509d02b70d6496ba6d0f11b6e9f0c9f3bd6c41f89d
+ARG DOCKER_VERSION=29.10.2
+ARG DOCKER_SHA256=6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9
+ARG BUILDX_VERSION=v0.39.1
+RUN --mount=type=secret,id=extra_ca,required=false <<'SH'
+set -eu
+CA=""; [ -s /run/secrets/extra_ca ] && CA="--cacert /run/secrets/extra_ca"
+get() { curl -fsSL --connect-timeout 20 --retry 5 --retry-delay 3 --retry-all-errors $CA "$@"; }
+[ "$TARGETARCH" = amd64 ] || { echo "Sysdig and Docker are pinned for amd64 only"; exit 1; }
+cd /tmp
+
+get -o sysdig.deb "https://github.com/draios/sysdig/releases/download/${SYSDIG_VERSION}/sysdig-${SYSDIG_VERSION}-x86_64.deb"
+echo "${SYSDIG_SHA256}  sysdig.deb" | sha256sum -c -
+dpkg-deb -x sysdig.deb /tmp/sysdig
+cp -r /tmp/sysdig/usr/share/sysdig /usr/share/sysdig
+rm -rf /tmp/sysdig sysdig.deb
+
+get -o docker.tgz "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_VERSION}.tgz"
+echo "${DOCKER_SHA256}  docker.tgz" | sha256sum -c -
+# Only Docker's own binaries: containerd and runc are the node's.
+tar -xzf docker.tgz --strip-components=1 -C /usr/local/bin docker/docker docker/dockerd docker/docker-init docker/docker-proxy
+rm -f docker.tgz
+B="buildx-${BUILDX_VERSION}.linux-amd64"
+get -o "$B" "https://github.com/docker/buildx/releases/download/${BUILDX_VERSION}/${B}"
+get "https://github.com/docker/buildx/releases/download/${BUILDX_VERSION}/checksums.txt" | grep " \*${B}\$" | sed 's/ \*/  /' | sha256sum -c -
+install -D -m 0755 "$B" /usr/local/lib/docker/cli-plugins/docker-buildx
+rm -f "$B"
+groupadd --system docker
+sysdig --version && docker --version && dockerd --version && docker buildx version
+SH
+COPY --chmod=0644 docker.service docker.socket /etc/systemd/system/
+COPY --chmod=0644 lfct-memlock.conf /etc/systemd/system.conf.d/lfct-memlock.conf
+
 # gVisor as a containerd runtime handler named "runsc", as on the exam's nodes: a RuntimeClass with `handler: runsc`
 # runs its pods in gVisor. AppArmor's own service stays off, so that a node never loads the distribution's profiles
 # into the host kernel; the labs load theirs with apparmor_parser.
@@ -217,6 +302,10 @@ COPY --chmod=0755 metadata-netns.sh /usr/local/lib/lfct/metadata-netns
 # The package's alias, `falco`, exists only once the unit is enabled; the link makes `systemctl start falco` work
 # while the unit stays off.
 RUN ln -s falco-modern-bpf.service /etc/systemd/system/falco.service && systemctl enable lfct-securityfs.service >/dev/null && falco --version >/dev/null
+# Sysdig's container plugin: the .deb's panics reading this containerd's CRI answers; Falco's newer one works with
+# the Sysdig build and gives it the container and pod fields (ADR 0044).
+RUN ln -sf /usr/share/falco/plugins/libcontainer.so /usr/share/sysdig/plugins/libcontainer.so \
+ && sysdig -l 2>/dev/null | grep 'container.id' >/dev/null
 
 # Two network add-on manifests for the labs that install one: Calico (enforces NetworkPolicies) and Flannel (does
 # not). Both are the upstream release manifests, checksum-verified, with their images pointed at Docker Hub (where

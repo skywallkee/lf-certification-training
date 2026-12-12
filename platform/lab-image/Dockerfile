@@ -49,6 +49,9 @@ ARG KUBESEC_SCHEMAS_SHA256=d3b58bdb3e8bde098980a872718032e165b8f85b00fef254ae176
 # SBOMs the Kubernetes way (bom, on the CKS exam's allowed docs) and the Cilium CLI (cilium status, encryption status).
 ARG BOM_VERSION=v0.8.0
 ARG CILIUM_CLI_VERSION=v0.20.3
+# Istio for the CKS labs on service meshes and mTLS (ADR 0044): istioctl, plus the release's samples and manifests
+# in /opt/istio. Its images (docker.io/istio/pilot and proxyv2) are listed by the labs that install it.
+ARG ISTIO_VERSION=1.32.1
 # Policy engines a CKS lab installs from these release manifests (images: the lab lists them; Kyverno's point at ghcr.io,
 # where it publishes the same images as at reg.kyverno.io, so the image cache and mirrors handle them like any other).
 ARG KYVERNO_VERSION=v1.20.0
@@ -121,7 +124,15 @@ CC="cilium-linux-${TARGETARCH}.tar.gz"
 get -o "$CC" "https://github.com/cilium/cilium-cli/releases/download/${CILIUM_CLI_VERSION}/${CC}"
 get "https://github.com/cilium/cilium-cli/releases/download/${CILIUM_CLI_VERSION}/${CC}.sha256sum" | sha256sum -c -
 tar -xzf "$CC" cilium
-install -m 0755 syft cosign kube-linter bom cilium /out/
+IT="istio-${ISTIO_VERSION}-linux-${TARGETARCH}.tar.gz"
+get -o "$IT" "https://github.com/istio/istio/releases/download/${ISTIO_VERSION}/${IT}"
+get "https://github.com/istio/istio/releases/download/${ISTIO_VERSION}/${IT}.sha256" | sha256sum -c -
+tar -xzf "$IT"
+mv "istio-${ISTIO_VERSION}/bin/istioctl" istioctl
+rm -rf "istio-${ISTIO_VERSION}/bin" "istio-${ISTIO_VERSION}/tools"
+mv "istio-${ISTIO_VERSION}" "/lab-opt/istio-${ISTIO_VERSION}"
+ln -s "istio-${ISTIO_VERSION}" /lab-opt/istio
+install -m 0755 syft cosign kube-linter bom cilium istioctl /out/
 mkdir -p /lab-opt/policy-engines
 get -o /tmp/kyverno.yaml "https://github.com/kyverno/kyverno/releases/download/${KYVERNO_VERSION}/install.yaml"
 echo "${KYVERNO_SHA256}  /tmp/kyverno.yaml" | sha256sum -c -
@@ -194,7 +205,7 @@ COPY --chmod=0755 kubesec-wrapper.sh /usr/local/bin/kubesec
 RUN useradd --create-home --shell /bin/bash candidate \
  && mkdir -p /etc/bash_completion.d && kubectl completion bash > /etc/bash_completion.d/kubectl \
  && if command -v helm >/dev/null; then helm completion bash > /etc/bash_completion.d/helm; fi \
- && for t in trivy syft cosign cilium bom; do "$t" completion bash > "/etc/bash_completion.d/$t"; done \
+ && for t in trivy syft cosign cilium bom istioctl; do "$t" completion bash > "/etc/bash_completion.d/$t"; done \
  && printf '%s\n' 'source /etc/bash_completion' 'alias k=kubectl' 'complete -o default -F __start_kubectl k' \
       'export KUBECONFIG=$HOME/.kube/config' 'export EDITOR=vim' >> /home/candidate/.bashrc
 # ssh to the nodes of a kubeadm lab cluster (`ssh node01`), with the key the controller installs per session. The
