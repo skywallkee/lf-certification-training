@@ -1,0 +1,404 @@
+---
+id: cks-signing-and-verifying-images-with-cosign
+section: supply-chain-security
+title: "Signing and verifying images with cosign"
+summary: "A signature proves that an image digest was approved by the holder of a key. Create a cosign key pair, sign an image by digest, verify it, sign and verify files, check Kubernetes' own keyless signatures, and enforce signed images at admission with a Kyverno policy."
+minutes: 18
+competencies:
+  - cks/supply-chain-security/secure-supply-chain-permitted-registries
+  - cks/supply-chain-security/supply-chain-sbom-ci-cd
+docs:
+  - title: "Kubernetes docs: Verify Signed Kubernetes Artifacts"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/verify-signed-artifacts/
+  - title: "Kubernetes docs: Images"
+    url: https://kubernetes.io/docs/concepts/containers/images/
+  - title: "Sigstore docs: Cosign"
+    url: https://docs.sigstore.dev/cosign/signing/overview/
+diagrams:
+  sign:
+    title: "Sign once, verify anywhere"
+    caption: "The pipeline signs the image digest with the private key and stores the signature in the registry next to the image. Anyone with the public key can check that the digest they are about to run carries a valid signature."
+    nodes:
+      - { id: key, label: "Private key", sub: "cosign.key, in the pipeline", icon: secret, col: 0, row: 0, tone: warning }
+      - { id: img, label: "Image digest", sub: "shop/api@sha256:...", icon: container, col: 1, row: 0, tone: primary }
+      - { id: sig, label: "Signature", sub: "stored in the registry", icon: file, col: 2, row: 0, tone: primary }
+      - { id: pub, label: "Public key", sub: "cosign.pub, given to verifiers", icon: secret, col: 1, row: 1 }
+      - { id: ver, label: "cosign verify", sub: "digest + signature + key", icon: policy, col: 2, row: 1, tone: success }
+    edges:
+      - { from: key, to: img, label: "sign" }
+      - { from: img, to: sig }
+      - { from: sig, to: ver }
+      - { from: pub, to: ver }
+  admit:
+    title: "Enforcing signatures at admission"
+    caption: "A policy engine holds the public key. For each new Pod it resolves the image to its digest, fetches the signature from the registry and admits the Pod only if the signature verifies."
+    nodes:
+      - { id: pod, label: "New Pod", sub: "image from the registry", icon: pod, col: 0, row: 0 }
+      - { id: api, label: "API server", sub: "calls the policy webhook", icon: control-plane, col: 1, row: 0, tone: primary }
+      - { id: pol, label: "Image policy", sub: "holds cosign.pub", icon: policy, col: 2, row: 0, tone: warning }
+      - { id: reg, label: "Registry", sub: "image and its signature", icon: database, col: 2, row: 1 }
+      - { id: out, label: "Admit or deny", sub: "unsigned images are refused", icon: policy, col: 1, row: 1, tone: success }
+    edges:
+      - { from: pod, to: api }
+      - { from: api, to: pol }
+      - { from: pol, to: reg }
+      - { from: pol, to: out, dashed: true }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Is this the image we built"
+      narration: >-
+        A registry allow list says where an image comes from. It does not say who put it there. A signature
+        does, and cosign is the tool that makes and checks it.
+      visual:
+        kind: title
+        heading: "Signing and verifying images with cosign"
+        subheading: "Keys, digests and admission"
+    - id: sign
+      title: "Sign and verify"
+      narration: >-
+        The pipeline holds the private key and signs the image digest. The signature is stored in the registry
+        next to the image. Verifiers hold the public key. Cosign verify checks digest, signature and key
+        together.
+      visual:
+        kind: diagram
+        diagram: sign
+        steps:
+          - [key, img, key-img]
+          - [sig, img-sig]
+          - [pub]
+          - [ver, sig-ver, pub-ver]
+    - id: commands
+      title: "Three commands"
+      narration: >-
+        Generate a key pair. Sign the image by its digest. Verify it with the public key.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "cosign generate-key-pair"
+            out: "Private key written to cosign.key\nPublic key written to cosign.pub"
+          - cmd: "cosign sign --key cosign.key registry.larkspur.example/shop/api@sha256:<digest>"
+            out: "Pushing signature to: registry.larkspur.example/shop/api"
+          - cmd: "cosign verify --key cosign.pub registry.larkspur.example/shop/api:4.3.0"
+            out: "The signatures were verified against the specified public key"
+    - id: admit
+      title: "Enforce it"
+      narration: >-
+        A new Pod reaches the A P I server. The server calls the policy webhook, which holds the public key. The
+        policy fetches the signature from the registry. Unsigned images are refused.
+      visual:
+        kind: diagram
+        diagram: admit
+        steps:
+          - [pod, api, pod-api]
+          - [pol, api-pol]
+          - [reg, pol-reg]
+          - [out, pol-out]
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Sign digests, not tags. Keep the private key in the pipeline and hand out the public key. Verify before
+        you deploy. And let admission refuse what is not signed.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "cosign generate-key-pair"
+          - "cosign sign --key cosign.key image@sha256:..."
+          - "cosign verify --key cosign.pub image"
+          - "Admission policy with the public key"
+---
+
+## Why sign images
+
+The controls so far each answer one question. A scan: *what is in this image?* An allow list: *which registry
+does it come from?* Neither answers: *is this exactly the image our pipeline built and approved?* Anyone with
+push rights to the registry, or an attacker who gained them, can place an image there, and a tag can be
+re-pointed at any time.
+
+A **signature** answers it. The pipeline signs the image **digest** with a private key; whoever deploys checks
+the signature with the public key. The Kubernetes project signs its own release artifacts the same way, and
+verifying them is part of the documentation you may open in the exam. The tool is **cosign**, from the
+Sigstore project.
+
+<KeyIdea>
+`cosign sign` creates a signature over an image **digest** and stores it in the **registry** next to the
+image; `cosign verify` checks it with the **public key** (or, for keyless signatures, with the signer's
+identity). A signature does not say the image is safe. It says the image is the one the key holder approved,
+unchanged. Enforcement means an **admission policy** that refuses images without a valid signature.
+</KeyIdea>
+
+## What signing involves
+
+<Diagram id="sign" />
+
+| Piece | What it is |
+|---|---|
+| **Key pair** | `cosign generate-key-pair` writes `cosign.key` (private, encrypted with a password) and `cosign.pub` (public). The private key can also live in a KMS or a Kubernetes Secret (`k8s://<namespace>/<name>`) |
+| **What is signed** | the image **digest**. Signing by tag works, but cosign resolves the tag and warns: sign `image@sha256:...` |
+| **Where the signature goes** | into the same registry and repository as the image, as a separate small artefact that refers to the digest. Nothing in the image changes |
+| **Verification** | `cosign verify --key cosign.pub <image>` resolves the image to its digest, fetches its signatures and checks them against the key |
+| **Annotations** | `-a key=value` adds signed claims (for example `env=prod`), which `cosign verify -a` can require |
+
+### Key-based and keyless
+
+| | Key-based | Keyless |
+|---|---|---|
+| Signer proves | possession of a private key | an identity (an OIDC login of a person or a workload) |
+| How | `--key cosign.key` | a short-lived certificate issued for that identity, used once |
+| Record | optional | every signature is logged in a public transparency log |
+| Verify with | `--key cosign.pub` | `--certificate-identity <who>` and `--certificate-oidc-issuer <issuer>` |
+| Needs | key management | internet access to the Sigstore services |
+
+Kubernetes releases are signed keyless, which is why their verification commands name an identity instead of a
+key. In the lab, and on any isolated network, signing is key-based and the transparency log is switched off.
+
+<Callout kind="note" title="The lab is offline: extra flags">
+cosign's defaults assume the public Sigstore services. Without internet access, signing needs
+`--use-signing-config=false --tlog-upload=false`, and verification needs `--insecure-ignore-tlog=true`. The
+lab registry speaks plain HTTP, so both also get `--allow-http-registry`. Flag names changed between cosign
+major versions; `cosign sign --help` and `cosign verify --help` show the ones of the installed version. The
+examples below use the flags of the lab's cosign v3.
+</Callout>
+
+### Files as well as images
+
+Not everything is an image. `cosign sign-blob` signs any file (a binary, an SBOM, a manifest bundle) and
+`cosign verify-blob` checks it. That is how Kubernetes' release binaries are verified:
+
+```bash
+cosign verify-blob kubectl --signature kubectl.sig --certificate kubectl.cert \
+  --certificate-identity krel-staging@k8s-releng-prod.iam.gserviceaccount.com \
+  --certificate-oidc-issuer https://accounts.google.com
+# Verified OK
+```
+
+and release images:
+
+```bash
+cosign verify registry.k8s.io/kube-apiserver-amd64:v1.37.0 \
+  --certificate-identity krel-trust@k8s-releng-prod.iam.gserviceaccount.com \
+  --certificate-oidc-issuer https://accounts.google.com
+```
+
+Both commands come from the Kubernetes page *Verify Signed Kubernetes Artifacts*. They need internet access,
+so they do not run in the lab.
+
+### Enforcing signatures
+
+<Diagram id="admit" />
+
+Verifying by hand protects one deployment. A cluster needs the check at **admission**, by one of:
+
+- **Kyverno** with an `ImageValidatingPolicy` that holds the public key (used below);
+- the Sigstore **policy-controller**, an admission webhook dedicated to signatures;
+- **Gatekeeper** with an external data provider that does the verification;
+- an **ImagePolicyWebhook** backend that calls cosign.
+
+All of them do the same three things: resolve the image to a digest, fetch its signatures from the registry,
+and compare them with configured keys or identities. Most also rewrite the Pod's image reference to the
+verified digest, so that what was checked is what gets pulled.
+
+<DeepDive title="What a signature covers, attestations, and key hygiene">
+**Coverage.** The signature is over a small document that names the image digest. Verifying it proves that the
+holder of the key signed that digest. It proves nothing about vulnerabilities or behaviour, and nothing about
+*when* the image was approved unless a timestamp or log entry is part of it. A signed image with a critical
+vulnerability is still vulnerable; an old signed image can be redeployed (a rollback attack) unless a policy
+also demands a minimum version.
+
+**Attestations** attach signed *statements about* an image: its SBOM, its scan result, its build provenance.
+`cosign attest --predicate sbom.json --type spdxjson ...` creates one and `cosign verify-attestation` checks
+it. A policy can then require "a signed SBOM exists" or "provenance says it was built from our repository".
+
+**Multi-architecture images** are an index of per-platform images; `--recursive` signs the index and each
+platform image.
+
+**Key hygiene.** The private key signs everything your clusters will trust: keep it in a KMS or the pipeline's
+secret store, never in the repository; protect it with a password (`COSIGN_PASSWORD` in automation); rotate it,
+and let policies accept the old and the new public key during the change. The public key is not secret; it is
+distributed with the policy.
+
+**Storage formats.** Older cosign versions store a signature under a tag derived from the digest
+(`sha256-<digest>.sig`); newer ones store a bundle that the registry lists as a referrer of the image. Signer
+and verifier must agree: a policy engine that looks for the classic tag does not find a new-format signature.
+With the lab's Kyverno 1.20, sign with `--new-bundle-format=false`.
+</DeepDive>
+
+## How to work a signing task
+
+1. **Get the digest** of the image: `crane digest <image>`.
+2. **Generate or locate the key pair**.
+3. **Sign the digest**.
+4. **Verify** with the public key; also verify that an unsigned image fails.
+5. **Deploy by digest**, and, if asked, **enforce** with an admission policy.
+
+## Using it
+
+The examples use the lab registry, `registry:5000`, which labs for this lesson provide together with the
+image.
+
+<Example title="Create a key pair and sign an image by digest">
+```bash
+cd ~
+COSIGN_PASSWORD= cosign generate-key-pair
+# Private key written to cosign.key
+# Public key written to cosign.pub
+DIGEST=$(crane digest --insecure registry:5000/shop/api:4.3.0); echo "$DIGEST"
+# sha256:<digest>
+COSIGN_PASSWORD= cosign sign --yes --key cosign.key \
+  --use-signing-config=false --tlog-upload=false --new-bundle-format=false --allow-http-registry \
+  registry:5000/shop/api@$DIGEST
+# Pushing signature to: registry:5000/shop/api
+crane ls --insecure registry:5000/shop/api
+# 4.3.0
+# sha256-<digest>.sig
+```
+
+An empty `COSIGN_PASSWORD` gives a key without a password, acceptable for an exercise only. `--yes` answers the
+confirmation prompt. The registry now holds a second entry in the repository: the signature, named after the
+digest it belongs to.
+</Example>
+
+<Example title="Verify: signed, unsigned, wrong key">
+```bash
+cosign verify --key cosign.pub --insecure-ignore-tlog=true --allow-http-registry registry:5000/shop/api:4.3.0
+# Verification for registry:5000/shop/api:4.3.0 --
+# The following checks were performed on each of these signatures:
+#   - The cosign claims were validated
+#   - The signatures were verified against the specified public key
+#
+# [{"critical":{"identity":{"docker-reference":"registry:5000/shop/api"},"image":{"docker-manifest-digest":"sha256:<digest>"},"type":"cosign container image signature"},"optional":null}]
+echo "exit=$?"
+# exit=0
+
+cosign verify --key cosign.pub --insecure-ignore-tlog=true --allow-http-registry registry:5000/shop/web:2.4.1
+# Error: no signatures found
+# exit status 1
+
+COSIGN_PASSWORD= cosign generate-key-pair --output-key-prefix other
+cosign verify --key other.pub --insecure-ignore-tlog=true --allow-http-registry registry:5000/shop/api:4.3.0
+# Error: no matching signatures: ...
+```
+
+Verification by tag works because cosign resolves the tag to the digest first; the JSON shows which digest was
+verified. The exit code is what a script or pipeline uses. Error wording differs between versions.
+</Example>
+
+<Example title="Deploy what you verified">
+```bash
+kubectl -n shop set image deployment/api api=registry:5000/shop/api@$DIGEST
+kubectl -n shop rollout status deployment/api
+kubectl -n shop get pods -l app=api -o jsonpath='{.items[*].status.containerStatuses[*].imageID}{"\n"}'
+# registry:5000/shop/api@sha256:<digest>
+```
+
+The Deployment names the digest that carries the signature. If the tag `4.3.0` is overwritten tomorrow, these
+Pods and their replacements are unaffected.
+</Example>
+
+<Example title="Sign and verify a file">
+```bash
+COSIGN_PASSWORD= cosign sign-blob --yes --key cosign.key --use-signing-config=false --tlog-upload=false \
+  --bundle api.spdx.json.bundle api.spdx.json
+cosign verify-blob --key cosign.pub --bundle api.spdx.json.bundle --insecure-ignore-tlog=true api.spdx.json
+# Verified OK
+echo tampered >> api.spdx.json
+cosign verify-blob --key cosign.pub --bundle api.spdx.json.bundle --insecure-ignore-tlog=true api.spdx.json
+# Error: ... invalid signature ...
+```
+
+The SBOM from [Generating SBOM](/certs/cks/lessons/cks-generating-sbom) gets a signature bundle; any change to
+the file breaks verification.
+</Example>
+
+<Example title="Admit only signed images with Kyverno">
+With [Kyverno](/certs/cks/lessons/cks-kyverno) installed, an `ImageValidatingPolicy` carries the public key:
+
+```yaml
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: signed-images
+spec:
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+  matchImageReferences:
+  - glob: "registry:5000/*"
+  credentials:
+    allowInsecureRegistry: true
+  attestors:
+  - name: cosign
+    cosign:
+      key:
+        data: |
+          -----BEGIN PUBLIC KEY-----
+          <contents of cosign.pub>
+          -----END PUBLIC KEY-----
+      ctlog:
+        insecureIgnoreTlog: true
+  validations:
+  - expression: "images.containers.map(image, verifyImageSignatures(image, [attestors.cosign])).all(e, e > 0)"
+    message: "Images from registry:5000 must be signed with the shop's key."
+```
+
+```bash
+until kubectl apply -f signed-images.yaml; do sleep 3; done
+kubectl -n shop run signed --image=registry:5000/shop/api:4.3.0 --dry-run=server
+# pod/signed created (server dry run)
+kubectl -n shop run unsigned --image=registry:5000/shop/web:2.4.1 --dry-run=server
+# Error from server: admission webhook "..." denied the request: ... Images from registry:5000 must be
+# signed with the shop's key.
+```
+
+`matchImageReferences` limits the policy to the lab registry, `attestors` names the key, and the expression
+requires at least one valid signature for every container image. `allowInsecureRegistry` and
+`insecureIgnoreTlog` are the offline lab's counterparts of the cosign flags; a production policy has neither.
+</Example>
+
+## Tricks
+
+<Trick title="Let the exit code speak">
+`cosign verify ... > /dev/null 2>&1 && echo SIGNED || echo NOT-SIGNED` gives a one-word answer per image, which
+is all a loop over a Deployment's images needs.
+</Trick>
+
+<Trick title="See what is attached to an image">
+`cosign tree <image>` lists the signatures, attestations and SBOMs stored for an image, and
+`crane ls <repository>` shows the classic `sha256-<digest>.sig` tags. Useful when verification fails and you
+need to know whether a signature exists at all.
+</Trick>
+
+## Common mistakes
+
+- **Signing a tag** and then deploying after the tag moved; sign and deploy the digest.
+- **Verifying with the private key file**, or handing out `cosign.key` instead of `cosign.pub`.
+- **Forgetting the offline flags** and waiting for a connection to the public transparency log that never
+  comes.
+- **Treating a valid signature as "secure"**: it is proof of origin and integrity only.
+- **A format mismatch** between how the image was signed and what the admission policy looks for.
+- **A policy that matches too few images**: `matchImageReferences` must cover the registries in use, combined
+  with an allow list so that images from elsewhere are not simply out of scope.
+- **Committing `cosign.key` to Git**, or leaving it without a password in a shared directory.
+- **Testing only the signed image**: also show that an unsigned one is refused.
+
+## Recap
+
+- A signature proves **who approved which digest**; it lives in the **registry** beside the image.
+- Key-based: **`cosign generate-key-pair`**, **`cosign sign --key cosign.key <image>@sha256:...`**,
+  **`cosign verify --key cosign.pub <image>`**; keyless: verify with `--certificate-identity` and
+  `--certificate-oidc-issuer`, as for Kubernetes releases.
+- Files: **`cosign sign-blob`** and **`cosign verify-blob`**.
+- Offline: `--use-signing-config=false --tlog-upload=false` to sign, `--insecure-ignore-tlog=true` to verify,
+  `--allow-http-registry` for the lab registry.
+- **Enforce** at admission (Kyverno `ImageValidatingPolicy`, policy-controller, Gatekeeper, a webhook) and
+  **deploy by digest**.
+
+That completes Supply Chain Security. Next, **Attack phases and behavioural analytics**: the last domain starts
+with how attacks unfold inside a running cluster and what they look like from the outside.
