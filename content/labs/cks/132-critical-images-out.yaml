@@ -1,0 +1,189 @@
+id: cks-trivy-critical-images-out
+title: "Critical images out"
+summary: "Some of Larkspur's workloads still run images with CRITICAL vulnerabilities. Scan every image the shop and ops namespaces run with Trivy on the node, record which workloads are affected, and move them to a clean image without breaking the service."
+lessons: [cks-scan-images-for-known-vulnerabilities, cks-container-security-scanning]
+competencies:
+  - cks/supply-chain-security/perform-static-analysis-user-workloads
+type: fix
+level: 2
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [nginx:1.19.0, nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Images"
+    url: https://kubernetes.io/docs/concepts/containers/images/
+
+scenario: |
+  Larkspur Outfitters' policy says no workload may run an image with a CRITICAL vulnerability in its OS packages.
+  Nobody has checked the namespaces `shop` and `ops` for a while. The cluster is offline: Trivy is installed on the
+  workstation and on the nodes with its vulnerability database, and the images are in the nodes' containerd, so scan
+  them on `node01` (`ssh node01`, `sudo`). Only OS packages count here (`--pkg-types os`).
+
+  The approved web server image is `nginx:1.29-alpine`; it is already on the nodes.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: ops }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: storefront, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: storefront } }
+    template:
+      metadata: { labels: { app: storefront } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: web, image: "nginx:1.19.0" }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: storefront, namespace: shop }
+  spec: { selector: { app: storefront }, ports: [{ port: 80 }] }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: catalog, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: catalog } }
+    template:
+      metadata: { labels: { app: catalog } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: web, image: "nginx:1.29-alpine" }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: stock-sync, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: stock-sync } }
+    template:
+      metadata: { labels: { app: stock-sync } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: sync, image: "busybox:1.37", command: [sleep, 1d] }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: legacy-proxy, namespace: ops }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: legacy-proxy } }
+    template:
+      metadata: { labels: { app: legacy-proxy } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: proxy, image: "nginx:1.19.0" }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: client, namespace: shop }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: client, image: "busybox:1.37", command: [sleep, 1d] }]
+
+setup: |
+  for d in shop/storefront shop/catalog shop/stock-sync ops/legacy-proxy; do
+    kubectl -n "${d%/*}" rollout status deployment "${d#*/}" --timeout=150s
+  done
+  kubectl -n shop wait --for=condition=Ready pod/client --timeout=150s
+
+tasks:
+  - id: find
+    title: The affected workloads on record
+    weight: 40
+    goal: |
+      Find every Deployment in `shop` and `ops` whose image has at least one CRITICAL vulnerability in its OS
+      packages. Write them to `/home/candidate/critical.txt` on the workstation, one `namespace/name` per line.
+    hints:
+      - "`kubectl get pods -n shop -o jsonpath='{range .items[*]}{.spec.containers[*].image}{\"\\n\"}{end}'` (and the same for `ops`) lists the images; scan each distinct image once."
+      - "On the node the image names are the full ones, for example `docker.io/library/nginx:1.19.0`, and Trivy needs `CONTAINERD_NAMESPACE=k8s.io` and `--image-src containerd`."
+      - "`ssh node01 \"sudo CONTAINERD_NAMESPACE=k8s.io trivy image -q --image-src containerd --pkg-types os --severity CRITICAL docker.io/library/nginx:1.19.0 | grep Total\"`, then map the images back to their Deployments."
+    checks:
+      - id: list-right
+        runIn: workstation
+        description: /home/candidate/critical.txt lists exactly the Deployments whose images have CRITICAL findings
+        script: |
+          f=/home/candidate/critical.txt
+          [ -f "$f" ] || { echo "$f does not exist"; exit 1; }
+          crit() { ssh node01 "sudo CONTAINERD_NAMESPACE=k8s.io trivy image -q --image-src containerd --pkg-types os --severity CRITICAL -f json docker.io/library/$1" \
+            | jq '[.Results[]?.Vulnerabilities[]?] | length'; }
+          want=$(for e in shop/storefront=nginx:1.19.0 shop/catalog=nginx:1.29-alpine shop/stock-sync=busybox:1.37 ops/legacy-proxy=nginx:1.19.0; do
+            if [ "$(crit "${e#*=}")" -gt 0 ]; then echo "${e%%=*}"; fi
+          done | sort)
+          [ -n "$want" ] || { echo "no seed image has CRITICAL findings in this database"; exit 1; }
+          got=$(tr -d ' \r\t' < "$f" | grep -v '^$' | sort -u)
+          [ "$got" = "$want" ] || { echo "the list is not right (expected $(echo $want | wc -w) entries)"; exit 1; }
+
+  - id: replace
+    title: Clean images only
+    weight: 60
+    goal: |
+      Switch the affected Deployments to `nginx:1.29-alpine`, leave the others as they are, and keep the storefront
+      answering at `http://storefront.shop/`. Afterwards no Pod in `shop` or `ops` may run an image with a CRITICAL
+      finding.
+    hints:
+      - "`kubectl set image deployment/<name> <container>=nginx:1.29-alpine -n <namespace>`. The container names are in the Deployments."
+      - "Wait for the rollouts; old Pods with the old image count until they are gone."
+      - "Re-scan what now runs: every image in `kubectl get pods -n shop -n ops -o jsonpath=...` must show `CRITICAL: 0`."
+    checks:
+      - id: all-clean
+        description: Every running Pod in shop and ops uses an image without CRITICAL findings, and the affected ones use nginx:1.29-alpine
+        wait: 60s
+        script: |
+          for d in shop/storefront ops/legacy-proxy; do
+            kubectl -n "${d%/*}" rollout status deploy/"${d#*/}" --timeout=10s >/dev/null || { echo "$d's new Pod does not start"; exit 1; }
+          done
+          imgs=$(kubectl get pods -n shop -o jsonpath='{range .items[*]}{.spec.containers[*].image}{"\n"}{end}'; kubectl get pods -n ops -o jsonpath='{range .items[*]}{.spec.containers[*].image}{"\n"}{end}')
+          for i in $(echo "$imgs" | tr ' ' '\n' | grep . | sort -u); do
+            case "$i" in */*) full=$i ;; *) full=docker.io/library/$i ;; esac
+            n=$(ssh node01 "CONTAINERD_NAMESPACE=k8s.io trivy image -q --image-src containerd --pkg-types os --severity CRITICAL -f json $full" | jq '[.Results[]?.Vulnerabilities[]?] | length')
+            [ "$n" = 0 ] || { echo "a Pod still runs $i ($n CRITICAL findings)"; exit 1; }
+          done
+          [ "$(kubectl -n shop get deploy catalog -o jsonpath='{.spec.template.spec.containers[0].image}')" = nginx:1.29-alpine ] || { echo "catalog was changed"; exit 1; }
+          [ "$(kubectl -n shop get deploy stock-sync -o jsonpath='{.spec.template.spec.containers[0].image}')" = busybox:1.37 ] || { echo "stock-sync was changed"; exit 1; }
+      - id: storefront-up
+        guard: true
+        description: The storefront still answers
+        failMessage: http://storefront.shop/ no longer answers.
+        wait: 30s
+        script: |
+          kubectl -n shop exec client -- wget -q -T 3 -O /dev/null http://storefront.shop/
+
+solutions:
+  - title: Scan each image on the node, then set the clean image
+    script: |
+      for i in nginx:1.19.0 nginx:1.29-alpine busybox:1.37; do
+        echo "== $i"
+        ssh node01 "sudo CONTAINERD_NAMESPACE=k8s.io trivy image -q --image-src containerd --pkg-types os --severity CRITICAL docker.io/library/$i | grep Total || true"
+      done
+      printf 'ops/legacy-proxy\nshop/storefront\n' > ~/critical.txt
+      kubectl -n shop set image deployment/storefront web=nginx:1.29-alpine
+      kubectl -n ops set image deployment/legacy-proxy proxy=nginx:1.29-alpine
+      kubectl -n shop rollout status deployment storefront --timeout=120s
+      kubectl -n ops rollout status deployment legacy-proxy --timeout=120s
+
+wrong:
+  - title: Only the shop namespace looked at
+    fails: list-right
+    script: |
+      echo shop/storefront > ~/critical.txt
+      kubectl -n shop set image deployment/storefront web=nginx:1.29-alpine
+  - title: The storefront replaced, the ops proxy forgotten
+    fails: all-clean
+    script: |
+      printf 'ops/legacy-proxy\nshop/storefront\n' > ~/critical.txt
+      kubectl -n shop set image deployment/storefront web=nginx:1.29-alpine
+      kubectl -n shop rollout status deployment storefront --timeout=120s
