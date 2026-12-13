@@ -1,0 +1,377 @@
+---
+id: cks-encryption-provider
+section: cluster-setup
+title: "Encryption Provider"
+summary: "Encrypt Secrets at rest: write an EncryptionConfiguration, mount it into the API server with --encryption-provider-config, prove with etcdctl that etcd holds ciphertext, re-encrypt existing Secrets, and rotate keys."
+minutes: 17
+competencies:
+  - cks/minimize-microservice-vulnerabilities/manage-kubernetes-secrets
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+docs:
+  - title: "Kubernetes docs: Encrypting Confidential Data at Rest"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/
+  - title: "Kubernetes docs: Using a KMS provider for data encryption"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kms-provider/
+  - title: "Kubernetes docs: Good practices for Kubernetes Secrets"
+    url: https://kubernetes.io/docs/concepts/security/secrets-good-practices/
+  - title: "Kubernetes docs: kube-apiserver reference"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
+diagrams:
+  write-path:
+    title: "Where encryption at rest happens"
+    caption: "The API server encrypts on the way to etcd and decrypts on the way back. Clients of the API never notice. Anyone who reads etcd directly sees ciphertext."
+    nodes:
+      - { id: kubectl, label: "kubectl create secret", sub: "plain value over TLS", icon: user, col: 0, row: 0 }
+      - { id: api, label: "kube-apiserver", sub: "encrypts with the first provider", icon: control-plane, col: 1, row: 0, tone: primary }
+      - { id: config, label: "EncryptionConfiguration", sub: "providers and keys", icon: config, col: 1, row: 1, tone: warning }
+      - { id: etcd, label: "etcd", sub: "k8s:enc:secretbox:v1:key1:...", icon: database, col: 2, row: 0, tone: success }
+      - { id: thief, label: "etcdctl, snapshot, disk", sub: "sees only ciphertext", icon: user, col: 2, row: 1, tone: muted }
+    edges:
+      - { from: kubectl, to: api }
+      - { from: api, to: etcd }
+      - { from: config, to: api }
+      - { from: thief, to: etcd, dashed: true }
+  provider-order:
+    title: "The provider list is ordered"
+    caption: "The first provider encrypts every write. All listed providers are tried for reading. That is how you migrate and rotate without losing access to old data."
+    nodes:
+      - { id: first, label: "First provider", sub: "used for every write", icon: secret, col: 0, row: 0, tone: primary }
+      - { id: others, label: "Later providers", sub: "only for reading old data", icon: secret, col: 1, row: 0 }
+      - { id: identity, label: "identity: {}", sub: "plain text, no encryption", icon: file, col: 2, row: 0, tone: warning }
+      - { id: write, label: "New and updated Secrets", icon: database, col: 0, row: 1, tone: success }
+      - { id: read, label: "Existing Secrets", sub: "until rewritten", icon: database, col: 1, row: 1 }
+    edges:
+      - { from: first, to: write }
+      - { from: others, to: read }
+      - { from: identity, to: read }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Secrets are not secret in etcd"
+      narration: >-
+        A Kubernetes Secret is only base sixty-four encoded. In etcd it sits in plain text. Anyone who gets a snapshot,
+        a disk, or a client certificate for etcd can read every password in the cluster. Encryption at rest closes that
+        hole, and you configure it on the API server.
+      visual:
+        kind: title
+        heading: "Encryption Provider"
+        subheading: "Secrets encrypted in etcd"
+    - id: path
+      title: "Where it happens"
+      narration: >-
+        The API server does the work. A configuration file tells it which provider and which key to use. When a Secret
+        is written, the API server encrypts it before it goes to etcd. When it is read, the API server decrypts it.
+        Whoever reads etcd directly gets only ciphertext.
+      visual:
+        kind: diagram
+        diagram: write-path
+        steps:
+          - [api]
+          - [config, config-api]
+          - [kubectl, kubectl-api, etcd, api-etcd]
+          - [api, etcd]
+          - [thief, thief-etcd]
+    - id: order
+      title: "Order matters"
+      narration: >-
+        The file lists providers in order. The first one encrypts every write. All of them are tried when reading. So
+        you put the new key first, and keep identity last while old plain text Secrets still exist. Existing data stays
+        as it was until it is written again.
+      visual:
+        kind: diagram
+        diagram: provider-order
+        steps:
+          - [first, others, identity]
+          - [first, write, first-write]
+          - [others, identity, read, others-read, identity-read]
+          - [first, identity]
+          - [read]
+    - id: before
+      title: "Before"
+      narration: >-
+        First see the problem with your own eyes. Create a Secret and read its key straight from etcd. The password is
+        right there, readable.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n payments create secret generic db-credentials --from-literal password=larkspur-s3cret"
+            out: "secret/db-credentials created"
+          - cmd: "sudo etcdctl --cacert $P/ca.crt --cert $P/server.crt --key $P/server.key get /registry/secrets/payments/db-credentials | grep -a -o 'larkspur-s3cret'"
+            out: "larkspur-s3cret"
+    - id: after
+      title: "After"
+      narration: >-
+        Now write the configuration, point the API server at it and wait for the restart. Rewrite the existing Secrets
+        so that they pass through the new provider. Then read etcd again. The value starts with the provider's prefix,
+        and the password is gone.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "sudo grep encryption-provider /etc/kubernetes/manifests/kube-apiserver.yaml"
+            out: "    - --encryption-provider-config=/etc/kubernetes/enc/enc.yaml"
+          - cmd: "kubectl get secrets -A -o json | kubectl replace -f - | tail -n 1"
+            out: "secret/db-credentials replaced"
+          - cmd: "sudo etcdctl --cacert $P/ca.crt --cert $P/server.crt --key $P/server.key get /registry/secrets/payments/db-credentials --print-value-only | head -c 26"
+            out: "k8s:enc:secretbox:v1:key1:"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Encryption at rest is done by the API server, from a configuration file. The first provider encrypts, and the
+        others only decrypt. Existing Secrets must be rewritten to become encrypted. Prove the result by reading etcd
+        directly. And protect the key file, because the key now guards everything.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "--encryption-provider-config + mount"
+          - "First provider writes; identity last, then removed"
+          - "kubectl get secrets -A -o json | kubectl replace -f -"
+          - "Prove it: etcdctl get shows k8s:enc:"
+          - "Key file: root only, backed up apart from etcd"
+---
+
+## Why encrypt at rest
+
+Lesson 14 ended with an uncomfortable fact: TLS and client certificates protect etcd on the network, but the data
+files, and every snapshot taken from them, hold Secret values in readable form. `kubectl get secret -o yaml` shows
+base64, which is an encoding, and in etcd even that thin layer covers nothing. Anyone with a backup file, a stolen
+disk, root on a control plane node, or an etcd client certificate reads every database password and API key the
+cluster knows, without ever touching the API server or RBAC.
+
+**Encryption at rest** makes the API server encrypt chosen resources before writing them to etcd. The CIS benchmark
+asks for it in 1.2.27 (`--encryption-provider-config` is set) and 1.2.28 (the providers are real encryption), and the
+CKS curriculum lists it under "Manage Kubernetes secrets". Turning it on and proving it with `etcdctl` is one of the
+most frequently reported exam tasks.
+
+<KeyIdea>
+The API server encrypts on write and decrypts on read, according to an `EncryptionConfiguration` file. The **first
+provider** in the list is used for writing; **all** are tried for reading. Existing objects stay as they are until
+rewritten. The proof is in etcd: an encrypted value starts with `k8s:enc:<provider>:v1:<keyname>:`.
+</KeyIdea>
+
+## What gets configured
+
+<Diagram id="write-path" />
+
+Three pieces, in the pattern from lesson 23:
+
+1. An **`EncryptionConfiguration`** file on the control plane node, holding the provider list and the keys.
+2. The API server flag **`--encryption-provider-config=<path>`**.
+3. A **hostPath volume and a volumeMount** so the API server's container can read the file.
+
+```yaml
+# /etc/kubernetes/enc/enc.yaml
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - resources:
+      - secrets
+    providers:
+      - secretbox:
+          keys:
+            - name: key1
+              secret: <base64 of 32 random bytes>
+      - identity: {}        # lets the API server still read Secrets written before encryption
+```
+
+`resources` lists what to encrypt: `secrets`, and if you wish `configmaps` or custom resources such as
+`widgets.example.com`. `providers` is the ordered list.
+
+## How the providers differ
+
+| Provider | Encryption | Key | Verdict |
+|----------|-----------|-----|---------|
+| `identity` | None. Stores plain text | | The default. As first provider it means "not encrypted" (CIS 1.2.28 fails) |
+| `aescbc` | AES-CBC | 16, 24 or 32 bytes | Common in guides and exam tasks. The docs now rate it weak (padding oracle attacks) |
+| `aesgcm` | AES-GCM | 16, 24 or 32 bytes | Fast, but the key must be rotated every 200,000 writes; use only with automated rotation |
+| `secretbox` | XSalsa20 and Poly1305 | Exactly 32 bytes | The strong choice among providers with a local key |
+| `kms` v2 | Envelope encryption: a data key encrypts the object, and an external Key Management Service encrypts the data key | Held outside the cluster | The strongest. The key never sits on the control plane node |
+
+<Diagram id="provider-order" />
+
+Order is the whole logic:
+
+- **Writing** always uses the first provider.
+- **Reading** tries each provider until one can decrypt. The stored prefix (`k8s:enc:secretbox:v1:key1:`) names the
+  provider and key that were used.
+- `identity` **first** therefore means "write plain text", and is how you decrypt everything again.
+- `identity` **last** means "new writes are encrypted, old plain-text objects can still be read". Once everything is
+  rewritten you remove it, so that plain-text data in etcd would be an error instead of silently accepted.
+
+<Callout kind="warning" title="A local key moves the problem; it does not remove it">
+With `aescbc`, `aesgcm` or `secretbox`, the key sits in a file on the same control plane node as etcd. Encryption at
+rest then protects against a **stolen etcd snapshot, a leaked backup or a reused disk**. It does **not** protect
+against root on the control plane node, who can read the key file, or against anyone with API access to Secrets, for
+whom the API server decrypts on request. Keep the file `600 root:root`, never store it with the etcd backups, and for
+real separation use a KMS provider, where the key lives in an external service or hardware module.
+</Callout>
+
+<DeepDive title="Losing the key, HA clusters and automatic reload">
+- **If the key is lost, the data is lost.** Every Secret encrypted with it becomes unreadable, the API server answers
+  with errors for those objects, and the only way out is to delete them. Back the key up, somewhere other than where
+  the etcd snapshots go.
+- **Every API server needs the same file.** In an HA control plane, an API server without the key cannot read what
+  another one wrote. Copy the configuration to all control plane nodes before enabling it on any, and roll changes
+  node by node.
+- **A broken configuration stops the API server.** A wrong key length, a typo in the kind, or a missing mount means the
+  container exits. `crictl logs` names the problem, such as a key that does not have one of the allowed lengths.
+- **`--encryption-provider-config-automatic-reload=true`** makes the API server pick up changes to the file without a
+  restart. Without it, each change needs a restart (lesson 23's move-out, move-in trick, since the manifest itself did
+  not change).
+- **`resources` can use wildcards** (`'*.*'` for everything), and entries are matched in order, so an earlier entry with
+  `identity` can exempt a resource such as `events`.
+</DeepDive>
+
+## Using it
+
+<Example title="See the problem: a Secret in plain text in etcd">
+```bash
+kubectl -n payments create secret generic db-credentials --from-literal password=larkspur-s3cret
+
+ssh controlplane
+P=/etc/kubernetes/pki/etcd
+sudo etcdctl --cacert $P/ca.crt --cert $P/server.crt --key $P/server.key \
+  get /registry/secrets/payments/db-credentials | grep -a -o 'password.*Opaque' | cat -v
+# password^R^Olarkspur-s3cret^Z^FOpaque
+```
+
+The stored object is binary (protobuf), but the value sits in it unchanged between the key name and the Secret's type.
+The path is always `/registry/<resource>/<namespace>/<name>`. The three etcdctl flags are the mutual TLS trio from
+lesson 20.
+</Example>
+
+<Example title="Enable encryption with secretbox">
+```bash
+# 1. a key: exactly 32 random bytes, base64 encoded
+head -c 32 /dev/urandom | base64
+# m7Q2c0w9J0aX0p8mVb7xq3o1f6sYt5uK2nL4hD8eR1A=
+
+# 2. the configuration file, root only
+sudo mkdir -p /etc/kubernetes/enc
+sudo tee /etc/kubernetes/enc/enc.yaml >/dev/null <<'EOT'
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - resources:
+      - secrets
+    providers:
+      - secretbox:
+          keys:
+            - name: key1
+              secret: m7Q2c0w9J0aX0p8mVb7xq3o1f6sYt5uK2nL4hD8eR1A=
+      - identity: {}
+EOT
+sudo chmod 600 /etc/kubernetes/enc/enc.yaml
+
+# 3. the API server: flag, mount, volume
+sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml ~/kube-apiserver.yaml.bak
+sudo vim /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+```yaml
+    - --encryption-provider-config=/etc/kubernetes/enc/enc.yaml
+    # ...
+    volumeMounts:
+    - name: enc
+      mountPath: /etc/kubernetes/enc
+      readOnly: true
+  # ...
+  volumes:
+  - name: enc
+    hostPath:
+      path: /etc/kubernetes/enc
+      type: DirectoryOrCreate
+```
+
+```bash
+watch -n 2 'sudo crictl ps --name kube-apiserver'      # wait for the new container, then:
+kubectl get nodes
+```
+
+For a task that names `aescbc`, the provider block is the same with `aescbc:` in place of `secretbox:`.
+</Example>
+
+<Example title="Encrypt what already exists, and prove it">
+```bash
+# new writes are encrypted; the old Secret is still plain text until it is written again
+kubectl get secrets -A -o json | kubectl replace -f -
+# secret/db-credentials replaced
+# ...
+
+sudo etcdctl --cacert $P/ca.crt --cert $P/server.crt --key $P/server.key \
+  get /registry/secrets/payments/db-credentials --print-value-only | head -c 26; echo
+# k8s:enc:secretbox:v1:key1:
+sudo etcdctl --cacert $P/ca.crt --cert $P/server.crt --key $P/server.key \
+  get /registry/secrets/payments/db-credentials | grep -a -c 'larkspur-s3cret'
+# 0
+
+# the API still returns the value: decryption is transparent
+kubectl -n payments get secret db-credentials -o jsonpath='{.data.password}' | base64 -d; echo
+# larkspur-s3cret
+```
+
+`k8s:enc:secretbox:v1:key1:` is the proof: provider and key name, followed by ciphertext. The Kubernetes docs show the
+same check with `| hexdump -C`, which prints the prefix inside a hex dump; use it where `hexdump` is installed. If you still see the
+password, the Secret was not rewritten, or `secrets` is missing under `resources`, or `identity` is listed first.
+</Example>
+
+<Example title="Finish: remove the plain-text fallback, and rotate a key">
+When every Secret has been rewritten, delete the `- identity: {}` line and restart the API server. From then on a
+plain-text Secret in etcd is refused, which also tells you if something was missed.
+
+Key rotation uses the same ordering rule, in steps:
+
+```yaml
+    providers:
+      - secretbox:
+          keys:
+            - name: key2          # step 2: new key moved to the front -> used for writing
+              secret: <new>
+            - name: key1          # old key kept behind it -> still usable for reading
+              secret: m7Q2c0w9J0aX0p8mVb7xq3o1f6sYt5uK2nL4hD8eR1A=
+```
+
+1. Add `key2` as the **second** key and restart every API server, so that all of them can read `key2` data.
+2. Move `key2` to the **first** position and restart again: new writes use it.
+3. `kubectl get secrets -A -o json | kubectl replace -f -` re-encrypts everything with `key2`.
+4. Remove `key1` and restart.
+</Example>
+
+## Tricks
+
+<Trick title="Copy the manifest and commands from the docs">
+The task page "Encrypting Confidential Data at Rest" in the Kubernetes docs contains the `EncryptionConfiguration`, the
+key generation command, the volume fragment, the `etcdctl ... | hexdump -C` check and the `kubectl replace` line. In the
+exam, open it first and copy; the only things to adapt are the provider name, the file path and the key.
+</Trick>
+
+<Trick title="Check a whole namespace in one line">
+`sudo etcdctl --cacert $P/ca.crt --cert $P/server.crt --key $P/server.key get /registry/secrets/payments --prefix --print-value-only | grep -a -c 'k8s:enc:'`
+counts encrypted Secrets under a prefix; compare with `kubectl -n payments get secrets --no-headers | wc -l`. A lower
+count means some were never rewritten.
+</Trick>
+
+## Common mistakes
+
+- **Flag without volume and mount**, or a `mountPath` that differs from the path in the flag. The API server does not
+  start.
+- **A key of the wrong length.** `secretbox` needs exactly 32 bytes before base64; do not type a memorable password.
+- **`identity` first.** The configuration loads, kube-bench 1.2.27 passes, and nothing is encrypted.
+- **Forgetting to rewrite existing Secrets**, then removing `identity` and losing access to them.
+- **Encrypting `secret` (singular)** or omitting the resource. The plural resource name `secrets` is required.
+- **Storing the key next to the etcd backups**, or in git with the cluster's configuration.
+- **Believing this protects against API access.** A user with `get secrets` still gets plain values. That is RBAC's job.
+- **Editing the file and expecting an effect** without a restart or the automatic-reload flag.
+
+## Recap
+
+- Secrets are **plain text in etcd** unless the API server encrypts them: `--encryption-provider-config` plus an
+  `EncryptionConfiguration`, mounted into the static Pod (CIS 1.2.27, 1.2.28).
+- **First provider writes, all providers read.** `identity` last during migration, then removed.
+- Rewrite existing data with **`kubectl get secrets -A -o json | kubectl replace -f -`**.
+- **Prove it with etcdctl**: the value starts with `k8s:enc:<provider>:v1:<key>:`.
+- Local keys protect snapshots and disks, not a compromised control plane; **KMS** keeps the key elsewhere.
+
+Next, **Implementing Auditing** adds the record of who touched those Secrets.
