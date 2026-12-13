@@ -1,0 +1,153 @@
+id: cks-apparmor-a-profile-for-the-report-writer
+title: "A profile for the report writer"
+summary: "The report generator only ever writes to its data volume, so the security team wrote an AppArmor profile that allows exactly that. Load it on the node that has it, confine the Deployment with securityContext.appArmorProfile, keep its Pods on that node, and prove the confinement."
+lessons: [cks-apparmor-and-kubernetes, cks-overview-of-apparmor]
+competencies:
+  - cks/system-hardening/appropriately-kernel-hardening-tools-such
+type: build
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    vm: true
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Restrict a Container's Access to Resources with AppArmor"
+    url: https://kubernetes.io/docs/tutorials/security/apparmor/
+
+scenario: |
+  Larkspur Outfitters' Deployment `report-generator` in `reports` writes a report to its volume at `/data` every few
+  seconds and needs nothing else. The security team wrote an AppArmor profile for it and copied the file to
+  `/etc/apparmor.d/larkspur-report-writer` on `node01` (only there). Nobody has loaded it yet.
+
+  The cluster was recently changed so that `controlplane` also runs ordinary workloads.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: reports }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: report-generator, namespace: reports }
+  spec:
+    replicas: 2
+    selector: { matchLabels: { app: report-generator } }
+    template:
+      metadata: { labels: { app: report-generator } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: generator
+            image: busybox:1.37
+            command: [sh, -c, "while true; do date > /data/report.txt; sleep 5; done"]
+            volumeMounts: [{ name: data, mountPath: /data }]
+        volumes: [{ name: data, emptyDir: {} }]
+
+setup: |
+  kubectl -n reports rollout status deployment report-generator --timeout=180s
+  ssh node01 'cat > /etc/apparmor.d/larkspur-report-writer' <<'PROFILE'
+  #include <tunables/global>
+
+  # Larkspur: the report generator reads and runs what its image holds and writes only to /data.
+  profile larkspur-report-writer flags=(attach_disconnected) {
+    #include <abstractions/base>
+
+    network,
+    /** rix,
+    /dev/** rw,
+    /data/ r,
+    /data/** rw,
+  }
+  PROFILE
+  kubectl taint nodes controlplane node-role.kubernetes.io/control-plane:NoSchedule- || true
+
+tasks:
+  - id: load
+    title: The profile in node01's kernel
+    weight: 30
+    goal: |
+      Load the profile from `/etc/apparmor.d/larkspur-report-writer` into the kernel of `node01` in enforce mode.
+    hints:
+      - "The profile's name is on its `profile ... {` line, not the file name (here they happen to match)."
+      - "`apparmor_parser -r` loads or replaces a profile; enforce mode is the default."
+      - "`ssh node01 sudo apparmor_parser -r /etc/apparmor.d/larkspur-report-writer`, then `ssh node01 sudo grep larkspur /sys/kernel/security/apparmor/profiles` shows `(enforce)`."
+    checks:
+      - id: loaded
+        description: larkspur-report-writer is loaded in enforce mode on node01
+        script: |
+          ssh node01 cat /sys/kernel/security/apparmor/profiles | grep -qx 'larkspur-report-writer (enforce)' \
+            || { echo "node01 has no profile larkspur-report-writer in enforce mode"; exit 1; }
+
+  - id: confine
+    title: The Deployment confined, on the right node
+    weight: 70
+    goal: |
+      Run every Pod of `report-generator` in the profile `larkspur-report-writer` with `securityContext.appArmorProfile`
+      (not the old annotations), and keep its Pods on `node01`, the only node that has the profile, with a
+      `nodeSelector`. Both replicas must run and keep writing `/data/report.txt`.
+    hints:
+      - "`appArmorProfile: {type: Localhost, localhostProfile: larkspur-report-writer}` in the Pod's or the container's securityContext."
+      - "A Pod that lands on a node without the profile never starts (`CreateContainerError`, or a Blocked event): `kubectl -n reports get pods -o wide`."
+      - "Add `nodeSelector: {kubernetes.io/hostname: node01}` to the Pod template. Prove it with `kubectl -n reports exec deploy/report-generator -- cat /proc/1/attr/current` and `-- touch /tmp/x` (denied)."
+    checks:
+      - id: field-set
+        description: The Pod template uses appArmorProfile Localhost larkspur-report-writer
+        script: |
+          kubectl -n reports get deploy report-generator -o json | jq -e '.spec.template.spec as $s
+            | ($s.securityContext.appArmorProfile // {}) as $p
+            | [$s.containers[] | (.securityContext.appArmorProfile // $p)]
+            | all(.type == "Localhost" and .localhostProfile == "larkspur-report-writer")' >/dev/null \
+            || { echo "not every container of report-generator uses appArmorProfile Localhost larkspur-report-writer"; exit 1; }
+      - id: pinned
+        description: The Pod template selects node01 and not controlplane
+        script: |
+          sel=$(kubectl -n reports get deploy report-generator -o json | jq -c '.spec.template.spec.nodeSelector // {}')
+          nn=$(kubectl -n reports get deploy report-generator -o jsonpath='{.spec.template.spec.nodeName}')
+          [ "$nn" = node01 ] && exit 0
+          [ "$sel" != "{}" ] || { echo "the Pod template has no nodeSelector"; exit 1; }
+          m() { kubectl get node "$1" -o json | jq -e --argjson s "$sel" '.metadata.labels as $l | $s | to_entries | all(.value == $l[.key])' >/dev/null; }
+          m node01 || { echo "the nodeSelector does not match node01"; exit 1; }
+          if m controlplane; then echo "the nodeSelector also matches controlplane, which does not have the profile"; exit 1; fi
+      - id: confined
+        description: Both replicas run on node01 in larkspur-report-writer, write /data and cannot write elsewhere
+        wait: 90s
+        script: |
+          kubectl -n reports rollout status deploy/report-generator --timeout=10s >/dev/null || { echo "report-generator's new Pods do not all start"; exit 1; }
+          pods=$(kubectl -n reports get pods -l app=report-generator --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{.metadata.name},{.spec.nodeName}{"\n"}{end}')
+          [ "$(echo "$pods" | grep -c .)" -ge 2 ] || { echo "fewer than two Pods run"; exit 1; }
+          for line in $pods; do
+            p=${line%,*}; n=${line#*,}
+            [ "$n" = node01 ] || { echo "$p runs on $n"; exit 1; }
+            [ "$(kubectl -n reports exec "$p" -- cat /proc/1/attr/current | tr -d '\0')" = "larkspur-report-writer (enforce)" ] || { echo "$p does not run in larkspur-report-writer (enforce)"; exit 1; }
+            kubectl -n reports exec "$p" -- sh -c 'echo ok > /data/probe' || { echo "$p cannot write /data"; exit 1; }
+            if kubectl -n reports exec "$p" -- sh -c 'echo x > /tmp/probe' 2>/dev/null; then echo "$p can still write /tmp"; exit 1; fi
+          done
+
+solutions:
+  - title: apparmor_parser, appArmorProfile and a nodeSelector
+    script: |
+      ssh node01 sudo apparmor_parser -r /etc/apparmor.d/larkspur-report-writer
+      ssh node01 sudo grep larkspur /sys/kernel/security/apparmor/profiles
+      kubectl -n reports patch deployment report-generator --type strategic -p '
+      spec:
+        template:
+          spec:
+            nodeSelector: { kubernetes.io/hostname: node01 }
+            securityContext:
+              appArmorProfile: { type: Localhost, localhostProfile: larkspur-report-writer }'
+      kubectl -n reports rollout status deployment report-generator --timeout=180s
+      kubectl -n reports exec deploy/report-generator -- cat /proc/1/attr/current
+
+wrong:
+  - title: The Deployment confined before the profile was loaded
+    fails: loaded
+    script: |
+      kubectl -n reports patch deployment report-generator --type strategic -p '{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"node01"},"securityContext":{"appArmorProfile":{"type":"Localhost","localhostProfile":"larkspur-report-writer"}}}}}}'
+  - title: Profile loaded and set, Pods left free to land on controlplane
+    fails: pinned
+    script: |
+      ssh node01 sudo apparmor_parser -r /etc/apparmor.d/larkspur-report-writer
+      kubectl -n reports patch deployment report-generator --type strategic -p '{"spec":{"template":{"spec":{"securityContext":{"appArmorProfile":{"type":"Localhost","localhostProfile":"larkspur-report-writer"}}}}}}'

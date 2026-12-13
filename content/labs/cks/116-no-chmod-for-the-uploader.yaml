@@ -1,0 +1,166 @@
+id: cks-seccomp-no-chmod-for-the-uploader
+title: "No chmod for the uploader"
+summary: "Larkspur's containers run without any seccomp filter. Give the storefront the runtime's default profile, write a Localhost profile that stops the upload service from making files executable, and make RuntimeDefault the default for every new container on the worker."
+lessons: [cks-seccomp-profiles-in-kubernetes, cks-overview-of-seccomp]
+competencies:
+  - cks/system-hardening/appropriately-kernel-hardening-tools-such
+type: build
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Restrict a Container's Syscalls with seccomp"
+    url: https://kubernetes.io/docs/tutorials/security/seccomp/
+  - title: "Kubernetes docs: Set Kubelet Parameters Via A Configuration File"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubelet-config-file/
+
+scenario: |
+  A review of Larkspur Outfitters' cluster found `Seccomp: 0` in every container: nothing filters system calls. Three
+  changes were agreed:
+
+  - The storefront (`shop/web`) gets the container runtime's default profile.
+  - The upload service accepts files from customers. An attacker who uploads a binary should not be able to make it
+    executable: the Pod `shop/uploader` must not be able to change file modes at all.
+  - Workloads that forget the field should still be filtered on `node01`, the worker.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: web, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: web } }
+    template:
+      metadata: { labels: { app: web } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - { name: web, image: "busybox:1.37", command: [sh, -c, "mkdir -p /www && echo shop > /www/index.html && exec httpd -f -p 8080 -h /www"] }
+
+setup: |
+  kubectl -n shop rollout status deployment web --timeout=150s
+
+tasks:
+  - id: runtime-default
+    title: The storefront filtered
+    weight: 30
+    goal: |
+      Make every container of `shop/web` run with the `RuntimeDefault` seccomp profile, set at Pod level.
+    hints:
+      - "`kubectl -n shop exec deploy/web -- grep Seccomp: /proc/1/status` prints `0` (no filter) or `2` (a filter)."
+      - "The field is `spec.template.spec.securityContext.seccompProfile.type`."
+      - "`kubectl -n shop patch deployment web --type merge -p '{\"spec\":{\"template\":{\"spec\":{\"securityContext\":{\"seccompProfile\":{\"type\":\"RuntimeDefault\"}}}}}}'`"
+    checks:
+      - id: web-filtered
+        description: web sets RuntimeDefault at Pod level and its container runs with a seccomp filter
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deploy web -o jsonpath='{.spec.template.spec.securityContext.seccompProfile.type}')" = RuntimeDefault ] \
+            || { echo "web's Pod template has no Pod-level seccompProfile RuntimeDefault"; exit 1; }
+          kubectl -n shop rollout status deploy/web --timeout=10s >/dev/null || { echo "web's new Pod does not start"; exit 1; }
+          kubectl -n shop exec deploy/web -- grep -Eq '^Seccomp:[[:space:]]+2$' /proc/1/status || { echo "web's container runs without a seccomp filter"; exit 1; }
+
+  - id: localhost
+    title: A profile of our own for the uploader
+    weight: 40
+    goal: |
+      On `node01`, create the seccomp profile `/var/lib/kubelet/seccomp/profiles/no-chmod.json`: allow every system
+      call except `chmod`, `fchmod`, `fchmodat` and `fchmodat2`, which must fail with an error. Then create the Pod
+      `uploader` in `shop` (image `busybox:1.37`, command `sleep 1d`) on `node01` with this profile at Pod level.
+      It must be able to create files in `/tmp`, but not change their mode.
+    hints:
+      - "The kubelet looks for Localhost profiles under `/var/lib/kubelet/seccomp`, and `localhostProfile` is the path relative to that directory: `profiles/no-chmod.json`."
+      - "`{\"defaultAction\": \"SCMP_ACT_ALLOW\", \"syscalls\": [{\"names\": [\"chmod\", \"fchmod\", \"fchmodat\", \"fchmodat2\"], \"action\": \"SCMP_ACT_ERRNO\"}]}`. The file exists only on node01, so the Pod must run there (`nodeName` or a `nodeSelector`)."
+      - "Test: `kubectl -n shop exec uploader -- sh -c 'touch /tmp/f && chmod +x /tmp/f'` fails with `Operation not permitted`."
+    checks:
+      - id: uploader-confined
+        description: uploader runs on node01 with the Localhost profile profiles/no-chmod.json
+        wait: 60s
+        script: |
+          kubectl -n shop get pod uploader -o json | jq -e '.spec.securityContext.seccompProfile | .type == "Localhost" and .localhostProfile == "profiles/no-chmod.json"' >/dev/null \
+            || { echo "uploader has no Pod-level seccompProfile Localhost profiles/no-chmod.json"; exit 1; }
+          [ "$(kubectl -n shop get pod uploader -o jsonpath='{.status.phase} {.spec.nodeName}')" = "Running node01" ] || { echo "uploader does not run on node01"; kubectl -n shop get pod uploader -o wide; exit 1; }
+          kubectl -n shop exec uploader -- grep -Eq '^Seccomp:[[:space:]]+2$' /proc/1/status || { echo "uploader runs without a seccomp filter"; exit 1; }
+      - id: chmod-blocked
+        description: uploader can create files in /tmp but cannot change their mode
+        script: |
+          kubectl -n shop exec uploader -- sh -c 'f=/tmp/probe-$$; touch "$f"' || { echo "uploader cannot create files in /tmp"; exit 1; }
+          if kubectl -n shop exec uploader -- sh -c 'f=/tmp/probe2-$$; touch "$f" && chmod 755 "$f"' 2>/dev/null; then echo "uploader can still change file modes"; exit 1; fi
+
+  - id: node-default
+    title: Filtered by default on node01
+    weight: 30
+    goal: |
+      Configure the kubelet on `node01` so that containers without a seccomp setting get `RuntimeDefault`. A new Pod
+      on `node01` without any `seccompProfile` must then run with a seccomp filter.
+    hints:
+      - "The kubelet setting is `seccompDefault`, in `/var/lib/kubelet/config.yaml` on the node."
+      - "The kubelet reads its configuration only at start, and the setting applies to containers created afterwards."
+      - "`echo 'seccompDefault: true' | sudo tee -a /var/lib/kubelet/config.yaml && sudo systemctl restart kubelet` on node01, then run a test Pod with `nodeName: node01` and read `Seccomp:` in `/proc/1/status`."
+    checks:
+      - id: kubelet-default
+        description: A new Pod on node01 without seccompProfile runs with a filter
+        wait: 60s
+        script: |
+          ssh node01 grep -Eq '^seccompDefault:[[:space:]]*true' /var/lib/kubelet/config.yaml || { echo "node01's kubelet config has no seccompDefault: true"; exit 1; }
+          ssh node01 systemctl is-active -q kubelet || { echo "node01's kubelet does not run"; exit 1; }
+          p=lab-seccomp-probe-$(date +%s)
+          trap 'kubectl -n default delete pod "$p" --wait=false >/dev/null 2>&1' EXIT
+          kubectl -n default run "$p" --image=busybox:1.37 --restart=Never --overrides='{"apiVersion":"v1","spec":{"nodeName":"node01","terminationGracePeriodSeconds":1}}' -- sleep 120 >/dev/null
+          kubectl -n default wait --for=condition=Ready pod/"$p" --timeout=60s >/dev/null || { echo "the test Pod on node01 did not start"; exit 1; }
+          kubectl -n default exec "$p" -- grep -Eq '^Seccomp:[[:space:]]+2$' /proc/1/status || { echo "a Pod without seccompProfile still runs unfiltered on node01"; exit 1; }
+
+solutions:
+  - title: Field, file and kubelet setting
+    script: |
+      kubectl -n shop patch deployment web --type merge -p '{"spec":{"template":{"spec":{"securityContext":{"seccompProfile":{"type":"RuntimeDefault"}}}}}}'
+      ssh node01 'sudo mkdir -p /var/lib/kubelet/seccomp/profiles && sudo tee /var/lib/kubelet/seccomp/profiles/no-chmod.json' <<'EOF'
+      {
+        "defaultAction": "SCMP_ACT_ALLOW",
+        "syscalls": [
+          { "names": ["chmod", "fchmod", "fchmodat", "fchmodat2"], "action": "SCMP_ACT_ERRNO" }
+        ]
+      }
+      EOF
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata: { name: uploader, namespace: shop }
+      spec:
+        nodeName: node01
+        securityContext:
+          seccompProfile: { type: Localhost, localhostProfile: profiles/no-chmod.json }
+        containers: [{ name: uploader, image: "busybox:1.37", command: [sleep, 1d] }]
+      YAML
+      ssh node01 "echo 'seccompDefault: true' | sudo tee -a /var/lib/kubelet/config.yaml && sudo systemctl restart kubelet"
+      kubectl -n shop rollout status deployment web --timeout=120s
+      kubectl -n shop wait --for=condition=Ready pod/uploader --timeout=120s
+
+wrong:
+  - title: The profile saved next to profiles/ instead of inside it
+    fails: uploader-confined
+    script: |
+      ssh node01 'sudo mkdir -p /var/lib/kubelet/seccomp && echo "{\"defaultAction\":\"SCMP_ACT_ALLOW\",\"syscalls\":[{\"names\":[\"chmod\",\"fchmod\",\"fchmodat\",\"fchmodat2\"],\"action\":\"SCMP_ACT_ERRNO\"}]}" | sudo tee /var/lib/kubelet/seccomp/no-chmod.json'
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata: { name: uploader, namespace: shop }
+      spec:
+        nodeName: node01
+        securityContext:
+          seccompProfile: { type: Localhost, localhostProfile: profiles/no-chmod.json }
+        containers: [{ name: uploader, image: "busybox:1.37", command: [sleep, 1d] }]
+      YAML
+  - title: seccompDefault written, kubelet never restarted
+    fails: kubelet-default
+    script: |
+      ssh node01 "echo 'seccompDefault: true' | sudo tee -a /var/lib/kubelet/config.yaml"
