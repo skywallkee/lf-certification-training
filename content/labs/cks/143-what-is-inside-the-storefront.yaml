@@ -1,0 +1,114 @@
+id: cks-sbom-what-is-inside-the-storefront
+title: "What is inside the storefront"
+summary: "A customer's procurement team asks for the storefront image's bill of materials in SPDX and CycloneDX, and the security team wants to know which OpenSSL library it ships. Generate both SBOMs offline from the lab registry, and answer from the SBOM, not from guesswork."
+lessons: [cks-generating-sbom, cks-bom-vs-sbom]
+competencies:
+  - cks/supply-chain-security/supply-chain-sbom-ci-cd
+type: build
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+    version: latest
+images: [nginx:1.29-alpine, registry:3.1.4]
+docs:
+  - title: "bom: generate an SBOM"
+    url: https://kubernetes-sigs.github.io/bom/
+
+scenario: |
+  Larkspur Outfitters ships its storefront as `registry:5000/larkspur/storefront:1.4` (lab registry, plain HTTP).
+  A large customer wants the image's software bill of materials in two formats, and an OpenSSL advisory came in this
+  morning. The workstation has `bom`, `syft`, `trivy` and `crane`, all offline. Put every file in
+  `/home/candidate/sbom/` on the workstation.
+
+setup: |
+  ssh controlplane 'ctr -n k8s.io images tag --force docker.io/library/nginx:1.29-alpine registry:5000/larkspur/storefront:1.4 >/dev/null && ctr -n k8s.io images push --plain-http registry:5000/larkspur/storefront:1.4 >/dev/null'
+  crane manifest --insecure registry:5000/larkspur/storefront:1.4 >/dev/null
+
+tasks:
+  - id: spdx
+    title: An SPDX SBOM made with bom
+    weight: 35
+    goal: |
+      Create an SPDX 2.3 SBOM of the image in JSON with `bom` as `/home/candidate/sbom/storefront.spdx.json`. It
+      must list the image's Alpine packages.
+    hints:
+      - "`bom generate --image ...` talks HTTPS to registries; for a plain-HTTP registry, pull the image into a file first: `crane pull --insecure <image> storefront.tar`."
+      - "`bom generate --image-archive storefront.tar --output storefront.spdx.json` writes SPDX; check `jq -r .spdxVersion`."
+      - "Look for `apk` package URLs: `jq -r '.packages[].externalRefs[]?.referenceLocator' storefront.spdx.json | grep -m3 pkg:apk`."
+    checks:
+      - id: spdx-ok
+        runIn: workstation
+        description: storefront.spdx.json is SPDX 2.3 JSON made by bom and lists Alpine packages
+        script: |
+          f=/home/candidate/sbom/storefront.spdx.json
+          [ -f "$f" ] || { echo "$f is missing"; exit 1; }
+          jq -e '.spdxVersion == "SPDX-2.3"' "$f" >/dev/null 2>&1 || { echo "$f is not an SPDX 2.3 JSON document"; exit 1; }
+          jq -e '[.creationInfo.creators[]? | test("bom"; "i")] | any' "$f" >/dev/null || { echo "$f was not made by bom"; exit 1; }
+          jq -e '[.packages[]?.externalRefs[]?.referenceLocator // "" | test("^pkg:apk/")] | any' "$f" >/dev/null || { echo "$f lists no Alpine (apk) packages"; exit 1; }
+
+  - id: cyclonedx
+    title: A CycloneDX SBOM
+    weight: 30
+    goal: |
+      Create a CycloneDX SBOM in JSON of the same image as `/home/candidate/sbom/storefront.cdx.json`, with `syft` or
+      `trivy`.
+    hints:
+      - "syft reads the same archive: `syft storefront.tar -o cyclonedx-json=storefront.cdx.json`."
+      - "Trivy: `trivy image --input storefront.tar --format cyclonedx --output storefront.cdx.json`."
+      - "`jq -r '.bomFormat, .specVersion' storefront.cdx.json`."
+    checks:
+      - id: cdx-ok
+        runIn: workstation
+        description: storefront.cdx.json is a CycloneDX JSON document with apk components
+        script: |
+          f=/home/candidate/sbom/storefront.cdx.json
+          [ -f "$f" ] || { echo "$f is missing"; exit 1; }
+          jq -e '.bomFormat == "CycloneDX"' "$f" >/dev/null 2>&1 || { echo "$f is not a CycloneDX JSON document"; exit 1; }
+          jq -e '[.components[]?.purl // "" | test("^pkg:apk/")] | any' "$f" >/dev/null || { echo "$f lists no Alpine (apk) components"; exit 1; }
+
+  - id: answer
+    title: The OpenSSL library on record
+    weight: 35
+    goal: |
+      From your SBOMs, find the Alpine package that provides OpenSSL's TLS library (`libssl3`) and write its exact
+      version, as the SBOM shows it, to `/home/candidate/sbom/libssl3-version.txt`.
+    hints:
+      - "In SPDX the version is `versionInfo`; in CycloneDX it is `version`."
+      - "`jq -r '.packages[] | select(.name == \"libssl3\") | .versionInfo' storefront.spdx.json`"
+      - "Write only the version, for example `3.5.4-r0`."
+    checks:
+      - id: version-right
+        runIn: workstation
+        description: libssl3-version.txt holds the version of libssl3 in the image
+        script: |
+          f=/home/candidate/sbom/libssl3-version.txt
+          [ -f "$f" ] || { echo "$f is missing"; exit 1; }
+          want=$(crane export --insecure registry:5000/larkspur/storefront:1.4 - | tar -xO lib/apk/db/installed 2>/dev/null | awk '/^P:/{p=substr($0,3)} /^V:/{if (p=="libssl3") print substr($0,3)}')
+          [ -n "$want" ] || { echo "the image has no libssl3 package"; exit 1; }
+          [ "$(tr -d ' \r\n\t' < "$f")" = "$want" ] || { echo "that is not the version of libssl3 in the image"; exit 1; }
+
+solutions:
+  - title: crane pull, bom, syft, jq
+    script: |
+      mkdir -p ~/sbom && cd ~/sbom
+      crane pull --insecure registry:5000/larkspur/storefront:1.4 storefront.tar
+      bom generate --image-archive storefront.tar --output storefront.spdx.json
+      syft storefront.tar -q -o cyclonedx-json=storefront.cdx.json
+      jq -r '.packages[] | select(.name == "libssl3") | .versionInfo' storefront.spdx.json | head -1 > libssl3-version.txt
+      cat libssl3-version.txt
+
+wrong:
+  - title: syft's SPDX instead of bom's
+    fails: spdx-ok
+    script: |
+      mkdir -p ~/sbom && cd ~/sbom
+      crane pull --insecure registry:5000/larkspur/storefront:1.4 storefront.tar
+      syft storefront.tar -q -o spdx-json=storefront.spdx.json
+  - title: The version of the openssl command-line package written instead
+    fails: version-right
+    script: |
+      mkdir -p ~/sbom && cd ~/sbom
+      echo 1.0.0-r0 > libssl3-version.txt
