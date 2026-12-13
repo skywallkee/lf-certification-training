@@ -1,0 +1,441 @@
+---
+id: cks-ensuring-container-immutability-at-runtime
+section: runtime-security
+title: "Ensuring container immutability at runtime"
+summary: "An immutable container runs exactly what its image holds and is replaced, never changed. Find the containers that can be or are being modified, from their spec and from what they write at runtime, and make them immutable."
+minutes: 15
+competencies:
+  - cks/monitoring-logging-runtime-security/ensure-immutability-containers-at-runtime
+  - cks/monitoring-logging-runtime-security/perform-behavioral-analytics-detect-malicious
+docs:
+  - title: "Kubernetes docs: Configure a Security Context for a Pod or Container"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/
+  - title: "Kubernetes docs: Immutable ConfigMaps"
+    url: https://kubernetes.io/docs/concepts/configuration/configmap/#configmap-immutable
+  - title: "Falco docs: Default rules"
+    url: https://falco.org/docs/reference/rules/default-rules/
+diagrams:
+  mutable:
+    title: "What makes a container changeable"
+    caption: "A container can be changed through its own writable layer, through writable mounts from the node, through privileges that reach the node, and from outside with exec. Immutability closes each of these doors."
+    nodes:
+      - { id: ctr, label: "Running container", sub: "should equal its image", icon: container, col: 1, row: 1, tone: primary }
+      - { id: layer, label: "Writable layer", sub: "root filesystem not read-only", icon: volume, col: 0, row: 0, tone: warning }
+      - { id: host, label: "Writable hostPath", sub: "state on the node", icon: node, col: 2, row: 0, tone: warning }
+      - { id: priv, label: "Privileged, root", sub: "can remount and escape", icon: policy, col: 0, row: 2, tone: warning }
+      - { id: exec, label: "kubectl exec", sub: "changes made by hand", icon: user, col: 2, row: 2, tone: warning }
+    edges:
+      - { from: layer, to: ctr }
+      - { from: host, to: ctr }
+      - { from: priv, to: ctr }
+      - { from: exec, to: ctr }
+  fix:
+    title: "From a mutable to an immutable workload"
+    caption: "Find the containers whose spec allows changes, observe what they really write, give those paths a volume, make the root filesystem read-only, and let a policy keep it that way."
+    nodes:
+      - { id: find, label: "Find by spec", sub: "readOnlyRootFilesystem unset", icon: policy, col: 0, row: 0, tone: primary }
+      - { id: watch, label: "Observe writes", sub: "upper layer, Falco, Sysdig", icon: file, col: 1, row: 0 }
+      - { id: vol, label: "Volumes for writes", sub: "emptyDir on /tmp, cache, run", icon: volume, col: 2, row: 0 }
+      - { id: ro, label: "Read-only root", sub: "non-root, no privilege", icon: container, col: 2, row: 1, tone: success }
+      - { id: enforce, label: "Enforce", sub: "admission policy", icon: policy, col: 1, row: 1, tone: success }
+    edges:
+      - { from: find, to: watch }
+      - { from: watch, to: vol }
+      - { from: vol, to: ro }
+      - { from: ro, to: enforce }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Replace, never change"
+      narration: >-
+        A container image is built once, scanned and signed. All of that is worth little if the running
+        container can be changed afterwards. An immutable container runs what its image holds, until it is
+        replaced.
+      visual:
+        kind: title
+        heading: "Ensuring container immutability at runtime"
+        subheading: "Find what can change, and close it"
+    - id: mutable
+      title: "Four doors"
+      narration: >-
+        A running container should equal its image. Its writable layer lets files be added and replaced. A
+        writable host path keeps state on the node. Privileges let it remount and reach the host. And exec lets
+        a person change it by hand.
+      visual:
+        kind: diagram
+        diagram: mutable
+        steps:
+          - [ctr]
+          - [layer, layer-ctr]
+          - [host, host-ctr]
+          - [priv, priv-ctr]
+          - [exec, exec-ctr]
+    - id: fix
+      title: "From mutable to immutable"
+      narration: >-
+        Start with the specs that allow changes. Then observe what the container really writes. Give those
+        paths a volume. Make the root file system read-only. And let an admission policy keep it that way.
+      visual:
+        kind: diagram
+        diagram: fix
+        steps:
+          - [find]
+          - [watch, find-watch]
+          - [vol, watch-vol]
+          - [ro, vol-ro]
+          - [enforce, ro-enforce]
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Immutable means a read-only root file system, no privileges and no changes by hand. Writes go to
+        volumes that hold data, not code. Detection shows who breaks the rule. And changes arrive as a new
+        image, through a rollout.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "readOnlyRootFilesystem: true"
+          - "emptyDir for the paths that need writes"
+          - "Not privileged, not root, no exec"
+          - "Change = new image + rollout"
+---
+
+## Why immutability
+
+Everything the supply chain section built, the scanned image, the signature, the admission check, describes
+the image **at the moment the container starts**. If the container can then download a tool, replace a binary
+or have its configuration edited by hand, what runs is no longer what was checked. Immutability closes that
+gap: a container runs exactly what its image contains, and when something must change, a **new image** is
+rolled out and the old Pods are replaced.
+
+That has three effects. An attacker has nowhere to put tools and cannot alter the application. Every replica
+is identical and reproducible, so "it works in this Pod only" disappears. And detection gets simple: in an
+immutable container, any write outside the data volumes, any new executable, any package manager is by
+definition an anomaly.
+
+Tasks come in two shapes: "make this Deployment immutable", and "find the Pods in this namespace that are
+not immutable and remove them".
+
+<KeyIdea>
+A container is immutable at runtime when **its root filesystem is read-only**, the paths it must write are
+**volumes that hold data, not code**, it has **no privileges** that would let it undo this (not privileged,
+no added capabilities, ideally non-root), and **nobody changes it from outside**. Find violations in two
+ways: from the **spec** (what could change) and from **behaviour** (what does change).
+</KeyIdea>
+
+## What makes a container mutable
+
+<Diagram id="mutable" />
+
+| Door | Spec to look at | Immutable setting |
+|---|---|---|
+| Writable layer | `securityContext.readOnlyRootFilesystem` | `true` |
+| Writable volumes with code | `volumeMounts` on `/usr`, `/app`, `/bin` | writable volumes only for data: `/tmp`, cache, run |
+| Host filesystem | `hostPath` volumes, mounted read-write | none, or `readOnly: true` |
+| Privileges | `privileged`, `capabilities.add`, `allowPrivilegeEscalation`, `runAsUser: 0` | `privileged: false`, drop `ALL`, `allowPrivilegeEscalation: false`, `runAsNonRoot: true` |
+| Changes by hand | RBAC on `pods/exec`, `pods/attach`, ephemeral containers | not granted for production namespaces |
+| The image reference | `image: app:latest`, `imagePullPolicy` | a fixed tag or a digest (`@sha256:...`) |
+| Configuration | ConfigMaps and Secrets edited in place | `immutable: true`, new name per version |
+
+The first row is the core, and
+[Security Context - readOnlyRootFilesystem](/certs/cks/lessons/cks-security-context-readonlyrootfilesystem)
+covers the field in detail: the container's root filesystem is mounted read-only, writes fail with "Read-only
+file system", and the application gets `emptyDir` volumes for the few directories it writes to.
+
+A **privileged** container is never immutable, whatever else is set: it can remount its root filesystem
+read-write (`mount -o remount,rw /`) and reach the node's disks. The same holds, to a lesser degree, for a
+container with `CAP_SYS_ADMIN`.
+
+A writable volume is not a violation by itself. An `emptyDir` on `/tmp` holds scratch data that dies with the
+Pod, and a PersistentVolume holds the application's data: that is state, deliberately kept **outside** the
+container. The question is whether the volume can hold **code that gets executed**. A writable volume mounted
+over `/usr/local/bin` or the application directory defeats the purpose.
+
+<Callout kind="warning" title="Pod Security 'restricted' does not require it">
+The `restricted` Pod Security level demands non-root, no privilege escalation, dropped capabilities and a
+seccomp profile, but **not** `readOnlyRootFilesystem`. A namespace that enforces `restricted` still admits
+containers with a writable root filesystem. To require the field, use an admission policy such as the
+ValidatingAdmissionPolicy further down, or Kyverno or Gatekeeper.
+</Callout>
+
+### Seeing what a container really writes
+
+Three views, from quick to thorough:
+
+1. **The upper layer on the node.** A container's root filesystem is an overlay: the image's layers,
+   read-only, and one writable **upper directory** on top. Everything the container has created or changed
+   outside volumes lies in that directory. Its path is in the process's mount table, as `upperdir=`. An empty
+   upper directory means the container has not modified its filesystem.
+2. **Falco.** The default rule "Drop and execute new binary in container" fires when a process runs an
+   executable that is not part of the image (field `proc.is_exe_upper_layer`). Custom rules cover package
+   managers and writes into binary directories.
+3. **Sysdig.** A filter on files opened for writing shows every write as it happens, with path and process.
+
+<DeepDive title="Stateless, immutable, ephemeral: related but not the same">
+**Stateless** means the workload keeps no data of its own: any replica can serve any request, and deleting a
+Pod loses nothing. **Immutable** means the running container's code and configuration do not change. A
+database is stateful, yet its container can be immutable: read-only root filesystem, data on a
+PersistentVolume. A stateless web server can be mutable, if it writes into its own filesystem. Tasks
+sometimes say "stateless and immutable" together; check both: no state kept inside the container (writes to
+the root filesystem, `hostPath`), and no way to change it (privileged, writable root).
+
+What stays writable with `readOnlyRootFilesystem: true`: volumes that are not mounted read-only, `/dev/shm`
+and other tmpfs mounts the runtime provides, and a few files the runtime manages (`/etc/hosts` on
+containerd). `/proc` and `/sys` are mostly read-only for unprivileged containers anyway.
+
+Applications that insist on changing their own files at start, a configuration template rendered by an
+entrypoint script for example, are handled with an **init container**: it writes the rendered file to an
+`emptyDir`, and the main container mounts that volume **read-only**. The main container is then immutable,
+and the one write happened before it started.
+
+Immutability of the **objects** around the Pod belongs here too. `immutable: true` on a ConfigMap or Secret
+makes the API server reject changes to its data; a new version gets a new name, and the Deployment is rolled
+to it. An image referenced by digest cannot silently become different content the way a moved tag can.
+
+Finally, the node. Tools such as container-optimized operating systems apply the same idea one level down:
+read-only system partitions, no package manager, nodes replaced instead of patched.
+</DeepDive>
+
+## How to make a workload immutable
+
+<Diagram id="fix" />
+
+1. **Find by spec**: list containers without `readOnlyRootFilesystem: true`, privileged ones, writable
+   `hostPath` mounts.
+2. **Observe**: which paths does the application write? Look into the upper directory, or watch with Sysdig.
+3. **Add volumes** for exactly those paths: `emptyDir` for scratch and cache, a PersistentVolumeClaim for real
+   data.
+4. **Set the fields**: `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `privileged` off,
+   capabilities dropped, non-root where the image allows it.
+5. **Roll out and check**: Pods `Running` and `Ready`, logs without "Read-only file system", a write to `/`
+   fails, a write to the volume works.
+6. **Enforce** with an admission policy, and **detect** with Falco what still slips through.
+
+## Using it
+
+<Example title="Find mutable containers from their spec">
+```bash
+kubectl -n shop get pods -o json | jq -r '
+  .items[] | .metadata.name as $p | .spec.containers[]
+  | [$p, .name,
+     (.securityContext.readOnlyRootFilesystem // false),
+     (.securityContext.privileged // false)] | @tsv' | column -t
+# api-7d9c5b6f4-q8z2m     api      true   false
+# cache-5f6b8d7c9-w4k1x   cache    false  false
+# report-84c6d5b7f-n2j6r  report   false  true
+# web-6b7f9c8d5-k8m2d     web      true   false
+
+kubectl -n shop get pods -o json | jq -r '
+  .items[] | select(any(.spec.volumes[]?; .hostPath != null)) | .metadata.name'
+# report-84c6d5b7f-n2j6r
+```
+
+Columns: Pod, container, read-only root, privileged. `cache` has a writable root filesystem, `report` is
+privileged and mounts a host path: two candidates. Remember init containers (`.spec.initContainers[]`) when a
+task says "all containers". Names are illustrative.
+</Example>
+
+<Example title="See what a container has written">
+```bash
+# on node01
+sudo crictl ps --name cache -q
+# 81f3b6a7c0d2e...
+PID=$(sudo crictl inspect -o go-template --template '{{.info.pid}}' 81f3b6a7c0d2)
+UPPER=$(sudo grep -m1 -o 'upperdir=[^,]*' /proc/$PID/mountinfo | cut -d= -f2)
+sudo find "$UPPER" -type f | sed "s|$UPPER||" | head
+# /var/cache/app/index.db
+# /tmp/session-4471
+# /usr/local/bin/helper
+```
+
+The upper directory holds what the container changed since it started: a cache file, a session file, and a
+program in `/usr/local/bin` that the image did not ship. The first two are data and call for volumes; the
+third is the kind of change immutability exists to prevent. This works on nodes that use the overlayfs
+snapshotter, containerd's default. A container with a read-only root filesystem has an empty upper directory.
+</Example>
+
+<Example title="Watch writes as they happen">
+```bash
+# on node01
+sudo sysdig --modern-bpf -M 30 -p "%container.name %proc.name %fd.name" \
+  "evt.type in (open, openat, openat2) and evt.is_open_write=true and fd.typechar=f and container.id != host and k8s.ns.name=shop" | sort | uniq -c | sort -rn | head
+#   212 cache cache-server /var/cache/app/index.db
+#     3 cache sh /usr/local/bin/helper
+```
+
+Thirty seconds of files opened for writing in the namespace's containers, counted per container, process and
+path. If the Kubernetes field is empty on your node, filter by `container.id` instead. The filter is the body
+of Falco's default macro `open_write`.
+</Example>
+
+<Example title="Make the Deployment immutable">
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cache
+  namespace: shop
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: cache }
+  template:
+    metadata:
+      labels: { app: cache }
+    spec:
+      containers:
+      - name: cache
+        image: registry:5000/shop/cache:2.4.1
+        securityContext:
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          runAsNonRoot: true
+          runAsUser: 10001
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - { name: cache, mountPath: /var/cache/app }
+        - { name: tmp, mountPath: /tmp }
+      volumes:
+      - name: cache
+        emptyDir: {}
+      - name: tmp
+        emptyDir: {}
+```
+
+```bash
+kubectl apply -f cache.yaml && kubectl -n shop rollout status deploy/cache
+kubectl -n shop exec deploy/cache -- sh -c 'touch /usr/local/bin/x; touch /var/cache/app/x && echo volume ok'
+# touch: /usr/local/bin/x: Read-only file system
+# volume ok
+kubectl -n shop logs deploy/cache | grep -i 'read-only' || echo "no write errors"
+```
+
+The two data paths found before became volumes; everything else is read-only. The two writes prove both
+halves. If the rollout hangs with `CrashLoopBackOff`, the logs name the path the application still wants to
+write: add a volume for it, do not switch the field off.
+</Example>
+
+<Example title="Remove what is not immutable">
+The other task shape: "Pods in `shop` must be immutable. Remove those that are not."
+
+```bash
+kubectl -n shop get deploy report -o yaml > ~/report-deploy.yaml
+kubectl -n shop scale deploy report --replicas=0        # or: kubectl -n shop delete deploy report
+kubectl -n shop get pods
+```
+
+`report` is privileged with a host path, so it goes. Act on the **owner**: deleting a Pod of a Deployment only
+produces a new one. Whether "remove" means scale to zero or delete is the task's wording. A standalone Pod is
+simply deleted.
+</Example>
+
+<Example title="Require a read-only root filesystem at admission">
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: require-readonly-rootfs
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+  validations:
+  - expression: >-
+      (object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])).all(c,
+      has(c.securityContext) && has(c.securityContext.readOnlyRootFilesystem)
+      && c.securityContext.readOnlyRootFilesystem == true)
+    message: "all containers must set securityContext.readOnlyRootFilesystem: true"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: require-readonly-rootfs-shop
+spec:
+  policyName: require-readonly-rootfs
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: shop
+```
+
+Policy and binding follow
+[Allowing only permitted registries](/certs/cks/lessons/cks-allowing-only-permitted-registries). Existing Pods
+are not touched; a Deployment whose template lacks the field now fails to create Pods, visible as
+`FailedCreate` events on its ReplicaSet.
+</Example>
+
+<Example title="Detect what breaks immutability">
+```yaml
+# /etc/falco/falco_rules.local.yaml on the node
+- rule: Package manager launched in container
+  desc: A package manager ran in a container, which changes it after start
+  condition: spawned_process and container and proc.name in (package_mgmt_binaries)
+  output: Package manager in container | command=%proc.cmdline pod=%k8s.pod.name ns=%k8s.ns.name image=%container.image.repository
+  priority: ERROR
+  tags: [container, immutability]
+
+- rule: Write below binary directory in container
+  desc: A file under a binary directory was opened for writing in a container
+  condition: open_write and container and fd.directory in (/bin, /sbin, /usr/bin, /usr/sbin, /usr/local/bin)
+  output: Binary directory written in container | file=%fd.name command=%proc.cmdline pod=%k8s.pod.name ns=%k8s.ns.name
+  priority: ERROR
+  tags: [container, immutability]
+```
+
+Both build on default macros and the default list `package_mgmt_binaries`; together with the default rule
+"Drop and execute new binary in container" they cover installing, replacing and running new code. Validate
+and load them as in
+[Writing Custom Falco Rules and Macros](/certs/cks/lessons/cks-writing-custom-falco-rules-and-macros).
+</Example>
+
+## Tricks
+
+<Trick title="An empty upper directory is the proof">
+For "which of these containers modified its filesystem?", compare the upper directories:
+`sudo find "$UPPER" -type f | wc -l` per container. Zero means untouched. It answers the question for the
+whole life of the container, not only for the seconds you watched.
+</Trick>
+
+<Trick title="Let the crash tell you the path">
+Set `readOnlyRootFilesystem: true` first and read the logs of the failing container: the error names the
+path it could not write. Add an `emptyDir` for it and repeat. Two or three rounds find every path, faster
+than reading the application's documentation.
+</Trick>
+
+## Common mistakes
+
+- **Setting the field at Pod level**: `readOnlyRootFilesystem` exists only in a **container's**
+  `securityContext`.
+- **Forgetting init containers and sidecars**: each container has its own setting.
+- **Switching the field off again** when the application crashes, instead of adding the missing volume.
+- **An `emptyDir` over a directory that holds image content**, such as the application directory: the
+  content is hidden and the directory is writable again.
+- **Calling a privileged container immutable** because its root filesystem is read-only.
+- **Treating every writable volume as a violation**: data volumes are fine, writable code paths are not.
+- **Relying on Pod Security `restricted`** to require a read-only root filesystem: it does not.
+- **Deleting the Pod instead of the owner**, or deleting when the task said scale.
+- **Patching a running container with `kubectl exec`** "just this once": the next Pod does not have the fix,
+  and the running one no longer matches its image.
+
+## Recap
+
+- Immutable at runtime: **read-only root filesystem**, writable volumes only for **data**, **no privileges**,
+  no changes by hand; changes arrive as a **new image** through a rollout.
+- Find by spec with `kubectl ... -o json | jq` (`readOnlyRootFilesystem`, `privileged`, `hostPath`), and by
+  behaviour with the overlay **upper directory**, Sysdig's write filter and Falco.
+- Fix: `emptyDir` for the written paths, then `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation:
+  false`, capabilities dropped, non-root.
+- Pod Security `restricted` does **not** demand a read-only root filesystem; an admission policy does.
+- Related: `immutable: true` on ConfigMaps and Secrets, images by digest.
+- Removing offenders means acting on the owning Deployment, as the task words it.
+
+Next, **Audit Logging In-Detail**: choose audit levels per resource, and use the log to find out who did
+what.

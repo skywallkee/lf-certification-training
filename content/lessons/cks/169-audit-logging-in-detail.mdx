@@ -1,0 +1,494 @@
+---
+id: cks-audit-logging-in-detail
+section: runtime-security
+title: "Audit Logging In-Detail"
+summary: "Use the audit log as an investigation tool: write policy rules that give each resource the right level, read every field of an event, and answer questions such as who deleted a Secret, who ran exec and which identity was denied, with jq."
+minutes: 17
+competencies:
+  - cks/monitoring-logging-runtime-security/kubernetes-audit-logs-monitor-access
+  - cks/monitoring-logging-runtime-security/investigate-identify-phases-attack-bad
+docs:
+  - title: "Kubernetes docs: Auditing"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/
+  - title: "Kubernetes docs: kube-apiserver Audit Configuration (v1)"
+    url: https://kubernetes.io/docs/reference/config-api/apiserver-audit.v1/
+  - title: "Kubernetes docs: Audit Annotations"
+    url: https://kubernetes.io/docs/reference/labels-annotations-taints/audit-annotations/
+diagrams:
+  match:
+    title: "How a request finds its level"
+    caption: "Each request is compared with the rules from the top. A rule matches when all of its fields match: who, which verb, which resource, which namespace. The first match sets the level, and the rest of the policy is not read."
+    nodes:
+      - { id: req, label: "Request", sub: "nadia deletes a Secret in shop", icon: user, col: 0, row: 0, tone: primary }
+      - { id: r1, label: "Rule 1: None", sub: "users: system components", icon: policy, col: 1, row: 0, tone: muted }
+      - { id: r2, label: "Rule 2: Metadata", sub: "resources: secrets", icon: policy, col: 2, row: 0, tone: success }
+      - { id: r3, label: "Rule 3: RequestResponse", sub: "namespaces: shop (not reached)", icon: policy, col: 2, row: 1, tone: muted }
+      - { id: ev, label: "Audit event", sub: "level Metadata, no body", icon: file, col: 1, row: 1, tone: success }
+    edges:
+      - { from: req, to: r1 }
+      - { from: r1, to: r2, label: "no" }
+      - { from: r2, to: ev, label: "match" }
+      - { from: r2, to: r3, dashed: true }
+  chain:
+    title: "Who really did it"
+    caption: "Controllers act on behalf of people. The Pod was deleted by the garbage collector because its ReplicaSet was deleted, because a user deleted the Deployment. Follow the events back until the user is a person or a workload identity."
+    nodes:
+      - { id: user, label: "nadia", sub: "delete deployments/web", icon: user, col: 0, row: 0, tone: warning }
+      - { id: gc, label: "Garbage collector", sub: "delete replicasets, pods", icon: process, col: 1, row: 0 }
+      - { id: pod, label: "Pod gone", sub: "what you noticed", icon: pod, col: 2, row: 0 }
+      - { id: log, label: "Audit log", sub: "one event per request", icon: file, col: 1, row: 1, tone: primary }
+    edges:
+      - { from: user, to: gc }
+      - { from: gc, to: pod }
+      - { from: user, to: log, dashed: true }
+      - { from: gc, to: log, dashed: true }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "The cluster's memory"
+      narration: >-
+        Falco and Sysdig watch what happens inside containers. The audit log records what was asked of the
+        A P I server. Who, what, when, from where, and with what result.
+      visual:
+        kind: title
+        heading: "Audit Logging In-Detail"
+        subheading: "Levels per resource, and questions for the log"
+    - id: match
+      title: "How a request finds its level"
+      narration: >-
+        A user deletes a Secret. The first rule is for system components and does not match. The second rule
+        names Secrets and matches. The event is written at metadata level. A later rule for the namespace is
+        never reached.
+      visual:
+        kind: diagram
+        diagram: match
+        steps:
+          - [req]
+          - [r1, req-r1]
+          - [r2, r1-r2]
+          - [ev, r2-ev]
+          - [r3, r2-r3]
+    - id: fields
+      title: "The fields that answer questions"
+      narration: >-
+        The user field says who. Verb and object reference say what. The response status says whether it
+        worked. And the annotations say why it was allowed.
+      visual:
+        kind: points
+        heading: "In every event"
+        items:
+          - "user.username, user.groups, sourceIPs"
+          - "verb, objectRef (resource, namespace, name)"
+          - "responseStatus.code"
+          - "annotations: authorization decision and reason"
+    - id: chain
+      title: "Who really did it"
+      narration: >-
+        A person deletes a Deployment. The garbage collector then deletes the ReplicaSet and the Pods. A
+        missing Pod is what you noticed. The log holds an event for every one of these requests, so follow them
+        back to the person.
+      visual:
+        kind: diagram
+        diagram: chain
+        steps:
+          - [user]
+          - [gc, user-gc]
+          - [pod, gc-pod]
+          - [log, user-log, gc-log]
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Order the rules from specific to general. Keep Secrets at metadata level. Filter events by resource,
+        verb and name. And when the user is a controller, look for the request that made it act.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "First matching rule wins"
+          - "Secrets: Metadata only"
+          - "jq: objectRef, verb, user, responseStatus"
+          - "Controller in the event? Trace back"
+---
+
+## Why come back to auditing
+
+[Implementing Auditing](/certs/cks/lessons/cks-implementing-auditing) switched the audit log on: a policy
+file, the API server flags, the two mounts, rotation. That lesson was about configuration. This one is about
+**use**: writing a policy that records the right amount for each resource, and getting answers out of the
+log when something has happened.
+
+The two belong together. A log at `Metadata` level for everything can say **who** deleted a Secret, but not
+what a changed RoleBinding looked like before. A log at `RequestResponse` for everything answers both, costs
+gigabytes, and contains every Secret in clear text. And a policy that drops the wrong requests answers
+nothing at all, which you find out on the day you need it.
+
+Tasks ask for both halves: "extend the policy so that changes to Deployments in `shop` are logged with the
+request body", and "find out which user deleted the Secret `db-credentials` and write the name to a file".
+
+<KeyIdea>
+The policy is an ordered list; the **first rule that matches** a request decides its level, so specific rules
+stand above general ones. Give each resource the level its question needs: `Metadata` answers who, what and
+when; `Request` adds what was sent; `RequestResponse` adds what came back. Secrets, ConfigMaps and tokens stay
+at `Metadata`. In the log, every event has the same shape: filter on `objectRef`, `verb` and `user`, and when
+the user is a controller, look for the request that made it act.
+</KeyIdea>
+
+## What a rule can match
+
+<Diagram id="match" />
+
+A rule has one `level` and any number of conditions. **All** conditions given must hold; a condition left out
+matches everything.
+
+| Field | Matches | Example |
+|---|---|---|
+| `users` | user names | `["system:kube-proxy"]`, `["system:serviceaccount:shop:deploy-bot"]` |
+| `userGroups` | groups | `["system:nodes"]`, `["system:unauthenticated"]`, `["system:serviceaccounts"]` |
+| `verbs` | API verbs | `["create", "update", "patch", "delete", "deletecollection"]` |
+| `resources` | group, resource, subresource, object names | see below |
+| `namespaces` | namespaces; `""` stands for cluster-scoped resources | `["shop", "payments"]` |
+| `nonResourceURLs` | paths that are not resources | `["/healthz*", "/version"]` |
+| `omitStages` | stages not logged for this rule | `["RequestReceived"]` |
+| `omitManagedFields` | leave `managedFields` out of bodies | `true` |
+
+`resources` is a list of groups, each with optional resources and names:
+
+```yaml
+resources:
+- group: ""                                  # core API group
+  resources: ["secrets", "configmaps"]
+  resourceNames: ["db-credentials"]          # only these objects
+- group: "apps"
+  resources: ["deployments", "deployments/scale"]
+- group: ""
+  resources: ["pods/exec", "pods/attach", "pods/portforward", "pods/log"]
+```
+
+- The core group is `""`. `group: "apps"` without `resources` means every resource of that group.
+- A resource does **not** include its subresources: `pods` does not cover `pods/exec`. `pods/*` covers all
+  subresources of Pods, `*/status` the status of everything.
+- `resourceNames` narrows a rule to named objects. It cannot match `create` reliably (the name may be in the
+  body, not the URL) nor `list`.
+
+The verbs are the API's, not kubectl's: `get`, `list`, `watch`, `create`, `update`, `patch`, `delete`,
+`deletecollection`. `kubectl apply` is a `patch` (or `create`), `kubectl edit` a `get` followed by `patch`,
+`kubectl exec` a `create` on `pods/exec`, `kubectl logs` a `get` on `pods/log`.
+
+### Which level for what
+
+| Resource or request | Level | Reason |
+|---|---|---|
+| Secrets, ConfigMaps, `serviceaccounts/token`, TokenReviews | `Metadata` | bodies contain credentials |
+| RBAC objects, changes | `RequestResponse` | reconstruct exactly what was granted |
+| Pods, workloads, changes in sensitive namespaces | `Request` | see the spec that was submitted (privileged? hostPath?) |
+| `pods/exec`, `pods/attach`, `pods/portforward` | `Metadata` | the URL already holds command and container |
+| Reads by system components, health checks, leases | `None` | constant noise without value |
+| Everything else | `Metadata` | who did what, cheaply |
+
+## What an event contains
+
+One event for the deletion of a Secret, at `Metadata` level, formatted:
+
+```json
+{
+  "kind": "Event", "apiVersion": "audit.k8s.io/v1",
+  "level": "Metadata",
+  "auditID": "b0c9e5a4-3f61-4f7e-9d0a-6c2f1e8d7a55",
+  "stage": "ResponseComplete",
+  "requestURI": "/api/v1/namespaces/shop/secrets/db-credentials",
+  "verb": "delete",
+  "user": { "username": "nadia", "groups": ["payments-dev", "system:authenticated"] },
+  "sourceIPs": ["172.18.0.7"],
+  "userAgent": "kubectl/v1.37.0 (linux/amd64) kubernetes/1a2b3c4",
+  "objectRef": { "resource": "secrets", "namespace": "shop", "name": "db-credentials", "apiVersion": "v1" },
+  "responseStatus": { "metadata": {}, "code": 200 },
+  "requestReceivedTimestamp": "2026-12-13T10:42:17.204518Z",
+  "stageTimestamp": "2026-12-13T10:42:17.219004Z",
+  "annotations": {
+    "authorization.k8s.io/decision": "allow",
+    "authorization.k8s.io/reason": "RBAC: allowed by RoleBinding \"secret-admin/shop\" of Role \"secret-admin\" to User \"nadia\""
+  }
+}
+```
+
+| Field | Answers |
+|---|---|
+| `user.username`, `user.groups` | **who**, as authenticated. For ServiceAccounts `system:serviceaccount:<ns>:<name>` |
+| `user.extra` | for ServiceAccount tokens: the Pod and node the token was issued to |
+| `impersonatedUser` | present when `--as` was used: `user` is the real caller, this is who they acted as |
+| `sourceIPs`, `userAgent` | **from where** and with what client |
+| `verb`, `objectRef`, `requestURI` | **what**: verb, resource, subresource, namespace, name |
+| `responseStatus.code` | **result**: 200 and 201 success, 403 forbidden, 401 unauthenticated, 404 not found, 409 conflict |
+| `requestReceivedTimestamp` | **when** |
+| `annotations` | **why**: the authorization decision and the binding that allowed it; Pod Security findings |
+| `requestObject`, `responseObject` | the bodies, only at `Request` and `RequestResponse` level |
+| `auditID` | one ID per request, shared by its events at different stages |
+
+The `authorization.k8s.io/reason` annotation is worth knowing: it names the exact RoleBinding or
+ClusterRoleBinding that let the request through. "How was this identity able to do that?" is answered in the
+event itself.
+
+<Diagram id="chain" />
+
+**Controllers act for people.** When a Deployment is deleted, the user deletes one object; the ReplicaSets and
+Pods are then deleted by `system:serviceaccount:kube-system:generic-garbage-collector`. When a namespace is
+deleted, its Secrets are removed by `system:serviceaccount:kube-system:namespace-controller`, often with the
+verb `deletecollection`, which carries **no object name**. Pods of a Deployment are created by
+`system:serviceaccount:kube-system:replicaset-controller`. If the user of an event is one of these, the
+answer to "who" is one step back: find the request on the owning object shortly before.
+
+<Callout kind="warning" title="A changed policy needs an API server restart">
+The API server reads the policy file once, at start. Editing only the policy leaves the static Pod manifest
+unchanged, so nothing restarts and the old policy stays in force. Move the manifest out of
+`/etc/kubernetes/manifests/` and back, as shown below, then prove the change with a test request. A policy
+with a YAML or schema mistake keeps the API server from starting: have the backup ready, and read
+`sudo crictl logs` of the failed container.
+</Callout>
+
+<DeepDive title="Stages, bodies, backends and what the log cannot tell you">
+**Stages.** A request can produce an event at `RequestReceived`, `ResponseStarted` (long-running requests
+only: `watch`, `exec`, `logs -f`) and `ResponseComplete`. With `omitStages: ["RequestReceived"]` at the top of
+the policy there is one event per ordinary request. An `exec` session appears at `ResponseStarted` when it
+opens and at `ResponseComplete` when it ends; the difference of the timestamps is how long it lasted.
+
+**Bodies.** `requestObject` is what the client sent: for a `patch`, only the patch. `responseObject` is what
+the server returned: after `create` or `update` the full object, after `delete` the deleted object or a
+status. To know what an object looked like before a change, you need the earlier event's response, or a
+backup. `omitManagedFields: true` removes the bulky `managedFields` from both.
+
+**Size limits.** With `--audit-log-truncate-enabled`, oversized events lose their bodies instead of being
+dropped. Batching and buffering are set with `--audit-log-mode` and `--audit-log-batch-*`; the default mode
+for the log backend is `blocking`, which writes each event before the response is sent.
+
+**Rotation.** With the rotation flags set, older files sit next to the current one, named with a timestamp
+(`audit-2026-12-13T09-00-00.000.log`). An event from yesterday may be in one of them: search `audit*.log`.
+
+**What is not in the log.** What a user typed inside an `exec` session: the log has the fact, the Pod and
+the initial command, not the keystrokes; that is Falco's and Sysdig's territory. Direct access to etcd, to
+the kubelet API on port 10250 or to the container runtime on a node bypasses the API server entirely.
+Requests dropped by a `None` rule. And anything from before auditing was switched on.
+
+**Identity limits.** The log records the authenticated name. A stolen kubeconfig or token looks like its
+owner: `sourceIPs` and `userAgent` are the hints that it was someone else. Client certificates of the
+`system:masters` group, such as the one in `admin.conf`, all appear as `kubernetes-admin`; one more reason to
+give people their own identities.
+</DeepDive>
+
+## How to investigate with the log
+
+1. **Find the log**: `sudo grep audit-log-path /etc/kubernetes/manifests/kube-apiserver.yaml` on the control
+   plane node. The file is readable by root only.
+2. **Narrow by resource and name** first, with `grep`: it is fast on a large file.
+3. **Select with `jq`** on `objectRef`, `verb` and `responseStatus.code`.
+4. **Read `user`**. A person or a workload identity: done. A controller: step back to the owning object.
+5. **Widen**: what else did this user do around that time? From which address?
+6. **Write the answer** where the task wants it, in the form it wants.
+
+The lab nodes have no `jq`. The examples read the log from the workstation through one helper:
+
+```bash
+# on the workstation
+audit() { ssh controlplane sudo cat /var/log/kubernetes/audit/audit.log; }
+```
+
+## Using it
+
+<Example title="A policy with a level per resource">
+```yaml
+# /etc/kubernetes/audit/policy.yaml
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: ["RequestReceived"]
+omitManagedFields: true
+rules:
+# noise first: system components reading, health checks, leases
+- level: None
+  users: ["system:kube-proxy", "system:kube-scheduler", "system:kube-controller-manager", "system:apiserver"]
+  verbs: ["get", "list", "watch"]
+- level: None
+  userGroups: ["system:nodes"]
+  verbs: ["get", "list", "watch"]
+- level: None
+  resources:
+  - group: "coordination.k8s.io"
+    resources: ["leases"]
+- level: None
+  nonResourceURLs: ["/healthz*", "/livez*", "/readyz*", "/metrics", "/version"]
+# credentials: never more than metadata
+- level: Metadata
+  resources:
+  - group: ""
+    resources: ["secrets", "configmaps", "serviceaccounts/token"]
+  - group: "authentication.k8s.io"
+    resources: ["tokenreviews"]
+# RBAC changes: full detail
+- level: RequestResponse
+  verbs: ["create", "update", "patch", "delete", "deletecollection"]
+  resources:
+  - group: "rbac.authorization.k8s.io"
+# interactive access to Pods
+- level: Metadata
+  resources:
+  - group: ""
+    resources: ["pods/exec", "pods/attach", "pods/portforward"]
+# workload changes in the business namespaces: with the submitted spec
+- level: Request
+  verbs: ["create", "update", "patch", "delete", "deletecollection"]
+  namespaces: ["shop", "payments"]
+  resources:
+  - group: ""
+    resources: ["pods"]
+  - group: "apps"
+# everything else
+- level: Metadata
+```
+
+The order carries the meaning. The Secret rule stands **above** the `Request` rule for `shop` and `payments`,
+so a Secret created there is logged without its data. The `None` rules stand first, because a later rule
+cannot un-log what an earlier one matched, and the reverse.
+</Example>
+
+<Example title="Load a changed policy and prove it">
+```bash
+# on controlplane
+sudo cp /etc/kubernetes/audit/policy.yaml ~/policy.yaml.bak
+sudo vim /etc/kubernetes/audit/policy.yaml
+sudo mv /etc/kubernetes/manifests/kube-apiserver.yaml /tmp/ && sleep 15 \
+  && sudo mv /tmp/kube-apiserver.yaml /etc/kubernetes/manifests/
+watch sudo crictl ps --name kube-apiserver
+```
+
+```bash
+# on the workstation
+kubectl -n shop create deployment audit-probe --image=registry:5000/shop/web:1.4.2
+audit | grep audit-probe | jq -r 'select(.objectRef.resource=="deployments") | [.level, .verb, (.requestObject != null)] | @tsv'
+# Request   create   true
+kubectl -n shop create secret generic audit-probe --from-literal k=do-not-log-me
+audit | grep -c 'do-not-log-me'
+# 0
+kubectl -n shop delete deployment,secret audit-probe
+```
+
+The Deployment's event is at `Request` level with a body; the Secret's value is nowhere in the log. Both
+halves of the policy are proven by a request, not by reading the file.
+</Example>
+
+<Example title="Who deleted the Secret?">
+```bash
+# on the workstation
+audit | grep '"resource":"secrets"' | jq -r '
+  select(.objectRef.name=="db-credentials" and .objectRef.namespace=="shop" and .verb=="delete")
+  | [.requestReceivedTimestamp, .user.username, .sourceIPs[0], .responseStatus.code] | @tsv'
+# 2026-12-13T10:42:17.204518Z   nadia   172.18.0.7   200
+
+audit | grep '"resource":"secrets"' | jq -r 'select(.objectRef.name=="db-credentials" and .verb=="delete") | .user.username' | sort -u > ~/secret-deleter.txt
+```
+
+The `grep` reduces the file to Secret events before `jq` parses anything. Filter on `responseStatus.code`
+too when attempts matter: a 403 is someone who **tried**. If the result is empty, the Secret may have gone
+with its namespace or owner: search for `deletecollection` on `secrets` and for the deletion of the
+namespace.
+</Example>
+
+<Example title="What else did that user do?">
+```bash
+# on the workstation
+audit | grep '"username":"nadia"' | jq -r '
+  select(.verb != "get" and .verb != "list" and .verb != "watch")
+  | [.requestReceivedTimestamp[11:19], .verb, .objectRef.namespace, .objectRef.resource, .objectRef.name, .responseStatus.code] | @tsv'
+# 10:39:02  create  shop  pods         debug        201
+# 10:40:11  create  shop  pods         debug        101
+# 10:42:17  delete  shop  secrets      db-credentials  200
+# 10:42:30  delete  shop  pods         debug        200
+
+audit | grep '"username":"nadia"' | jq -r 'select(.objectRef.subresource=="exec") | .requestURI'
+# /api/v1/namespaces/shop/pods/debug/exec?command=sh&container=debug&stdin=true&tty=true
+```
+
+A small timeline: a Pod created, an `exec` into it (response code 101, a protocol switch, is how a successful
+`exec` appears), the Secret deleted, the Pod removed. The second query shows the command in the request URI.
+Output is illustrative.
+</Example>
+
+<Example title="Denied requests and unusual identities">
+```bash
+# on the workstation
+audit | jq -r 'select(.responseStatus.code==403) | [.user.username, .verb, .objectRef.resource] | @tsv' | sort | uniq -c | sort -rn | head -5
+#  41 system:serviceaccount:reports:exporter  list  secrets
+#   3 nadia                                   get   secrets
+
+audit | jq -r 'select(.user.username=="system:anonymous" and .responseStatus.code < 400) | .requestURI' | sort | uniq -c
+
+audit | jq -r 'select(.impersonatedUser != null) | [.user.username, "as", .impersonatedUser.username, .verb, .requestURI] | @tsv'
+
+audit | jq -r 'select(.user.username=="system:serviceaccount:reports:exporter")
+  | .user.extra["authentication.kubernetes.io/pod-name"][0]' | sort -u
+```
+
+Four standard questions: who is being denied most (a ServiceAccount listing Secrets 41 times is discovery by
+a compromised Pod), what anonymous requests succeed, who impersonates whom, and which Pod a ServiceAccount's
+token belongs to.
+</Example>
+
+<Example title="A Pod vanished: follow the chain">
+```bash
+# on the workstation
+audit | grep '"resource":"pods"' | jq -r 'select(.verb=="delete" and .objectRef.namespace=="shop" and (.objectRef.name | startswith("web-")))
+  | [.requestReceivedTimestamp[11:19], .user.username] | @tsv'
+# 11:05:44  system:serviceaccount:kube-system:generic-garbage-collector
+
+audit | jq -r 'select(.verb=="delete" and .objectRef.namespace=="shop" and (.objectRef.resource=="deployments" or .objectRef.resource=="replicasets"))
+  | [.requestReceivedTimestamp[11:19], .user.username, .objectRef.resource, .objectRef.name] | @tsv'
+# 11:05:43  system:serviceaccount:shop:deploy-bot                          deployments  web
+# 11:05:44  system:serviceaccount:kube-system:generic-garbage-collector    replicasets  web-6b7f9c8d5
+```
+
+The garbage collector deleted the Pods, one second after `deploy-bot` deleted the Deployment. The answer to
+"who" is the ServiceAccount `shop:deploy-bot`; the next question is which Pod or pipeline holds its token.
+</Example>
+
+## Tricks
+
+<Trick title="grep first, jq second">
+An audit log has hundreds of megabytes. `grep '"resource":"secrets"'` or `grep db-credentials` in front of
+`jq` cuts the input by orders of magnitude, and it also protects you from one malformed last line that would
+stop `jq`.
+</Trick>
+
+<Trick title="The policy reference is one search away">
+The fields of a rule are on the reference page "kube-apiserver Audit Configuration (v1)", and the "Auditing"
+task page has a complete example policy to copy. Know where `resources`, `namespaces`, `verbs` and
+`omitStages` go; look up the rest.
+</Trick>
+
+## Common mistakes
+
+- **Adding a rule at the bottom**: a broader rule above it matches first and the new rule never applies.
+- **Adding a detailed rule above the Secret rule**: Secret values in the log.
+- **`pods` for exec**: the subresource `pods/exec` must be named.
+- **kubectl words as verbs**: there is no `apply` or `edit` verb; use `create`, `patch`, `update`.
+- **Wrong group**: Deployments are in `apps`, Roles in `rbac.authorization.k8s.io`, Pods and Secrets in `""`.
+- **No restart after a policy change**, then testing against the old policy.
+- **Indentation errors** that keep the API server down: back up first, and read the container log.
+- **Stopping at a controller's name**: the garbage collector or namespace controller acted for someone.
+- **Searching only the current file** when the event is in a rotated one.
+- **Ignoring the response code**: a 403 is an attempt, not an action.
+- **Running `jq` on the node**, where it is not installed, or reading the log without `sudo`.
+
+## Recap
+
+- A rule matches on `users`, `userGroups`, `verbs`, `resources` (group, resource, subresource, names),
+  `namespaces`, `nonResourceURLs`; all given fields must hold; the **first match wins**.
+- Levels per resource: credentials `Metadata`, RBAC changes `RequestResponse`, workload changes `Request`,
+  noise `None`, a `Metadata` catch-all at the end.
+- An event answers who (`user`, `impersonatedUser`, `sourceIPs`), what (`verb`, `objectRef`), result
+  (`responseStatus.code`), when, and why (`annotations` with the authorizing binding).
+- Policy changes need an **API server restart**; verify with a test request.
+- Queries: `grep` to narrow, `jq 'select(.objectRef... and .verb==...)'` to answer; follow controllers back
+  to the request that triggered them.
+- The log does not see inside an `exec` session, nor access that bypasses the API server.
+
+This completes the section on monitoring, logging and runtime security. Next, **Exam strategy, time
+management and the allowed docs**: how to turn what you know into points in two hours.
