@@ -1,0 +1,217 @@
+id: cks-cilium-wireguard-a-tunnel-to-every-node
+title: "A tunnel to every node"
+summary: "Encrypt all Pod traffic between Larkspur's three nodes with Cilium's WireGuard mode. Turn it on, check the mode and peer count in every agent, find the old host firewall rule that cuts one node off once the tunnel is up, and record that node's public key."
+lessons: [cks-cilium-transparent-encryption-wireguard, cks-overview-of-cilium-transparent-encryption]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/implement-pod-pod-encryption-cilium
+type: build
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 2
+    version: latest
+    cni: cilium
+images: [busybox:1.37, nginx:1.29-alpine]
+docs:
+  - title: "Cilium docs: WireGuard Transparent Encryption"
+    url: https://docs.cilium.io/en/stable/security/network/encryption-wireguard/
+  - title: "Cilium docs: Transparent Encryption"
+    url: https://docs.cilium.io/en/stable/security/network/encryption/
+
+scenario: |
+  Larkspur Outfitters wants every Pod-to-Pod connection between nodes encrypted, without a key to look after.
+  The team picked Cilium's WireGuard mode. Cilium was installed from manifests (no Helm release), so the setting
+  goes into `cilium-config` and the agents need a restart.
+
+  The `orders` namespace has a test setup across the three nodes: `teller` on `controlplane` calls `stock` (a web
+  server on `node01`) and `invoices` (a web server on `node02`) through their Services. Today both answer. They must
+  still answer when you are done.
+
+  The nodes were hardened years ago with a hand-written host firewall baseline. Keep the baseline, except where it
+  stands in the way of this change.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: orders }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: stock, namespace: orders }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: stock } }
+    template:
+      metadata: { labels: { app: stock } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        nodeSelector: { kubernetes.io/hostname: node01 }
+        containers: [{ name: web, image: "nginx:1.29-alpine" }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: stock, namespace: orders }
+  spec: { selector: { app: stock }, ports: [{ port: 80 }] }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: invoices, namespace: orders }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: invoices } }
+    template:
+      metadata: { labels: { app: invoices } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        nodeSelector: { kubernetes.io/hostname: node02 }
+        containers: [{ name: web, image: "nginx:1.29-alpine" }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: invoices, namespace: orders }
+  spec: { selector: { app: invoices }, ports: [{ port: 80 }] }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: teller, namespace: orders }
+  spec:
+    terminationGracePeriodSeconds: 1
+    nodeSelector: { kubernetes.io/hostname: controlplane }
+    tolerations: [{ key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule }]
+    containers: [{ name: teller, image: "busybox:1.37", command: [sleep, 1d] }]
+
+setup: |
+  kubectl -n orders rollout status deployment stock --timeout=150s
+  kubectl -n orders rollout status deployment invoices --timeout=150s
+  kubectl -n orders wait --for=condition=Ready pod/teller --timeout=150s
+  timeout 120 sh -c 'until kubectl -n orders exec teller -- wget -q -T 3 -O /dev/null http://stock/ && kubectl -n orders exec teller -- wget -q -T 3 -O /dev/null http://invoices/; do sleep 3; done'
+  ssh node02 'iptables -A INPUT -p tcp --dport 23 -m comment --comment "larkspur-baseline: no telnet" -j DROP
+    iptables -A INPUT -p tcp --dport 21 -m comment --comment "larkspur-baseline: no ftp" -j DROP
+    iptables -I INPUT 1 -p udp --dport 51820:51899 -m comment --comment "larkspur-baseline: no vpn" -j DROP'
+
+tasks:
+  - id: enable
+    title: WireGuard in every agent
+    weight: 40
+    goal: |
+      Turn on Cilium's WireGuard mode. Every agent must report `Encryption: Wireguard` with one peer for each other
+      node, and every node must have the tunnel device `cilium_wg0`.
+    hints:
+      - "`kubectl -n kube-system exec ds/cilium -- cilium-dbg encrypt status` shows `Encryption: Disabled` today."
+      - "The ConfigMap key is `enable-wireguard`, and the value is the string `\"true\"`. Agents read `cilium-config` only when they start."
+      - "`kubectl -n kube-system patch configmap cilium-config --type merge -p '{\"data\":{\"enable-wireguard\":\"true\"}}'`, then `kubectl -n kube-system rollout restart ds/cilium` and `rollout status`. Three nodes means `Number of peers: 2` in each agent."
+    checks:
+      - id: wg-agents
+        description: All three agents run, report Encryption Wireguard and have 2 peers
+        wait: 120s
+        script: |
+          [ "$(kubectl -n kube-system get ds cilium -o jsonpath='{.status.numberAvailable}')" = 3 ] || { echo "not all three Cilium agents are available"; exit 1; }
+          for p in $(kubectl -n kube-system get pods -l k8s-app=cilium -o name); do
+            s=$(kubectl -n kube-system exec "$p" -c cilium-agent -- cilium-dbg encrypt status 2>&1) || { echo "$p: $s"; exit 1; }
+            echo "$s" | grep -q 'Encryption: Wireguard' || { echo "$p does not run WireGuard:"; echo "$s" | head -2; exit 1; }
+            echo "$s" | grep -Eq 'Number of peers: 2$' || { echo "$p does not have 2 peers:"; echo "$s" | grep -i peers; exit 1; }
+          done
+      - id: wg-device
+        description: Every node has the device cilium_wg0
+        wait: 60s
+        script: |
+          for n in controlplane node01 node02; do
+            ssh "$n" ip link show cilium_wg0 >/dev/null 2>&1 || { echo "$n has no cilium_wg0 device"; exit 1; }
+          done
+
+  - id: reach
+    title: Every node reachable through the tunnel
+    weight: 45
+    goal: |
+      With WireGuard on, `teller` must reach both `stock` and `invoices` again. Find what blocks the tunnel and remove
+      only that; the other rules of the node's firewall baseline stay. Do not turn the encryption off to get there.
+    hints:
+      - "Which Service fails tells you which node is cut off. WireGuard in Cilium uses UDP port 51871 between the nodes."
+      - "Look at that node's host firewall: `ssh node02 sudo iptables -S INPUT`. Rules with a `larkspur-baseline` comment were added by hand."
+      - "Delete the one rule that drops the UDP range around 51871, for example `ssh node02 'sudo iptables -D INPUT -p udp --dport 51820:51899 -m comment --comment \"larkspur-baseline: no vpn\" -j DROP'`, and leave the telnet and ftp rules."
+    checks:
+      - id: cross-node
+        description: teller on controlplane reaches stock on node01 and invoices on node02
+        wait: 120s
+        script: |
+          for s in stock invoices; do
+            kubectl -n orders exec teller -- wget -q -T 3 -O /dev/null "http://$s/" || { echo "teller cannot reach $s"; exit 1; }
+          done
+      - id: baseline-kept
+        description: node02 still drops telnet and ftp and no longer drops the WireGuard port
+        script: |
+          r=$(ssh node02 iptables -S INPUT)
+          echo "$r" | grep -q 'larkspur-baseline: no telnet' || { echo "the telnet rule of node02's baseline is gone"; exit 1; }
+          echo "$r" | grep -q 'larkspur-baseline: no ftp' || { echo "the ftp rule of node02's baseline is gone"; exit 1; }
+          if echo "$r" | grep -q 'larkspur-baseline: no vpn'; then echo "node02 still has the rule that drops UDP 51820-51899"; exit 1; fi
+      - id: still-wireguard
+        guard: true
+        description: Every agent still runs WireGuard
+        failMessage: WireGuard is no longer on in every agent.
+        script: |
+          for p in $(kubectl -n kube-system get pods -l k8s-app=cilium -o name); do
+            kubectl -n kube-system exec "$p" -c cilium-agent -- cilium-dbg encrypt status | grep -q 'Encryption: Wireguard'
+          done
+
+  - id: record
+    title: The node's key on record
+    weight: 15
+    goal: |
+      For the security team's records, write the WireGuard public key of `node02` (and nothing else) to
+      `/home/candidate/node02-wg-key.txt` on the workstation.
+    hints:
+      - "The agent on `node02` prints it as `Public key:` in `cilium-dbg encrypt status`."
+      - "The same value is the `network.cilium.io/wg-pub-key` annotation of the CiliumNode `node02`."
+      - "`kubectl get ciliumnode node02 -o jsonpath='{.metadata.annotations.network\\.cilium\\.io/wg-pub-key}' > ~/node02-wg-key.txt`"
+    checks:
+      - id: key-recorded
+        runIn: workstation
+        description: /home/candidate/node02-wg-key.txt holds node02's public key
+        script: |
+          want=$(kubectl get ciliumnode node02 -o jsonpath='{.metadata.annotations.network\.cilium\.io/wg-pub-key}')
+          [ -n "$want" ] || { echo "node02 has no WireGuard key yet"; exit 1; }
+          [ -f /home/candidate/node02-wg-key.txt ] || { echo "/home/candidate/node02-wg-key.txt does not exist"; exit 1; }
+          [ "$(tr -d ' \r\n\t' < /home/candidate/node02-wg-key.txt)" = "$want" ] || { echo "the file does not hold node02's public key"; exit 1; }
+
+solutions:
+  - title: ConfigMap, restart, firewall rule, key
+    script: |
+      kubectl -n kube-system patch configmap cilium-config --type merge -p '{"data":{"enable-wireguard":"true"}}'
+      kubectl -n kube-system rollout restart ds/cilium
+      kubectl -n kube-system rollout status ds/cilium --timeout=300s
+      for p in $(kubectl -n kube-system get pods -l k8s-app=cilium -o name); do
+        kubectl -n kube-system exec "$p" -c cilium-agent -- cilium-dbg encrypt status | grep -E 'Encryption|peers'
+      done
+      ssh node02 sudo iptables -S INPUT
+      ssh node02 'sudo iptables -D INPUT -p udp --dport 51820:51899 -m comment --comment "larkspur-baseline: no vpn" -j DROP'
+      p=$(kubectl -n kube-system get pods -l k8s-app=cilium --field-selector spec.nodeName=node02 -o name)
+      kubectl -n kube-system exec "$p" -c cilium-agent -- cilium-dbg encrypt status | sed -n 's/.*Public key: *//p' > ~/node02-wg-key.txt
+      cat ~/node02-wg-key.txt
+
+wrong:
+  - title: ConfigMap changed, agents never restarted
+    fails: wg-agents
+    script: |
+      kubectl -n kube-system patch configmap cilium-config --type merge -p '{"data":{"enable-wireguard":"true"}}'
+  - title: WireGuard on, node02's firewall left as it was
+    fails: cross-node
+    script: |
+      kubectl -n kube-system patch configmap cilium-config --type merge -p '{"data":{"enable-wireguard":"true"}}'
+      kubectl -n kube-system rollout restart ds/cilium
+      kubectl -n kube-system rollout status ds/cilium --timeout=300s
+  - title: node02's whole INPUT chain flushed
+    fails: baseline-kept
+    script: |
+      kubectl -n kube-system patch configmap cilium-config --type merge -p '{"data":{"enable-wireguard":"true"}}'
+      kubectl -n kube-system rollout restart ds/cilium
+      kubectl -n kube-system rollout status ds/cilium --timeout=300s
+      ssh node02 sudo iptables -F INPUT
+  - title: node01's key recorded instead of node02's
+    fails: key-recorded
+    script: |
+      kubectl -n kube-system patch configmap cilium-config --type merge -p '{"data":{"enable-wireguard":"true"}}'
+      kubectl -n kube-system rollout restart ds/cilium
+      kubectl -n kube-system rollout status ds/cilium --timeout=300s
+      kubectl get ciliumnode node01 -o jsonpath='{.metadata.annotations.network\.cilium\.io/wg-pub-key}' > ~/node02-wg-key.txt

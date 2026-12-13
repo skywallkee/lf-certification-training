@@ -1,0 +1,194 @@
+id: cks-cilium-ipsec-a-key-only-the-nodes-share
+title: "A key only the nodes share"
+summary: "Pod traffic between Larkspur's nodes crosses the wire in clear text. Turn on Cilium's IPsec mode on a manifest installation with the key the security team prepared, prove it in every agent and in the kernel, then rotate the key that leaked into a ticket."
+lessons: [cks-cilium-transparent-encryption-ipsec, cks-overview-of-cilium-transparent-encryption]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/implement-pod-pod-encryption-cilium
+type: build
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+    cni: cilium
+images: [busybox:1.37, nginx:1.29-alpine]
+docs:
+  - title: "Cilium docs: IPsec Transparent Encryption"
+    url: https://docs.cilium.io/en/stable/security/network/encryption-ipsec/
+  - title: "Cilium docs: Transparent Encryption"
+    url: https://docs.cilium.io/en/stable/security/network/encryption/
+
+scenario: |
+  An auditor captured traffic between `controlplane` and `node01` and read card numbers in it: the `payments` web
+  Pod on `node01` is called by `teller` on `controlplane`, and nothing encrypts that path. Compliance wants IPsec
+  with a key the company controls. The security team already created the Secret `cilium-ipsec-keys` in
+  `kube-system` (key ID 3). Cilium was installed from manifests, not with Helm, so `helm upgrade` and
+  `cilium upgrade` do not apply here: make the changes the chart would make yourself.
+
+  One more thing: the security team pasted the Secret's content into a ticket by mistake, so once IPsec runs, that
+  key must be replaced.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: web, namespace: payments }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: web } }
+    template:
+      metadata: { labels: { app: web } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        nodeSelector: { kubernetes.io/hostname: node01 }
+        containers: [{ name: web, image: "nginx:1.29-alpine" }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: web, namespace: payments }
+  spec: { selector: { app: web }, ports: [{ port: 80 }] }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: teller, namespace: payments }
+  spec:
+    terminationGracePeriodSeconds: 1
+    nodeSelector: { kubernetes.io/hostname: controlplane }
+    tolerations: [{ key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule }]
+    containers: [{ name: teller, image: "busybox:1.37", command: [sleep, 1d] }]
+
+setup: |
+  key=$(head -c 20 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  mkdir -p /var/lab && echo "$key" > /var/lab/ipsec-key-3
+  kubectl -n kube-system create secret generic cilium-ipsec-keys --from-literal=keys="3+ rfc4106(gcm(aes)) $key 128"
+  kubectl -n payments rollout status deployment web --timeout=150s
+  kubectl -n payments wait --for=condition=Ready pod/teller --timeout=150s
+  timeout 120 sh -c 'until kubectl -n payments exec teller -- wget -q -T 3 -O /dev/null http://web/; do sleep 3; done'
+
+tasks:
+  - id: enable
+    title: IPsec on every node
+    weight: 60
+    goal: |
+      Turn on Cilium's IPsec mode with the existing Secret `cilium-ipsec-keys`, the way the Helm chart would:
+      `enable-ipsec` and `ipsec-key-file` in `cilium-config`, and the Secret mounted into the agent container of
+      the `cilium` DaemonSet so that the key file exists at that path. Every agent must report
+      `Encryption: IPsec`, and `teller` must still reach `web`.
+    hints:
+      - "Start with `kubectl -n kube-system exec ds/cilium -- cilium-dbg encrypt status` (Disabled) and the lesson's \"Enable IPsec on a manifest installation\" example."
+      - "The agent needs both: the two ConfigMap keys (`enable-ipsec: \"true\"`, `ipsec-key-file: /etc/ipsec/keys`) and a `secret` volume for `cilium-ipsec-keys` mounted at `/etc/ipsec` in the container `cilium-agent`. Patch the ConfigMap first; the DaemonSet patch then restarts the agents with both."
+      - "`kubectl -n kube-system patch daemonset cilium --type json -p '[{\"op\":\"add\",\"path\":\"/spec/template/spec/volumes/-\",\"value\":{\"name\":\"cilium-ipsec-secrets\",\"secret\":{\"secretName\":\"cilium-ipsec-keys\"}}},{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/volumeMounts/-\",\"value\":{\"name\":\"cilium-ipsec-secrets\",\"mountPath\":\"/etc/ipsec\"}}]'`, then `rollout status ds/cilium` and `cilium-dbg encrypt status` in each agent."
+    checks:
+      - id: agents-ipsec
+        description: Every Cilium agent runs and reports Encryption IPsec
+        wait: 120s
+        script: |
+          [ "$(kubectl -n kube-system get ds cilium -o jsonpath='{.status.numberAvailable}')" = 2 ] || { echo "not every Cilium agent is available"; kubectl -n kube-system get pods -l k8s-app=cilium; exit 1; }
+          for p in $(kubectl -n kube-system get pods -l k8s-app=cilium -o name); do
+            s=$(kubectl -n kube-system exec "$p" -c cilium-agent -- cilium-dbg encrypt status 2>&1) || { echo "$p: $s"; exit 1; }
+            echo "$s" | grep -q 'Encryption: IPsec' || { echo "$p does not run IPsec:"; echo "$s" | head -3; exit 1; }
+          done
+      - id: kernel-states
+        description: Both nodes hold IPsec (ESP) states in the kernel
+        wait: 60s
+        script: |
+          for n in controlplane node01; do
+            ssh "$n" ip xfrm state | grep -q 'proto esp' || { echo "$n has no ESP state in the kernel"; exit 1; }
+          done
+      - id: installed-like-the-chart
+        description: cilium-config points at a key file inside a mounted cilium-ipsec-keys volume
+        script: |
+          f=$(kubectl -n kube-system get cm cilium-config -o jsonpath='{.data.ipsec-key-file}')
+          [ "$(kubectl -n kube-system get cm cilium-config -o jsonpath='{.data.enable-ipsec}')" = true ] || { echo "cilium-config has no enable-ipsec: \"true\""; exit 1; }
+          [ -n "$f" ] || { echo "cilium-config has no ipsec-key-file"; exit 1; }
+          kubectl -n kube-system get ds cilium -o json | jq -e --arg f "$f" '
+            .spec.template.spec as $s
+            | [$s.volumes[]? | select(.secret.secretName == "cilium-ipsec-keys") | .name] as $v
+            | [$s.containers[] | select(.name == "cilium-agent") | .volumeMounts[]? | select(.name as $n | $v | index($n))
+               | select(.mountPath as $m | ($f | startswith($m + "/")) and ((.subPath // "") == ""))] | length > 0' >/dev/null \
+            || { echo "no volume of the Secret cilium-ipsec-keys is mounted in cilium-agent at the folder of $f"; exit 1; }
+      - id: still-talking
+        guard: true
+        description: teller on controlplane still reaches web on node01
+        failMessage: teller can no longer reach web across the nodes.
+        wait: 60s
+        script: |
+          kubectl -n payments exec teller -- wget -q -T 3 -O /dev/null http://web/
+
+  - id: rotate
+    title: The leaked key replaced
+    weight: 40
+    goal: |
+      Replace the leaked key without an outage: the Secret must hold a new random key with the next key ID (4),
+      same algorithm and size, and both nodes must use the new key ID. Do not delete and re-create the Secret
+      while IPsec runs; change it in place.
+    hints:
+      - "The key ID is the number before `+`: `kubectl -n kube-system get secret cilium-ipsec-keys -o jsonpath='{.data.keys}' | base64 -d | cut -d+ -f1`."
+      - "A new key with the same ID is ignored. The agents notice the changed file without a restart and keep the old key for a few minutes, so both sides keep talking."
+      - "`kubectl -n kube-system patch secret cilium-ipsec-keys --type merge -p \"{\\\"stringData\\\":{\\\"keys\\\":\\\"4+ rfc4106(gcm(aes)) $(openssl rand -hex 20) 128\\\"}}\"`, then `ssh node01 sudo ip xfrm state | grep spi` shows `0x00000004` after a while."
+    checks:
+      - id: new-key
+        description: The Secret holds key ID 4 with a new 20-byte key for rfc4106(gcm(aes)) 128
+        script: |
+          line=$(kubectl -n kube-system get secret cilium-ipsec-keys -o jsonpath='{.data.keys}' | base64 -d | tr -d '\n')
+          echo "$line" | grep -Eq '^4\+? rfc4106\(gcm\(aes\)\) [0-9a-fA-F]{40} 128$' \
+            || { echo "the Secret's line is not \"4+ rfc4106(gcm(aes)) <40 hex digits> 128\" (it starts with: $(echo "$line" | cut -d' ' -f1,2))"; exit 1; }
+          [ "$(echo "$line" | cut -d' ' -f3 | tr 'A-F' 'a-f')" != "$(cat /var/lab/ipsec-key-3)" ] || { echo "key ID 4 still uses the leaked key"; exit 1; }
+      - id: nodes-use-4
+        description: Both nodes hold ESP states with SPI 4 (the new key ID)
+        wait: 120s
+        script: |
+          for n in controlplane node01; do
+            ssh "$n" ip xfrm state | grep -Eq 'spi 0x0*4( |$)' || { echo "$n does not use key ID 4 yet"; exit 1; }
+          done
+      - id: still-ipsec
+        guard: true
+        description: Every agent still reports IPsec
+        failMessage: IPsec is no longer on in every agent.
+        script: |
+          for p in $(kubectl -n kube-system get pods -l k8s-app=cilium -o name); do
+            kubectl -n kube-system exec "$p" -c cilium-agent -- cilium-dbg encrypt status | grep -q 'Encryption: IPsec'
+          done
+
+solutions:
+  - title: Patch the ConfigMap and the DaemonSet, then rotate
+    script: |
+      kubectl -n kube-system patch configmap cilium-config --type merge \
+        -p '{"data":{"enable-ipsec":"true","ipsec-key-file":"/etc/ipsec/keys"}}'
+      i=$(kubectl -n kube-system get ds cilium -o json | jq '[.spec.template.spec.containers[].name] | index("cilium-agent")')
+      kubectl -n kube-system patch daemonset cilium --type json -p "[
+        {\"op\":\"add\",\"path\":\"/spec/template/spec/volumes/-\",
+         \"value\":{\"name\":\"cilium-ipsec-secrets\",\"secret\":{\"secretName\":\"cilium-ipsec-keys\"}}},
+        {\"op\":\"add\",\"path\":\"/spec/template/spec/containers/$i/volumeMounts/-\",
+         \"value\":{\"name\":\"cilium-ipsec-secrets\",\"mountPath\":\"/etc/ipsec\"}}]"
+      kubectl -n kube-system rollout status ds/cilium --timeout=300s
+      for p in $(kubectl -n kube-system get pods -l k8s-app=cilium -o name); do
+        kubectl -n kube-system exec "$p" -c cilium-agent -- cilium-dbg encrypt status | grep Encryption
+      done
+      kubectl -n payments exec teller -- wget -q -T 3 -O /dev/null http://web/
+      kubectl -n kube-system patch secret cilium-ipsec-keys --type merge \
+        -p "{\"stringData\":{\"keys\":\"4+ rfc4106(gcm(aes)) $(openssl rand -hex 20) 128\"}}"
+
+wrong:
+  - title: Only the ConfigMap changed and the agents restarted, no key file mounted
+    fails: agents-ipsec
+    script: |
+      kubectl -n kube-system patch configmap cilium-config --type merge \
+        -p '{"data":{"enable-ipsec":"true","ipsec-key-file":"/etc/ipsec/keys"}}'
+      kubectl -n kube-system rollout restart ds/cilium
+  - title: IPsec on, but the new key reuses key ID 3
+    fails: new-key
+    script: |
+      kubectl -n kube-system patch configmap cilium-config --type merge \
+        -p '{"data":{"enable-ipsec":"true","ipsec-key-file":"/etc/ipsec/keys"}}'
+      kubectl -n kube-system patch daemonset cilium --type json -p '[
+        {"op":"add","path":"/spec/template/spec/volumes/-","value":{"name":"cilium-ipsec-secrets","secret":{"secretName":"cilium-ipsec-keys"}}},
+        {"op":"add","path":"/spec/template/spec/containers/0/volumeMounts/-","value":{"name":"cilium-ipsec-secrets","mountPath":"/etc/ipsec"}}]'
+      kubectl -n kube-system rollout status ds/cilium --timeout=300s
+      kubectl -n kube-system patch secret cilium-ipsec-keys --type merge \
+        -p "{\"stringData\":{\"keys\":\"3+ rfc4106(gcm(aes)) $(openssl rand -hex 20) 128\"}}"
