@@ -1,0 +1,258 @@
+id: cks-netpol-except-port-protocol-partner-network
+title: "The partner network"
+summary: "The payments namespace is deny-all for egress, and even its DNS rule is broken by a missing protocol. Fix name lookups, then open the card partner's network with an ipBlock that cuts out the metadata address and a port range, and nothing more."
+lessons: [cks-network-policies-except-port-protocol]
+competencies:
+  - cks/cluster-setup/network-security-policies-restrict-cluster
+  - cks/cluster-setup/protect-node-metadata-endpoints
+type: fix
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+    cni: cilium
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Network Policies (ipBlock, port ranges)"
+    url: https://kubernetes.io/docs/concepts/services-networking/network-policies/#targeting-a-range-of-ports
+  - title: "Kubernetes docs: NetworkPolicy API reference"
+    url: https://kubernetes.io/docs/reference/kubernetes-api/policy-resources/network-policy-v1/
+
+scenario: |
+  Larkspur's card partner sits outside the cluster, on the network `169.254.169.0/24`: its gateways answer plain
+  HTTP on port 80 and its card API on TCP ports `8443` to `8445`, on every address of that network. The same
+  network also holds the node metadata endpoint `169.254.169.254`, which no payments Pod may reach, and a legacy
+  admin port `9000` that must stay closed. The namespace `payments` already has a deny-all egress policy and an
+  `allow-dns` policy written last week; the Pod `payments-api` (busybox) is there to test from, for example with
+  `kubectl -n payments exec payments-api -- wget -q -T 3 -O- http://169.254.169.10:8443/latest/meta-data/hostname`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: default-deny-egress, namespace: payments }
+  spec:
+    podSelector: {}
+    policyTypes: [Egress]
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: allow-dns, namespace: payments }
+  spec:
+    podSelector: {}
+    policyTypes: [Egress]
+    egress:
+      - to:
+          - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+            podSelector: { matchLabels: { k8s-app: kube-dns } }
+        ports:
+          - port: 53
+
+setup: |
+  # The partner network: the metadata namespace of each node gets a second gateway address and the extra ports.
+  for node in controlplane node01; do
+    ssh "$node" 'sh -s' <<'SH'
+  set -e
+  systemctl start lfct-metadata
+  ip -n lfct-metadata addr replace 169.254.169.20/24 dev lfct-md1
+  for p in 8443 8444 8445 9000; do
+    systemd-run --unit "lab-partner-$p" --quiet ip netns exec lfct-metadata /usr/local/bin/lfct-labsvc metadata --listen ":$p" --node partner-gw
+  done
+  SH
+  done
+  kubectl -n payments run payments-api --image=busybox:1.37 --labels=app=payments-api --command -- sleep 1d
+  kubectl -n payments wait --for=condition=Ready pod/payments-api --timeout=150s
+
+tasks:
+  - id: dns
+    title: Names resolve
+    weight: 30
+    goal: |
+      Pods of `payments` cannot resolve names, although `allow-dns` looks right. Fix it so that they resolve
+      names through the cluster DNS on port 53 over both UDP and TCP, still to the kube-dns Pods only.
+    hints:
+      - "`kubectl -n payments exec payments-api -- nslookup kubernetes.default.svc.cluster.local` fails. Lookups go over UDP first."
+      - "A port in a NetworkPolicy without `protocol` means TCP. Which protocol does `allow-dns` allow?"
+      - "List port 53 twice in `allow-dns`, once with `protocol: UDP` and once with `protocol: TCP`."
+    checks:
+      - id: names-resolve
+        description: payments-api resolves names
+        wait: 60s
+        script: |
+          kubectl -n payments exec payments-api -- nslookup kubernetes.default.svc.cluster.local >/dev/null \
+            || { echo "payments-api cannot resolve kubernetes.default.svc.cluster.local"; exit 1; }
+      - id: dns-udp-tcp-kube-dns
+        description: A policy allows port 53 over UDP and TCP to the kube-dns Pods of kube-system, and no wider
+        script: |
+          kubectl -n payments get networkpolicy -o json | jq -e '
+            [.items[].spec.egress // [] | .[] | select(any(.ports[]?; .port == 53))] as $r
+            | ($r | length) > 0
+            and all($r[]; (.to // []) | length > 0 and all(.[];
+                (.namespaceSelector.matchLabels["kubernetes.io/metadata.name"] == "kube-system")
+                and (.podSelector.matchLabels["k8s-app"] == "kube-dns")))
+            and ([$r[].ports[] | select(.port == 53) | .protocol // "TCP"] | (index("UDP") != null and index("TCP") != null))' >/dev/null \
+            || { echo "no rule allows port 53 over both UDP and TCP to the kube-dns Pods only"; exit 1; }
+
+  - id: partner
+    title: Open the partner network
+    weight: 70
+    goal: |
+      With a NetworkPolicy named `allow-partner` in `payments`, let every Pod of the namespace reach every address
+      of `169.254.169.0/24` on TCP port 80 and TCP ports `8443` to `8445`, except `169.254.169.254`, which must
+      stay unreachable on every port. Port `9000` stays closed. Write the range as a range, not as three ports.
+    hints:
+      - "`ipBlock: {cidr: 169.254.169.0/24, except: [169.254.169.254/32]}` covers the network without the metadata address."
+      - "A port entry can be a range: `{port: 8443, endPort: 8445, protocol: TCP}`. `endPort` needs a numeric `port`."
+      - "Ports in the same rule as the `to` apply to it together. Test 8443 and 8445 on `169.254.169.10` and `169.254.169.20`, then 9000 and `169.254.169.254` (both must time out)."
+    checks:
+      - id: partner-open
+        description: payments-api reaches 169.254.169.10 and .20 on ports 80, 8443, 8444 and 8445
+        wait: 60s
+        script: |
+          for a in 169.254.169.10 169.254.169.20; do
+            for p in 80 8443 8444 8445; do
+              kubectl -n payments exec payments-api -- wget -q -T 3 -O /dev/null "http://$a:$p/latest/meta-data/hostname" \
+                || { echo "payments-api cannot reach $a:$p"; exit 1; }
+            done
+          done
+      - id: metadata-closed
+        description: payments-api reaches 169.254.169.254 on no port
+        wait: 60s
+        script: |
+          for p in 80 8443; do
+            if kubectl -n payments exec payments-api -- wget -q -T 3 -O /dev/null "http://169.254.169.254:$p/latest/meta-data/iam/security-credentials/"; then
+              echo "payments-api reached 169.254.169.254:$p"; exit 1
+            fi
+          done
+      - id: admin-port-closed
+        description: Port 9000 of the partner network stays closed
+        wait: 60s
+        script: |
+          if kubectl -n payments exec payments-api -- wget -q -T 3 -O /dev/null http://169.254.169.10:9000/latest/meta-data/hostname; then
+            echo "payments-api reached 169.254.169.10:9000"; exit 1
+          fi
+      - id: range-used
+        description: allow-partner writes the card API ports as a range with endPort
+        script: |
+          kubectl -n payments get networkpolicy allow-partner -o json | jq -e '
+            [.spec.egress[]?.ports[]? | select(.port == 8443 and .endPort == 8445)] | length > 0' >/dev/null \
+            || { echo "allow-partner has no port entry 8443 with endPort 8445"; exit 1; }
+      - id: deny-kept
+        guard: true
+        description: default-deny-egress is unchanged
+        failMessage: default-deny-egress changed. Open what is needed with allow policies instead.
+        script: |
+          kubectl -n payments get networkpolicy default-deny-egress -o json | jq -e '
+            ((.spec.podSelector.matchLabels // {}) | length) == 0 and ((.spec.egress // []) | length) == 0
+            and (.spec.policyTypes | index("Egress") != null)' >/dev/null
+
+solutions:
+  - title: Fix allow-dns, then one rule with ipBlock except and two port entries
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: allow-dns, namespace: payments }
+      spec:
+        podSelector: {}
+        policyTypes: [Egress]
+        egress:
+          - to:
+              - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+                podSelector: { matchLabels: { k8s-app: kube-dns } }
+            ports:
+              - { port: 53, protocol: UDP }
+              - { port: 53, protocol: TCP }
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: allow-partner, namespace: payments }
+      spec:
+        podSelector: {}
+        policyTypes: [Egress]
+        egress:
+          - to:
+              - ipBlock:
+                  cidr: 169.254.169.0/24
+                  except: [169.254.169.254/32]
+            ports:
+              - { port: 80, protocol: TCP }
+              - { port: 8443, endPort: 8445, protocol: TCP }
+      YAML
+  - title: Patch the DNS rule in place
+    script: |
+      kubectl -n payments patch networkpolicy allow-dns --type=json -p '[
+        {"op":"replace","path":"/spec/egress/0/ports","value":[{"port":53,"protocol":"UDP"},{"port":53,"protocol":"TCP"}]}]'
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: allow-partner, namespace: payments }
+      spec:
+        podSelector: {}
+        policyTypes: [Egress]
+        egress:
+          - to: [{ ipBlock: { cidr: 169.254.169.0/24, except: [169.254.169.254/32] } }]
+            ports: [{ port: 80 }, { port: 8443, endPort: 8445 }]
+      YAML
+
+wrong:
+  - title: DNS opened over UDP to everyone
+    fails: dns-udp-tcp-kube-dns
+    script: |
+      kubectl -n payments apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: dns-udp }
+      spec:
+        podSelector: {}
+        policyTypes: [Egress]
+        egress:
+          - ports: [{ port: 53, protocol: UDP }]
+      YAML
+  - title: The partner network without the except
+    fails: metadata-closed
+    script: |
+      kubectl -n payments apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: allow-partner }
+      spec:
+        podSelector: {}
+        policyTypes: [Egress]
+        egress:
+          - to: [{ ipBlock: { cidr: 169.254.169.0/24 } }]
+            ports: [{ port: 80 }, { port: 8443, endPort: 8445 }]
+      YAML
+  - title: Only port 8443 of the card API
+    fails: partner-open
+    script: |
+      kubectl -n payments apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: allow-partner }
+      spec:
+        podSelector: {}
+        policyTypes: [Egress]
+        egress:
+          - to: [{ ipBlock: { cidr: 169.254.169.0/24, except: [169.254.169.254/32] } }]
+            ports: [{ port: 80 }, { port: 8443 }]
+      YAML
+  - title: The partner network opened on every port
+    fails: admin-port-closed
+    script: |
+      kubectl -n payments apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: allow-partner }
+      spec:
+        podSelector: {}
+        policyTypes: [Egress]
+        egress:
+          - to: [{ ipBlock: { cidr: 169.254.169.0/24, except: [169.254.169.254/32] } }]
+      YAML
