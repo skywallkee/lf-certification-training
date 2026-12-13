@@ -1,0 +1,358 @@
+---
+id: cks-overview-of-seccomp
+section: system-hardening
+title: "Overview of seccomp"
+summary: "seccomp filters the system calls a process may make, which shrinks the part of the shared host kernel a container can reach. Learn how a profile is built from a default action and rules, what the runtime's default profile does, and how to see a filter at work."
+minutes: 13
+competencies:
+  - cks/system-hardening/appropriately-kernel-hardening-tools-such
+docs:
+  - title: "Kubernetes docs: Seccomp and Kubernetes"
+    url: https://kubernetes.io/docs/reference/node/seccomp/
+  - title: "Kubernetes docs: Restrict a Container's Syscalls with seccomp"
+    url: https://kubernetes.io/docs/tutorials/security/seccomp/
+  - title: "Kubernetes docs: Linux kernel security constraints for Pods and containers"
+    url: https://kubernetes.io/docs/concepts/security/linux-kernel-security-constraints/
+diagrams:
+  filter:
+    title: "A system call meets the filter"
+    caption: "Every system call of a filtered process passes the seccomp filter before the kernel runs it. The filter looks up the call in the profile and allows it, returns an error, logs it or kills the process."
+    nodes:
+      - { id: proc, label: "Container process", sub: "calls mount()", icon: process, col: 0, row: 0, tone: primary }
+      - { id: filt, label: "seccomp filter", sub: "looks up the call in the profile", icon: policy, col: 1, row: 0, tone: primary }
+      - { id: kern, label: "Kernel code", sub: "the call runs", icon: node, col: 2, row: 0, tone: success }
+      - { id: deny, label: "Refused", sub: "error returned or process killed", icon: file, col: 1, row: 1, tone: warning }
+    edges:
+      - { from: proc, to: filt }
+      - { from: filt, to: kern, label: "allow" }
+      - { from: filt, to: deny, dashed: true }
+  three:
+    title: "Three kernel controls around one container"
+    caption: "Capabilities split up root's privileges, seccomp filters system calls, and AppArmor restricts which files and resources a program may touch. They overlap on purpose: each catches what another lets through."
+    nodes:
+      - { id: ctr, label: "Container process", sub: "shares the node's kernel", icon: container, col: 0, row: 1, tone: primary }
+      - { id: caps, label: "Capabilities", sub: "which root privileges", icon: policy, col: 1, row: 0 }
+      - { id: sec, label: "seccomp", sub: "which system calls", icon: policy, col: 1, row: 1, tone: success }
+      - { id: aa, label: "AppArmor", sub: "which files and resources", icon: policy, col: 1, row: 2 }
+    edges:
+      - { from: ctr, to: caps }
+      - { from: ctr, to: sec }
+      - { from: ctr, to: aa }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "One kernel for everybody"
+      narration: >-
+        All containers on a node share one kernel. They reach it through system calls, and every system call is
+        kernel code an attacker might abuse. Seccomp reduces the calls a process may make.
+      visual:
+        kind: title
+        heading: "Overview of seccomp"
+        subheading: "Filtering system calls"
+    - id: filter
+      title: "How the filter works"
+      narration: >-
+        A process makes a system call. The seccomp filter looks the call up in its profile. An allowed call
+        reaches the kernel code. A call that is not allowed gets an error, or the process is killed.
+      visual:
+        kind: diagram
+        diagram: filter
+        steps:
+          - [proc]
+          - [filt, proc-filt]
+          - [kern, filt-kern]
+          - [deny, filt-deny]
+    - id: profile
+      title: "A profile"
+      narration: >-
+        A profile is a small J SON file. The default action applies to every call that no rule names. Rules list
+        system call names and give them their own action. An allow list starts from an error and names what is
+        permitted.
+      visual:
+        kind: points
+        heading: "Parts of a profile"
+        items:
+          - "A JSON file"
+          - "defaultAction: for every call not named"
+          - "syscalls: names plus an action"
+          - "Allow list: default ERRNO, rules ALLOW"
+    - id: status
+      title: "Is a process filtered?"
+      narration: >-
+        The status file of a process tells you. Zero means no seccomp. Two means a filter is active.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl exec plain -- grep Seccomp: /proc/1/status"
+            out: "Seccomp:\t0"
+          - cmd: "kubectl exec filtered -- grep Seccomp: /proc/1/status"
+            out: "Seccomp:\t2"
+    - id: three
+      title: "Three controls"
+      narration: >-
+        A container is held by three kernel controls. Capabilities decide which root privileges it has. Seccomp
+        decides which system calls it may make. App Armor decides which files and resources it may touch.
+      visual:
+        kind: diagram
+        diagram: three
+        steps:
+          - [ctr]
+          - [caps, ctr-caps]
+          - [sec, ctr-sec]
+          - [aa, ctr-aa]
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Seccomp filters system calls. A profile has a default action and rules. The container runtime ships a
+        sensible default profile. A filter cannot be removed by the process it confines. And Kubernetes only uses
+        it when you ask, which is the next lesson.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "seccomp = system call filter"
+          - "defaultAction + syscalls rules"
+          - "Runtime default profile: good baseline"
+          - "Filters are inherited and permanent"
+          - "Kubernetes default is Unconfined"
+---
+
+## Why filter system calls
+
+A container is a normal Linux process with a restricted view. It has its own file system and network, but it runs
+on the **node's kernel**, the same kernel every other container and the kubelet use. A process asks the kernel for
+everything through **system calls**: `openat` to open a file, `connect` to reach a server, `clone` to start a
+thread, `mount` to attach a file system.
+
+Linux has more than 300 system calls. An ordinary web application uses a few dozen. The rest is kernel code the
+application never needs but an attacker inside the container can still reach, and kernel bugs behind rarely used
+calls are a classic way out of a container. The Kubernetes documentation gives the example of `unshare`, used by
+the exploit for CVE-2022-0185.
+
+**seccomp** (secure computing mode) closes that door: the kernel checks each system call of a process against a
+filter and refuses what the filter does not permit.
+
+<KeyIdea>
+seccomp is a **system call filter** inside the kernel. A **profile** names a default action and per-call
+exceptions. Once a filter is attached to a process it stays, is inherited by its children and cannot be loosened
+from inside. Fewer reachable system calls means less kernel attack surface.
+</KeyIdea>
+
+## What seccomp is
+
+<Diagram id="filter" />
+
+### Modes
+
+| Value in `/proc/<pid>/status` | Mode | Meaning |
+|---|---|---|
+| `Seccomp: 0` | disabled | every system call is passed to the kernel |
+| `Seccomp: 1` | strict | only `read`, `write`, `_exit` and `sigreturn`; the original mode, hardly used |
+| `Seccomp: 2` | filter | a filter program decides per call; this is what containers use |
+
+The filter is a small program (BPF) that the container runtime generates from a profile and installs just before
+it starts the container's process.
+
+### A profile
+
+Container runtimes read profiles as JSON in the format of the OCI runtime specification:
+
+```json
+{
+  "defaultAction": "SCMP_ACT_ERRNO",
+  "architectures": ["SCMP_ARCH_X86_64", "SCMP_ARCH_X86", "SCMP_ARCH_X32"],
+  "syscalls": [
+    {
+      "names": ["read", "write", "openat", "close", "exit_group"],
+      "action": "SCMP_ACT_ALLOW"
+    }
+  ]
+}
+```
+
+| Part | Meaning |
+|---|---|
+| `defaultAction` | what happens to a call that **no rule names** |
+| `architectures` | the system call tables the profile is written for |
+| `syscalls` | rules: a list of `names` and the `action` for them (optionally conditions on arguments in `args`) |
+
+| Action | Effect |
+|---|---|
+| `SCMP_ACT_ALLOW` | the call runs |
+| `SCMP_ACT_ERRNO` | the call fails with an error code, by default "Operation not permitted" |
+| `SCMP_ACT_LOG` | the call runs and is written to the kernel's audit log |
+| `SCMP_ACT_KILL_PROCESS` | the process is killed |
+| `SCMP_ACT_KILL_THREAD`, `SCMP_ACT_KILL` | the calling thread is killed |
+
+Two styles follow from the default action:
+
+- **Allow list**: `defaultAction: SCMP_ACT_ERRNO` and rules with `SCMP_ACT_ALLOW`. Strict, and the secure choice,
+  but you must know every call the program makes.
+- **Deny list**: `defaultAction: SCMP_ACT_ALLOW` and rules with `SCMP_ACT_ERRNO` for dangerous calls. Easy to
+  write, but anything you forgot is allowed.
+
+A profile with only `"defaultAction": "SCMP_ACT_LOG"` blocks nothing and records everything, which is how you
+find out what a program needs.
+
+### The runtime's default profile
+
+Nobody wants to write an allow list per application. Container runtimes therefore ship a **default profile**: an
+allow list of the several hundred calls that normal software uses, without the ones that mainly serve to
+administer or break out of a host, such as loading kernel modules, rebooting, replacing the running kernel or
+mounting file systems. Some calls are allowed only if the container holds the matching capability.
+
+The default profile breaks very little software and removes much of the dangerous surface. The Kubernetes
+documentation recommends it over hand-written profiles for most workloads. The profiles of containerd and CRI-O
+are similar but not identical, and they change between releases.
+
+<Callout kind="warning" title="Kubernetes does not apply it by itself">
+Docker applies its default profile to every container. A kubelet with default settings does **not**: a Pod that
+says nothing about seccomp runs **unconfined**, with `Seccomp: 0`. You ask for the profile per Pod, or switch the
+kubelet's default. Both are the subject of the next lesson.
+</Callout>
+
+### Next to capabilities and AppArmor
+
+<Diagram id="three" />
+
+| Control | Question it answers | Example |
+|---|---|---|
+| [Capabilities](/certs/cks/lessons/cks-set-capabilities-for-containers) | Which of root's privileges does the process hold? | without `SYS_TIME` it cannot set the clock |
+| seccomp | Which system calls may the process make at all? | `mount` fails for everyone, whatever privileges |
+| [AppArmor](/certs/cks/lessons/cks-overview-of-apparmor) | Which files, capabilities and network access may this program use? | `/etc/**` is read-only for this program |
+
+The three overlap. Setting the clock is stopped by the missing capability and, in the default profile, by seccomp
+as well. That is intended: a mistake in one layer is caught by another.
+
+<DeepDive title="Why a process cannot remove its own filter">
+A filter is attached with the `seccomp` or `prctl` system call. The kernel requires that the process either holds
+`CAP_SYS_ADMIN` or has set the **no_new_privs** flag, which guarantees that the process and its children can never
+gain privileges through setuid programs. Filters can only be **added**: each new filter is evaluated together with
+the earlier ones and the most restrictive result wins. Children inherit all filters across `fork` and `execve`.
+
+In Kubernetes the flag corresponds to `allowPrivilegeEscalation: false` in the
+[security context](/certs/cks/lessons/cks-security-context). The documentation notes that this setting also keeps
+an unprivileged user from changing the applied seccomp profile to a more permissive one.
+
+Two limits are worth knowing. A filter sees the system call number and its plain arguments, not the memory
+behind pointers, so it cannot decide by file name; that is AppArmor's job. And allowed calls can still be abused:
+seccomp reduces the kernel surface, it does not make the remaining surface safe. Where that is not enough, a
+sandbox such as gVisor puts another kernel between container and host, as the lessons at the end of this section
+show.
+</DeepDive>
+
+## How to work with seccomp
+
+1. **Check whether a process is filtered**: `grep Seccomp /proc/<pid>/status`.
+2. **Read a profile**: start with `defaultAction`, then look at which names get a different action.
+3. **Find out what a program needs**: run it with a log-everything profile and read the audit lines, or trace it
+   with `strace -c` on a test machine.
+4. **Prefer the runtime default**, and write your own profile only for workloads that deserve the effort.
+
+## Using it
+
+<Example title="See whether containers are filtered">
+```bash
+# on the workstation
+kubectl -n shop run plain --image=busybox:1.37 -- sleep 3600
+kubectl -n shop exec plain -- grep Seccomp /proc/1/status
+# Seccomp:          0
+# Seccomp_filters:  0
+```
+
+Mode 0: this container may make any system call its capabilities permit. The same check on a Pod that asks for the
+runtime's default profile shows:
+
+```
+Seccomp:          2
+Seccomp_filters:  1
+```
+</Example>
+
+<Example title="Read a profile and predict its effect">
+```json
+{
+  "defaultAction": "SCMP_ACT_ALLOW",
+  "syscalls": [
+    {
+      "names": ["mkdir", "mkdirat"],
+      "action": "SCMP_ACT_ERRNO"
+    }
+  ]
+}
+```
+
+The default is allow, so this is a deny list. Two calls return an error: the ones that create directories. A
+process under this profile can read, write and delete files but `mkdir /tmp/x` fails with "Operation not
+permitted", even as root. Both names are listed because programs use one or the other depending on the C library
+and the CPU architecture; a deny list that names only one of them has a hole.
+</Example>
+
+<Example title="Read an audit line from a logging profile">
+With `SCMP_ACT_LOG`, the kernel writes one line per call to its audit log, visible on the node with
+`journalctl -k` or in `/var/log/syslog`:
+
+```
+audit: type=1326 audit(1594067860.484:14536): auid=4294967295 uid=0 gid=0 ses=4294967295 pid=29064 comm="http-echo" exe="/http-echo" sig=0 arch=c000003e syscall=51 compat=0 ip=0x46fe1f code=0x7ffc0000
+```
+
+| Field | Meaning |
+|---|---|
+| `type=1326` | a seccomp event |
+| `comm`, `exe` | the program that made the call |
+| `arch=c000003e` | x86_64 |
+| `syscall=51` | the call's **number**; 51 is `getsockname` on x86_64 |
+| `code=0x7ffc0000` | the action taken, here "log" |
+
+Collecting the numbers while the application does its work gives the list for an allow-list profile. Numbers
+differ per architecture; `ausyscall <number>` from the audit tools or the kernel's system call table translates
+them.
+</Example>
+
+<Example title="What the strictest profile does">
+```json
+{ "defaultAction": "SCMP_ACT_ERRNO" }
+```
+
+No rules, so every call fails. A container with this profile cannot even start its program, and its Pod ends in
+`CrashLoopBackOff` or a container creation error. It is a useful reminder when a Pod with a custom profile does
+not start: the profile may simply be missing a call the program, or the runtime while it starts the container,
+needs.
+</Example>
+
+## Tricks
+
+<Trick title="Read defaultAction first">
+The first line decides how to read the rest. `SCMP_ACT_ERRNO` or a kill action as default: the rules are what is
+allowed. `SCMP_ACT_ALLOW` as default: the rules are what is forbidden. `SCMP_ACT_LOG` as default: nothing is
+blocked.
+</Trick>
+
+<Trick title="Operation not permitted as root points at one of three layers">
+When root inside a container gets "Operation not permitted", ask in this order: is a capability missing, does
+seccomp refuse the call, does AppArmor deny the access? `grep -E 'Seccomp|Cap' /proc/1/status` and
+`cat /proc/1/attr/current` answer all three from inside the container.
+</Trick>
+
+## Common mistakes
+
+- **Assuming Pods are filtered by default.** With an unchanged kubelet they are unconfined.
+- **Mixing up the default action.** An allow list read as a deny list gives the opposite answer.
+- **Writing a deny list and calling it secure.** New and forgotten calls pass.
+- **Listing one variant of a call** (`mkdir` but not `mkdirat`, `open` but not `openat`).
+- **Expecting seccomp to protect files.** It cannot see paths; use AppArmor or file permissions.
+- **Expecting a profile on a privileged container.** Privileged containers always run unconfined.
+
+## Recap
+
+- Containers share the node's kernel and reach it through **system calls**; seccomp **filters** them.
+- A profile has a **`defaultAction`** and **`syscalls`** rules with actions such as `SCMP_ACT_ALLOW`,
+  `SCMP_ACT_ERRNO`, `SCMP_ACT_LOG` and the kill actions.
+- The **runtime's default profile** is the recommended baseline; custom allow lists are for special cases.
+- `grep Seccomp /proc/1/status`: **0** unfiltered, **2** filtered.
+- Filters are inherited and cannot be removed; capabilities, seccomp and AppArmor complement each other.
+
+Next, **seccomp profiles in Kubernetes**: request the runtime default, make it the node's default, and use your
+own profile from the kubelet's seccomp directory.
