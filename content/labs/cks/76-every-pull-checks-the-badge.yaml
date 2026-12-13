@@ -1,0 +1,123 @@
+id: cks-alwayspullimages-every-pull-checks-the-badge
+title: "Every pull checks the badge"
+summary: "On a shared cluster, a Pod can start from an image another tenant pulled, with no credentials of its own. Turn on the AlwaysPullImages admission plugin, and move the storefront to the in-house registry so that it still starts on nodes without internet access."
+lessons: [cks-admission-controller-alwayspullimages, cks-imagepullpolicy]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/implement-isolation-techniques-multi-tenancy
+  - cks/supply-chain-security/secure-supply-chain-permitted-registries
+type: build
+level: 2
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [registry:3.1.4, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Admission Control in Kubernetes (AlwaysPullImages)"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/#alwayspullimages
+  - title: "Kubernetes docs: Images (image pull policy)"
+    url: https://kubernetes.io/docs/concepts/containers/images/#image-pull-policy
+
+scenario: |
+  Larkspur Outfitters shares its cluster between teams. The nodes have no internet access: images reach them
+  either preloaded by the platform team or from the in-house registry `registry:5000` (plain HTTP, no login),
+  which holds the storefront as `registry:5000/larkspur/storefront:v1`. The Deployment `storefront` in `shop`
+  still names `docker.io/library/busybox:1.37`, an image that only happens to be in the nodes' cache. Reach the
+  nodes with `ssh controlplane` and `ssh node01`; `sudo` works there.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: storefront, namespace: shop }
+  spec:
+    replicas: 2
+    selector: { matchLabels: { app: storefront } }
+    template:
+      metadata: { labels: { app: storefront } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: docker.io/library/busybox:1.37
+            imagePullPolicy: IfNotPresent
+            command: [sh, -c, "mkdir -p /tmp/w && echo storefront > /tmp/w/index.html && exec httpd -f -p 8080 -h /tmp/w"]
+
+setup: |
+  ssh controlplane 'ctr -n k8s.io images tag --force docker.io/library/busybox:1.37 registry:5000/larkspur/storefront:v1 >/dev/null && ctr -n k8s.io images push --plain-http registry:5000/larkspur/storefront:v1 >/dev/null'
+  [ "$(crane ls --insecure registry:5000/larkspur/storefront)" = v1 ]
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+
+tasks:
+  - id: plugin
+    title: AlwaysPullImages on
+    weight: 50
+    goal: |
+      Enable the `AlwaysPullImages` admission plugin on the API server, next to `NodeRestriction`, so that every
+      new Pod's containers are set to pull their image every time, whatever their manifest says.
+    hints:
+      - "The plugin is not on by default. Plugins are added to `--enable-admission-plugins`, comma-separated."
+      - "Edit `/etc/kubernetes/manifests/kube-apiserver.yaml` on controlplane (back it up outside the manifests folder first) and wait for the API server to come back."
+      - "`--enable-admission-plugins=NodeRestriction,AlwaysPullImages`. Test: `kubectl run x --image=busybox:1.37 --image-pull-policy=IfNotPresent --dry-run=server -o jsonpath='{.spec.containers[0].imagePullPolicy}'` prints `Always`."
+    checks:
+      - id: policy-rewritten
+        description: A new Pod's IfNotPresent and Never are rewritten to Always
+        wait: 120s
+        script: |
+          kubectl get --raw /readyz >/dev/null
+          for p in IfNotPresent Never; do
+            got=$(kubectl -n shop run lab-pull --image=busybox:1.37 --image-pull-policy=$p --dry-run=server -o jsonpath='{.spec.containers[0].imagePullPolicy}')
+            [ "$got" = Always ] || { echo "a Pod with $p kept $got"; exit 1; }
+          done
+      - id: noderestriction-kept
+        description: NodeRestriction is still enabled
+        script: |
+          ssh controlplane "ps -ef | grep -o '[k]ube-apiserver .*'" | tr ' ' '\n' | grep '^--enable-admission-plugins=' | tr '=,' '\n\n' | grep -qx NodeRestriction
+
+  - id: registry
+    title: The storefront pulls from the registry
+    weight: 50
+    goal: |
+      With the plugin on, the storefront's Pods must be able to start again on any node: run it from
+      `registry:5000/larkspur/storefront:v1`, with both replicas available. Pods that still name the cached
+      Docker Hub image can no longer start.
+    hints:
+      - "With `Always`, the kubelet asks the image's registry every time a container starts. `docker.io` is out of reach here; `registry:5000` is not."
+      - "`kubectl -n shop set image deploy/storefront web=registry:5000/larkspur/storefront:v1`."
+      - "Watch `kubectl -n shop get pods -w` and `kubectl -n shop describe pod` for `ErrImagePull` until the rollout finishes."
+    checks:
+      - id: storefront-from-registry
+        description: storefront runs two available Pods from registry:5000/larkspur/storefront:v1 with pull policy Always
+        wait: 120s
+        script: |
+          kubectl -n shop rollout status deploy/storefront --timeout=10s >/dev/null || { echo "the storefront's rollout has not finished"; exit 1; }
+          [ "$(kubectl -n shop get deploy storefront -o jsonpath='{.status.availableReplicas}')" = 2 ] || { echo "the storefront does not have two available Pods"; exit 1; }
+          kubectl -n shop get pods -l app=storefront -o json | jq -e '.items | length >= 2 and all(.[]; .spec.containers[0].image == "registry:5000/larkspur/storefront:v1" and .spec.containers[0].imagePullPolicy == "Always")' >/dev/null \
+            || { echo "not every storefront Pod runs registry:5000/larkspur/storefront:v1 with pull policy Always"; exit 1; }
+
+solutions:
+  - title: Plugin first, then the new image
+    script: |
+      ssh controlplane 'sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak && sudo sed -i "s#--enable-admission-plugins=NodeRestriction#--enable-admission-plugins=NodeRestriction,AlwaysPullImages#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+      sleep 10
+      timeout 150 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+      timeout 60 sh -c 'until kubectl -n shop set image deploy/storefront web=registry:5000/larkspur/storefront:v1; do sleep 3; done'
+      kubectl -n shop rollout status deploy/storefront --timeout=150s
+
+wrong:
+  - title: The policy changed in the Deployment only
+    fails: policy-rewritten
+    script: |
+      kubectl -n shop patch deploy storefront --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/imagePullPolicy","value":"Always"},{"op":"replace","path":"/spec/template/spec/containers/0/image","value":"registry:5000/larkspur/storefront:v1"}]'
+  - title: The plugin on, the storefront left on Docker Hub and restarted
+    fails: storefront-from-registry
+    script: |
+      ssh controlplane 'sudo sed -i "s#--enable-admission-plugins=NodeRestriction#--enable-admission-plugins=NodeRestriction,AlwaysPullImages#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+      sleep 10
+      timeout 150 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+      timeout 60 sh -c 'until kubectl -n shop rollout restart deploy/storefront; do sleep 3; done'
