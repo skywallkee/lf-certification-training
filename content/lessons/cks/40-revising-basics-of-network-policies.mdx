@@ -1,0 +1,304 @@
+---
+id: cks-revising-basics-of-network-policies
+section: cluster-setup
+title: "Revising Basics of Network Policies"
+summary: "A recap of NetworkPolicy as a security control: Pods accept and send everything until a policy selects them, policies only allow and add up, the CNI plugin enforces them, and a quick test from inside a Pod is the only proof."
+minutes: 12
+competencies:
+  - cks/cluster-setup/network-security-policies-restrict-cluster
+docs:
+  - title: "Kubernetes docs: Network Policies"
+    url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+  - title: "Kubernetes docs: Declare Network Policy"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/declare-network-policy/
+  - title: "Cilium docs: Network Policy"
+    url: https://docs.cilium.io/en/stable/network/kubernetes/policy/
+diagrams:
+  lateral:
+    title: "Without policies: one flat network"
+    caption: "Every Pod can open a connection to every other Pod in every namespace. One compromised Pod can reach the database directly."
+    nodes:
+      - { id: web, label: "web", sub: "shop, compromised", icon: pod, col: 0, row: 0, tone: warning }
+      - { id: api, label: "api", sub: "shop", icon: pod, col: 1, row: 0 }
+      - { id: db, label: "db", sub: "shop, port 5432", icon: database, col: 2, row: 0 }
+      - { id: pay, label: "payments-api", sub: "payments", icon: pod, col: 2, row: 1 }
+    edges:
+      - { from: web, to: api }
+      - { from: api, to: db }
+      - { from: web, to: pay }
+  isolated:
+    title: "With a policy on db"
+    caption: "The policy selects db and allows ingress only from api on 5432. Other Pods are not affected, and other callers of db are dropped."
+    nodes:
+      - { id: web, label: "web", sub: "no policy selects it", icon: pod, col: 0, row: 0 }
+      - { id: api, label: "api", sub: "app=api", icon: pod, col: 1, row: 0, tone: success }
+      - { id: np, label: "NetworkPolicy db-from-api", sub: "selects app=db, Ingress", icon: policy, col: 1, row: 1, tone: primary }
+      - { id: db, label: "db", sub: "isolated for ingress", icon: database, col: 2, row: 0, tone: primary }
+    edges:
+      - { from: web, to: api }
+      - { from: api, to: db, label: "5432" }
+      - { from: np, to: db }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "The cluster firewall"
+      narration: >-
+        Inside a new cluster there is no firewall at all. Every Pod can call every other Pod. Network policies are how
+        you change that, and for the security exam they are among the most frequent tasks.
+      visual:
+        kind: title
+        heading: "Revising Basics of Network Policies"
+        subheading: "From a flat network to least privilege"
+    - id: lateral
+      title: "Flat by default"
+      narration: >-
+        Picture an attacker in the web Pod. The web Pod may call the API, as intended. But it can also call the
+        database directly, and Pods of other teams in other namespaces.
+      visual:
+        kind: diagram
+        diagram: lateral
+        steps:
+          - [web]
+          - [api, db, web-api, api-db]
+          - [pay, web-pay]
+    - id: isolated
+      title: "Select, then allow"
+      narration: >-
+        A policy selects Pods by label, here the database. From that moment the database accepts only what the policy
+        allows, which is the API on one port. The web Pod is not selected by anything, so its own traffic is unchanged.
+      visual:
+        kind: diagram
+        diagram: isolated
+        steps:
+          - [np, db, np-db]
+          - [api, api-db]
+          - [web, web-api]
+    - id: test
+      title: "Test from inside"
+      narration: >-
+        A policy that is accepted is not a policy that works. Test from the Pods. The allowed client connects, and the
+        other one times out.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n shop exec deploy/api -- nc -zv -w 2 db 5432"
+            out: "db (10.96.118.20:5432) open"
+          - cmd: "kubectl -n shop exec deploy/web -- nc -zv -w 2 db 5432"
+            out: "nc: db (10.96.118.20:5432): Operation timed out\ncommand terminated with exit code 1"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Without policies everything is allowed. A policy isolates the Pods it selects, in the direction it names.
+        Policies only allow, and they add up. The network plugin enforces them. And you always test from inside a Pod.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Default: all Pods reach all Pods"
+          - "Selected Pods are isolated, per direction"
+          - "Allow-only and additive: no deny rules"
+          - "Enforced by the CNI plugin"
+          - "Test with exec and a timeout"
+---
+
+## Why revise NetworkPolicies in a security course
+
+"Use Network security policies to restrict cluster level access" is the first line of the CKS curriculum, and
+NetworkPolicy tasks appear in almost every exam. The mechanism is the one from the CKA course (see
+[Network policies](/certs/cka/lessons/cka-network-policy) and
+[Developing network policies](/certs/cka/lessons/cka-developing-network-policies)). The security view adds the
+question behind it: when one Pod is compromised, **what can it reach?** In a cluster without policies the answer is
+"everything": every Pod in every namespace, the node's metadata endpoint (lesson 36), and the internet. Attackers call
+the next step **lateral movement**, and NetworkPolicies are the control that limits it.
+
+This lesson is the recap. The next three go through the structure field by field, default deny with egress, and
+`ipBlock`, ports and protocols.
+
+<KeyIdea>
+Pods are **non-isolated** by default: all traffic in and out is allowed. A NetworkPolicy **selects Pods** and makes
+them isolated for ingress, egress or both; from then on only traffic that **some policy allows** gets through.
+Policies never deny, they only allow, and all policies for a Pod add up.
+</KeyIdea>
+
+## What a NetworkPolicy is
+
+<Diagram id="lateral" />
+
+A NetworkPolicy is a **namespaced** object with three parts: which Pods it applies to, which directions it controls,
+and what it allows.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: db-from-api
+  namespace: shop
+spec:
+  podSelector:              # 1. the Pods this policy applies to (in namespace shop)
+    matchLabels:
+      app: db
+  policyTypes: [Ingress]    # 2. the direction(s) it isolates
+  ingress:                  # 3. what is allowed
+  - from:
+    - podSelector:
+        matchLabels:
+          app: api
+    ports:
+    - protocol: TCP
+      port: 5432
+```
+
+<Diagram id="isolated" />
+
+The rules of the game, all of which exam tasks rely on:
+
+| Rule | Meaning |
+|------|---------|
+| **Default allow** | A Pod that no policy selects accepts and sends everything |
+| **Isolation per direction** | A policy with `Ingress` isolates the selected Pods for incoming traffic only; their outgoing traffic stays open unless a policy with `Egress` also selects them |
+| **Allow-list** | Once isolated, only what is listed in some policy passes |
+| **Additive** | Several policies selecting a Pod are OR-ed. No policy can remove what another allows, and order does not exist |
+| **Both ends count** | A connection from A to B needs A's egress to allow it (if A is egress-isolated) **and** B's ingress to allow it (if B is ingress-isolated) |
+| **Stateful** | Replies on an allowed connection pass automatically. You never write a rule for return traffic |
+| **Namespaced** | A policy selects Pods only in its own namespace. Peers in other namespaces are named with `namespaceSelector` |
+
+## How it is enforced
+
+The API server only stores the object. The **CNI plugin** on each node (Cilium, Calico, and others) watches
+NetworkPolicies and Pods and programs the kernel (eBPF or iptables) to drop what is not allowed.
+
+- **No enforcing plugin, no effect.** With a plugin that does not implement NetworkPolicy (plain Flannel, for
+  example), policies are accepted and silently ignored. The lab and exam clusters use an enforcing CNI.
+- **Enforcement follows labels.** New Pods that match a selector are covered at once; changing a Pod's labels changes
+  which policies apply to it. That makes labels security-relevant: whoever can edit a Pod's labels can move it in or
+  out of a policy.
+- **Dropped means silent.** A blocked connection does not get "connection refused". Packets vanish, and the client
+  waits until its timeout. Always test with one.
+
+<DeepDive title="What NetworkPolicy cannot do">
+- **No explicit deny, no priorities.** "Allow all except X" must be written as an allow with an exception
+  (`ipBlock.except`, lesson 43), and only works for IP ranges. CNI-specific policies (CiliumNetworkPolicy,
+  Calico GlobalNetworkPolicy) and the newer cluster-scoped admin policy APIs add deny rules and precedence.
+- **No cluster-wide scope.** Each namespace needs its own policies. New namespaces start open.
+- **Layers 3 and 4 only**: addresses, ports, protocols. No HTTP methods or paths, no host names. Those need a
+  service mesh or CNI extensions (section 4).
+- **No logging.** There is no standard way to see what a policy dropped; tools such as Hubble (Cilium) fill the gap.
+- **No effect on `hostNetwork` Pods**, and on most plugins none on traffic between a node and its own Pods (kubelet
+  probes keep working).
+- **No encryption and no identity proof.** A policy says who may connect, not that the traffic is confidential.
+  Pod-to-Pod encryption is a separate topic (Cilium, section 4).
+</DeepDive>
+
+## Using it
+
+The Pods in `shop`: `web` (label `app=web`), `api` (`app=api`) and `db` (`app=db`, port 5432), each behind a Service
+of the same name.
+
+<Example title="See the flat network">
+```bash
+kubectl get networkpolicy -A
+# No resources found
+
+kubectl -n shop exec deploy/web -- nc -zv -w 2 db 5432
+# db (10.96.118.20:5432) open                 web can reach the database directly
+
+kubectl -n payments exec deploy/payments-api -- nc -zv -w 2 db.shop 5432
+# db.shop (10.96.118.20:5432) open            so can a Pod from another namespace
+```
+
+`nc -zv -w 2 HOST PORT` opens a TCP connection, reports, and gives up after two seconds. If the image has no `nc`,
+`wget -qO- -T 2 http://HOST:PORT` or `curl -m 2` do the same for HTTP ports.
+</Example>
+
+<Example title="Protect the database">
+```bash
+kubectl apply -f - <<'EOF'
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: db-from-api
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: {app: db}
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels: {app: api}
+    ports:
+    - {protocol: TCP, port: 5432}
+EOF
+
+kubectl -n shop exec deploy/api -- nc -zv -w 2 db 5432
+# db (10.96.118.20:5432) open
+kubectl -n shop exec deploy/web -- nc -zv -w 2 db 5432
+# nc: db (10.96.118.20:5432): Operation timed out
+kubectl -n payments exec deploy/payments-api -- nc -zv -w 2 db.shop 5432
+# nc: db.shop (10.96.118.20:5432): Operation timed out
+```
+
+A `podSelector` in `from` without a `namespaceSelector` means "Pods in the policy's own namespace", so the payments
+Pod is refused even if it carried the label `app=api`.
+</Example>
+
+<Example title="Read what applies to a Pod">
+```bash
+kubectl -n shop get networkpolicy
+# NAME          POD-SELECTOR   AGE
+# db-from-api   app=db         2m
+
+kubectl -n shop describe networkpolicy db-from-api
+# Spec:
+#   PodSelector:     app=db
+#   Allowing ingress traffic:
+#     To Port: 5432/TCP
+#     From:
+#       PodSelector: app=api
+#   Not affecting egress traffic
+#   Policy Types: Ingress
+
+kubectl -n shop get pods -l app=db --show-labels
+# db-0   1/1   Running   0   2d   app=db,...
+```
+
+To answer "which policies affect this Pod?", compare the Pod's labels with the `POD-SELECTOR` column of every policy
+in its namespace. An empty selector (`<none>`) matches all Pods.
+</Example>
+
+## Tricks
+
+<Trick title="Check labels before you write selectors">
+`kubectl get pods --show-labels` and `kubectl get ns --show-labels` first. Most broken policies select nothing
+because of a label typo (`app: API`, `role` instead of `app`). A policy that selects no Pods is valid YAML and
+protects nothing.
+</Trick>
+
+<Trick title="Start from the docs example">
+There is no `kubectl create networkpolicy`. The Network Policies concept page has a complete example with ingress,
+egress, all three peer types and ports: copy it and delete what you do not need. Deleting is faster and safer than
+typing nested lists.
+</Trick>
+
+## Common mistakes
+
+- **Assuming a namespace is protected** because a policy exists in it. Only Pods matched by a `podSelector` are.
+- **Expecting a deny rule or an order.** Policies only add allows.
+- **Forgetting the other end**: with egress isolation on the client, the server-side ingress rule alone is not
+  enough.
+- **Testing without a timeout**, then waiting on a hanging command.
+- **Selectors that match nothing** because of label typos.
+- **Believing `podSelector` in `from` reaches other namespaces.** It does not without a `namespaceSelector`.
+- **Relying on policies with a CNI that does not enforce them.**
+
+## Recap
+
+- Default: **everything is allowed**. Policies isolate the Pods they select, per direction.
+- Policies are **allow-lists** and **additive**; replies are automatic; both ends must permit a connection.
+- The **CNI plugin** enforces. Dropped traffic times out silently.
+- Limits: no deny, no cluster scope, no layer 7, no `hostNetwork` Pods.
+- Always **test from inside Pods**, the allowed case and the blocked case.
+
+Next, **Structure of Network Policy**: every field of the spec and how selectors combine.

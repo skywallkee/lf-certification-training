@@ -1,0 +1,398 @@
+---
+id: cks-default-deny-and-egress-policies
+section: cluster-setup
+title: "Default deny and egress policies"
+summary: "Turn a namespace from allow-all into deny-all with one policy, then open only what the workloads need: DNS first, then each connection on both its egress and its ingress side. Includes the tests that prove each step."
+minutes: 16
+competencies:
+  - cks/cluster-setup/network-security-policies-restrict-cluster
+docs:
+  - title: "Kubernetes docs: Network Policies (default policies)"
+    url: https://kubernetes.io/docs/concepts/services-networking/network-policies/#default-policies
+  - title: "Kubernetes docs: Declare Network Policy"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/declare-network-policy/
+  - title: "Kubernetes docs: DNS for Services and Pods"
+    url: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/
+diagrams:
+  deny:
+    title: "Default deny, then allow"
+    caption: "One policy with an empty selector and no rules isolates every Pod in both directions. Further policies add the few connections that are needed."
+    nodes:
+      - { id: deny, label: "default-deny-all", sub: "podSelector {}, no rules", icon: policy, col: 0, row: 0, tone: warning }
+      - { id: dns, label: "allow-dns", sub: "egress to kube-dns, port 53", icon: dns, col: 1, row: 0, tone: success }
+      - { id: app, label: "allow web to api", sub: "egress on web, ingress on api", icon: policy, col: 2, row: 0, tone: success }
+      - { id: pods, label: "Pods in shop", sub: "isolated, then least privilege", icon: pod, col: 1, row: 1, tone: primary }
+    edges:
+      - { from: deny, to: pods }
+      - { from: dns, to: pods }
+      - { from: app, to: pods }
+  both-sides:
+    title: "A connection needs both sides"
+    caption: "In a default-deny namespace the client's egress and the server's ingress must each allow the connection. Replies need no rule."
+    nodes:
+      - { id: web, label: "web", sub: "egress: to app=api, 8080", icon: pod, col: 0, row: 0, tone: primary }
+      - { id: api, label: "api", sub: "ingress: from app=web, 8080", icon: pod, col: 2, row: 0, tone: primary }
+      - { id: dns, label: "CoreDNS", sub: "kube-system, UDP and TCP 53", icon: dns, col: 0, row: 1 }
+    edges:
+      - { from: web, to: api, label: "8080" }
+      - { from: web, to: dns, label: "53" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Start from nothing"
+      narration: >-
+        Protecting one Pod at a time leaves everything else open. The safer design starts from the other end. Deny
+        everything in the namespace, then allow what each workload really needs.
+      visual:
+        kind: title
+        heading: "Default deny and egress policies"
+        subheading: "Deny all, then open the minimum"
+    - id: deny
+      title: "Three layers"
+      narration: >-
+        The first policy selects every Pod and allows nothing, in both directions. The second gives the Pods their name
+        resolution back. Then one small policy per connection opens the application's own paths.
+      visual:
+        kind: diagram
+        diagram: deny
+        steps:
+          - [deny, pods, deny-pods]
+          - [dns, dns-pods]
+          - [app, app-pods]
+    - id: apply
+      title: "Deny, and watch it bite"
+      narration: >-
+        Apply the default deny and test at once. Even the lookup of a Service name fails now, because DNS is egress
+        traffic too.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n shop get networkpolicy"
+            out: "NAME               POD-SELECTOR   AGE\ndefault-deny-all   <none>         10s"
+          - cmd: "kubectl -n shop exec deploy/web -- nslookup api"
+            out: ";; connection timed out; no servers could be reached\ncommand terminated with exit code 1"
+    - id: both
+      title: "Both sides, and DNS"
+      narration: >-
+        Now open the path from web to the API. The web Pod needs an egress rule to the API. The API needs an ingress
+        rule from web. And web needs egress to the cluster DNS on port fifty three.
+      visual:
+        kind: diagram
+        diagram: both-sides
+        steps:
+          - [web, api, web-api]
+          - [api]
+          - [dns, web-dns]
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A default deny policy has an empty pod selector, both policy types and no rules. Allow DNS next, on UDP and
+        TCP. Every connection inside the namespace needs an egress rule and an ingress rule. Replies are automatic.
+        And each step gets a test.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "podSelector: {} + policyTypes [Ingress, Egress] + no rules"
+          - "DNS: egress to kube-dns, UDP and TCP 53"
+          - "Client egress AND server ingress"
+          - "Replies need no rule"
+          - "Test after every policy"
+---
+
+## Why default deny
+
+The policy in lesson 40 protected the database and left `web`, `api` and every future Pod wide open. That approach
+(protect what you remember to protect) fails silently: a new Deployment arrives without a policy and is reachable
+from everywhere. **Default deny** turns it around. One policy isolates every Pod in the namespace, present and
+future; anything that should work must be allowed on purpose. It is the network form of least privilege, and "create a
+default deny policy for namespace X, then allow Y" is the single most common NetworkPolicy task in the exam.
+
+Egress matters as much as ingress here. Ingress rules protect your Pods from others; **egress rules limit what a
+compromised Pod can do next**: reach the metadata endpoint, scan other namespaces, download tools, or send data out.
+
+<KeyIdea>
+A policy with **`podSelector: {}`**, both **`policyTypes`** and **no rules** denies all traffic for every Pod in the
+namespace. Then add allows: **DNS egress first** (nothing resolves names without it), and for each connection an
+**egress rule on the client** and an **ingress rule on the server**.
+</KeyIdea>
+
+## What the default policies look like
+
+<Diagram id="deny" />
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+```
+
+That is the whole object: no `ingress`, no `egress`. The variants:
+
+| Goal | `policyTypes` | Rules |
+|------|---------------|-------|
+| Deny all ingress | `[Ingress]` | none |
+| Deny all egress | `[Egress]` | none |
+| Deny both | `[Ingress, Egress]` | none |
+| Allow all ingress (explicitly) | `[Ingress]` | `ingress: [{}]` |
+| Allow all egress (explicitly) | `[Egress]` | `egress: [{}]` |
+
+For "deny all egress" the `policyTypes` line is essential: without it, a policy with no `egress` section is treated
+as ingress-only (lesson 41).
+
+## How to open what is needed
+
+Because policies add up, the deny policy stays in place and every allow is its own small policy. Deleting one allow
+then removes exactly one path.
+
+**1. DNS.** Pods resolve Service names through CoreDNS in `kube-system`. That is egress traffic from your Pods to
+port 53, over **UDP and TCP** (TCP is used for large answers).
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    ports:
+    - {protocol: UDP, port: 53}
+    - {protocol: TCP, port: 53}
+```
+
+**2. Each application path, on both sides.**
+
+<Diagram id="both-sides" />
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-to-api-egress
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: {app: web}
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - podSelector:
+        matchLabels: {app: api}
+    ports:
+    - {protocol: TCP, port: 8080}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-from-web-ingress
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: {app: api}
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels: {app: web}
+    ports:
+    - {protocol: TCP, port: 8080}
+```
+
+The reply packets of that connection need no rule in either direction: enforcement is stateful.
+
+**3. Traffic from outside the namespace**, for example the Ingress controller reaching `web`:
+
+```yaml
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress-nginx
+    ports:
+    - {protocol: TCP, port: 80}
+```
+
+<DeepDive title="Details that decide whether it works">
+- **Connections across namespaces need both namespaces to agree.** If `payments` is default-deny as well, a call
+  from `shop` to `payments` needs an egress rule in `shop` and an ingress rule in `payments`.
+- **Egress to a Service is egress to its Pods.** Select the backend Pods and their container port, not the Service
+  name or its port.
+- **Egress to the API server** (operators, controllers, anything using a ServiceAccount token): the API server is
+  not a Pod. Allow it by `ipBlock` with the control plane node's address and port 6443. On Cilium, where `ipBlock`
+  does not match node addresses by default, use its own policy type with `toEntities: [kube-apiserver]`.
+- **External egress** uses `ipBlock` (lesson 43). Remember the metadata exception from lesson 36 whenever you write
+  `0.0.0.0/0`.
+- **Kubelet probes** keep working on the common plugins: traffic from a node to the Pods on it is not subject to
+  the Pods' ingress policy.
+- **NodeLocal DNSCache** changes the DNS destination to a link-local address on the node (`169.254.20.10`). On such
+  clusters the DNS rule needs an `ipBlock` for that address instead of, or in addition to, the kube-dns selector.
+- **Every namespace needs its own default deny.** NetworkPolicy has no cluster scope. Add the policy as part of
+  namespace creation, and be careful in `kube-system`: denying there without the right allows cuts off DNS, the CNI
+  and other add-ons for the whole cluster.
+- **Order of rollout on a live namespace**: write and apply the allows first, then the default deny. On an exam task
+  the order does not matter, the end state does.
+</DeepDive>
+
+## Using it
+
+<Example title="Default deny for a namespace">
+```bash
+kubectl apply -f - <<'EOF'
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+EOF
+
+kubectl -n shop describe networkpolicy default-deny-all
+# Spec:
+#   PodSelector:     <none> (Allowing the specific traffic to all pods in this namespace)
+#   Allowing ingress traffic:
+#     <none> (Selected pods are isolated for ingress connectivity)
+#   Allowing egress traffic:
+#     <none> (Selected pods are isolated for egress connectivity)
+#   Policy Types: Ingress, Egress
+
+kubectl -n shop exec deploy/web -- nc -zv -w 2 api 8080
+# nc: bad address 'api'                        even the name lookup fails now
+```
+
+Both "isolated" lines must appear. If `describe` says "Not affecting egress traffic", `Egress` is missing from
+`policyTypes`.
+</Example>
+
+<Example title="Give DNS back, and prove it">
+```bash
+kubectl -n kube-system get pods -l k8s-app=kube-dns --show-labels | head -2
+# NAME                       READY   STATUS    RESTARTS   AGE   LABELS
+# coredns-6d4b75cb6d-8xk2p   1/1     Running   0          3d    k8s-app=kube-dns,pod-template-hash=6d4b75cb6d
+
+kubectl apply -f allow-dns.yaml               # the allow-dns policy from above
+
+kubectl -n shop exec deploy/web -- nslookup api
+# Name:      api.shop.svc.cluster.local
+# Address 1: 10.96.77.5
+
+kubectl -n shop exec deploy/web -- nc -zv -w 2 api 8080
+# nc: api (10.96.77.5:8080): Operation timed out      resolves, but still blocked
+```
+
+The name resolves and the connection is still denied: exactly the intended state after step one.
+</Example>
+
+<Example title="Open web to api on both sides">
+```bash
+kubectl apply -f web-to-api.yaml              # the two policies from above
+
+kubectl -n shop exec deploy/web -- nc -zv -w 2 api 8080
+# api (10.96.77.5:8080) open
+kubectl -n shop exec deploy/web -- nc -zv -w 2 db 5432
+# nc: db (10.96.118.20:5432): Operation timed out      web has no path to db
+kubectl -n shop exec deploy/api -- nc -zv -w 2 db 5432
+# nc: db (10.96.118.20:5432): Operation timed out      api to db is the next pair to write
+
+kubectl -n shop get networkpolicy
+# NAME                   POD-SELECTOR   AGE
+# allow-dns              <none>         3m
+# api-from-web-ingress   app=api        40s
+# default-deny-all       <none>         5m
+# web-to-api-egress      app=web        40s
+```
+
+If only one of the two policies is applied, the connection still times out. When a path does not open, ask "which
+side is missing?" before changing selectors.
+</Example>
+
+<Example title="Egress-only task: a Pod may talk to one destination">
+A task: Pods labelled `app=report` in namespace `reports` may only connect to Pods `app=db` in namespace `shop` on
+TCP 5432, and resolve DNS. Nothing else.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: report-egress
+  namespace: reports
+spec:
+  podSelector:
+    matchLabels: {app: report}
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: shop}
+      podSelector:
+        matchLabels: {app: db}
+    ports:
+    - {protocol: TCP, port: 5432}
+  - to:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: kube-system}
+      podSelector:
+        matchLabels: {k8s-app: kube-dns}
+    ports:
+    - {protocol: UDP, port: 53}
+    - {protocol: TCP, port: 53}
+```
+
+Two rules, because the peers have different ports. Whether `db` accepts the connection depends on the ingress
+policies in `shop`: test, and add the ingress side there if the task's scope includes it.
+</Example>
+
+## Tricks
+
+<Trick title="The default deny policy is in the docs, word for word">
+Search the Network Policies page for "Default deny all ingress and all egress traffic". The five-line spec is there
+to copy; you only add the namespace. The same section has the allow-all variants.
+</Trick>
+
+<Trick title="Debug in layers">
+When a connection fails in a default-deny namespace, test in this order: name resolution (`nslookup`), then the
+connection by IP (`nc -zv -w 2 <pod-ip> <port>`), then by Service name. A failing lookup means the DNS rule; a
+resolving name with a timeout means an egress or ingress rule, or the wrong (Service instead of Pod) port.
+</Trick>
+
+## Common mistakes
+
+- **Forgetting DNS** after denying egress. Everything that uses names breaks, and the symptom looks like "the app
+  is down".
+- **Only UDP 53.** Add TCP 53 too.
+- **Only one side** of an in-namespace connection.
+- **No `Egress` in `policyTypes`** of a deny-egress policy: it denies nothing.
+- **Editing the deny policy to add allows.** Keep it pure and add separate policies.
+- **Service port instead of container port** in the allow rule.
+- **Applying default deny to `kube-system`** without preparation.
+- **Assuming other namespaces inherit it.**
+
+## Recap
+
+- **Default deny**: `podSelector: {}`, `policyTypes: [Ingress, Egress]`, no rules. One per namespace.
+- **Allow DNS** egress to `k8s-app=kube-dns` in `kube-system`, UDP and TCP 53.
+- **Each path**: egress rule on the client, ingress rule on the server; replies are automatic.
+- Keep allows as **separate small policies**; test after each one.
+- Egress rules are what contain a compromised Pod.
+
+Next, **Network Policies - Except & Port & Protocol**: address ranges with exceptions, port ranges and protocols.
