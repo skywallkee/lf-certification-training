@@ -1,0 +1,183 @@
+id: cks-investigating-compromised-replica
+title: "The replica that mines"
+summary: "Falco keeps reporting one web replica reading /etc/shadow from a program hidden in /tmp. Find the Pod, take it out of service without losing capacity, cut it off the network, and keep the evidence before anyone deletes it."
+lessons: [cks-investigating-a-compromised-workload, cks-attack-phases-and-behavioural-analytics]
+competencies:
+  - cks/monitoring-logging-runtime-security/investigate-identify-phases-attack-bad
+  - cks/monitoring-logging-runtime-security/detect-threats-physical-infrastructure-apps
+type: fix
+level: 3
+minutes: 35
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+    cni: cilium
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Network Policies"
+    url: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+  - title: "Kubernetes docs: Labels and Selectors"
+    url: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/
+
+scenario: |
+  The Deployment `web` in namespace `shop` runs 3 replicas on `node01` behind the Service `web` (port 80 to
+  8080). Falco runs on `node01` (unit `falco-modern-bpf`) and reports a program reading `/etc/shadow` in one of
+  the replicas, every few seconds. The CNI enforces NetworkPolicies.
+
+  Larkspur's incident runbook: identify, isolate without deleting, keep the evidence, then decide. From the
+  workstation, `ssh node01` and use `sudo`; `crictl` is on the node.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: web, namespace: shop }
+  spec:
+    replicas: 3
+    selector: { matchLabels: { app: web } }
+    template:
+      metadata: { labels: { app: web } }
+      spec:
+        containers:
+          - name: web
+            image: busybox:1.37
+            command: [sh, -c, "mkdir -p /www && echo larkspur > /www/index.html && exec httpd -f -p 8080 -h /www"]
+            ports: [{ containerPort: 8080 }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: web, namespace: shop }
+  spec:
+    selector: { app: web }
+    ports: [{ port: 80, targetPort: 8080 }]
+
+setup: |
+  kubectl -n shop rollout status deployment web --timeout=180s
+  pod=$(kubectl -n shop get pods -l app=web -o name | shuf -n1 | cut -d/ -f2)
+  mkdir -p /var/lab && echo "$pod" > /var/lab/compromised
+  kubectl -n shop exec "$pod" -- sh -c 'mkdir -p /tmp/.cache && printf "#!/bin/sh\n# pool.example:3333\nwhile true; do cat /etc/shadow >/dev/null; sleep 3; done\n" > /tmp/.cache/kworker && chmod +x /tmp/.cache/kworker'
+  kubectl -n shop exec "$pod" -- sh -c 'nohup /tmp/.cache/kworker >/dev/null 2>&1 &'
+  kubectl -n shop exec "$pod" -- sha256sum /tmp/.cache/kworker | cut -d' ' -f1 > /var/lab/kworker.sum
+  ssh node01 'systemctl start falco'
+
+tasks:
+  - id: isolate
+    title: Out of service, still running
+    weight: 35
+    goal: |
+      Take the compromised Pod out of the Deployment and the Service, without deleting or restarting it: it must
+      keep running, with the label `quarantine=true`. The Deployment must be back to 3 ready replicas.
+    hints:
+      - "Falco's alerts carry the container ID: `sudo journalctl -u falco-modern-bpf --no-pager | grep shadow | tail -3`; `sudo crictl inspect <id> | grep io.kubernetes.pod.name` turns it into a Pod."
+      - "A Pod that loses the label its ReplicaSet and Service select on is no longer theirs; the ReplicaSet starts a replacement."
+      - "`kubectl -n shop label pod <pod> app- quarantine=true`"
+    checks:
+      - id: quarantined
+        description: The compromised Pod runs with quarantine=true, without app=web, and web has 3 ready replicas again
+        wait: 60s
+        script: |
+          pod=$(cat /var/lab/compromised)
+          phase=$(kubectl -n shop get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+          [ "$phase" = Running ] || { echo "the compromised Pod is gone or not running: keep it for the investigation"; exit 1; }
+          [ "$(kubectl -n shop get pod "$pod" -o jsonpath='{.status.containerStatuses[0].restartCount}')" = 0 ] || { echo "the compromised Pod was restarted"; exit 1; }
+          [ "$(kubectl -n shop get pod "$pod" -o jsonpath='{.metadata.labels.quarantine}')" = true ] || { echo "the compromised Pod has no label quarantine=true"; exit 1; }
+          [ -z "$(kubectl -n shop get pod "$pod" -o jsonpath='{.metadata.labels.app}')" ] || { echo "the compromised Pod still has the label app, so the Service still sends it traffic"; exit 1; }
+          [ "$(kubectl -n shop get deploy web -o jsonpath='{.status.readyReplicas}')" = 3 ] || { echo "web does not have 3 ready replicas"; exit 1; }
+
+  - id: cut-off
+    title: No traffic in or out
+    weight: 35
+    goal: |
+      Create a NetworkPolicy `quarantine` in `shop` that cuts every Pod labelled `quarantine=true` off the
+      network, in both directions.
+    hints:
+      - "A policy that lists a policy type and has no rules for it allows nothing in that direction."
+      - "`podSelector: {matchLabels: {quarantine: \"true\"}}` with `policyTypes: [Ingress, Egress]` and no `ingress` or `egress` rules."
+      - "Test from a healthy replica: `kubectl -n shop exec <healthy> -- wget -qO- -T 2 <quarantined-ip>:8080` must time out."
+    checks:
+      - id: no-traffic
+        description: A healthy replica cannot reach the quarantined Pod, and the quarantined Pod cannot reach a healthy one
+        wait: 60s
+        script: |
+          pod=$(cat /var/lab/compromised)
+          kubectl -n shop get networkpolicy quarantine >/dev/null 2>&1 || { echo "no NetworkPolicy quarantine in shop"; exit 1; }
+          healthy=$(kubectl -n shop get pods -l app=web --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+          [ -n "$healthy" ] && [ "$healthy" != "$pod" ] || { echo "no healthy web replica to test from (is the compromised Pod still labelled app=web?)"; exit 1; }
+          qip=$(kubectl -n shop get pod "$pod" -o jsonpath='{.status.podIP}')
+          hip=$(kubectl -n shop get pod "$healthy" -o jsonpath='{.status.podIP}')
+          kubectl -n shop exec "$healthy" -- wget -qO- -T 3 "http://127.0.0.1:8080/" >/dev/null || { echo "the healthy replica does not answer itself"; exit 1; }
+          if kubectl -n shop exec "$healthy" -- wget -qO- -T 3 "http://$qip:8080/" >/dev/null 2>&1; then echo "a healthy replica still reaches the quarantined Pod"; exit 1; fi
+          if kubectl -n shop exec "$pod" -- wget -qO- -T 3 "http://$hip:8080/" >/dev/null 2>&1; then echo "the quarantined Pod still reaches other Pods"; exit 1; fi
+          true
+
+  - id: evidence
+    title: Keep the evidence
+    weight: 30
+    goal: |
+      Before anything is deleted: copy the hidden program the alerts point to, from the running container, to
+      `/opt/evidence/kworker` on `node01`, and save the compromised Pod's manifest to
+      `/home/candidate/evidence/pod.yaml` on the workstation.
+    hints:
+      - "The node sees the container's files under `/proc/<pid>/root/` of any of its processes; `crictl inspect -o go-template --template '{{.info.pid}}' <id>` gives the main process."
+      - "The program is the parent of the `cat` that reads `/etc/shadow`; `ps -ef --forest` or the alert's `proc.pcmdline` show its path."
+      - "`sudo mkdir -p /opt/evidence && sudo cp /proc/<pid>/root/tmp/.cache/kworker /opt/evidence/`; `kubectl -n shop get pod <pod> -o yaml > ~/evidence/pod.yaml`."
+    checks:
+      - id: binary-kept
+        description: /opt/evidence/kworker on node01 is the dropped program
+        script: |
+          got=$(ssh node01 'sha256sum /opt/evidence/kworker 2>/dev/null' | cut -d' ' -f1)
+          [ -n "$got" ] || { echo "/opt/evidence/kworker is missing on node01"; exit 1; }
+          [ "$got" = "$(cat /var/lab/kworker.sum)" ] || { echo "/opt/evidence/kworker is not the program from the container"; exit 1; }
+      - id: manifest-kept
+        runIn: workstation
+        description: ~/evidence/pod.yaml is the manifest of a Pod of web
+        script: |
+          f=/home/candidate/evidence/pod.yaml
+          [ -s "$f" ] || { echo "$f is missing or empty"; exit 1; }
+          grep -qE '^kind: Pod$' "$f" && grep -qE '^  name: web-' "$f" || { echo "$f is not the manifest of a web Pod"; exit 1; }
+
+solution: |
+  # The alerts name the program (parent of cat); its cgroup names the container.
+  ssh node01 'sudo journalctl -u falco-modern-bpf --no-pager | grep /etc/shadow | tail -2'
+  kpid=$(ssh node01 "pgrep -f 'tmp/[.]cache/kworker' | head -1")
+  cid=$(ssh node01 "grep -oE '[0-9a-f]{64}' /proc/$kpid/cgroup | head -1")
+  pod=$(ssh node01 "sudo crictl inspect -o go-template --template '{{index .status.labels \"io.kubernetes.pod.name\"}}' $cid")
+  pid=$(ssh node01 "sudo crictl inspect -o go-template --template '{{.info.pid}}' $cid")
+  ssh node01 "sudo mkdir -p /opt/evidence && sudo cp /proc/$pid/root/tmp/.cache/kworker /opt/evidence/kworker"
+  mkdir -p ~/evidence && kubectl -n shop get pod "$pod" -o yaml > ~/evidence/pod.yaml
+  kubectl -n shop label pod "$pod" app- quarantine=true
+  kubectl apply -f - <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: quarantine, namespace: shop }
+  spec:
+    podSelector: { matchLabels: { quarantine: "true" } }
+    policyTypes: [Ingress, Egress]
+  YAML
+  kubectl -n shop rollout status deployment web --timeout=120s
+
+wrong:
+  - title: Deleted straight away
+    fails: quarantined
+    script: |
+      kubectl -n shop delete pods -l app=web --wait=false
+  - title: Ingress cut, egress left open
+    fails: no-traffic
+    script: |
+      kpid=$(ssh node01 "pgrep -f 'tmp/[.]cache/kworker' | head -1")
+      cid=$(ssh node01 "grep -oE '[0-9a-f]{64}' /proc/$kpid/cgroup | head -1")
+      pod=$(ssh node01 "sudo crictl inspect -o go-template --template '{{index .status.labels \"io.kubernetes.pod.name\"}}' $cid")
+      kubectl -n shop label pod "$pod" app- quarantine=true
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: quarantine, namespace: shop }
+      spec:
+        podSelector: { matchLabels: { quarantine: "true" } }
+        policyTypes: [Ingress]
+      YAML
