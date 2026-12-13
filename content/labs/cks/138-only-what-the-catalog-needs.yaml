@@ -1,0 +1,135 @@
+id: cks-minimal-images-only-what-the-catalog-needs
+title: "Only what the catalog needs"
+summary: "The catalog image ships its build script and raw product data next to the web server. Turn the build into a multi-stage one so that only the generated pages reach the final image, push it to the lab registry, and run it in the cluster pinned by digest."
+lessons: [cks-minimal-base-images, cks-dockerfile-security-best-practices]
+competencies:
+  - cks/supply-chain-security/minimize-base-image-footprint
+type: fix
+level: 3
+minutes: 30
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [busybox:1.37, nginx:1.29-alpine, registry:3.1.4]
+docs:
+  - title: "Kubernetes docs: Images (image names and digests)"
+    url: https://kubernetes.io/docs/concepts/containers/images/#image-names
+
+scenario: |
+  Larkspur Outfitters' catalog is a set of static pages generated from a CSV file at build time. The build context
+  is `/home/candidate/catalog` on `node01` (`ssh node01`, `sudo docker ...`; Docker is running and already holds
+  `busybox:1.37` and `nginx:1.29-alpine`). Today the image is built in one stage: the build script and the raw CSV
+  (with purchase prices that must not be public) end up in the image the shop serves.
+
+  In-house images live in the lab registry `registry:5000` (plain HTTP; `crane` on the workstation talks to it with
+  `--insecure`).
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+
+setup: |
+  ssh node01 'set -e
+    systemctl start docker
+    for i in busybox:1.37 nginx:1.29-alpine; do
+      ctr -n k8s.io images export /tmp/i.tar docker.io/library/$i && docker load -q -i /tmp/i.tar && rm -f /tmp/i.tar
+    done
+    mkdir -p /home/candidate/catalog'
+  ssh node01 'cat > /home/candidate/catalog/products.csv' <<'CSV'
+  sku,name,price,purchase_price
+  TNT-2P,Two-person tent,189.00,71.40
+  BAG-3S,Three-season sleeping bag,129.00,44.10
+  STV-01,Camping stove,59.00,18.75
+  CSV
+  ssh node01 'cat > /home/candidate/catalog/build.sh' <<'SCRIPT'
+  #!/bin/sh
+  # build.sh <csv> <output dir>: one public page from the product list (sku, name, price only)
+  set -e
+  mkdir -p "$2"
+  { echo "<h1>Larkspur catalog</h1><ul>"
+    awk -F, 'NR > 1 { printf "<li>%s: %s, %s EUR</li>\n", $1, $2, $3 }' "$1"
+    echo "</ul>"; } > "$2/index.html"
+  SCRIPT
+  ssh node01 'cat > /home/candidate/catalog/Dockerfile' <<'DOCKERFILE'
+  FROM nginx:1.29-alpine
+  COPY build.sh products.csv /src/
+  RUN sh /src/build.sh /src/products.csv /usr/share/nginx/html
+  DOCKERFILE
+  ssh node01 'chown -R candidate: /home/candidate/catalog'
+
+tasks:
+  - id: multistage
+    title: A multi-stage build
+    weight: 60
+    goal: |
+      Rewrite the Dockerfile as a multi-stage build: generate the pages in a stage based on `busybox:1.37`, and copy
+      only the generated `index.html` into a final stage based on `nginx:1.29-alpine`. Build it as
+      `registry:5000/larkspur/catalog:3` and push it. The final image must not contain `build.sh` or the CSV.
+    hints:
+      - "`FROM busybox:1.37 AS build` ... `FROM nginx:1.29-alpine` ... `COPY --from=build <dir> /usr/share/nginx/html/`. Only the last stage becomes the image."
+      - "In the build stage: `WORKDIR /src`, `COPY build.sh products.csv ./`, `RUN sh build.sh products.csv /out`."
+      - "`sudo docker build -t registry:5000/larkspur/catalog:3 /home/candidate/catalog && sudo docker push registry:5000/larkspur/catalog:3`; check with `crane export --insecure registry:5000/larkspur/catalog:3 - | tar -t | grep -E 'src|csv'` (nothing)."
+    checks:
+      - id: pushed-slim
+        description: registry:5000/larkspur/catalog:3 serves pages but holds neither build.sh nor the CSV
+        script: |
+          crane manifest --insecure registry:5000/larkspur/catalog:3 >/dev/null 2>&1 || { echo "registry:5000/larkspur/catalog:3 is not in the registry"; exit 1; }
+          files=$(crane export --insecure registry:5000/larkspur/catalog:3 - | tar -t)
+          if echo "$files" | grep -Eq '(^|/)(build\.sh|products\.csv)$'; then echo "the image still contains: $(echo "$files" | grep -E '(build\.sh|products\.csv)$' | tr '\n' ' ')"; exit 1; fi
+          echo "$files" | grep -Eq '^(\./)?usr/share/nginx/html/index\.html$' || { echo "the image has no /usr/share/nginx/html/index.html"; exit 1; }
+          crane export --insecure registry:5000/larkspur/catalog:3 - | tar -xO usr/share/nginx/html/index.html 2>/dev/null | grep -q 'Two-person tent' || { echo "index.html in the image is not the generated catalog"; exit 1; }
+          if crane export --insecure registry:5000/larkspur/catalog:3 - | tar -xO usr/share/nginx/html/index.html 2>/dev/null | grep -q '71.40'; then echo "the page leaks purchase prices"; exit 1; fi
+          crane config --insecure registry:5000/larkspur/catalog:3 | jq -e '[.history[]?.created_by // ""] | any(test("nginx"; "i"))' >/dev/null || { echo "the final stage is not based on nginx:1.29-alpine"; exit 1; }
+
+  - id: digest
+    title: Deployed by digest
+    weight: 40
+    goal: |
+      Run the image in `shop` as the Deployment `catalog` (1 replica), referenced by its digest in the registry (not
+      only by the tag), and keep it serving the catalog on port 80.
+    hints:
+      - "`crane digest --insecure registry:5000/larkspur/catalog:3` prints the digest of the pushed manifest."
+      - "An image reference by digest is `registry:5000/larkspur/catalog@sha256:<digest>` (a tag in front of `@` is allowed and ignored for the pull)."
+      - "`kubectl -n shop create deployment catalog --image=registry:5000/larkspur/catalog@$(crane digest --insecure registry:5000/larkspur/catalog:3) --port=80`."
+    checks:
+      - id: by-digest
+        description: catalog runs registry:5000/larkspur/catalog by the digest of tag 3 and serves the page
+        wait: 60s
+        script: |
+          d=$(crane digest --insecure registry:5000/larkspur/catalog:3 2>/dev/null) || { echo "registry:5000/larkspur/catalog:3 is not in the registry"; exit 1; }
+          img=$(kubectl -n shop get deploy catalog -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)
+          echo "$img" | grep -Eq "^registry:5000/larkspur/catalog(:[A-Za-z0-9._-]+)?@$d\$" || { echo "catalog's image is '${img:-none}', not registry:5000/larkspur/catalog@$d"; exit 1; }
+          kubectl -n shop rollout status deploy/catalog --timeout=10s >/dev/null || { echo "catalog's Pod does not start"; exit 1; }
+          kubectl -n shop exec deploy/catalog -- wget -q -T 3 -O- http://127.0.0.1/ | grep -q 'Larkspur catalog' || { echo "catalog does not serve the page"; exit 1; }
+
+solutions:
+  - title: Two stages, push, deploy by digest
+    script: |
+      ssh node01 'cat > /home/candidate/catalog/Dockerfile' <<'DOCKERFILE'
+      FROM busybox:1.37 AS build
+      WORKDIR /src
+      COPY build.sh products.csv ./
+      RUN sh build.sh products.csv /out
+
+      FROM nginx:1.29-alpine
+      COPY --from=build /out/index.html /usr/share/nginx/html/index.html
+      DOCKERFILE
+      ssh node01 'sudo docker build -q -t registry:5000/larkspur/catalog:3 /home/candidate/catalog && sudo docker push -q registry:5000/larkspur/catalog:3'
+      d=$(crane digest --insecure registry:5000/larkspur/catalog:3)
+      kubectl -n shop create deployment catalog --image=registry:5000/larkspur/catalog@$d --port=80
+      kubectl -n shop rollout status deployment catalog --timeout=120s
+
+wrong:
+  - title: The single-stage image pushed as it was
+    fails: pushed-slim
+    script: |
+      ssh node01 'sudo docker build -q -t registry:5000/larkspur/catalog:3 /home/candidate/catalog && sudo docker push -q registry:5000/larkspur/catalog:3'
+  - title: Multi-stage image, deployed by tag only
+    fails: by-digest
+    script: |
+      ssh node01 'printf "FROM busybox:1.37 AS build\nWORKDIR /src\nCOPY build.sh products.csv ./\nRUN sh build.sh products.csv /out\nFROM nginx:1.29-alpine\nCOPY --from=build /out/index.html /usr/share/nginx/html/index.html\n" > /home/candidate/catalog/Dockerfile'
+      ssh node01 'sudo docker build -q -t registry:5000/larkspur/catalog:3 /home/candidate/catalog && sudo docker push -q registry:5000/larkspur/catalog:3'
+      kubectl -n shop create deployment catalog --image=registry:5000/larkspur/catalog:3 --port=80

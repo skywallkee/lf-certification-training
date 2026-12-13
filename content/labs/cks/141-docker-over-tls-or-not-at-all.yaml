@@ -1,0 +1,139 @@
+id: cks-docker-tls-docker-over-tls-or-not-at-all
+title: "Docker over TLS, or not at all"
+summary: "The build node's Docker API listens on TCP 2375 without TLS: anyone on the network is root on that node. Build a small CA, give dockerd a server certificate and an administrator a client certificate, and move the API to 2376 with mutual TLS only."
+lessons: [cks-docker-daemon-socket-on-tls, cks-protecting-docker-daemon-socket]
+competencies:
+  - cks/system-hardening/minimize-external-access-network
+type: fix
+level: 3
+minutes: 30
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Certificates (openssl)"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/certificates/#openssl
+
+scenario: |
+  To let the CI server build images remotely, someone exposed Docker on `node01` over TCP: a systemd drop-in in
+  `/etc/systemd/system/docker.service.d/` adds `-H tcp://0.0.0.0:2375 --tls=false` to `dockerd`. Anyone who can
+  reach the node can now run a privileged container on it.
+
+  Remote access must stay possible, but only for clients that present a certificate from Larkspur's own Docker CA:
+
+  - CA and keys in `/etc/docker/tls/` on `node01`: `ca.pem` (CA certificate), `server-cert.pem` and `server-key.pem`
+    (for dockerd), `cert.pem` and `key.pem` (the administrator's client pair). Keep `ca-key.pem` there too.
+  - The server certificate must be valid for the name `node01` (clients connect to `tcp://node01:2376`).
+
+  `openssl` is on the workstation; the node may not have it. Work on the node with `ssh node01` and `sudo`.
+
+setup: |
+  ssh node01 'set -e
+    mkdir -p /etc/systemd/system/docker.service.d
+    l=$(systemctl cat docker.service | grep "^ExecStart=/" | tail -1)
+    printf "[Service]\nExecStart=\n%s -H tcp://0.0.0.0:2375 --tls=false\n" "$l" > /etc/systemd/system/docker.service.d/remote.conf
+    systemctl daemon-reload && systemctl restart docker
+    for i in $(seq 1 20); do ss -tln | grep -q ":2375 " && break; sleep 1; done
+    ss -tln | grep -q ":2375 "'
+
+tasks:
+  - id: pki
+    title: A CA, a server and a client certificate
+    weight: 40
+    goal: |
+      Create the CA, the server certificate (for `node01`, usable for TLS servers) and the administrator's client
+      certificate (usable for TLS clients), all signed by the CA, and put the files in `/etc/docker/tls/` on
+      `node01`. Private keys must be readable by root only.
+    hints:
+      - "Generate on the workstation, then copy with `ssh node01 'sudo tee /etc/docker/tls/<file>' < <file>`. The CA key, the server key and the client key are three different keys."
+      - "The server certificate needs `subjectAltName = DNS:node01,IP:127.0.0.1` (add the node's IP if you like) and `extendedKeyUsage = serverAuth`; the client certificate `extendedKeyUsage = clientAuth`. With `openssl x509 -req`, extensions come from `-extfile`."
+      - "`openssl req -x509 -newkey rsa:4096 -nodes -days 365 -subj /CN=larkspur-docker-ca -keyout ca-key.pem -out ca.pem`; then for each pair `openssl req -newkey rsa:2048 -nodes -subj /CN=... -keyout <key> -out x.csr` and `openssl x509 -req -in x.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial -days 365 -extfile x.ext -out <cert>`; `chmod 0400` the keys."
+    checks:
+      - id: certs-valid
+        description: The server certificate is valid for node01 and serverAuth, the client one for clientAuth, both from ca.pem; keys are private
+        script: |
+          d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+          for f in ca.pem server-cert.pem cert.pem; do ssh node01 cat /etc/docker/tls/$f > "$d/$f" 2>/dev/null || { echo "/etc/docker/tls/$f is missing"; exit 1; }; done
+          openssl verify -CAfile "$d/ca.pem" -purpose sslserver "$d/server-cert.pem" >/dev/null 2>&1 || { echo "server-cert.pem is not a TLS server certificate signed by ca.pem"; exit 1; }
+          openssl x509 -in "$d/server-cert.pem" -noout -checkhost node01 | grep -q 'does match' || { echo "server-cert.pem is not valid for node01"; exit 1; }
+          openssl verify -CAfile "$d/ca.pem" -purpose sslclient "$d/cert.pem" >/dev/null 2>&1 || { echo "cert.pem is not a TLS client certificate signed by ca.pem"; exit 1; }
+          for k in ca-key.pem server-key.pem key.pem; do
+            m=$(ssh node01 stat -c '%a %U' /etc/docker/tls/$k 2>/dev/null) || { echo "/etc/docker/tls/$k is missing"; exit 1; }
+            case "$m" in "400 root"|"600 root") ;; *) echo "/etc/docker/tls/$k is $m, not private to root"; exit 1 ;; esac
+          done
+
+  - id: listen
+    title: Mutual TLS on 2376 only
+    weight: 60
+    goal: |
+      Make `dockerd` on `node01` listen on `tcp://0.0.0.0:2376` with TLS and client certificate verification, using
+      these files, and stop listening on 2375. The local socket must keep working.
+    hints:
+      - "`tlsverify`, `tlscacert`, `tlscert` and `tlskey` can go into `/etc/docker/daemon.json`. The listener itself stays in the drop-in (an `-H` flag and a `hosts` key in daemon.json cannot be combined)."
+      - "In the drop-in, replace `-H tcp://0.0.0.0:2375 --tls=false` with `-H tcp://0.0.0.0:2376`, then `sudo dockerd --validate --config-file=/etc/docker/daemon.json`, `sudo systemctl daemon-reload` and `sudo systemctl restart docker`."
+      - "Test on the node: `sudo docker --tlsverify --tlscacert=/etc/docker/tls/ca.pem --tlscert=/etc/docker/tls/cert.pem --tlskey=/etc/docker/tls/key.pem -H tcp://node01:2376 version`, and `sudo ss -tlnp | grep -E ':237[56]'`."
+    checks:
+      - id: tls-only
+        description: Nothing on 2375; 2376 answers a client with the certificate and refuses one without
+        wait: 30s
+        script: |
+          l=$(ssh node01 ss -tlnH | awk '{print $4}')
+          if echo "$l" | grep -Eq ':2375$'; then echo "node01 still listens on 2375"; exit 1; fi
+          echo "$l" | grep -Eq ':2376$' || { echo "node01 does not listen on 2376"; exit 1; }
+          d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+          for f in ca.pem cert.pem key.pem; do ssh node01 cat /etc/docker/tls/$f > "$d/$f"; done
+          curl -sf --max-time 5 --cacert "$d/ca.pem" --cert "$d/cert.pem" --key "$d/key.pem" https://node01:2376/version | jq -e '.Version' >/dev/null \
+            || { echo "a client with cert.pem cannot use https://node01:2376"; exit 1; }
+          if curl -sf --max-time 5 --cacert "$d/ca.pem" https://node01:2376/version >/dev/null 2>&1; then echo "2376 answers clients without a certificate"; exit 1; fi
+          if curl -sf --max-time 5 http://node01:2376/version >/dev/null 2>&1; then echo "2376 answers plain HTTP"; exit 1; fi
+      - id: local-socket
+        guard: true
+        description: Docker runs and the local socket still works
+        failMessage: Docker on node01 is down or its local socket no longer works.
+        script: |
+          ssh node01 systemctl is-active -q docker
+          ssh node01 docker version --format '{{.Server.Version}}' >/dev/null
+
+solutions:
+  - title: openssl on the workstation, daemon.json and the drop-in on the node
+    script: |
+      mkdir -p ~/docker-tls && cd ~/docker-tls
+      openssl req -x509 -newkey rsa:4096 -nodes -days 365 -subj /CN=larkspur-docker-ca -keyout ca-key.pem -out ca.pem 2>/dev/null
+      ip=$(ssh node01 "ip -4 -o addr show eth0 | awk '{print \$4}' | cut -d/ -f1")
+      printf 'subjectAltName = DNS:node01,IP:127.0.0.1,IP:%s\nextendedKeyUsage = serverAuth\n' "$ip" > server.ext
+      printf 'extendedKeyUsage = clientAuth\n' > client.ext
+      openssl req -newkey rsa:2048 -nodes -subj /CN=node01 -keyout server-key.pem -out server.csr 2>/dev/null
+      openssl x509 -req -in server.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial -days 365 -extfile server.ext -out server-cert.pem
+      openssl req -newkey rsa:2048 -nodes -subj /CN=docker-admin -keyout key.pem -out client.csr 2>/dev/null
+      openssl x509 -req -in client.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial -days 365 -extfile client.ext -out cert.pem
+      ssh node01 'sudo mkdir -p /etc/docker/tls'
+      for f in ca.pem ca-key.pem server-cert.pem server-key.pem cert.pem key.pem; do ssh node01 "sudo tee /etc/docker/tls/$f >/dev/null" < $f; done
+      ssh node01 'sudo chmod 0400 /etc/docker/tls/ca-key.pem /etc/docker/tls/server-key.pem /etc/docker/tls/key.pem && sudo chmod 0444 /etc/docker/tls/ca.pem /etc/docker/tls/server-cert.pem /etc/docker/tls/cert.pem'
+      ssh node01 'sudo tee /etc/docker/daemon.json >/dev/null' <<'JSON'
+      {
+        "tlsverify": true,
+        "tlscacert": "/etc/docker/tls/ca.pem",
+        "tlscert": "/etc/docker/tls/server-cert.pem",
+        "tlskey": "/etc/docker/tls/server-key.pem"
+      }
+      JSON
+      ssh node01 "sudo sed -i 's# -H tcp://0.0.0.0:2375 --tls=false# -H tcp://0.0.0.0:2376#' /etc/systemd/system/docker.service.d/remote.conf"
+      ssh node01 'sudo dockerd --validate --config-file=/etc/docker/daemon.json && sudo systemctl daemon-reload && sudo systemctl restart docker'
+      ssh node01 'sudo docker --tlsverify --tlscacert=/etc/docker/tls/ca.pem --tlscert=/etc/docker/tls/cert.pem --tlskey=/etc/docker/tls/key.pem -H tcp://node01:2376 version --format "{{.Server.Version}}"'
+
+wrong:
+  - title: TLS on 2376 without client verification
+    fails: tls-only
+    script: |
+      mkdir -p ~/w && cd ~/w
+      openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj /CN=larkspur-docker-ca -keyout ca-key.pem -out ca.pem 2>/dev/null
+      printf 'subjectAltName = DNS:node01,IP:127.0.0.1\nextendedKeyUsage = serverAuth\n' > server.ext
+      openssl req -newkey rsa:2048 -nodes -subj /CN=node01 -keyout server-key.pem -out server.csr 2>/dev/null
+      openssl x509 -req -in server.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial -days 365 -extfile server.ext -out server-cert.pem 2>/dev/null
+      ssh node01 'sudo mkdir -p /etc/docker/tls'
+      for f in ca.pem server-cert.pem server-key.pem; do ssh node01 "sudo tee /etc/docker/tls/$f >/dev/null" < $f; done
+      ssh node01 "echo '{\"tls\": true, \"tlscert\": \"/etc/docker/tls/server-cert.pem\", \"tlskey\": \"/etc/docker/tls/server-key.pem\"}' | sudo tee /etc/docker/daemon.json"
+      ssh node01 "sudo sed -i 's# -H tcp://0.0.0.0:2375 --tls=false# -H tcp://0.0.0.0:2376#' /etc/systemd/system/docker.service.d/remote.conf && sudo systemctl daemon-reload && sudo systemctl restart docker"
