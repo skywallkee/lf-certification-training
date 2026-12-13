@@ -1,0 +1,192 @@
+id: cks-readonlyrootfs-a-storefront-nobody-can-rewrite
+title: "A storefront nobody can rewrite"
+summary: "An attacker replaced the catalog's start page through a web shell. Make the catalog and the invoice worker run with a read-only root filesystem and give each only the writable directories it really needs, so the pages and binaries can no longer be changed."
+lessons: [cks-security-context-readonlyrootfilesystem, cks-security-context]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/appropriate-pod-security-standards
+  - cks/monitoring-logging-runtime-security/ensure-immutability-containers-at-runtime
+type: fix
+level: 2
+minutes: 20
+images: [busybox:1.37, nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Configure a Security Context for a Pod or Container"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/
+  - title: "Kubernetes docs: Volumes (emptyDir)"
+    url: https://kubernetes.io/docs/concepts/storage/volumes/#emptydir
+
+scenario: |
+  Last week someone uploaded a web shell to Larkspur Outfitters' `catalog` (nginx, namespace `shop`) and replaced
+  `/usr/share/nginx/html/index.html` inside the running container. The page was restored by restarting the Pod.
+  The team now wants the containers in `shop` to be immutable at runtime: nothing in the image may change while
+  it runs. Two Deployments matter: `catalog` and `invoice-worker` (busybox, appends a line to `/tmp/invoices.log`
+  every few seconds and exits if it cannot).
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: catalog, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: catalog } }
+    template:
+      metadata: { labels: { app: catalog } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: web, image: "nginx:1.29-alpine", ports: [{ containerPort: 80 }] }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: catalog, namespace: shop }
+  spec: { selector: { app: catalog }, ports: [{ port: 80 }] }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: invoice-worker, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: invoice-worker } }
+    template:
+      metadata: { labels: { app: invoice-worker } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: worker
+            image: busybox:1.37
+            command: [sh, -c, "while true; do date >> /tmp/invoices.log || exit 1; sleep 3; done"]
+
+setup: |
+  kubectl -n shop rollout status deployment catalog --timeout=150s
+  kubectl -n shop rollout status deployment invoice-worker --timeout=150s
+
+tasks:
+  - id: catalog
+    title: The catalog is read-only
+    weight: 60
+    goal: |
+      Make the container `web` of `catalog` run with a read-only root filesystem. nginx must still serve its start
+      page on port 80. Give it writable `emptyDir` volumes only where nginx writes at run time (its cache and its
+      PID file); the web content and the nginx configuration must stay read-only.
+    hints:
+      - "Set `securityContext.readOnlyRootFilesystem: true` on the container and watch the new Pod: `kubectl -n shop logs deploy/catalog` names the path nginx could not create."
+      - "nginx writes to `/var/cache/nginx` (temporary files) and `/var/run` (`nginx.pid`). An `emptyDir` mounted at each of them is enough."
+      - "Never mount a writable volume over `/usr/share/nginx/html` or `/etc/nginx`: that would give the attacker the old door back. Test with `kubectl -n shop exec deploy/catalog -- touch /usr/share/nginx/html/x` (must fail)."
+    checks:
+      - id: catalog-ro
+        description: catalog's container web has readOnlyRootFilesystem true, its new Pod runs and serves the start page
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deploy catalog -o jsonpath='{.spec.template.spec.containers[?(@.name=="web")].securityContext.readOnlyRootFilesystem}')" = true ] \
+            || { echo "container web does not set readOnlyRootFilesystem: true"; exit 1; }
+          kubectl -n shop rollout status deploy/catalog --timeout=10s >/dev/null || { echo "catalog's new Pod does not start"; exit 1; }
+          kubectl -n shop exec deploy/catalog -c web -- wget -q -T 3 -O- http://127.0.0.1/ | grep -q 'Welcome to nginx' || { echo "catalog does not serve its start page"; exit 1; }
+      - id: content-locked
+        description: The start page, the nginx binary and the configuration cannot be changed in the running container
+        script: |
+          kubectl -n shop rollout status deploy/catalog --timeout=10s >/dev/null || { echo "catalog's new Pod does not start"; exit 1; }
+          for f in /usr/share/nginx/html/index.html /usr/sbin/nginx /etc/nginx/nginx.conf; do
+            if kubectl -n shop exec deploy/catalog -c web -- sh -c "touch '$f'" 2>/dev/null; then echo "$f can still be changed"; exit 1; fi
+          done
+          kubectl -n shop get deploy catalog -o json | jq -e '
+            [.spec.template.spec.containers[] | select(.name == "web") | .volumeMounts[]? | select(.readOnly != true) | .mountPath
+             | select(. == "/" or . == "/usr" or . == "/etc" or startswith("/usr/share/nginx") or startswith("/etc/nginx") or startswith("/usr/sbin"))]
+            | length == 0' >/dev/null || { echo "a writable volume is mounted over the content, the configuration or the binaries"; exit 1; }
+
+  - id: worker
+    title: The worker keeps only a scratch directory
+    weight: 40
+    goal: |
+      Make the container `worker` of `invoice-worker` run with a read-only root filesystem as well. It must keep
+      writing `/tmp/invoices.log`, and its binaries in `/bin` must not be changeable.
+    hints:
+      - "With only `readOnlyRootFilesystem: true`, the loop's `date >> /tmp/invoices.log` fails and the container exits: `kubectl -n shop get pods` shows restarts."
+      - "Mount an `emptyDir` at `/tmp`. Everything else can stay read-only."
+      - "`kubectl -n shop exec deploy/invoice-worker -- tail -2 /tmp/invoices.log` shows new lines; `-- touch /bin/x` fails."
+    checks:
+      - id: worker-ro
+        description: invoice-worker's container is read-only, runs and keeps writing /tmp/invoices.log
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deploy invoice-worker -o jsonpath='{.spec.template.spec.containers[?(@.name=="worker")].securityContext.readOnlyRootFilesystem}')" = true ] \
+            || { echo "container worker does not set readOnlyRootFilesystem: true"; exit 1; }
+          kubectl -n shop rollout status deploy/invoice-worker --timeout=10s >/dev/null || { echo "invoice-worker's new Pod does not start"; exit 1; }
+          a=$(kubectl -n shop exec deploy/invoice-worker -- sh -c 'wc -l < /tmp/invoices.log') || { echo "/tmp/invoices.log cannot be read"; exit 1; }
+          sleep 7
+          b=$(kubectl -n shop exec deploy/invoice-worker -- sh -c 'wc -l < /tmp/invoices.log')
+          [ "$b" -gt "$a" ] || { echo "the worker no longer writes /tmp/invoices.log"; exit 1; }
+          p=$(kubectl -n shop get pods -l app=invoice-worker --field-selector=status.phase=Running -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}')
+          [ "${p:-1}" -eq 0 ] || { echo "the worker's container restarted $p times"; exit 1; }
+      - id: bin-locked
+        description: /bin cannot be changed in the worker
+        script: |
+          kubectl -n shop rollout status deploy/invoice-worker --timeout=10s >/dev/null || { echo "invoice-worker's new Pod does not start"; exit 1; }
+          if kubectl -n shop exec deploy/invoice-worker -- touch /bin/x 2>/dev/null; then echo "/bin can still be changed"; exit 1; fi
+
+solutions:
+  - title: kubectl patch
+    script: |
+      kubectl -n shop patch deployment catalog --type strategic -p '
+      spec:
+        template:
+          spec:
+            containers:
+              - name: web
+                securityContext: { readOnlyRootFilesystem: true }
+                volumeMounts:
+                  - { name: cache, mountPath: /var/cache/nginx }
+                  - { name: run, mountPath: /var/run }
+            volumes:
+              - { name: cache, emptyDir: {} }
+              - { name: run, emptyDir: {} }'
+      kubectl -n shop patch deployment invoice-worker --type strategic -p '
+      spec:
+        template:
+          spec:
+            containers:
+              - name: worker
+                securityContext: { readOnlyRootFilesystem: true }
+                volumeMounts: [{ name: tmp, mountPath: /tmp }]
+            volumes: [{ name: tmp, emptyDir: {} }]'
+      kubectl -n shop rollout status deployment catalog --timeout=120s
+      kubectl -n shop rollout status deployment invoice-worker --timeout=120s
+
+wrong:
+  - title: Read-only root without any writable directory for nginx
+    fails: catalog-ro
+    script: |
+      kubectl -n shop patch deployment catalog --type strategic -p '{"spec":{"template":{"spec":{"containers":[{"name":"web","securityContext":{"readOnlyRootFilesystem":true}}]}}}}'
+  - title: nginx runs, but /etc/nginx is a writable emptyDir
+    fails: content-locked
+    script: |
+      kubectl -n shop patch deployment catalog --type strategic -p '
+      spec:
+        template:
+          spec:
+            containers:
+              - name: web
+                securityContext: { readOnlyRootFilesystem: true }
+                volumeMounts:
+                  - { name: cache, mountPath: /var/cache/nginx }
+                  - { name: run, mountPath: /var/run }
+                  - { name: conf, mountPath: /etc/nginx/conf.d }
+            volumes:
+              - { name: cache, emptyDir: {} }
+              - { name: run, emptyDir: {} }
+              - { name: conf, emptyDir: {} }'
+      kubectl -n shop rollout status deployment catalog --timeout=120s
+  - title: The worker's scratch volume mounted at /var instead of /tmp
+    fails: worker-ro
+    script: |
+      kubectl -n shop patch deployment invoice-worker --type strategic -p '
+      spec:
+        template:
+          spec:
+            containers:
+              - name: worker
+                securityContext: { readOnlyRootFilesystem: true }
+                volumeMounts: [{ name: tmp, mountPath: /var }]
+            volumes: [{ name: tmp, emptyDir: {} }]'

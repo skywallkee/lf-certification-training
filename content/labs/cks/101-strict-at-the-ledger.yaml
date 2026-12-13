@@ -1,0 +1,236 @@
+id: cks-istio-mtls-strict-at-the-ledger
+title: "Strict at the ledger"
+summary: "The payments ledger is in the Istio mesh, yet a batch job outside the mesh still reads it in plain text. Require mutual TLS for the whole namespace, find the old policy that overrides it for the ledger, and keep one metrics port open to the Prometheus that lives outside the mesh."
+lessons: [cks-overview-of-mtls-with-istio, cks-istio-automatic-sidecar-proxy-injection]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/implement-pod-pod-encryption-cilium
+type: fix
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: k3s
+    workers: 1
+images: [docker.io/istio/pilot:1.32.1, docker.io/istio/proxyv2:1.32.1, busybox:1.37]
+docs:
+  - title: "Istio docs: Mutual TLS Migration"
+    url: https://istio.io/latest/docs/tasks/security/authentication/mtls-migration/
+  - title: "Istio docs: PeerAuthentication reference"
+    url: https://istio.io/latest/docs/reference/config/security/peer_authentication/
+
+scenario: |
+  Istio (minimal profile) runs in Larkspur Outfitters' cluster. Namespace `payments` is in the mesh: the Deployment
+  `ledger` serves the API on port `8080` and metrics on port `9090` (Service `ledger`, same ports). In `shop`, the
+  Deployment `api` is in the mesh too and calls the ledger. Two clients are outside the mesh: `batch` in `reports`,
+  which must lose access, and `prometheus` in `monitoring`, which scrapes the ledger's metrics port and cannot get a
+  sidecar this quarter.
+
+  A penetration test showed that `batch` still reads `http://ledger.payments:8080/healthz` in plain text.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: reports }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: monitoring }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: ledger, namespace: payments }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: ledger } }
+    template:
+      metadata: { labels: { app: ledger } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: ledger
+            image: busybox:1.37
+            command: [sh, -c, "mkdir -p /www /m && echo ok > /www/healthz && echo 'ledger_entries_total 42' > /m/metrics && httpd -p 9090 -h /m && exec httpd -f -p 8080 -h /www"]
+            ports: [{ containerPort: 8080 }, { containerPort: 9090 }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: ledger, namespace: payments }
+  spec:
+    selector: { app: ledger }
+    ports:
+      - { name: http, port: 8080, targetPort: 8080 }
+      - { name: http-metrics, port: 9090, targetPort: 9090 }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: api, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: api } }
+    template:
+      metadata: { labels: { app: api, sidecar.istio.io/inject: "true" } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: api, image: "busybox:1.37", command: [sleep, 1d] }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: batch, namespace: reports }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: batch } }
+    template:
+      metadata: { labels: { app: batch } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: batch, image: "busybox:1.37", command: [sleep, 1d] }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: prometheus, namespace: monitoring }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: prometheus } }
+    template:
+      metadata: { labels: { app: prometheus } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: prometheus, image: "busybox:1.37", command: [sleep, 1d] }]
+
+setup: |
+  until kubectl -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  istioctl install --set profile=minimal -y
+  kubectl -n istio-system rollout status deployment istiod --timeout=240s
+  kubectl label namespace payments istio-injection=enabled
+  kubectl -n payments rollout restart deployment ledger
+  kubectl -n shop rollout restart deployment api
+  for d in payments/ledger shop/api reports/batch monitoring/prometheus; do
+    kubectl -n "${d%/*}" rollout status deployment "${d#*/}" --timeout=180s
+  done
+  for i in $(seq 1 30); do
+    kubectl apply -f - <<'YAML' && break
+  apiVersion: security.istio.io/v1
+  kind: PeerAuthentication
+  metadata:
+    name: ledger-legacy
+    namespace: payments
+    annotations: { larkspur.example/note: "temporary, for the reports migration (2025)" }
+  spec:
+    selector: { matchLabels: { app: ledger } }
+    mtls: { mode: PERMISSIVE }
+  YAML
+    sleep 3
+  done
+  kubectl -n payments get peerauthentication ledger-legacy
+  timeout 120 sh -c 'until kubectl -n shop exec deploy/api -c api -- wget -q -T 3 -O /dev/null http://ledger.payments:8080/healthz; do sleep 3; done'
+
+tasks:
+  - id: strict
+    title: Mutual TLS required in payments
+    weight: 60
+    goal: |
+      Require mutual TLS for every workload in `payments` with a namespace-wide PeerAuthentication. `batch` must no
+      longer reach the ledger's API on port 8080, while `shop/api` (in the mesh) still does.
+    hints:
+      - "A PeerAuthentication in `payments` without a selector covers the namespace. `istioctl x describe pod <ledger pod> -n payments` shows the mode that actually applies."
+      - "The narrowest policy wins: a policy with a selector for `app: ledger` overrides the namespace-wide one for the ledger. `kubectl -n payments get peerauthentication`."
+      - "Apply `PeerAuthentication` `default` in `payments` with `mtls.mode: STRICT` and no selector, and change `ledger-legacy` so it no longer leaves port 8080 permissive (the next task shows how to keep 9090 open)."
+    checks:
+      - id: ns-strict
+        description: payments has a namespace-wide PeerAuthentication with mode STRICT
+        script: |
+          kubectl -n payments get peerauthentications.security.istio.io -o json | jq -e '
+            [.items[] | select((.spec.selector.matchLabels // {} | length) == 0) | .spec.mtls.mode] | index("STRICT") != null' >/dev/null \
+            || { echo "payments has no PeerAuthentication without a selector and with mode STRICT"; exit 1; }
+      - id: batch-refused
+        description: batch (outside the mesh) cannot read the ledger's API on port 8080
+        wait: 60s
+        script: |
+          r() { kubectl -n reports exec deploy/batch -- wget -q -T 3 -O /dev/null http://ledger.payments:8080/healthz 2>/dev/null; }
+          if r || r; then echo "batch still reads http://ledger.payments:8080/healthz in plain text"; exit 1; fi
+      - id: api-allowed
+        guard: true
+        description: shop/api (in the mesh) still reaches the ledger on port 8080
+        failMessage: shop/api can no longer reach the ledger.
+        wait: 30s
+        script: |
+          kubectl -n shop exec deploy/api -c api -- wget -q -T 3 -O /dev/null http://ledger.payments:8080/healthz
+
+  - id: metrics
+    title: One port left for Prometheus
+    weight: 40
+    goal: |
+      `prometheus` in `monitoring` (outside the mesh) must still read `http://ledger.payments:9090/metrics` in plain
+      text. Allow that for this one port of the ledger only; port 8080 stays mutual TLS only, and the namespace
+      stays STRICT.
+    hints:
+      - "A workload-level PeerAuthentication can set a different mode for single ports with `portLevelMtls`. It needs a selector."
+      - "`portLevelMtls` uses the container port (here also 9090)."
+      - "Change `ledger-legacy` to: `selector: {matchLabels: {app: ledger}}`, `mtls: {mode: STRICT}`, `portLevelMtls: {9090: {mode: PERMISSIVE}}`."
+    checks:
+      - id: metrics-open
+        description: prometheus reads port 9090 in plain text while batch is refused on 8080 and payments is STRICT
+        wait: 60s
+        script: |
+          kubectl -n payments get peerauthentications.security.istio.io -o json | jq -e '
+            [.items[] | select((.spec.selector.matchLabels // {} | length) == 0) | .spec.mtls.mode] | index("STRICT") != null' >/dev/null \
+            || { echo "payments has no namespace-wide STRICT PeerAuthentication"; exit 1; }
+          kubectl -n monitoring exec deploy/prometheus -- wget -q -T 3 -O- http://ledger.payments:9090/metrics 2>/dev/null | grep -q ledger_entries_total \
+            || { echo "prometheus cannot read http://ledger.payments:9090/metrics"; exit 1; }
+          r() { kubectl -n reports exec deploy/batch -- wget -q -T 3 -O /dev/null http://ledger.payments:8080/healthz 2>/dev/null; }
+          if r || r; then echo "port 8080 accepts plain text again"; exit 1; fi
+
+solutions:
+  - title: Namespace STRICT, workload policy with one permissive port
+    script: |
+      kubectl -n payments get peerauthentication
+      kubectl apply -f - <<'YAML'
+      apiVersion: security.istio.io/v1
+      kind: PeerAuthentication
+      metadata: { name: default, namespace: payments }
+      spec:
+        mtls: { mode: STRICT }
+      ---
+      apiVersion: security.istio.io/v1
+      kind: PeerAuthentication
+      metadata: { name: ledger-legacy, namespace: payments }
+      spec:
+        selector: { matchLabels: { app: ledger } }
+        mtls: { mode: STRICT }
+        portLevelMtls:
+          9090: { mode: PERMISSIVE }
+      YAML
+      sleep 10
+      kubectl -n monitoring exec deploy/prometheus -- wget -q -T 3 -O- http://ledger.payments:9090/metrics
+      kubectl -n reports exec deploy/batch -- wget -q -T 3 -O- http://ledger.payments:8080/healthz || echo "refused, as wanted"
+
+wrong:
+  - title: Namespace STRICT, the old workload policy left as it was
+    fails: batch-refused
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: security.istio.io/v1
+      kind: PeerAuthentication
+      metadata: { name: default, namespace: payments }
+      spec:
+        mtls: { mode: STRICT }
+      YAML
+  - title: Namespace STRICT, the old workload policy deleted
+    fails: metrics-open
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: security.istio.io/v1
+      kind: PeerAuthentication
+      metadata: { name: default, namespace: payments }
+      spec:
+        mtls: { mode: STRICT }
+      YAML
+      kubectl -n payments delete peerauthentication ledger-legacy
