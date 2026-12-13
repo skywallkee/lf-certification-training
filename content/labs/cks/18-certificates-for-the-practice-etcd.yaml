@@ -1,0 +1,179 @@
+id: cks-signed-certificates-for-the-practice-etcd
+title: "Certificates for the practice etcd"
+summary: "Sign a server certificate the practice etcd can present on every name it is reached by, and a client certificate that is good for logging in and nothing else, with the team's own CA."
+lessons: [cks-issuance-of-signed-certificates]
+competencies:
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+type: build
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+    version: latest
+docs:
+  - title: "Kubernetes docs: Generate certificates manually"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/certificates/
+  - title: "etcd docs: Transport security model"
+    url: https://etcd.io/docs/v3.6/op-guide/security/
+
+scenario: |
+  Larkspur Outfitters' practice etcd on `controlplane` gets TLS next week. Its certificate authority is ready in
+  `/etc/etcd-lab/pki` (`ca.crt` and `ca.key`). What is missing are the two certificates it signs: one that etcd
+  presents to clients, and one that a client presents to etcd. Reach the node with `ssh controlplane`; `sudo`
+  works there.
+
+setup: |
+  ssh controlplane 'sh -s' <<'SH'
+  set -e
+  install -d -m 700 /etc/etcd-lab/pki
+  cd /etc/etcd-lab/pki
+  openssl genrsa -out ca.key 4096 2>/dev/null
+  chmod 600 ca.key
+  openssl req -x509 -new -key ca.key -sha256 -days 3650 -subj "/CN=larkspur-etcd-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out ca.crt
+  SH
+  mkdir -p /var/lab
+  ssh controlplane 'sha256sum /etc/etcd-lab/pki/ca.crt /etc/etcd-lab/pki/ca.key' > /var/lab/ca.sha256
+
+tasks:
+  - id: server
+    title: The server certificate
+    weight: 50
+    goal: |
+      Create `server.key` and `server.crt` in `/etc/etcd-lab/pki`, signed by the CA there:
+
+      - common name `etcd-lab`, valid for at least 300 days
+      - valid for TLS servers, and for the names clients use to reach the practice etcd: `localhost`,
+        `controlplane` and `127.0.0.1`
+      - not a CA itself, and the key readable by root only
+    hints:
+      - "Three steps: a key, a signing request, and the CA's signature on that request with the extensions you need."
+      - "Clients check the name they connected to against the certificate's subject alternative names, not its common name. `openssl x509 -req` takes those from an extensions file (`-extfile`). See 'Issue the server certificate for the practice etcd' in the lesson."
+      - "The extensions file needs `basicConstraints = CA:FALSE`, `extendedKeyUsage = serverAuth` and `subjectAltName = DNS:localhost, DNS:controlplane, IP:127.0.0.1`. Check with `openssl verify -CAfile ca.crt server.crt` and `openssl x509 -in server.crt -noout -ext subjectAltName`."
+    checks:
+      - id: server-signed
+        description: server.crt for etcd-lab is signed by the CA, valid for TLS servers, and server.key belongs to it
+        failMessage: server.crt is missing, not issued to CN etcd-lab, not signed by the CA in /etc/etcd-lab/pki, not valid for TLS servers, or server.key is not its key.
+        script: |
+          ssh controlplane 'sh -s' <<'SH'
+          set -e
+          cd /etc/etcd-lab/pki
+          openssl x509 -in server.crt -noout -subject -nameopt RFC2253 | grep -qx 'subject=CN=etcd-lab'
+          openssl verify -CAfile ca.crt -purpose sslserver server.crt >/dev/null
+          [ "$(openssl x509 -in server.crt -noout -pubkey | sha256sum)" = "$(openssl pkey -in server.key -pubout | sha256sum)" ]
+          SH
+      - id: server-names
+        description: The certificate is valid for localhost, controlplane and 127.0.0.1
+        failMessage: server.crt does not cover all of localhost, controlplane and 127.0.0.1 in its subject alternative names.
+        script: |
+          ssh controlplane 'sh -s' <<'SH'
+          set -e
+          c=/etc/etcd-lab/pki/server.crt
+          openssl x509 -in $c -noout -checkhost localhost | grep -q 'does match'
+          openssl x509 -in $c -noout -checkhost controlplane | grep -q 'does match'
+          openssl x509 -in $c -noout -checkip 127.0.0.1 | grep -q 'does match'
+          SH
+      - id: server-limits
+        description: The certificate is not a CA, lasts at least 300 days, and its key is root-only
+        failMessage: server.crt is marked as a CA or expires within 300 days, or server.key can be read by users other than root.
+        script: |
+          ssh controlplane 'sh -s' <<'SH'
+          set -e
+          c=/etc/etcd-lab/pki/server.crt
+          [ "$(openssl x509 -in $c -noout -ext basicConstraints 2>/dev/null | grep -c 'CA:TRUE')" = 0 ]
+          openssl x509 -in $c -noout -checkend 25920000 >/dev/null
+          case "$(stat -c '%U %a' /etc/etcd-lab/pki/server.key)" in "root 600"|"root 400") ;; *) exit 1 ;; esac
+          SH
+
+  - id: client
+    title: The client certificate
+    weight: 50
+    goal: |
+      Create `client.key` and `client.crt` in `/etc/etcd-lab/pki`, signed by the same CA, with the common name
+      `etcd-client`. It must be good for TLS client authentication only: a server presenting it must not be
+      trusted. The key is readable by root only.
+    hints:
+      - "The same three steps as the server certificate, with a different subject and different extensions."
+      - "What a certificate may be used for is its extended key usage. See 'Issue a client certificate' in the lesson."
+      - "`extendedKeyUsage = clientAuth` and no subject alternative names. `openssl verify -CAfile ca.crt -purpose sslclient client.crt` must say OK, and the same with `-purpose sslserver` must fail."
+    checks:
+      - id: client-signed
+        description: client.crt for etcd-client is signed by the CA, valid for TLS clients, and client.key belongs to it
+        failMessage: client.crt is missing, not issued to CN etcd-client, not signed by the CA in /etc/etcd-lab/pki, not valid for TLS clients, or client.key is not its key.
+        script: |
+          ssh controlplane 'sh -s' <<'SH'
+          set -e
+          cd /etc/etcd-lab/pki
+          openssl x509 -in client.crt -noout -subject -nameopt RFC2253 | grep -qx 'subject=CN=etcd-client'
+          openssl verify -CAfile ca.crt -purpose sslclient client.crt >/dev/null
+          [ "$(openssl x509 -in client.crt -noout -pubkey | sha256sum)" = "$(openssl pkey -in client.key -pubout | sha256sum)" ]
+          case "$(stat -c '%U %a' client.key)" in "root 600"|"root 400") ;; *) exit 1 ;; esac
+          SH
+      - id: client-only
+        description: The client certificate is not trusted for TLS servers
+        failMessage: client.crt is also valid for TLS servers. It should be good for client authentication only.
+        script: |
+          [ "$(ssh controlplane 'cd /etc/etcd-lab/pki && test -f client.crt && { openssl verify -CAfile ca.crt -purpose sslserver client.crt >/dev/null 2>&1 && echo server || echo client-only; }')" = client-only ]
+      - id: ca-unchanged
+        guard: true
+        description: The CA's certificate and key are unchanged
+        failMessage: ca.crt or ca.key in /etc/etcd-lab/pki changed. Sign with the existing CA; the practice etcd's clients already trust it.
+        script: |
+          diff <(ssh controlplane 'sha256sum /etc/etcd-lab/pki/ca.crt /etc/etcd-lab/pki/ca.key') /var/lab/ca.sha256
+
+solutions:
+  - title: Signing requests and extension files
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      cd /etc/etcd-lab/pki
+      openssl genrsa -out server.key 2048
+      openssl req -new -key server.key -subj "/CN=etcd-lab" -out server.csr
+      cat > server.ext <<'EOT'
+      basicConstraints = CA:FALSE
+      keyUsage = critical, digitalSignature, keyEncipherment
+      extendedKeyUsage = serverAuth, clientAuth
+      subjectAltName = DNS:localhost, DNS:controlplane, IP:127.0.0.1
+      EOT
+      openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -sha256 -extfile server.ext -out server.crt
+      openssl genrsa -out client.key 2048
+      openssl req -new -key client.key -subj "/CN=etcd-client" -out client.csr
+      cat > client.ext <<'EOT'
+      basicConstraints = CA:FALSE
+      keyUsage = critical, digitalSignature, keyEncipherment
+      extendedKeyUsage = clientAuth
+      EOT
+      openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -sha256 -extfile client.ext -out client.crt
+      rm -f *.csr *.ext
+      SH
+  - title: Extensions in the signing request, copied when signing
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      cd /etc/etcd-lab/pki
+      openssl req -new -newkey rsa:3072 -nodes -keyout server.key -subj "/CN=etcd-lab" \
+        -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=serverAuth" \
+        -addext "subjectAltName=DNS:localhost,DNS:controlplane,IP:127.0.0.1" -out server.csr
+      openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 400 -copy_extensions copyall -out server.crt
+      openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout client.key -subj "/CN=etcd-client" \
+        -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=clientAuth" -out client.csr
+      openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 400 -copy_extensions copyall -out client.crt
+      chmod 600 server.key client.key
+      rm -f server.csr client.csr
+      SH
+
+wrong:
+  - title: A server certificate with only a common name
+    fails: server-names
+    script: |
+      ssh controlplane 'sudo sh -c "cd /etc/etcd-lab/pki && openssl genrsa -out server.key 2048 && openssl req -new -key server.key -subj /CN=etcd-lab -out server.csr && openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -out server.crt"'
+  - title: A client certificate without an extended key usage
+    fails: client-only
+    script: |
+      ssh controlplane 'sudo sh -c "cd /etc/etcd-lab/pki && openssl genrsa -out client.key 2048 && openssl req -new -key client.key -subj /CN=etcd-client -out client.csr && openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -out client.crt"'
+  - title: A fresh CA made on the way
+    fails: ca-unchanged
+    script: |
+      ssh controlplane 'sudo sh -c "cd /etc/etcd-lab/pki && openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -subj /CN=larkspur-etcd-ca -days 3650 -out ca.crt"'
