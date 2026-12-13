@@ -1,0 +1,133 @@
+id: cks-api-server-tls-a-new-name-for-the-api
+title: "A new name for the API, and nothing older than TLS 1.3"
+summary: "Larkspur puts a load balancer name in front of the API server. Reissue the serving certificate so the new name is valid without losing the old ones, and make the API server refuse anything below TLS 1.3."
+lessons: [cks-transport-security-for-api-server]
+competencies:
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+  - cks/cluster-hardening/restrict-access-kubernetes-api
+type: build
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+docs:
+  - title: "Kubernetes docs: kubeadm init phase"
+    url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-init-phase/
+  - title: "Kubernetes docs: Certificate Management with kubeadm"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/
+  - title: "Kubernetes docs: kube-apiserver"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
+
+scenario: |
+  Larkspur Outfitters is putting a load balancer in front of the API server, reachable as
+  `api.larkspur.example`. The first test failed: clients that dial that name get
+  `x509: certificate is valid for ... not api.larkspur.example`. While you are at it, the security team wants the
+  API server to stop accepting old TLS versions. Everything that works today must keep working: your workstation
+  reaches the API as `k8s:6443`, Pods as `kubernetes.default.svc`, the nodes by address. Reach the nodes with
+  `ssh controlplane` and `ssh node01`; `sudo` works there.
+
+tasks:
+  - id: names
+    title: The load balancer's name in the certificate
+    weight: 60
+    goal: |
+      The API server's serving certificate must be valid for `api.larkspur.example`, signed by the cluster's CA as
+      before, and still valid for every name and address it covers today, among them `k8s`, `controlplane`,
+      `kubernetes.default.svc` and the node's own address.
+    hints:
+      - "kubeadm made the certificate, and kubeadm can make it again, but it never overwrites an existing pair: move `apiserver.crt` and `apiserver.key` out of `/etc/kubernetes/pki` first."
+      - "`kubeadm init phase certs apiserver` builds the names from its configuration. On its own it does not know the extra names this cluster was built with. See 'Replace the serving certificate, with an extra SAN' in the lesson."
+      - "Take the stored configuration: `kubectl -n kube-system get cm kubeadm-config -o jsonpath='{.data.ClusterConfiguration}'`, add the new name under `apiServer.certSANs`, and pass the file with `--config`. Check with `openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -ext subjectAltName`."
+    checks:
+      - id: new-name
+        description: The API answers as api.larkspur.example with a certificate from the cluster's CA
+        failMessage: A client dialling api.larkspur.example:6443 does not get a certificate that is valid for that name and signed by the cluster's CA.
+        wait: 60s
+        script: |
+          kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > /tmp/ca.crt
+          ip=$(kubectl get node controlplane -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+          curl -s -m 5 --cacert /tmp/ca.crt --resolve "api.larkspur.example:6443:$ip" https://api.larkspur.example:6443/version | grep -q gitVersion
+      - id: old-names
+        description: The old names and the node address are still valid
+        failMessage: The serving certificate no longer covers one of k8s, controlplane, kubernetes.default.svc or the node's address. Clients that worked before now fail.
+        wait: 60s
+        script: |
+          kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > /tmp/ca.crt
+          ip=$(kubectl get node controlplane -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+          for name in k8s controlplane kubernetes.default.svc; do
+            curl -s -m 5 --cacert /tmp/ca.crt --resolve "$name:6443:$ip" "https://$name:6443/version" | grep -q gitVersion
+          done
+          curl -s -m 5 --cacert /tmp/ca.crt "https://$ip:6443/version" | grep -q gitVersion
+
+  - id: tls13
+    title: TLS 1.3 only
+    weight: 40
+    goal: |
+      The API server must refuse clients that offer only TLS 1.2 or older, and keep answering TLS 1.3 clients.
+    hints:
+      - "The API server has a flag for the lowest TLS version it accepts."
+      - "`--tls-min-version`, in the static Pod manifest. Its values are spelled the Go way. See 'Require TLS 1.3 on the API server' in the lesson."
+      - "`--tls-min-version=VersionTLS13`. `TLS1.3` or `1.3` make the API server exit: `sudo crictl logs` on its last container says so. Test: `curl -sk --tls-max 1.2 https://k8s:6443/version` must fail."
+    checks:
+      - id: refuses-tls12
+        description: The API server refuses TLS 1.2 and answers TLS 1.3
+        failMessage: The API server still accepts TLS 1.2 clients, or does not answer TLS 1.3 clients.
+        wait: 120s
+        script: |
+          server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+          [ "$(curl -sk -m 5 --tls-max 1.2 "$server/version" >/dev/null && echo accepted || echo refused)" = refused ]
+          curl -sk -m 5 --tlsv1.3 "$server/version" | grep -q gitVersion
+      - id: cluster-healthy
+        guard: true
+        description: Both nodes are Ready
+        failMessage: A node is not Ready. Kubelets and other clients must keep talking to the API server.
+        wait: 120s
+        script: |
+          [ "$(kubectl get nodes -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' | sort -u)" = True ]
+
+solutions:
+  - title: kubeadm with the stored configuration plus the new name
+    script: |
+      kubectl -n kube-system get cm kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > cluster-config.yaml
+      sed -i '/^  certSANs:/a\  - api.larkspur.example' cluster-config.yaml
+      ssh controlplane 'cat > /tmp/cluster-config.yaml' < cluster-config.yaml
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      mkdir -p /root/pki-backup
+      mv /etc/kubernetes/pki/apiserver.crt /etc/kubernetes/pki/apiserver.key /root/pki-backup/
+      kubeadm init phase certs apiserver --config /tmp/cluster-config.yaml
+      sed -i 's/^    - kube-apiserver$/    - kube-apiserver\n    - --tls-min-version=VersionTLS13/' /etc/kubernetes/manifests/kube-apiserver.yaml
+      SH
+      sleep 15
+      timeout 150 sh -c 'until [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 2; done'
+  - title: kubeadm flags naming every extra name
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      cd /etc/kubernetes/pki
+      openssl x509 -in apiserver.crt -noout -ext subjectAltName
+      mkdir -p /root/old && mv apiserver.crt apiserver.key /root/old/
+      kubeadm init phase certs apiserver --kubernetes-version "$(kubeadm version -o short)" \
+        --control-plane-endpoint k8s:6443 --service-cidr 10.96.0.0/16 \
+        --apiserver-cert-extra-sans k8s,controlplane,localhost,127.0.0.1,api.larkspur.example
+      cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml
+      sed -i '/- --tls-cert-file=/i\    - --tls-min-version=VersionTLS13' /root/kube-apiserver.yaml
+      mv /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.running
+      sleep 10
+      cp /root/kube-apiserver.yaml /etc/kubernetes/manifests/kube-apiserver.yaml
+      SH
+      sleep 15
+      timeout 150 sh -c 'until [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 2; done'
+
+wrong:
+  - title: Only the new name, from kubeadm's defaults
+    fails: old-names
+    script: |
+      ssh controlplane 'sudo sh -c "mkdir -p /root/old && mv /etc/kubernetes/pki/apiserver.crt /etc/kubernetes/pki/apiserver.key /root/old/ && kubeadm init phase certs apiserver --kubernetes-version $(kubeadm version -o short) --apiserver-cert-extra-sans api.larkspur.example"'
+  - title: The TLS version spelled the OpenSSL way
+    fails: refuses-tls12
+    script: |
+      ssh controlplane "sudo sed -i 's/^    - kube-apiserver\$/    - kube-apiserver\n    - --tls-min-version=TLS1.3/' /etc/kubernetes/manifests/kube-apiserver.yaml"

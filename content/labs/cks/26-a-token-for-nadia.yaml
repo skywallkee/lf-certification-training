@@ -1,0 +1,210 @@
+id: cks-static-token-a-token-for-nadia
+title: "A token for Nadia"
+summary: "Give a new developer a login through a static token file on the API server, with permissions granted to her group rather than to her, and keep the token file locked down."
+lessons: [cks-static-token-file-authentication]
+competencies:
+  - cks/cluster-hardening/restrict-access-kubernetes-api
+  - cks/cluster-hardening/role-based-access-controls-minimize
+type: build
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+    version: latest
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Authenticating (static token file)"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/authentication/#static-token-file
+  - title: "Kubernetes docs: Using RBAC Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+  - title: "Kubernetes docs: Organizing Cluster Access Using kubeconfig Files"
+    url: https://kubernetes.io/docs/concepts/configuration/organize-cluster-access-kubeconfig/
+
+scenario: |
+  Nadia joins Larkspur Outfitters' payments team today. The identity provider integration is weeks away, so the
+  platform team agreed on a stopgap: a static token, to be replaced later (lesson 27 says why). Her team is the
+  group `payments-dev`, and every developer of it will need the same rights, so permissions go to the group. On
+  your workstation, Nadia's login will be the kubeconfig context `nadia`, for testing before you hand it over.
+  Reach the control plane with `ssh controlplane`; `sudo` works there.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Secret
+  metadata:
+    name: card-gateway
+    namespace: payments
+  stringData:
+    api-key: not-for-developers
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: ledger }
+    template:
+      metadata:
+        labels: { app: ledger }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: ledger
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl -n payments rollout status deployment ledger --timeout=150s
+
+tasks:
+  - id: login
+    title: Nadia can log in
+    weight: 40
+    goal: |
+      The API server must know a static token for the user `nadia` in the group `payments-dev`. The context
+      `nadia` in your workstation's kubeconfig logs in with that token. The token file on `controlplane` is
+      readable by root only.
+    hints:
+      - "Each line of a static token file is `token,user,uid` and, optionally, a quoted list of groups. The API server reads the file named by one flag, at start."
+      - "Put the file where the API server's container can see it (`/etc/kubernetes/pki` is mounted), add `--token-auth-file` to its manifest and wait for the restart. See 'Create the token file and enable it' in the lesson."
+      - "`TOKEN=$(openssl rand -hex 16)`, the line `$TOKEN,nadia,1001,payments-dev`, `chmod 600`. Then `kubectl config set-credentials nadia --token ...` and `kubectl config set-context nadia --cluster default --user nadia`. `kubectl --context nadia auth whoami` proves it."
+    checks:
+      - id: nadia-whoami
+        description: The context nadia logs in as nadia in group payments-dev
+        failMessage: kubectl --context nadia does not log in as the user nadia with the group payments-dev.
+        runIn: workstation
+        wait: 60s
+        script: |
+          who=$(kubectl --context nadia auth whoami -o json)
+          [ "$(echo "$who" | jq -r '.status.userInfo.username')" = nadia ]
+          echo "$who" | jq -e '.status.userInfo.groups | index("payments-dev")'
+          [ "$(kubectl config view --minify --context nadia -o jsonpath='{.users[0].user.token}' --raw | wc -c)" -gt 8 ]
+      - id: token-file-private
+        description: The API server's token file is readable by root only
+        failMessage: The file named by --token-auth-file is missing, or users other than root can read it.
+        script: |
+          f=$(ssh controlplane "ps -ef | grep -o '[k]ube-apiserver .*' | tr ' ' '\n' | sed -n 's/^--token-auth-file=//p'")
+          [ -n "$f" ]
+          case "$(ssh controlplane "stat -c '%U %a' $f")" in "root 600"|"root 400") ;; *) exit 1 ;; esac
+
+  - id: rbac
+    title: The team may read Pods in payments
+    weight: 60
+    goal: |
+      Members of `payments-dev` may get, list and watch Pods and their logs in `payments`. They may not read
+      Secrets there, and they get nothing in other namespaces. Grant this to the group, not to Nadia alone.
+    hints:
+      - "A Role says what may be done in one namespace; a RoleBinding says who. A binding's subject can be a user, a group or a service account."
+      - "Pod logs are the subresource `pods/log`. See 'Give the user a kubeconfig entry and RBAC' in the lesson."
+      - "`kubectl -n payments create role pod-reader --verb get,list,watch --resource pods,pods/log` and a RoleBinding with `--group payments-dev`. Test with `kubectl auth can-i list pods -n payments --as someone --as-group payments-dev`."
+    checks:
+      - id: group-reads-pods
+        description: Any member of payments-dev can read Pods and logs in payments
+        failMessage: A member of payments-dev other than Nadia cannot list Pods or read their logs in payments. Is the permission bound to the group?
+        script: |
+          [ "$(kubectl auth can-i list pods -n payments --as=new-hire --as-group=payments-dev)" = yes ]
+          [ "$(kubectl auth can-i watch pods -n payments --as=new-hire --as-group=payments-dev)" = yes ]
+          [ "$(kubectl auth can-i get pods --subresource=log -n payments --as=new-hire --as-group=payments-dev)" = yes ]
+      - id: nadia-lists-pods
+        description: Nadia lists the Pods in payments with her own token
+        failMessage: kubectl --context nadia cannot list the Pods in payments.
+        runIn: workstation
+        script: |
+          kubectl --context nadia -n payments get pods -o name | grep -q '^pod/ledger-'
+      - id: no-secrets-no-elsewhere
+        guard: true
+        description: The group cannot read Secrets in payments or anything in shop
+        failMessage: Members of payments-dev can read Secrets in payments, or read Pods in other namespaces. That is more than the team needs.
+        script: |
+          [ "$(kubectl auth can-i get secrets -n payments --as=new-hire --as-group=payments-dev)" = no ]
+          [ "$(kubectl auth can-i list pods -n shop --as=new-hire --as-group=payments-dev)" = no ]
+          [ "$(kubectl auth can-i get secrets -n payments --as=nadia --as-group=payments-dev)" = no ]
+
+solutions:
+  - title: Token file in /etc/kubernetes/pki, Role and RoleBinding for the group
+    script: |
+      TOKEN=$(openssl rand -hex 16)
+      echo "$TOKEN,nadia,1001,payments-dev" | ssh controlplane 'sudo sh -c "umask 077; cat > /etc/kubernetes/pki/tokens.csv"'
+      ssh controlplane "sudo sed -i 's#^    - kube-apiserver\$#    - kube-apiserver\n    - --token-auth-file=/etc/kubernetes/pki/tokens.csv#' /etc/kubernetes/manifests/kube-apiserver.yaml"
+      sleep 15
+      timeout 150 sh -c 'until [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 2; done'
+      kubectl config set-credentials nadia --token "$TOKEN"
+      kubectl config set-context nadia --cluster default --user nadia --namespace payments
+      kubectl -n payments create role pod-reader --verb get,list,watch --resource pods,pods/log
+      kubectl -n payments create rolebinding payments-dev-pod-reader --role pod-reader --group payments-dev
+  - title: Its own folder with a hostPath mount, and a ClusterRole bound in payments
+    script: |
+      TOKEN=$(head -c 24 /dev/urandom | base64 | tr -d '/+=')
+      ssh controlplane 'sudo sh -s' <<SH
+      set -e
+      install -d -m 700 /etc/kubernetes/auth
+      printf '%s,nadia,u-nadia,"payments-dev"\n' "$TOKEN" > /etc/kubernetes/auth/tokens.csv
+      chmod 400 /etc/kubernetes/auth/tokens.csv
+      m=/etc/kubernetes/manifests/kube-apiserver.yaml
+      cp \$m /root/kube-apiserver.yaml
+      sed -i -e 's#^    - kube-apiserver\$#    - kube-apiserver\n    - --token-auth-file=/etc/kubernetes/auth/tokens.csv#' \
+        -e 's#^    volumeMounts:\$#    volumeMounts:\n    - mountPath: /etc/kubernetes/auth\n      name: static-auth\n      readOnly: true#' \
+        -e 's#^  volumes:\$#  volumes:\n  - hostPath:\n      path: /etc/kubernetes/auth\n      type: Directory\n    name: static-auth#' /root/kube-apiserver.yaml
+      cp /root/kube-apiserver.yaml \$m
+      SH
+      sleep 15
+      timeout 150 sh -c 'until [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 2; done'
+      kubectl config set-credentials nadia --token "$TOKEN"
+      kubectl config set-context nadia --cluster default --user nadia
+      kubectl apply -f - <<'YAML'
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: pod-log-reader
+      rules:
+        - apiGroups: [""]
+          resources: ["pods", "pods/log"]
+          verbs: ["get", "list", "watch"]
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: payments-dev-pods
+        namespace: payments
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: pod-log-reader
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: Group
+          name: payments-dev
+      YAML
+
+wrong:
+  - title: Permissions bound to the user nadia instead of her group
+    fails: group-reads-pods
+    script: |
+      TOKEN=$(openssl rand -hex 16)
+      echo "$TOKEN,nadia,1001,payments-dev" | ssh controlplane 'sudo sh -c "umask 077; cat > /etc/kubernetes/pki/tokens.csv"'
+      ssh controlplane "sudo sed -i 's#^    - kube-apiserver\$#    - kube-apiserver\n    - --token-auth-file=/etc/kubernetes/pki/tokens.csv#' /etc/kubernetes/manifests/kube-apiserver.yaml"
+      kubectl -n payments create role pod-reader --verb get,list,watch --resource pods,pods/log
+      kubectl -n payments create rolebinding nadia-pod-reader --role pod-reader --user nadia
+  - title: The built-in view role, which reaches too far once bound cluster-wide
+    fails: no-secrets-no-elsewhere
+    script: |
+      kubectl create clusterrolebinding payments-dev-view --clusterrole view --group payments-dev
+  - title: A token file anyone on the node can read
+    fails: token-file-private
+    script: |
+      TOKEN=$(openssl rand -hex 16)
+      echo "$TOKEN,nadia,1001,payments-dev" | ssh controlplane 'sudo sh -c "cat > /etc/kubernetes/pki/tokens.csv && chmod 644 /etc/kubernetes/pki/tokens.csv"'
+      ssh controlplane "sudo sed -i 's#^    - kube-apiserver\$#    - kube-apiserver\n    - --token-auth-file=/etc/kubernetes/pki/tokens.csv#' /etc/kubernetes/manifests/kube-apiserver.yaml"
