@@ -1,0 +1,190 @@
+id: cks-vap-only-our-own-registries
+title: "Only our own registries"
+summary: "Larkspur's shop and payments namespaces may only run images from the company's own registries. Write a ValidatingAdmissionPolicy in CEL that checks every container of Pods and Deployments, bind it to those two namespaces, and close the look-alike hostname trap."
+lessons: [cks-allowing-only-permitted-registries]
+competencies:
+  - cks/supply-chain-security/secure-supply-chain-permitted-registries
+type: build
+level: 3
+minutes: 25
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Validating Admission Policy"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/
+  - title: "Kubernetes docs: Common Expression Language in Kubernetes"
+    url: https://kubernetes.io/docs/reference/using-api/cel/
+
+scenario: |
+  Larkspur Outfitters keeps its images in two registries: `registry.larkspur.example` (production) and
+  `registry:5000` (the build lab). The namespaces `shop` and `payments` must refuse anything else, including images
+  from Docker Hub and look-alike hosts such as `registry.larkspur.example.attacker.io`. Other namespaces are not
+  part of this change. No admission webhook or policy engine is installed; the API server's built-in
+  ValidatingAdmissionPolicy is enough.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+
+setup: |
+  until kubectl -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+
+tasks:
+  - id: pods
+    title: Pods from permitted registries only
+    weight: 60
+    goal: |
+      Create a ValidatingAdmissionPolicy `permitted-registries` and a ValidatingAdmissionPolicyBinding
+      `permitted-registries` (action `Deny`) so that, in `shop` and `payments`, a Pod is refused unless every
+      container, init container and ephemeral container uses an image that starts with `registry.larkspur.example/`
+      or `registry:5000/`. Other namespaces keep accepting any image.
+    hints:
+      - "The policy matches `pods` (CREATE and UPDATE); the binding picks the namespaces with a `namespaceSelector` (the label `kubernetes.io/metadata.name` exists on every namespace) and sets `validationActions: [Deny]`."
+      - "Compare with the trailing slash, so `registry.larkspur.example.attacker.io/...` fails: `c.image.startsWith('registry.larkspur.example/') || c.image.startsWith('registry:5000/')`."
+      - "Cover all three lists: `object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []) + ...` in a `variables` entry, then `variables.containers.all(c, ...)`. Test with `kubectl -n shop run t --image=busybox:1.37 --dry-run=server`."
+    checks:
+      - id: pods-checked
+        description: shop and payments refuse Pods with outside or look-alike images in any container list and admit permitted ones
+        wait: 30s
+        script: |
+          ok() { kubectl -n "$1" run "lab-probe-$RANDOM" --image="$2" --dry-run=server -o name >/dev/null 2>&1; }
+          for ns in shop payments; do
+            ok "$ns" registry.larkspur.example/shop/web:1.4 || { echo "$ns refuses registry.larkspur.example/shop/web:1.4"; exit 1; }
+            ok "$ns" registry:5000/larkspur/web:2 || { echo "$ns refuses registry:5000/larkspur/web:2"; exit 1; }
+            ok "$ns" busybox:1.37 && { echo "$ns admits busybox:1.37 from Docker Hub"; exit 1; }
+            ok "$ns" docker.io/library/busybox:1.37 && { echo "$ns admits docker.io/library/busybox:1.37"; exit 1; }
+            ok "$ns" registry.larkspur.example.attacker.io/shop/web:1 && { echo "$ns admits the look-alike registry.larkspur.example.attacker.io"; exit 1; }
+          done
+          if kubectl -n shop run lab-probe-init --image=registry:5000/larkspur/web:2 --dry-run=server -o name --overrides='{"apiVersion":"v1","spec":{"initContainers":[{"name":"i","image":"busybox:1.37"}],"containers":[{"name":"lab-probe-init","image":"registry:5000/larkspur/web:2"}]}}' >/dev/null 2>&1; then
+            echo "shop admits a Pod whose init container comes from Docker Hub"; exit 1
+          fi
+          true
+      - id: others-untouched
+        description: Other namespaces still accept any image, and the binding denies
+        script: |
+          kubectl get validatingadmissionpolicybinding permitted-registries -o json | jq -e '.spec.policyName == "permitted-registries" and ((.spec.validationActions // []) | index("Deny") != null)' >/dev/null \
+            || { echo "no binding permitted-registries with validationActions Deny for the policy permitted-registries"; exit 1; }
+          kubectl -n default run lab-probe-free --image=busybox:1.37 --dry-run=server -o name >/dev/null 2>&1 || { echo "the namespace default no longer accepts busybox:1.37"; exit 1; }
+
+  - id: workloads
+    title: Deployments refused up front
+    weight: 40
+    goal: |
+      Extend the same policy so that a Deployment in `shop` or `payments` whose Pod template uses an image from
+      elsewhere is refused when it is created, not only its Pods later.
+    hints:
+      - "Add `deployments` of the API group `apps` to the policy's `matchConstraints.resourceRules`."
+      - "For a Deployment, the containers sit under `object.spec.template.spec`; a variable such as `spec: \"object.kind == 'Pod' ? object.spec : object.spec.template.spec\"` lets one expression serve both."
+      - "Test: `kubectl -n payments create deployment t --image=busybox:1.37 --dry-run=server` must fail with your message."
+    checks:
+      - id: deployments-checked
+        description: A Deployment with a Docker Hub image is refused in payments, a permitted one is admitted
+        script: |
+          if kubectl -n payments create deployment lab-probe-hub --image=busybox:1.37 --dry-run=server -o name >/dev/null 2>&1; then echo "payments admits a Deployment with busybox:1.37"; exit 1; fi
+          kubectl -n payments create deployment lab-probe-ok --image=registry.larkspur.example/payments/api:3 --dry-run=server -o name >/dev/null 2>&1 \
+            || { echo "payments refuses a Deployment with registry.larkspur.example/payments/api:3"; exit 1; }
+          kubectl -n default create deployment lab-probe-free --image=busybox:1.37 --dry-run=server -o name >/dev/null 2>&1 || { echo "default refuses Deployments now"; exit 1; }
+
+solutions:
+  - title: One policy for Pods and Deployments
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicy
+      metadata: { name: permitted-registries }
+      spec:
+        failurePolicy: Fail
+        matchConstraints:
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: [v1]
+              operations: [CREATE, UPDATE]
+              resources: [pods]
+            - apiGroups: [apps]
+              apiVersions: [v1]
+              operations: [CREATE, UPDATE]
+              resources: [deployments]
+        variables:
+          - name: spec
+            expression: "object.kind == 'Pod' ? object.spec : object.spec.template.spec"
+          - name: containers
+            expression: >-
+              variables.spec.containers
+              + (has(variables.spec.initContainers) ? variables.spec.initContainers : [])
+              + (has(variables.spec.ephemeralContainers) ? variables.spec.ephemeralContainers : [])
+        validations:
+          - expression: "variables.containers.all(c, c.image.startsWith('registry.larkspur.example/') || c.image.startsWith('registry:5000/'))"
+            message: "Images must come from registry.larkspur.example or registry:5000."
+      ---
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicyBinding
+      metadata: { name: permitted-registries }
+      spec:
+        policyName: permitted-registries
+        validationActions: [Deny]
+        matchResources:
+          namespaceSelector:
+            matchExpressions:
+              - { key: kubernetes.io/metadata.name, operator: In, values: [shop, payments] }
+      YAML
+      sleep 3
+      kubectl -n shop run t --image=busybox:1.37 --dry-run=server || echo "refused, as wanted"
+
+wrong:
+  - title: A prefix without the slash
+    fails: pods-checked
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicy
+      metadata: { name: permitted-registries }
+      spec:
+        matchConstraints:
+          resourceRules:
+            - { apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [pods] }
+        validations:
+          - expression: "object.spec.containers.all(c, c.image.startsWith('registry.larkspur.example') || c.image.startsWith('registry:5000'))"
+      ---
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicyBinding
+      metadata: { name: permitted-registries }
+      spec:
+        policyName: permitted-registries
+        validationActions: [Deny]
+        matchResources:
+          namespaceSelector:
+            matchExpressions:
+              - { key: kubernetes.io/metadata.name, operator: In, values: [shop, payments] }
+      YAML
+  - title: Pods only, Deployments not matched
+    fails: deployments-checked
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicy
+      metadata: { name: permitted-registries }
+      spec:
+        matchConstraints:
+          resourceRules:
+            - { apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [pods] }
+        variables:
+          - name: containers
+            expression: "object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []) + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])"
+        validations:
+          - expression: "variables.containers.all(c, c.image.startsWith('registry.larkspur.example/') || c.image.startsWith('registry:5000/'))"
+      ---
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicyBinding
+      metadata: { name: permitted-registries }
+      spec:
+        policyName: permitted-registries
+        validationActions: [Deny]
+        matchResources:
+          namespaceSelector:
+            matchExpressions:
+              - { key: kubernetes.io/metadata.name, operator: In, values: [shop, payments] }
+      YAML

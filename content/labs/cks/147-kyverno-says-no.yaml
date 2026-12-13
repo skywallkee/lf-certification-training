@@ -1,0 +1,186 @@
+id: cks-kyverno-kyverno-says-no
+title: "Kyverno says no"
+summary: "Kyverno is installed and idle. Write two CEL ValidatingPolicies: one that keeps the shop's Pods on the lab registry, init containers included, and one that refuses Deployments without the team and cost-center labels in shop and payments."
+lessons: [cks-kyverno]
+competencies:
+  - cks/supply-chain-security/secure-supply-chain-permitted-registries
+type: build
+level: 3
+minutes: 25
+images:
+  - busybox:1.37
+  - ghcr.io/kyverno/kyverno:v1.20.0
+  - ghcr.io/kyverno/kyvernopre:v1.20.0
+  - ghcr.io/kyverno/background-controller:v1.20.0
+  - ghcr.io/kyverno/cleanup-controller:v1.20.0
+  - ghcr.io/kyverno/reports-controller:v1.20.0
+docs:
+  - title: "Kyverno docs: ValidatingPolicy"
+    url: https://kyverno.io/docs/policy-types/validating-policy/
+  - title: "Kubernetes docs: Common Expression Language in Kubernetes"
+    url: https://kubernetes.io/docs/reference/using-api/cel/
+
+scenario: |
+  Larkspur Outfitters installed Kyverno 1.20 (namespace `kyverno`). This release takes only the CEL policy types of
+  `policies.kyverno.io/v1`: `ValidatingPolicy` is the one for yes/no decisions (`ClusterPolicy` is legacy and
+  read-only here). Two rules were agreed:
+
+  - Pods in `shop` run images from the lab registry `registry:5000/` only, in every container list.
+  - Every Deployment in `shop` and `payments` carries the labels `team` and `cost-center`, so that costs and on-call
+    duty can be traced.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+
+setup: |
+  kubectl apply --server-side -f /opt/policy-engines/kyverno-v1.20.0.yaml >/dev/null
+  kubectl -n kyverno wait --for=condition=Available deployment --all --timeout=300s
+
+tasks:
+  - id: registries
+    title: The shop pulls from the lab registry only
+    weight: 50
+    goal: |
+      Create a ValidatingPolicy `shop-registries` that denies Pods in `shop` unless every container and init
+      container image starts with `registry:5000/`. Other namespaces are not affected.
+    hints:
+      - "`spec.validationActions: [Deny]`; `spec.matchConstraints` takes `resourceRules` (pods, CREATE and UPDATE) and a `namespaceSelector` like a ValidatingAdmissionPolicy."
+      - "Containers plus init containers: `object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])`, then `.all(c, c.image.startsWith('registry:5000/'))`."
+      - "Kyverno's webhook may answer a few seconds after its Pods are Available: retry the apply. Test: `kubectl -n shop run t --image=busybox:1.37 --dry-run=server`."
+    checks:
+      - id: shop-registry-only
+        description: shop refuses Docker Hub images in containers and init containers, admits registry:5000, other namespaces are free
+        wait: 90s
+        script: |
+          kubectl get validatingpolicies.policies.kyverno.io shop-registries >/dev/null 2>&1 || { echo "no ValidatingPolicy shop-registries"; exit 1; }
+          kubectl -n shop run lab-ok --image=registry:5000/larkspur/web:2 --dry-run=server -o name >/dev/null 2>&1 || { echo "shop refuses registry:5000/larkspur/web:2"; exit 1; }
+          if kubectl -n shop run lab-hub --image=busybox:1.37 --dry-run=server -o name >/dev/null 2>&1; then echo "shop admits busybox:1.37"; exit 1; fi
+          if kubectl -n shop run lab-init --image=registry:5000/larkspur/web:2 --dry-run=server -o name --overrides='{"apiVersion":"v1","spec":{"initContainers":[{"name":"i","image":"busybox:1.37"}],"containers":[{"name":"lab-init","image":"registry:5000/larkspur/web:2"}]}}' >/dev/null 2>&1; then
+            echo "shop admits a Pod whose init container comes from Docker Hub"; exit 1
+          fi
+          kubectl -n payments run lab-free --image=busybox:1.37 --dry-run=server -o name >/dev/null 2>&1 || { echo "payments is affected by shop-registries"; exit 1; }
+
+  - id: labels
+    title: Deployments say who pays
+    weight: 50
+    goal: |
+      Create a ValidatingPolicy `require-owner-labels` that denies Deployments in `shop` and `payments` that lack
+      the label `team` or the label `cost-center` in their own metadata. Deployments elsewhere are not affected.
+    hints:
+      - "Match `deployments` of the API group `apps` (CREATE and UPDATE) with a `namespaceSelector` on `kubernetes.io/metadata.name` In [shop, payments]."
+      - "`has(object.metadata.labels) && 'team' in object.metadata.labels && 'cost-center' in object.metadata.labels`"
+      - "Test: `kubectl -n payments create deployment t --image=busybox:1.37 --dry-run=server` is refused; the same with `-o yaml`, the labels added, and `kubectl create --dry-run=server -f -` is accepted."
+    checks:
+      - id: labels-required
+        description: Deployments without team and cost-center are refused in shop and payments, labelled ones are admitted
+        wait: 90s
+        script: |
+          dep() { cat <<YAML
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata: { name: lab-probe, namespace: $1, labels: { $2 } }
+          spec:
+            selector: { matchLabels: { app: lab-probe } }
+            template:
+              metadata: { labels: { app: lab-probe } }
+              spec: { containers: [{ name: c, image: "registry:5000/larkspur/web:2" }] }
+          YAML
+          }
+          for ns in shop payments; do
+            dep "$ns" "team: checkout, cost-center: cc-104" | kubectl create --dry-run=server -o name -f - >/dev/null 2>&1 || { echo "$ns refuses a Deployment with both labels"; exit 1; }
+            if dep "$ns" "team: checkout" | kubectl create --dry-run=server -o name -f - >/dev/null 2>&1; then echo "$ns admits a Deployment without cost-center"; exit 1; fi
+            if dep "$ns" "cost-center: cc-104" | kubectl create --dry-run=server -o name -f - >/dev/null 2>&1; then echo "$ns admits a Deployment without team"; exit 1; fi
+          done
+          dep default "app: x" | kubectl create --dry-run=server -o name -f - >/dev/null 2>&1 || { echo "the namespace default is affected too"; exit 1; }
+
+solutions:
+  - title: Two ValidatingPolicies
+    script: |
+      cat > ~/policies.yaml <<'YAML'
+      apiVersion: policies.kyverno.io/v1
+      kind: ValidatingPolicy
+      metadata: { name: shop-registries }
+      spec:
+        validationActions: [Deny]
+        matchConstraints:
+          namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: shop }
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: [v1]
+              operations: [CREATE, UPDATE]
+              resources: [pods]
+        validations:
+          - expression: >-
+              (object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []))
+              .all(c, c.image.startsWith('registry:5000/'))
+            message: "Pods in shop must use images from registry:5000/."
+      ---
+      apiVersion: policies.kyverno.io/v1
+      kind: ValidatingPolicy
+      metadata: { name: require-owner-labels }
+      spec:
+        validationActions: [Deny]
+        matchConstraints:
+          namespaceSelector:
+            matchExpressions:
+              - { key: kubernetes.io/metadata.name, operator: In, values: [shop, payments] }
+          resourceRules:
+            - apiGroups: [apps]
+              apiVersions: [v1]
+              operations: [CREATE, UPDATE]
+              resources: [deployments]
+        validations:
+          - expression: "has(object.metadata.labels) && 'team' in object.metadata.labels && 'cost-center' in object.metadata.labels"
+            message: "Deployments need the labels team and cost-center."
+      YAML
+      for _ in $(seq 1 30); do kubectl apply -f ~/policies.yaml && break; sleep 3; done
+
+wrong:
+  - title: The registry policy only audits
+    fails: shop-registry-only
+    script: |
+      for _ in $(seq 1 30); do
+        kubectl apply -f - <<'YAML' && break
+      apiVersion: policies.kyverno.io/v1
+      kind: ValidatingPolicy
+      metadata: { name: shop-registries }
+      spec:
+        validationActions: [Audit]
+        matchConstraints:
+          namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: shop }
+          resourceRules:
+            - { apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [pods] }
+        validations:
+          - expression: "object.spec.containers.all(c, c.image.startsWith('registry:5000/'))"
+      YAML
+        sleep 3
+      done
+  - title: The label rule written against Pods
+    fails: labels-required
+    script: |
+      for _ in $(seq 1 30); do
+        kubectl apply -f - <<'YAML' && break
+      apiVersion: policies.kyverno.io/v1
+      kind: ValidatingPolicy
+      metadata: { name: require-owner-labels }
+      spec:
+        validationActions: [Deny]
+        matchConstraints:
+          namespaceSelector:
+            matchExpressions:
+              - { key: kubernetes.io/metadata.name, operator: In, values: [shop, payments] }
+          resourceRules:
+            - { apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [pods] }
+        validations:
+          - expression: "has(object.metadata.labels) && 'team' in object.metadata.labels && 'cost-center' in object.metadata.labels"
+      YAML
+        sleep 3
+      done

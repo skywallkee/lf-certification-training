@@ -1,0 +1,201 @@
+id: cks-gatekeeper-a-template-for-allowed-repos
+title: "A template for allowed repos"
+summary: "Gatekeeper runs in the cluster but enforces nothing yet. Write a ConstraintTemplate in Rego that limits images to permitted repositories, apply a constraint for the payments namespace, and use Gatekeeper's audit to list the Pods that were already running in breach of it."
+lessons: [cks-opa-gatekeeper]
+competencies:
+  - cks/supply-chain-security/secure-supply-chain-permitted-registries
+type: build
+level: 3
+minutes: 30
+images: [busybox:1.37, openpolicyagent/gatekeeper:v3.24.0]
+docs:
+  - title: "Gatekeeper docs: How to use Gatekeeper"
+    url: https://open-policy-agent.github.io/gatekeeper/website/docs/howto/
+  - title: "Gatekeeper docs: Audit"
+    url: https://open-policy-agent.github.io/gatekeeper/website/docs/audit/
+
+scenario: |
+  Larkspur Outfitters installed OPA Gatekeeper (namespace `gatekeeper-system`) for its payments team. Payments may
+  only run images from `registry.larkspur.example/payments/`. Some Pods in `payments` predate the rule; Gatekeeper's
+  audit will find them once a constraint exists. No ConstraintTemplate exists yet, and the Gatekeeper policy
+  library is not available offline: write the Rego yourself.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: fx-helper, namespace: payments }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: fx, image: "busybox:1.37", command: [sleep, 1d] }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: ledger-debug, namespace: payments }
+  spec:
+    terminationGracePeriodSeconds: 1
+    initContainers: [{ name: prep, image: "busybox:1.37", command: ["true"] }]
+    containers: [{ name: ledger, image: "registry.larkspur.example/payments/ledger:5.2", command: [sleep, 1d] }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: ledger, namespace: payments }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: ledger, image: "registry.larkspur.example/payments/ledger:5.2", command: [sleep, 1d] }]
+
+setup: |
+  kubectl apply -f /opt/policy-engines/gatekeeper-v3.24.0.yaml >/dev/null
+  kubectl -n gatekeeper-system scale deployment gatekeeper-controller-manager --replicas=1
+  kubectl -n gatekeeper-system wait --for=condition=Available deployment --all --timeout=300s
+  kubectl -n gatekeeper-system patch deployment gatekeeper-audit --type json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--audit-interval=20"}]'
+  kubectl -n gatekeeper-system rollout status deployment gatekeeper-audit --timeout=180s
+
+tasks:
+  - id: template
+    title: ConstraintTemplate and constraint
+    weight: 60
+    goal: |
+      Create a ConstraintTemplate `k8sallowedrepos` (constraint kind `K8sAllowedRepos`, a parameter `repos`: a list
+      of strings) whose Rego reports every container or init container whose image does not start with one of the
+      `repos`. Then create the constraint `payments-allowed-repos` that applies it to Pods in `payments` only, with
+      `repos: ["registry.larkspur.example/payments/"]`. New Pods breaking the rule must be refused.
+    hints:
+      - "The template's `spec.crd.spec.names.kind` and `validation.openAPIV3Schema` declare the constraint kind and its parameters; `targets[0].rego` holds a `violation[{\"msg\": msg}]` rule reading `input.review.object` and `input.parameters`."
+      - "Two rules can feed one set of containers: `containers[c] { c := input.review.object.spec.containers[_] }` and the same for `initContainers`. A helper `allowed(image) { startswith(image, input.parameters.repos[_]) }` with `not allowed(c.image)` does the check."
+      - "Constraint: `spec.match.kinds: [{apiGroups: [\"\"], kinds: [Pod]}]`, `spec.match.namespaces: [payments]`, `spec.parameters.repos: [...]`. Wait until the constraint CRD exists before you apply it. Test with `kubectl -n payments run t --image=busybox:1.37 --dry-run=server`."
+    checks:
+      - id: enforced
+        description: payments refuses Pods with other images in containers or init containers and admits the permitted repository
+        wait: 60s
+        script: |
+          kubectl get k8sallowedrepos.constraints.gatekeeper.sh payments-allowed-repos >/dev/null 2>&1 || { echo "no K8sAllowedRepos constraint payments-allowed-repos"; exit 1; }
+          kubectl -n payments run lab-ok --image=registry.larkspur.example/payments/api:3 --dry-run=server -o name >/dev/null 2>&1 || { echo "payments refuses registry.larkspur.example/payments/api:3"; exit 1; }
+          if kubectl -n payments run lab-hub --image=busybox:1.37 --dry-run=server -o name >/dev/null 2>&1; then echo "payments admits busybox:1.37"; exit 1; fi
+          if kubectl -n payments run lab-other --image=registry.larkspur.example/shop/web:1 --dry-run=server -o name >/dev/null 2>&1; then echo "payments admits an image of the shop's repository"; exit 1; fi
+          if kubectl -n payments run lab-init --image=registry.larkspur.example/payments/api:3 --dry-run=server -o name --overrides='{"apiVersion":"v1","spec":{"initContainers":[{"name":"i","image":"busybox:1.37"}],"containers":[{"name":"lab-init","image":"registry.larkspur.example/payments/api:3"}]}}' >/dev/null 2>&1; then
+            echo "payments admits a Pod whose init container comes from Docker Hub"; exit 1
+          fi
+          kubectl -n default run lab-free --image=busybox:1.37 --dry-run=server -o name >/dev/null 2>&1 || { echo "the namespace default is affected too"; exit 1; }
+
+  - id: audit
+    title: The audit's findings on record
+    weight: 40
+    goal: |
+      Use Gatekeeper's audit results for `payments-allowed-repos` to list the Pods that already ran in breach of the
+      rule. Write their names, one per line, to `/home/candidate/payments-violations.txt` on the workstation. Do not
+      delete them: the payments team will replace them.
+    hints:
+      - "The audit runs every 20 seconds here and writes its findings into the constraint's `status`."
+      - "`kubectl get k8sallowedrepos payments-allowed-repos -o jsonpath='{.status.totalViolations}'` counts them; `.status.violations[]` names each one."
+      - "`kubectl get k8sallowedrepos payments-allowed-repos -o json | jq -r '.status.violations[].name' | sort -u > ~/payments-violations.txt`"
+    checks:
+      - id: violations-listed
+        runIn: workstation
+        description: The file names exactly the Pods that break the rule, and they still exist
+        script: |
+          f=/home/candidate/payments-violations.txt
+          [ -f "$f" ] || { echo "$f is missing"; exit 1; }
+          [ "$(tr -d ' \r\t' < "$f" | grep -v '^$' | sort -u | tr '\n' ' ')" = "fx-helper ledger-debug " ] || { echo "the file does not name exactly the Pods that break the rule"; exit 1; }
+          for p in fx-helper ledger-debug; do kubectl -n payments get pod "$p" >/dev/null 2>&1 || { echo "the Pod $p was deleted"; exit 1; }; done
+
+solutions:
+  - title: Template, constraint, audit status
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: templates.gatekeeper.sh/v1
+      kind: ConstraintTemplate
+      metadata: { name: k8sallowedrepos }
+      spec:
+        crd:
+          spec:
+            names: { kind: K8sAllowedRepos }
+            validation:
+              openAPIV3Schema:
+                type: object
+                properties:
+                  repos: { type: array, items: { type: string } }
+        targets:
+          - target: admission.k8s.gatekeeper.sh
+            rego: |
+              package k8sallowedrepos
+
+              containers[c] { c := input.review.object.spec.containers[_] }
+              containers[c] { c := input.review.object.spec.initContainers[_] }
+
+              allowed(image) { startswith(image, input.parameters.repos[_]) }
+
+              violation[{"msg": msg}] {
+                c := containers[_]
+                not allowed(c.image)
+                msg := sprintf("container %v uses %v; allowed repos: %v", [c.name, c.image, input.parameters.repos])
+              }
+      YAML
+      until kubectl get crd k8sallowedrepos.constraints.gatekeeper.sh >/dev/null 2>&1; do sleep 2; done
+      for _ in $(seq 1 30); do
+        kubectl apply -f - <<'YAML' && break
+      apiVersion: constraints.gatekeeper.sh/v1beta1
+      kind: K8sAllowedRepos
+      metadata: { name: payments-allowed-repos }
+      spec:
+        match:
+          kinds: [{ apiGroups: [""], kinds: [Pod] }]
+          namespaces: [payments]
+        parameters:
+          repos: ["registry.larkspur.example/payments/"]
+      YAML
+        sleep 3
+      done
+      until [ "$(kubectl get k8sallowedrepos payments-allowed-repos -o jsonpath='{.status.totalViolations}')" = 2 ]; do sleep 5; done
+      kubectl get k8sallowedrepos payments-allowed-repos -o json | jq -r '.status.violations[].name' | sort -u > ~/payments-violations.txt
+
+wrong:
+  - title: The template checks containers but not init containers
+    fails: enforced
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: templates.gatekeeper.sh/v1
+      kind: ConstraintTemplate
+      metadata: { name: k8sallowedrepos }
+      spec:
+        crd:
+          spec:
+            names: { kind: K8sAllowedRepos }
+            validation:
+              openAPIV3Schema:
+                type: object
+                properties:
+                  repos: { type: array, items: { type: string } }
+        targets:
+          - target: admission.k8s.gatekeeper.sh
+            rego: |
+              package k8sallowedrepos
+              allowed(image) { startswith(image, input.parameters.repos[_]) }
+              violation[{"msg": msg}] {
+                c := input.review.object.spec.containers[_]
+                not allowed(c.image)
+                msg := sprintf("container %v uses %v", [c.name, c.image])
+              }
+      YAML
+      until kubectl get crd k8sallowedrepos.constraints.gatekeeper.sh >/dev/null 2>&1; do sleep 2; done
+      for _ in $(seq 1 30); do
+        kubectl apply -f - <<'YAML' && break
+      apiVersion: constraints.gatekeeper.sh/v1beta1
+      kind: K8sAllowedRepos
+      metadata: { name: payments-allowed-repos }
+      spec:
+        match:
+          kinds: [{ apiGroups: [""], kinds: [Pod] }]
+          namespaces: [payments]
+        parameters:
+          repos: ["registry.larkspur.example/payments/"]
+      YAML
+        sleep 3
+      done
+  - title: Only the Pod with the Docker Hub container listed
+    fails: violations-listed
+    script: |
+      echo fx-helper > ~/payments-violations.txt
