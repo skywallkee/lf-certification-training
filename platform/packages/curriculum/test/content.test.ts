@@ -65,10 +65,35 @@ describe("content in the repository", { timeout: 30_000 }, () => {
     keys.forEach((n, i) => expect(n, ordered[i]).toBeGreaterThan(i === 0 ? 0 : keys[i - 1]!));
   });
 
-  it("gives every CKA lesson a quiz of at least three questions, banked one file per lesson", async () => {
+  it("outlines the CKS course in its eight sections, each lesson named in front matter and listed in file order", async () => {
+    const content = await loadContent(curriculum);
+    const cks = content.lessonSections.filter((s) => s.cert === "CKS");
+    expect(cks.map((s) => s.key)).toEqual([
+      "introduction",
+      "cluster-setup",
+      "cluster-hardening",
+      "microservice-vulnerabilities",
+      "system-hardening",
+      "supply-chain-security",
+      "runtime-security",
+      "exam-readiness",
+    ]);
+    expect(cks[0]!.lessonIds).toEqual([
+      "cks-course-introduction",
+      "cks-about-the-cks",
+      "cks-using-the-cks-lab-environment",
+      "cks-4cs-of-cloud-native-security-and-threat-modelling",
+    ]);
+    const lessons = content.lessons.filter((l) => l.cert === "CKS");
+    for (const l of lessons) expect(cks.find((s) => s.key === l.section)?.lessonIds, l.file).toContain(l.id);
+    const files = new Map(lessons.map((l) => [l.id, l.file]));
+    expect(cks.flatMap((s) => s.lessonIds).map((id) => files.get(id)!)).toEqual(lessons.map((l) => l.file).sort(compareFileOrder));
+  });
+
+  it("gives every CKA and CKS lesson a quiz of at least three questions, banked one file per lesson", async () => {
     const content = await loadContent(curriculum);
     const files = new Map(content.lessons.map((l) => [l.id, l.file]));
-    for (const l of content.lessons.filter((x) => x.cert === "CKA")) {
+    for (const l of content.lessons.filter((x) => x.cert === "CKA" || x.cert === "CKS")) {
       const quiz = content.questions.filter((q) => q.lesson === l.id);
       expect(quiz.length, l.id).toBeGreaterThanOrEqual(3);
       // questions/cka/04-cluster-architecture.yaml holds the quiz of lessons/cka/04-cluster-architecture.mdx.

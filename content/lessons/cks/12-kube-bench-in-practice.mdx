@@ -1,0 +1,393 @@
+---
+id: cks-kube-bench-in-practice
+section: cluster-setup
+title: "kube-bench in practice: run, read and fix findings"
+summary: "Run kube-bench on control plane and worker nodes, read its results, remediations and summary, fix the usual findings safely (profiling, etcd ownership, kubelet settings), re-check a single item, and harden CoreDNS, the one component the benchmark leaves out."
+minutes: 18
+competencies:
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+docs:
+  - title: "kube-bench on GitHub"
+    url: https://github.com/aquasecurity/kube-bench
+  - title: "kube-bench: Running kube-bench"
+    url: https://github.com/aquasecurity/kube-bench/blob/main/docs/running.md
+  - title: "Kubernetes docs: Customizing DNS Service"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/
+  - title: "Kubernetes docs: DNS for Services and Pods"
+    url: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/
+  - title: "CoreDNS: kubernetes plugin"
+    url: https://coredns.io/plugins/kubernetes/
+diagrams:
+  fix-loop:
+    title: "The loop for every finding"
+    caption: "Run, read one finding, back up the file, apply the remediation, wait for the component to restart, then re-run only that check. Never fix ten findings before checking the first."
+    nodes:
+      - { id: run, label: "Run kube-bench", sub: "--targets master", icon: process, col: 0, row: 0, tone: primary }
+      - { id: read, label: "Read one FAIL", sub: "and its remediation", icon: file, col: 1, row: 0 }
+      - { id: backup, label: "Back up the file", sub: "outside manifests/", icon: secret, col: 2, row: 0, tone: warning }
+      - { id: edit, label: "Apply the fix", sub: "flag, field, chmod", icon: config, col: 2, row: 1 }
+      - { id: wait, label: "Wait for restart", sub: "crictl ps", icon: control-plane, col: 1, row: 1 }
+      - { id: recheck, label: "Re-run one check", sub: "--check 1.2.15", icon: policy, col: 0, row: 1, tone: success }
+    edges:
+      - { from: run, to: read }
+      - { from: read, to: backup }
+      - { from: backup, to: edit }
+      - { from: edit, to: wait }
+      - { from: wait, to: recheck }
+      - { from: recheck, to: read, label: "next", dashed: true }
+  coredns:
+    title: "Hardening CoreDNS, the kubedns of the curriculum"
+    caption: "CoreDNS answers every Pod's name lookups, so whoever controls its ConfigMap controls where traffic goes. Lock down who can change it, what it runs as, and who can reach it."
+    nodes:
+      - { id: pods, label: "Pods", sub: "lookups on port 53", icon: pod, col: 0, row: 1 }
+      - { id: svc, label: "kube-dns Service", sub: "10.96.0.10", icon: service, col: 1, row: 1 }
+      - { id: coredns, label: "CoreDNS Pods", sub: "non-root, read-only", icon: dns, col: 2, row: 1, tone: primary }
+      - { id: cm, label: "coredns ConfigMap", sub: "the Corefile", icon: config, col: 2, row: 0, tone: warning }
+      - { id: rbac, label: "RBAC", sub: "who may edit it", icon: policy, col: 3, row: 0 }
+      - { id: netpol, label: "NetworkPolicy", sub: "53 and 9153 only", icon: policy, col: 3, row: 2 }
+    edges:
+      - { from: pods, to: svc, label: "DNS" }
+      - { from: svc, to: coredns }
+      - { from: cm, to: coredns, label: "configures" }
+      - { from: rbac, to: cm, label: "guards" }
+      - { from: netpol, to: coredns, label: "limits" }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "From report to fixed cluster"
+      narration: >-
+        Running kube-bench takes one command. The skill is in what comes after: reading a finding, fixing it without
+        breaking the control plane, and proving it is fixed. That is the usual exam task in this area.
+      visual:
+        kind: title
+        heading: "kube-bench in practice"
+        subheading: "Run, read and fix findings"
+    - id: loop
+      title: "The loop for every finding"
+      narration: >-
+        Run kube-bench with the right target. Read one failed check and its remediation. Back up the file you are about
+        to change, outside the manifests folder. Apply the fix. Wait until the component has restarted. Then re-run only
+        that check, and move to the next one.
+      visual:
+        kind: diagram
+        diagram: fix-loop
+        steps:
+          - [run]
+          - [read, run-read]
+          - [backup, read-backup]
+          - [edit, backup-edit]
+          - [wait, edit-wait]
+          - [recheck, wait-recheck, recheck-read]
+    - id: run
+      title: "Run it on the right node"
+      narration: >-
+        On the control plane node, run the master and etcd targets. On a worker, run the node target. Ask for one check
+        by number when you only care about that one.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "sudo kube-bench run --targets master,etcd | grep FAIL"
+            out: "[FAIL] 1.1.12 Ensure that the etcd data directory ownership is set to etcd:etcd (Automated)\n[FAIL] 1.2.15 Ensure that the --profiling argument is set to false (Automated)\n[FAIL] 1.3.2 Ensure that the --profiling argument is set to false (Automated)\n[FAIL] 1.4.1 Ensure that the --profiling argument is set to false (Automated)"
+          - cmd: "ssh node01 sudo kube-bench run --targets node | tail -n 4"
+            out: "== Summary node ==\n17 checks PASS\n1 checks FAIL\n7 checks WARN\n0 checks INFO"
+          - cmd: "sudo kube-bench run --targets master --check 1.2.15 --noremediations | grep 1.2.15"
+            out: "[FAIL] 1.2.15 Ensure that the --profiling argument is set to false (Automated)"
+    - id: fix
+      title: "Fix one finding"
+      narration: >-
+        The remediation for one point two point fifteen says to set profiling to false in the API server's manifest. Back
+        up the manifest first. Add the flag to the command list. Watch the API server restart. Then run the check again.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak"
+            out: ""
+          - cmd: "sudo sed -i 's/    - kube-apiserver/    - kube-apiserver\\n    - --profiling=false/' /etc/kubernetes/manifests/kube-apiserver.yaml"
+            out: ""
+          - cmd: "sudo crictl ps --name kube-apiserver"
+            out: "CONTAINER      IMAGE          CREATED          STATE     NAME             ATTEMPT\n8a1f0c3d9e2b   9b4e0f0a1c2d   20 seconds ago   Running   kube-apiserver   0"
+          - cmd: "sudo kube-bench run --targets master --check 1.2.15 | grep 1.2.15 | head -n 1"
+            out: "[PASS] 1.2.15 Ensure that the --profiling argument is set to false (Automated)"
+    - id: coredns
+      title: "CoreDNS: the gap in the benchmark"
+      narration: >-
+        The curriculum asks you to review kubedns too, but kube-bench has no checks for it. Its configuration lives in the
+        coredns ConfigMap, and whoever can edit that controls every name lookup. So limit who can edit it with RBAC. Run
+        CoreDNS as non-root with a read-only filesystem. And let a NetworkPolicy admit only DNS and metrics traffic.
+      visual:
+        kind: diagram
+        diagram: coredns
+        steps:
+          - [pods, svc, pods-svc, coredns, svc-coredns]
+          - [cm, cm-coredns]
+          - [rbac, rbac-cm]
+          - [coredns]
+          - [netpol, netpol-coredns]
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Run kube-bench on each node with the right target. Fix one finding at a time, after a backup. Wait for the restart,
+        then re-run that check alone. And harden CoreDNS yourself, because the benchmark does not.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "master,etcd on controlplane; node on workers"
+          - "One finding at a time, backup first"
+          - "Re-run with --check <number>"
+          - "CoreDNS: RBAC, securityContext, NetworkPolicy"
+---
+
+## Why practise the loop
+
+Every CKS candidate can type `kube-bench run`. What separates a three-minute task from a lost cluster is what happens
+next: reading the right line, editing the right file on the right node, and waiting for the component to come back
+before declaring victory. A typical exam task gives you a list of failed checks, or asks you to run kube-bench and fix
+everything it reports for one component, and the grader then re-runs those checks.
+
+<KeyIdea>
+Treat kube-bench findings one at a time: back up, apply the printed remediation, wait for the restart, and re-run that
+single check with `--check`. The tool tells you what to change; your job is to change it safely.
+</KeyIdea>
+
+## What kube-bench is and how it runs
+
+kube-bench is an open-source Go program from Aqua Security. It holds the benchmark's audits as YAML files (one folder
+per benchmark version, such as `cfg/cis-2.0`), runs each audit command on the node, compares the output with the
+expected result, and prints `PASS`, `FAIL`, `WARN` or `INFO` for each check.
+
+| How to run it | When | Notes |
+|---------------|------|-------|
+| **Binary on the node** | Labs, the exam, quick checks | `sudo kube-bench run --targets master`. Needs root to read manifests, keys and process lists |
+| **Kubernetes Job** | Clusters where you cannot install binaries on nodes | The project ships `job-master.yaml` and `job-node.yaml`, which run the container with `hostPID: true` and the node's `/etc`, `/var/lib` and binaries mounted read-only; read the result with `kubectl logs job/kube-bench` |
+| **Container** | One-off runs on a node with Docker | `docker run --pid=host -v /etc:/etc:ro -v /var:/var:ro aquasec/kube-bench:latest run --targets node` |
+
+The **targets** match file names in the benchmark folder:
+
+| Target | Checks | Run it on |
+|--------|--------|-----------|
+| `master` | 1.x: control plane files, API server, controller manager, scheduler | Control plane nodes |
+| `etcd` | 2.x: etcd's TLS settings | Nodes that run etcd (the control plane on kubeadm) |
+| `controlplane` | 3.x: authentication and audit policy (manual) | Control plane nodes |
+| `node` | 4.x: kubelet and kube-proxy | Every node, including the control plane |
+| `policies` | 5.x: RBAC, Pod security, network policies (manual) | Anywhere |
+
+Without `--targets`, kube-bench guesses the node's role from the processes it finds. Be explicit: the guess is wrong on
+unusual setups, and an explicit target is faster.
+
+<DeepDive title="How kube-bench picks the benchmark version">
+- It detects the Kubernetes version from the local `kubelet` or `kubectl` binary and maps it to a benchmark folder
+  using `version_mapping` in `cfg/config.yaml`: 1.32 and 1.33 map to `cis-1.12`, 1.34 and 1.35 to `cis-2.0`. For a
+  newer version it falls back to the newest mapping it has.
+- `--benchmark cis-2.0` forces a benchmark; `--version 1.35` forces the Kubernetes version used for the mapping. Do not
+  give both.
+- kube-bench finds each component's binary and config file from lists in `cfg/config.yaml` (for the API server,
+  `/etc/kubernetes/manifests/kube-apiserver.yaml` among others), which is how one tool works on kubeadm, k3s, RKE2 and
+  OpenShift. Distribution-specific benchmarks (`k3s-cis-*`, `rke2-cis-*`, `eks-*`, `gke-*`) exist for platforms that
+  differ.
+- Most audits run `ps -ef` and read the process's arguments, or `stat` a file. That is why a change only passes after the
+  component has restarted.
+</DeepDive>
+
+## How to read the output
+
+A run prints four parts, in order:
+
+```text
+[INFO] 1 Control Plane Security Configuration
+[INFO] 1.1 Control Plane Node Configuration Files
+[PASS] 1.1.1 Ensure that the API server pod specification file permissions are set to 600 or more restrictive (Automated)
+...
+[FAIL] 1.2.15 Ensure that the --profiling argument is set to false (Automated)
+[WARN] 1.2.9 Ensure that the admission control plugin EventRateLimit is set (Manual)
+
+== Remediations master ==
+1.2.15 Edit the API server pod specification file /etc/kubernetes/manifests/kube-apiserver.yaml
+on the control plane node and set the below parameter.
+--profiling=false
+
+== Summary master ==
+37 checks PASS
+10 checks FAIL
+13 checks WARN
+0 checks INFO
+```
+
+- **Results**: one line per check. `FAIL` is an automated check that failed. `WARN` is usually a manual check for you
+  to review, or an automated one that could not run. `INFO` lines are section headings.
+- **Remediations**: one paragraph per `FAIL` and `WARN`, under the same number. This is your fix.
+- **Summary** per target, then **Summary total** when you ran several targets.
+
+Useful flags for reading less: `--check 1.2.15,1.3.2` (only these checks), `--group 1.2` (one group), `--skip 1.1.12`
+(leave out an accepted exception), `--noremediations`, `--nosummary`, and `--json --outputfile result.json` for a file a
+task can collect.
+
+## Using it
+
+<Diagram id="fix-loop" />
+
+<Example title="Fix the profiling findings on the whole control plane">
+kube-bench reports 1.2.15, 1.3.2 and 1.4.1: profiling is on in the API server, the controller manager and the
+scheduler. All three fixes are the same flag in three static Pod manifests.
+
+```bash
+ssh controlplane
+sudo -i
+mkdir -p /root/backup && cp /etc/kubernetes/manifests/*.yaml /root/backup/
+vim /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+In each file, add the flag to the container's `command` list, at the same indentation as the others:
+
+```yaml
+spec:
+  containers:
+  - command:
+    - kube-apiserver
+    - --advertise-address=172.18.0.2
+    - --profiling=false            # added
+    # ... the rest unchanged
+```
+
+Repeat for `kube-controller-manager.yaml` and `kube-scheduler.yaml`. Then wait for all three to restart and check:
+
+```bash
+watch crictl ps                                    # all three show a CREATED time of a few seconds
+kube-bench run --targets master --check 1.2.15,1.3.2,1.4.1 | grep -E '^\[(PASS|FAIL)'
+```
+
+Three `[PASS]` lines and the task is done. If one component does not come back, `crictl ps -a` shows it exiting and
+`crictl logs <id>` says why; copy its backup back if you cannot see the mistake within a minute.
+</Example>
+
+<Example title="Fix a file ownership finding">
+1.1.12 wants the etcd data directory owned by `etcd:etcd`. The remediation tells you to find the directory from etcd's
+`--data-dir` and change its owner:
+
+```bash
+ps -ef | grep [e]tcd | tr ' ' '\n' | grep -- --data-dir     # --data-dir=/var/lib/etcd
+id etcd || useradd --system --no-create-home --shell /usr/sbin/nologin etcd
+chown -R etcd:etcd /var/lib/etcd
+kube-bench run --targets master --check 1.1.12 | grep 1.1.12 | head -n 1
+```
+
+etcd in a kubeadm static Pod runs as root, so it can still read its files after the change. Permission checks (1.1.1,
+4.1.1, 4.1.9 and their neighbours) are fixed the same way with `chmod 600` or `chown root:root` on the file the check
+names.
+</Example>
+
+<Example title="Fix kubelet findings on a worker">
+On `node01`, kube-bench's `node` target reports 4.2.1 (anonymous authentication) and 4.2.4 (read-only port), for example
+on a node someone set up by hand:
+
+```bash
+ssh node01
+sudo kube-bench run --targets node | grep -E '^\[FAIL\]'
+sudo cp /var/lib/kubelet/config.yaml /root/kubelet-config.yaml.bak
+sudo vim /var/lib/kubelet/config.yaml
+```
+
+```yaml
+authentication:
+  anonymous:
+    enabled: false        # 4.2.1
+  webhook:
+    enabled: true
+authorization:
+  mode: Webhook           # 4.2.2
+readOnlyPort: 0           # 4.2.4
+```
+
+```bash
+sudo systemctl restart kubelet
+sudo systemctl is-active kubelet                     # active
+sudo kube-bench run --targets node --check 4.2.1,4.2.4 | grep -E '^\[(PASS|FAIL)'
+```
+
+Check the node is still `Ready` from the workstation afterwards. A YAML mistake in the kubelet's config stops the kubelet,
+and `journalctl -u kubelet -n 20` will show the parse error.
+</Example>
+
+## CoreDNS: the "kubedns" the benchmark skips
+
+<Diagram id="coredns" />
+
+The curriculum lists four components to review with the CIS benchmark: etcd, kubelet, kubedns and kubeapi. kube-bench
+has checks for three of them. Cluster DNS today is **CoreDNS** (it replaced kube-dns years ago, but keeps the Service
+name `kube-dns`), and no CIS section covers it. Review it yourself, on four points:
+
+| Point | Why | What good looks like |
+|-------|-----|----------------------|
+| **Who can change the Corefile** | The `coredns` ConfigMap in `kube-system` decides how every name resolves. Whoever can edit it can redirect `payments.larkspur.internal` to their own server | Only cluster admins may `update` or `patch` ConfigMaps in `kube-system`: check with `kubectl auth can-i update configmap/coredns -n kube-system --as=...` |
+| **How it runs** | CoreDNS is reachable from every Pod; a compromised CoreDNS should not get much | kubeadm's Deployment drops all capabilities except `NET_BIND_SERVICE`, forbids privilege escalation and sets a read-only root filesystem. Keep it that way, and run as non-root where the image allows |
+| **What the Corefile allows** | Some plugins widen what DNS answers | `pods verified` instead of `pods insecure` (only answers Pod-IP names for Pods that exist), no `hosts` entries you did not put there, `forward` only to resolvers you trust, `log` or `errors` on so lookups leave traces |
+| **Who can reach it** | DNS is a common exfiltration and scanning channel | A NetworkPolicy in `kube-system` that admits UDP and TCP 53 to the CoreDNS Pods, and port 9153 (metrics) only from monitoring |
+
+<Callout kind="warning" title="Keep DNS working when you add NetworkPolicies">
+A default-deny egress policy in an application namespace blocks DNS too, and then nothing resolves. Every egress
+default-deny needs a companion rule that allows UDP and TCP port 53 to the `kube-dns` Pods in `kube-system`. The lesson
+on default deny policies in this section shows the exact manifest.
+</Callout>
+
+<Example title="Review CoreDNS on a kubeadm cluster">
+```bash
+# 1. The Corefile
+kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}'
+#   kubernetes cluster.local in-addr.arpa ip6.arpa {
+#      pods insecure                <- change to: pods verified
+#      fallthrough in-addr.arpa ip6.arpa
+#      ttl 30
+#   }
+#   forward . /etc/resolv.conf { max_concurrent 1000 }
+
+# 2. How it runs
+kubectl -n kube-system get deploy coredns -o jsonpath='{.spec.template.spec.containers[0].securityContext}{"\n"}'
+# {"allowPrivilegeEscalation":false,"capabilities":{"add":["NET_BIND_SERVICE"],"drop":["ALL"]},"readOnlyRootFilesystem":true}
+
+# 3. Who may change it (anything other than admins answering yes is a finding)
+kubectl auth can-i update configmaps -n kube-system --as=system:serviceaccount:shop:storefront
+```
+
+To switch to `pods verified`, edit the ConfigMap (`kubectl -n kube-system edit configmap coredns`). CoreDNS's `reload`
+plugin picks up the change within about two minutes; `kubectl -n kube-system rollout restart deploy coredns` applies it
+at once. Test afterwards with `kubectl run dnstest --rm -it --image=busybox:1.37 --restart=Never -- nslookup kubernetes.default`.
+</Example>
+
+## Tricks
+
+<Trick title="Back up all manifests at once">
+`sudo cp -r /etc/kubernetes/manifests /root/manifests.bak` before a kube-bench task saves you from deciding file by
+file. Never back up inside the manifests folder: the kubelet would start the copy.
+</Trick>
+
+<Trick title="Only the lines that matter">
+`kube-bench run --targets master | grep -E '^\[FAIL\]'` lists the failures; `--check <numbers> --noremediations` shows just
+the result lines for what you fixed. For a task that wants the output saved, `--json --outputfile /opt/report.json` or a
+plain redirect.
+</Trick>
+
+<Trick title="Edit the YAML, keep the indentation">
+A static Pod manifest with one wrong indent is a static Pod that never starts. Add a flag by copying an existing flag
+line and changing it, so the dashes and spaces match exactly.
+</Trick>
+
+## Common mistakes
+
+- **Running node checks on the wrong node.** kube-bench on the workstation finds nothing; on the control plane, the
+  `node` target checks the control plane's kubelet, not `node01`'s.
+- **Re-running before the restart.** The audit reads the running process, so it still fails for the 30 to 60 seconds the
+  kubelet takes to restart the component.
+- **Fixing several findings, then checking.** If the API server does not come back, you do not know which edit broke it.
+- **Skipping the remediation text.** It names the exact file and value, including for kubelet fixes where a config file
+  field replaces the flag.
+- **Forgetting CoreDNS.** The curriculum names kubedns explicitly, and the benchmark gives you nothing for it.
+
+## Recap
+
+- Run kube-bench **on the node**, with an explicit target: `master,etcd` on the control plane, `node` on every node.
+- Read `FAIL` lines, then their **remediations**; `WARN` is mostly manual review.
+- Fix **one finding at a time**: back up, edit, wait for the restart, `--check <number>`.
+- Common fixes: `--profiling=false` in three manifests, `chown`/`chmod` on files, kubelet config fields plus a restart.
+- Harden **CoreDNS** yourself: RBAC on its ConfigMap, a tight securityContext, `pods verified`, and a NetworkPolicy.

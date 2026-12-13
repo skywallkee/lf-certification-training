@@ -1,0 +1,378 @@
+---
+id: cks-implementing-x509-client-authentication
+section: cluster-setup
+title: "Implementing X509 Client Authentication"
+summary: "Give a person access with a client certificate: key and CSR with the user in CN and groups in O, signing through the CertificateSigningRequest API with a short lifetime, a kubeconfig, RBAC, and the limits of certificates."
+minutes: 16
+competencies:
+  - cks/cluster-hardening/restrict-access-kubernetes-api
+  - cks/cluster-hardening/role-based-access-controls-minimize
+docs:
+  - title: "Kubernetes docs: Authenticating (X509 client certificates)"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/authentication/#x509-client-certificates
+  - title: "Kubernetes docs: Certificates and Certificate Signing Requests"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/certificate-signing-requests/
+  - title: "Kubernetes docs: Issue a Certificate for a Kubernetes API Client Using A CertificateSigningRequest"
+    url: https://kubernetes.io/docs/tasks/tls/certificate-issue-client-csr/
+  - title: "Kubernetes docs: Using RBAC Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+diagrams:
+  csr-flow:
+    title: "From a key pair to a working user"
+    caption: "The private key never leaves the user's machine. The cluster sees only the request, and an administrator decides whether the cluster CA signs it."
+    nodes:
+      - { id: key, label: "1. Key + CSR", sub: "CN=nadia, O=payments-dev", icon: secret, col: 0, row: 0 }
+      - { id: csr, label: "2. CSR object", sub: "signerName, expirationSeconds", icon: file, col: 1, row: 0 }
+      - { id: approve, label: "3. Approve", sub: "kubectl certificate approve", icon: user, col: 2, row: 0, tone: primary }
+      - { id: sign, label: "4. Signed by cluster CA", sub: "kube-controller-manager", icon: policy, col: 2, row: 1 }
+      - { id: kubeconfig, label: "5. kubeconfig", sub: "certificate + key", icon: config, col: 1, row: 1 }
+      - { id: rbac, label: "6. RBAC", sub: "RoleBinding for the group", icon: policy, col: 0, row: 1, tone: success }
+    edges:
+      - { from: key, to: csr }
+      - { from: csr, to: approve }
+      - { from: approve, to: sign }
+      - { from: sign, to: kubeconfig }
+      - { from: kubeconfig, to: rbac }
+  subject:
+    title: "How the API server reads a client certificate"
+    caption: "The certificate must chain to --client-ca-file. Then the subject becomes the identity: the Common Name is the user and every Organization is a group."
+    nodes:
+      - { id: cert, label: "Client certificate", sub: "CN=nadia, O=payments-dev", icon: secret, col: 0, row: 1 }
+      - { id: ca, label: "--client-ca-file", sub: "/etc/kubernetes/pki/ca.crt", icon: policy, col: 1, row: 0, tone: primary }
+      - { id: api, label: "kube-apiserver", sub: "verifies chain and dates", icon: control-plane, col: 1, row: 1, tone: primary }
+      - { id: user, label: "User: nadia", sub: "from CN", icon: user, col: 2, row: 0, tone: success }
+      - { id: group, label: "Group: payments-dev", sub: "from O", icon: generic, col: 2, row: 1, tone: success }
+      - { id: masters, label: "O=system:masters", sub: "would bypass RBAC", icon: user, col: 2, row: 2, tone: warning }
+    edges:
+      - { from: cert, to: api }
+      - { from: ca, to: api }
+      - { from: api, to: user }
+      - { from: api, to: group }
+      - { from: api, to: masters, dashed: true }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "A certificate for a person"
+      narration: >-
+        Static tokens were the wrong way to add nadia. The method that kubeadm itself uses for administrators is the
+        client certificate. It is signed, it expires, and its private key never has to leave her laptop. In this lesson
+        you issue one through the cluster's own signing API.
+      visual:
+        kind: title
+        heading: "Implementing X509 Client Authentication"
+        subheading: "CN is the user, O is the group"
+    - id: subject
+      title: "How the API server reads it"
+      narration: >-
+        The API server accepts a client certificate when it chains to the client authority file. Then it reads the
+        subject. The common name becomes the user name. Every organization becomes a group. That is all there is, so a
+        certificate that names the group system masters would bypass RBAC for as long as it is valid.
+      visual:
+        kind: diagram
+        diagram: subject
+        steps:
+          - [cert, api, ca, cert-api, ca-api]
+          - [api]
+          - [user, api-user]
+          - [group, api-group]
+          - [masters, api-masters]
+    - id: flow
+      title: "Six steps"
+      narration: >-
+        The user creates a key and a signing request. An administrator wraps the request in a CSR object, with a signer
+        name and a lifetime. Someone with the right permission approves it. The controller manager then signs it with the
+        cluster authority. The certificate goes into a kubeconfig. And RBAC gives the new identity its permissions.
+      visual:
+        kind: diagram
+        diagram: csr-flow
+        steps:
+          - [key]
+          - [csr, key-csr]
+          - [approve, csr-approve]
+          - [sign, approve-sign]
+          - [kubeconfig, sign-kubeconfig]
+          - [rbac, kubeconfig-rbac]
+    - id: issue
+      title: "Request, approve, collect"
+      narration: >-
+        Create the key and the request with openssl. Apply the CSR object and approve it. Then read the signed
+        certificate out of the object's status.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "openssl genrsa -out nadia.key 2048 && openssl req -new -key nadia.key -subj '/CN=nadia/O=payments-dev' -out nadia.csr"
+            out: ""
+          - cmd: "kubectl apply -f nadia-csr.yaml && kubectl certificate approve nadia"
+            out: "certificatesigningrequest.certificates.k8s.io/nadia created\ncertificatesigningrequest.certificates.k8s.io/nadia approved"
+          - cmd: "kubectl get csr nadia -o jsonpath='{.status.certificate}' | base64 -d > nadia.crt; openssl x509 -in nadia.crt -noout -subject -enddate"
+            out: "subject=O = payments-dev, CN = nadia\nnotAfter=Dec 14 14:05:11 2026 GMT"
+    - id: use
+      title: "Use it"
+      narration: >-
+        Put the certificate and the key into a kubeconfig user, and create a context for it. The API server now knows
+        the caller as nadia in the group payments dev. And RBAC answers for that identity.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl config set-credentials nadia --client-certificate nadia.crt --client-key nadia.key --embed-certs"
+            out: "User \"nadia\" set."
+          - cmd: "kubectl config set-context nadia --cluster kubernetes --user nadia --namespace payments"
+            out: "Context \"nadia\" created."
+          - cmd: "kubectl --context nadia auth whoami"
+            out: "ATTRIBUTE   VALUE\nUsername    nadia\nGroups      [payments-dev system:authenticated]"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        A client certificate carries the user in its common name and the groups in its organizations. Issue it through the
+        CSR API, so that the authority's key is never handled by hand. Keep the lifetime short, because a certificate
+        cannot be revoked. Never sign system masters for daily use. And bind RBAC to groups, not to people.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "CN = user, O = group"
+          - "CSR object, approve, read status.certificate"
+          - "expirationSeconds: keep it short"
+          - "No revocation: remove bindings, wait for expiry"
+          - "Never O=system:masters"
+---
+
+## Why client certificates
+
+Lesson 27 ended with a requirement: people need credentials that expire and that are not stored on the server. The
+mechanism every kubeadm cluster already has is the **X509 client certificate**. It is what `admin.conf` contains, what
+kubelets and the controller manager use, and what the `--client-ca-file` flag switches on. The private key stays with
+its owner; the cluster keeps only the CA.
+
+The CKS curriculum asks you to "restrict access to the Kubernetes API" and to "use role based access controls to
+minimize exposure". Issuing a properly scoped certificate for a new user, with a short lifetime and a narrow
+RoleBinding, exercises both, and it is a favourite hands-on task. The CKA lessons
+[Certificates API](/certs/cka/lessons/cka-certificates-api) and [KubeConfig](/certs/cka/lessons/cka-kubeconfig)
+introduce the same tools at a slower pace; this lesson concentrates on the security decisions.
+
+<KeyIdea>
+Any certificate signed by the CA in `--client-ca-file` is a valid login. Its **Common Name is the user name** and each
+**Organization is a group**. Nothing can revoke it before it expires. So the three decisions that matter are: **what
+subject** you sign, **for how long**, and **who is allowed to approve**.
+</KeyIdea>
+
+## What the API server reads
+
+<Diagram id="subject" />
+
+| Part of the certificate | Becomes | Example |
+|-------------------------|---------|---------|
+| Chain | Accepted only if signed by a CA in `--client-ca-file` | `/etc/kubernetes/pki/ca.crt` |
+| Validity dates | Rejected with 401 outside `notBefore`..`notAfter` | One day, one week |
+| Extended key usage | Must allow `client auth` | Set by the signer |
+| Subject `CN` | User name | `nadia` |
+| Subject `O` (repeatable) | Groups | `payments-dev` |
+
+The identities kubeadm itself issues follow the same rule:
+
+| File | Subject | Meaning |
+|------|---------|---------|
+| `admin.conf` | `O=kubeadm:cluster-admins, CN=kubernetes-admin` | Admin through a normal ClusterRoleBinding |
+| `super-admin.conf` | `O=system:masters, CN=kubernetes-super-admin` | Bypasses RBAC. Keep it offline |
+| `kubelet.conf` | `O=system:nodes, CN=system:node:<name>` | A node, limited by the Node authorizer |
+| `controller-manager.conf` | `CN=system:kube-controller-manager` | The controller manager |
+
+## How a certificate is issued
+
+<Diagram id="csr-flow" />
+
+There are two ways to get a request signed by the cluster CA:
+
+| | CertificateSigningRequest API | openssl with `ca.key` |
+|---|---|---|
+| Who can do it | Anyone with RBAC permission to create and approve CSRs | Root on a control plane node |
+| Touches `ca.key` | No. kube-controller-manager signs | Yes, by hand |
+| Lifetime | `spec.expirationSeconds` (minimum 600), capped by the controller manager's `--cluster-signing-duration` (default one year) | `-days` |
+| Audit trail | CSR objects and audit events | None |
+| Guard rails | `system:masters` is refused by the `CertificateSubjectRestriction` admission plugin | None: any subject can be signed |
+
+Use the API. It keeps the CA key untouched, records who approved what, and blocks the most dangerous subject. The
+openssl route is lesson 18 with `-CA /etc/kubernetes/pki/ca.crt -CAkey /etc/kubernetes/pki/ca.key`; know that it
+exists, because it is exactly what an attacker with root on the control plane would do.
+
+The CSR object:
+
+```yaml
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: nadia
+spec:
+  request: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURSBSRVFVRVNULS0t...   # base64 of nadia.csr on one line
+  signerName: kubernetes.io/kube-apiserver-client             # "sign as a client of the API server"
+  expirationSeconds: 86400                                    # one day
+  usages:
+  - client auth
+```
+
+Approval is a separate permission (`update` on `certificatesigningrequests/approval` plus `approve` on the signer).
+Until someone approves, nothing is signed. After approval the controller manager fills `status.certificate`.
+
+<Callout kind="warning" title="Approving a CSR is granting an identity">
+Whoever may approve CSRs for `kubernetes.io/kube-apiserver-client` can mint a login for **any** user name and almost any
+group, for example the name of an existing cluster admin or a group that already has a powerful binding. Read the
+subject before approving: `kubectl get csr nadia -o jsonpath='{.spec.request}' | base64 -d | openssl req -noout -subject`.
+Treat the approval permission like `cluster-admin` when you review Roles, and never approve a request you did not
+expect.
+</Callout>
+
+<DeepDive title="No revocation: what to do when a certificate must die early">
+The API server checks no revocation list. A leaked or no-longer-wanted client certificate stays a valid **login** until
+`notAfter`. Your options, from mild to drastic:
+
+1. **Remove its permissions.** Delete or change the RoleBindings and ClusterRoleBindings for its user and groups. The
+   certificate still authenticates but can do nothing beyond what `system:authenticated` may. This is why you bind
+   **groups you control** and never reuse a user name.
+2. **Wait for expiry**, which is tolerable only if you issued it for hours or days. That is the argument for
+   `expirationSeconds`.
+3. **Replace the CA.** Rotating the cluster CA invalidates every certificate it ever signed, including the kubelets'
+   and components'. It is a major operation, and the only fix for a leaked `O=system:masters` certificate.
+
+For people at scale, an identity provider with short-lived OIDC tokens avoids the problem. For the exam and for small
+teams, short certificates plus group bindings are the answer.
+</DeepDive>
+
+## Using it
+
+<Example title="Issue a one-day certificate for a new developer">
+```bash
+# 1. on nadia's machine: key and request. The key stays here
+openssl genrsa -out nadia.key 2048
+openssl req -new -key nadia.key -subj "/CN=nadia/O=payments-dev" -out nadia.csr
+
+# 2. as an administrator: the CSR object
+cat <<EOT | kubectl apply -f -
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: nadia
+spec:
+  request: $(base64 -w0 < nadia.csr)
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 86400
+  usages:
+  - client auth
+EOT
+
+kubectl get csr nadia
+# NAME    AGE   SIGNERNAME                            REQUESTOR          REQUESTEDDURATION   CONDITION
+# nadia   5s    kubernetes.io/kube-apiserver-client   kubernetes-admin   24h                 Pending
+
+# 3. check the subject, then approve
+kubectl get csr nadia -o jsonpath='{.spec.request}' | base64 -d | openssl req -noout -subject
+# subject=CN = nadia, O = payments-dev
+kubectl certificate approve nadia
+
+# 4. collect the certificate
+kubectl get csr nadia -o jsonpath='{.status.certificate}' | base64 -d > nadia.crt
+openssl x509 -in nadia.crt -noout -subject -issuer -dates
+# subject=O = payments-dev, CN = nadia
+# issuer=CN = kubernetes
+# notBefore=Dec 13 14:00:11 2026 GMT
+# notAfter=Dec 14 14:05:11 2026 GMT
+```
+</Example>
+
+<Example title="Build the kubeconfig and grant least privilege">
+```bash
+# 5. a kubeconfig entry (in a file of its own that you can hand to nadia)
+kubectl config view --raw --minify --flatten -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ca.crt
+SERVER=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+kubectl --kubeconfig nadia.kubeconfig config set-cluster larkspur --server "$SERVER" --certificate-authority ca.crt --embed-certs
+kubectl --kubeconfig nadia.kubeconfig config set-credentials nadia --client-certificate nadia.crt --client-key nadia.key --embed-certs
+kubectl --kubeconfig nadia.kubeconfig config set-context nadia --cluster larkspur --user nadia --namespace payments
+kubectl --kubeconfig nadia.kubeconfig config use-context nadia
+chmod 600 nadia.kubeconfig
+
+# 6. RBAC for the group, in one namespace
+kubectl -n payments create role pod-reader --verb get,list,watch --resource pods,pods/log
+kubectl -n payments create rolebinding payments-dev-pod-reader --role pod-reader --group payments-dev
+
+kubectl --kubeconfig nadia.kubeconfig auth whoami
+# Username    nadia
+# Groups      [payments-dev system:authenticated]
+kubectl --kubeconfig nadia.kubeconfig get pods
+# NAME                     READY   STATUS    RESTARTS   AGE
+# ledger-6d5f7c9b8-x2k4q   1/1     Running   0          2d
+kubectl --kubeconfig nadia.kubeconfig get secrets
+# Error from server (Forbidden): secrets is forbidden: User "nadia" cannot list resource "secrets" in API group "" in the namespace "payments"
+```
+</Example>
+
+<Example title="See the guard rail, and its limit">
+```bash
+openssl genrsa -out evil.key 2048
+openssl req -new -key evil.key -subj "/CN=helper/O=system:masters" -out evil.csr
+cat <<EOT | kubectl apply -f -
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata: {name: evil}
+spec:
+  request: $(base64 -w0 < evil.csr)
+  signerName: kubernetes.io/kube-apiserver-client
+  usages: [client auth]
+EOT
+# Error from server (Forbidden): error when creating "STDIN": certificatesigningrequests.certificates.k8s.io "evil" is forbidden:
+#   use of kubernetes.io/kube-apiserver-client signer with system:masters group is not allowed
+```
+
+The admission plugin stops `system:masters`. It does not stop `O=kubeadm:cluster-admins`, or a CN equal to an existing
+admin's name, which are just as powerful on this cluster. Only the human approver stands in the way of those.
+</Example>
+
+<Example title="Take the access away again">
+```bash
+kubectl -n payments delete rolebinding payments-dev-pod-reader    # permissions gone at once
+kubectl delete csr nadia                                          # tidy up; this does NOT revoke the certificate
+kubectl --kubeconfig nadia.kubeconfig get pods
+# Error from server (Forbidden): pods is forbidden: User "nadia" cannot list resource "pods" ...
+kubectl --kubeconfig nadia.kubeconfig auth whoami
+# Username    nadia                                               <- still authenticates until notAfter
+```
+</Example>
+
+## Tricks
+
+<Trick title="Copy the CSR manifest from the docs">
+In the exam, do not type the CSR object from memory. The task page "Issue a Certificate for a Kubernetes API Client
+Using A CertificateSigningRequest" in the Kubernetes docs has the manifest and every command of this lesson. Change the
+name, paste the output of `base64 -w0 < file.csr` (or `cat file.csr | base64 | tr -d '\n'`), and set
+`expirationSeconds` if the task gives a lifetime.
+</Trick>
+
+<Trick title="Find every client certificate the cluster knows about">
+Kubernetes does not list users, but `kubectl get csr` shows recent requests with their requestor and condition, and the
+audit log shows who approved them. On the node,
+`for f in /etc/kubernetes/*.conf; do sudo grep -o 'client-certificate-data: .*' $f | cut -d' ' -f2 | base64 -d | openssl x509 -noout -subject -enddate 2>/dev/null; done`
+prints the identities kubeadm issued.
+</Trick>
+
+## Common mistakes
+
+- **Wrong `signerName` or missing `usages: [client auth]`.** The CSR is approved but never signed, or the certificate
+  is not accepted as a client.
+- **A line break in `spec.request`.** Use `base64 -w0`.
+- **Signing for a year "to be safe".** Safe is the opposite: no revocation exists.
+- **Approving without reading the subject.**
+- **Binding the user instead of a group**, then forgetting the binding when the person leaves.
+- **Believing `kubectl delete csr` or `kubectl certificate deny` revokes** an issued certificate. Neither does.
+- **Sending the private key around.** Only the `.csr` travels to the administrator, and only the `.crt` comes back.
+- **Giving out `admin.conf`** instead of issuing a personal certificate.
+
+## Recap
+
+- `--client-ca-file` enables X509 client authentication: **CN = user, O = groups**.
+- Issue through the **CSR API**: key and CSR at the user, a `CertificateSigningRequest` with
+  `signerName: kubernetes.io/kube-apiserver-client`, **approve**, read `status.certificate`.
+- Keep **`expirationSeconds` short**: certificates **cannot be revoked**; early removal means deleting bindings.
+- **Approval is a privileged act**, and `system:masters` must never be signed for daily use.
+- Bind **RBAC to groups** in the narrowest namespace that works.
+
+Next, **Authorization** looks at the gate that just said "Forbidden" to nadia.
