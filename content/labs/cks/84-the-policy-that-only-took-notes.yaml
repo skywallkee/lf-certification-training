@@ -1,0 +1,143 @@
+id: cks-configuring-cilium-policy-only-took-notes
+title: "The policy that only took notes"
+summary: "The shop's deny-all policy lets every connection through, and cilium status complains about a missing operator. Find both causes in Cilium's own configuration and fix them the right way: through cilium-config, a restart of the agents, and a check inside an agent."
+lessons: [cks-configuring-cilium-for-kubernetes, cks-overview-of-cilium]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/implement-pod-pod-encryption-cilium
+  - cks/cluster-setup/network-security-policies-restrict-cluster
+type: fix
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+    cni: cilium
+images: [busybox:1.37, nginx:1.29-alpine]
+docs:
+  - title: "Cilium docs: Policy Enforcement Modes (policy audit mode)"
+    url: https://docs.cilium.io/en/stable/security/policy-creation/#policy-audit-mode
+  - title: "Cilium docs: Installation using kubeadm"
+    url: https://docs.cilium.io/en/stable/installation/k8s-install-kubeadm/
+
+scenario: |
+  Larkspur Outfitters' cluster runs Cilium as its network plugin (installed from manifests, so `cilium status` and
+  `cilium config` work, Helm-based commands do not). The NetworkPolicy `default-deny-ingress` in `shop` was applied
+  months ago, yet a penetration tester reached the storefront from a Pod in `default` (`client`, busybox). While
+  "testing Cilium features" last month, someone also scaled a Cilium component down to save memory.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: storefront, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: storefront } }
+    template:
+      metadata: { labels: { app: storefront } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: web, image: "nginx:1.29-alpine" }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: storefront, namespace: shop }
+  spec: { selector: { app: storefront }, ports: [{ port: 80 }] }
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: { name: default-deny-ingress, namespace: shop }
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress]
+
+setup: |
+  kubectl -n default run client --image=busybox:1.37 --command -- sleep 1d
+  kubectl -n kube-system patch configmap cilium-config --type=merge -p '{"data":{"policy-audit-mode":"true"}}'
+  kubectl -n kube-system rollout restart daemonset cilium
+  kubectl -n kube-system rollout status daemonset cilium --timeout=240s
+  kubectl -n kube-system scale deployment cilium-operator --replicas=0
+  kubectl -n default wait --for=condition=Ready pod/client --timeout=150s
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  timeout 120 sh -c 'until kubectl -n default exec client -- wget -q -T 3 -O /dev/null http://storefront.shop/; do sleep 3; done'
+
+tasks:
+  - id: operator
+    title: Cilium healthy again
+    weight: 40
+    goal: |
+      `cilium status` must report the agents and the operator as healthy, with the operator running the number of
+      replicas the installation asked for originally (one per node is not needed: one is enough here).
+    hints:
+      - "`cilium status --wait --wait-duration 1m` lists each component and what is missing."
+      - "The operator is a Deployment in `kube-system`."
+      - "`kubectl -n kube-system scale deployment cilium-operator --replicas=1`, then `cilium status --wait`."
+    checks:
+      - id: operator-up
+        description: cilium-operator has an available replica and cilium status is OK
+        wait: 120s
+        script: |
+          [ "$(kubectl -n kube-system get deployment cilium-operator -o jsonpath='{.status.availableReplicas}')" -ge 1 ] 2>/dev/null || { echo "cilium-operator has no available replica"; exit 1; }
+          cilium status --wait --wait-duration 30s >/dev/null 2>&1 || { echo "cilium status does not report OK"; cilium status 2>&1 | tail -15; exit 1; }
+
+  - id: enforce
+    title: Policies enforced, not just logged
+    weight: 60
+    goal: |
+      Make Cilium enforce network policies again, so that `default-deny-ingress` keeps `client` away from the
+      storefront. Change it where Cilium's configuration lives, not by rewriting the policy.
+    hints:
+      - "`cilium config view | grep -i audit`. In audit mode Cilium logs what a policy would drop and lets it through."
+      - "Agents read `cilium-config` only at start. `cilium config set` changes the ConfigMap and restarts them for you; with `kubectl` you restart the DaemonSet yourself."
+      - "`cilium config set policy-audit-mode false` (or patch the ConfigMap and `kubectl -n kube-system rollout restart ds/cilium`). Check with `kubectl -n kube-system exec ds/cilium -- cilium-dbg status` and the client's `wget`."
+    checks:
+      - id: deny-enforced
+        description: client in default can no longer reach the storefront
+        wait: 120s
+        script: |
+          r() { kubectl -n default exec client -- wget -q -T 3 -O /dev/null http://storefront.shop/ || kubectl -n default exec client -- wget -q -T 3 -O /dev/null http://storefront.shop/; }
+          if r; then echo "client still reaches the storefront"; exit 1; fi
+      - id: config-says-so
+        description: cilium-config no longer turns on policy audit mode, and the policy is unchanged
+        script: |
+          v=$(kubectl -n kube-system get configmap cilium-config -o jsonpath='{.data.policy-audit-mode}')
+          [ -z "$v" ] || [ "$v" = false ] || { echo "cilium-config says policy-audit-mode: $v"; exit 1; }
+          kubectl -n shop get networkpolicy default-deny-ingress -o json | jq -e '(.spec.podSelector | length) == 0 and (.spec.ingress // [] | length) == 0' >/dev/null \
+            || { echo "default-deny-ingress was changed"; exit 1; }
+      - id: storefront-up
+        guard: true
+        description: The storefront still runs and answers inside shop
+        failMessage: The storefront no longer runs.
+        script: |
+          [ "$(kubectl -n shop get deploy storefront -o jsonpath='{.status.availableReplicas}')" = 1 ]
+
+solutions:
+  - title: cilium CLI
+    script: |
+      kubectl -n kube-system scale deployment cilium-operator --replicas=1
+      cilium config set policy-audit-mode false
+      kubectl -n kube-system rollout status daemonset cilium --timeout=240s
+      cilium status --wait --wait-duration 3m
+  - title: kubectl only
+    script: |
+      kubectl -n kube-system scale deployment cilium-operator --replicas=1
+      kubectl -n kube-system patch configmap cilium-config --type=merge -p '{"data":{"policy-audit-mode":"false"}}'
+      kubectl -n kube-system rollout restart daemonset cilium
+      kubectl -n kube-system rollout status daemonset cilium --timeout=240s
+      kubectl -n kube-system exec ds/cilium -- cilium-dbg status | grep -i 'cluster health'
+
+wrong:
+  - title: The ConfigMap changed, the agents never restarted
+    fails: deny-enforced
+    script: |
+      kubectl -n kube-system scale deployment cilium-operator --replicas=1
+      kubectl -n kube-system patch configmap cilium-config --type=merge -p '{"data":{"policy-audit-mode":"false"}}'
+  - title: Audit mode switched off in the ConfigMap, the operator left at zero
+    fails: operator-up
+    script: |
+      kubectl -n kube-system patch configmap cilium-config --type=merge -p '{"data":{"policy-audit-mode":"false"}}'
