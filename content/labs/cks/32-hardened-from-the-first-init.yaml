@@ -1,0 +1,171 @@
+id: cks-kubeadm-cluster-hardened-from-first-init
+title: "Hardened from the first init"
+summary: "Build a kubeadm cluster on two bare machines with the control plane's hardening written into kubeadm's own configuration, so it survives upgrades, and leave no join token behind."
+lessons: [cks-setting-up-kubeadm-cluster]
+competencies:
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+  - cks/cluster-hardening/restrict-access-kubernetes-api
+type: build
+level: 3
+minutes: 30
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    bare: 2
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Creating a cluster with kubeadm"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/create-cluster-kubeadm/
+  - title: "Kubernetes docs: Customizing components with the kubeadm API"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/control-plane-flags/
+  - title: "Kubernetes docs: kubeadm token"
+    url: https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-token/
+
+scenario: |
+  Larkspur Outfitters is building a new cluster on two fresh machines, `controlplane` and `node01`, which have
+  containerd, the kubelet and kubeadm and nothing else. Last time, the team hardened the control plane by editing
+  its manifests after `kubeadm init`, and the next `kubeadm upgrade` quietly undid it all. This time the hardening
+  goes into kubeadm's configuration from the start. The machines are containers, which need a few kubeadm settings
+  a real server would not: build on `/root/kubeadm-config.yaml` on controlplane with `kubeadm init --config`. A
+  join needs `--ignore-preflight-errors=SystemVerification` here. The network add-on is kindnet, written for the
+  pod network `10.244.0.0/16`, in `/opt/cni/kindnet.yaml` on controlplane. Reach the machines with
+  `ssh controlplane` and `ssh node01`; `sudo` works there.
+
+setup: |
+  ssh controlplane 'mkdir -p /opt/cni && sed "s#{{ .PodSubnet }}#10.244.0.0/16#" /kind/manifests/default-cni.yaml > /opt/cni/kindnet.yaml'
+
+tasks:
+  - id: init
+    title: A hardened control plane
+    weight: 45
+    goal: |
+      `controlplane` must be the `Ready` control plane node of a new cluster with the pod network `10.244.0.0/16`.
+      The API server, the controller manager and the scheduler all run with profiling switched off, and that
+      setting is part of the cluster's stored kubeadm configuration, so that `kubeadm upgrade` keeps it.
+    hints:
+      - "kubeadm stores its ClusterConfiguration in the ConfigMap `kubeadm-config` and regenerates the static Pod manifests from it on every upgrade. A flag that is only in a manifest is lost."
+      - "In `kubeadm.k8s.io/v1beta4`, each component's extra flags are a list of `name`/`value` pairs under `apiServer.extraArgs`, `controllerManager.extraArgs` and `scheduler.extraArgs`. See 'Read the stored configuration' in the lesson."
+      - "Add `networking: {podSubnet: 10.244.0.0/16}` and `extraArgs: [{name: profiling, value: \"false\"}]` for the three components to the ClusterConfiguration in `/root/kubeadm-config.yaml`, run `kubeadm init --config` as root, then apply the kindnet manifest with `/etc/kubernetes/admin.conf`."
+    checks:
+      - id: control-plane-ready
+        description: controlplane is a Ready control plane node with the pod network 10.244.0.0/16
+        failMessage: There is no cluster on controlplane yet, its node is not Ready, or the pod network is not 10.244.0.0/16.
+        wait: 120s
+        script: |
+          export KUBECONFIG=$(mktemp)
+          ssh controlplane cat /etc/kubernetes/admin.conf > "$KUBECONFIG"
+          [ "$(kubectl get node controlplane -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+          kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' | grep -Eq '^ *podSubnet: *"?10\.244\.0\.0/16"?$'
+      - id: profiling-off
+        description: Profiling is off in all three components, and in kubeadm's stored configuration
+        failMessage: One of the API server, controller manager or scheduler runs with profiling on, or the setting is not in the kubeadm-config ConfigMap (an upgrade would undo it).
+        wait: 60s
+        script: |
+          export KUBECONFIG=$(mktemp)
+          ssh controlplane cat /etc/kubernetes/admin.conf > "$KUBECONFIG"
+          for c in kube-apiserver kube-controller-manager kube-scheduler; do
+            ssh controlplane "ps -ef | grep -o '[k]${c#k} .*'" | tr ' ' '\n' | grep -qx -- '--profiling=false'
+          done
+          cc=$(kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}')
+          for s in apiServer controllerManager scheduler; do
+            echo "$cc" | awk -v s="$s:" '$0 ~ "^"s {on=1; next} /^[a-zA-Z]/ {on=0} on' | grep -A1 'name: profiling' | grep -Eq 'value: "?false"?'
+          done
+
+  - id: join
+    title: node01 joins
+    weight: 35
+    goal: |
+      `node01` must be a `Ready` worker node of the cluster.
+    hints:
+      - "The control plane prints the join line for you."
+      - "`kubeadm token create --print-join-command` on controlplane prints the whole `kubeadm join` line, with a fresh token and the CA's hash."
+      - "Run it as root on node01 with `--ignore-preflight-errors=SystemVerification` added."
+    checks:
+      - id: node01-ready
+        description: node01 is a Ready worker node
+        failMessage: node01 is not a node of the cluster yet, is not Ready, or joined as a control plane node.
+        wait: 120s
+        script: |
+          export KUBECONFIG=$(mktemp)
+          ssh controlplane cat /etc/kubernetes/admin.conf > "$KUBECONFIG"
+          [ "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+          [ "$(kubectl get nodes -l node-role.kubernetes.io/control-plane -o name)" = node/controlplane ]
+
+  - id: tokens
+    title: No join token left behind
+    weight: 20
+    goal: |
+      Once `node01` has joined, no bootstrap token may remain that would let another machine join the cluster.
+      `/etc/kubernetes/admin.conf` stays readable by root only.
+    hints:
+      - "`kubeadm init` creates a join token that lives for a day, and every `token create` adds one."
+      - "`kubeadm token list` shows them all; they are Secrets of type `bootstrap.kubernetes.io/token` in `kube-system`."
+      - "`kubeadm token delete <id>` for each, after node01 is Ready (a joined node no longer needs its token)."
+    checks:
+      - id: no-tokens
+        description: No bootstrap token remains
+        failMessage: A bootstrap token still exists, and anyone who has it can join a machine to the cluster.
+        wait: 30s
+        script: |
+          export KUBECONFIG=$(mktemp)
+          ssh controlplane cat /etc/kubernetes/admin.conf > "$KUBECONFIG"
+          [ "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+          [ "$(kubectl -n kube-system get secrets --field-selector type=bootstrap.kubernetes.io/token -o name | wc -l)" = 0 ]
+      - id: admin-conf-private
+        guard: true
+        description: /etc/kubernetes/admin.conf stays readable by root only
+        failMessage: /etc/kubernetes/admin.conf must keep mode 600.
+        script: |
+          ssh controlplane 'f=/etc/kubernetes/admin.conf; [ ! -e $f ] || [ "$(stat -c %a $f)" = 600 ]'
+
+solutions:
+  - title: extraArgs in the starter file, init, join, delete the tokens
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      f=/root/kubeadm-config.yaml
+      sed -i 's#^kubernetesVersion: .*#&\nnetworking:\n  podSubnet: 10.244.0.0/16\napiServer:\n  extraArgs:\n  - name: profiling\n    value: "false"\ncontrollerManager:\n  extraArgs:\n  - name: profiling\n    value: "false"\nscheduler:\n  extraArgs:\n  - name: profiling\n    value: "false"#' $f
+      kubeadm init --config $f
+      export KUBECONFIG=/etc/kubernetes/admin.conf
+      kubectl apply -f /opt/cni/kindnet.yaml
+      SH
+      join=$(ssh controlplane "sudo kubeadm token create --print-join-command")
+      ssh node01 "sudo $join --ignore-preflight-errors=SystemVerification"
+      ssh controlplane "sudo kubectl --kubeconfig /etc/kubernetes/admin.conf wait --for=condition=Ready node/node01 --timeout=180s"
+      for t in $(ssh controlplane "sudo kubeadm token list" | awk 'NR > 1 {print $1}'); do
+        ssh controlplane "sudo kubeadm token delete $t"
+      done
+  - title: A short-lived token made up front, deleted by its Secrets
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      awk '{print} /^kind: ClusterConfiguration$/ && !done {print "networking:\n  podSubnet: 10.244.0.0/16\napiServer:\n  extraArgs: [{name: profiling, value: \"false\"}]\ncontrollerManager:\n  extraArgs: [{name: profiling, value: \"false\"}]\nscheduler:\n  extraArgs: [{name: profiling, value: \"false\"}]"; done=1}' /root/kubeadm-config.yaml > /root/cluster.yaml
+      kubeadm init --config /root/cluster.yaml --skip-token-print
+      KUBECONFIG=/etc/kubernetes/admin.conf kubectl apply -f /opt/cni/kindnet.yaml
+      SH
+      tok=$(ssh controlplane "sudo kubeadm token create --ttl 15m")
+      hash=$(ssh controlplane "sudo openssl x509 -pubkey -in /etc/kubernetes/pki/ca.crt | openssl rsa -pubin -outform der 2>/dev/null | openssl dgst -sha256 -hex | sed 's/^.* //'")
+      ssh node01 "sudo kubeadm join controlplane:6443 --token $tok --discovery-token-ca-cert-hash sha256:$hash --ignore-preflight-errors=SystemVerification"
+      ssh controlplane "sudo kubectl --kubeconfig /etc/kubernetes/admin.conf wait --for=condition=Ready node/node01 --timeout=180s"
+      ssh controlplane "sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system delete secrets --field-selector type=bootstrap.kubernetes.io/token"
+
+wrong:
+  - title: Profiling switched off in the manifests after init
+    fails: profiling-off
+    script: |
+      ssh controlplane "sudo sed -i 's#^kubernetesVersion: .*#&\nnetworking:\n  podSubnet: 10.244.0.0/16#' /root/kubeadm-config.yaml && sudo kubeadm init --config /root/kubeadm-config.yaml && sudo kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /opt/cni/kindnet.yaml"
+      for c in kube-apiserver kube-controller-manager kube-scheduler; do
+        ssh controlplane "sudo sed -i 's#^    - $c\$#    - $c\n    - --profiling=false#' /etc/kubernetes/manifests/$c.yaml"
+      done
+  - title: Joined, with init's token left in place
+    fails: no-tokens
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      sed -i 's#^kubernetesVersion: .*#&\nnetworking:\n  podSubnet: 10.244.0.0/16\napiServer:\n  extraArgs:\n  - name: profiling\n    value: "false"\ncontrollerManager:\n  extraArgs:\n  - name: profiling\n    value: "false"\nscheduler:\n  extraArgs:\n  - name: profiling\n    value: "false"#' /root/kubeadm-config.yaml
+      kubeadm init --config /root/kubeadm-config.yaml
+      KUBECONFIG=/etc/kubernetes/admin.conf kubectl apply -f /opt/cni/kindnet.yaml
+      SH
+      join=$(ssh controlplane "sudo kubeadm token create --print-join-command")
+      ssh node01 "sudo $join --ignore-preflight-errors=SystemVerification"
