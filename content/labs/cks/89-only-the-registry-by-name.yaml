@@ -1,0 +1,174 @@
+id: cks-cilium-dns-only-the-registry-by-name
+title: "Only the registry, by name"
+summary: "The image builder may talk to Larkspur's registry and nothing else outside the cluster, and the registry's address can change. Allow it by DNS name with Cilium toFQDNs, and limit which names the builder may even look up."
+lessons: [cks-cilium-network-policies-dns-rules]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/implement-pod-pod-encryption-cilium
+  - cks/cluster-setup/network-security-policies-restrict-cluster
+type: build
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+    cni: cilium
+images: [registry:3.1.4, busybox:1.37]
+docs:
+  - title: "Cilium docs: DNS based policies"
+    url: https://docs.cilium.io/en/stable/security/dns/
+  - title: "Cilium docs: Layer 7 Examples (DNS policy and IP discovery)"
+    url: https://docs.cilium.io/en/stable/security/policy/language/#dns-based
+
+scenario: |
+  Larkspur Outfitters' cluster runs Cilium. The Pod `builder` in `ci` (label `app=builder`, busybox) pushes images
+  to the company registry, reached by the name `registry` on port 5000 (plain HTTP; `wget -q -O- http://registry:5000/v2/`
+  answers `{}`). Its address outside the cluster is handed out dynamically, so a CIDR rule would break. Everything
+  else outside the cluster, such as the partner gateway `169.254.169.10`, is off limits for the builder.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: ci }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: builder, namespace: ci, labels: { app: builder } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: builder, image: "busybox:1.37", command: [sleep, 1d] }]
+
+setup: |
+  for node in controlplane node01; do ssh "$node" systemctl start lfct-metadata; done
+  kubectl -n ci wait --for=condition=Ready pod/builder --timeout=150s
+  timeout 120 sh -c 'until kubectl -n ci exec builder -- wget -q -T 3 -O /dev/null http://registry:5000/v2/; do sleep 3; done'
+
+tasks:
+  - id: fqdn
+    title: The registry by name
+    weight: 60
+    goal: |
+      With a CiliumNetworkPolicy `builder-egress` in `ci`, let `builder` reach `registry` on TCP 5000, chosen by its
+      DNS name, plus the cluster DNS. `169.254.169.10` must be dropped.
+    hints:
+      - "`toFQDNs` only works when Cilium sees the DNS answers: the DNS rule needs `rules: {dns: [...]}` in its `toPorts`, which sends lookups through Cilium's DNS proxy."
+      - "Rule one: `toEndpoints` kube-dns, `toPorts: [{ports: [{port: \"53\", protocol: ANY}], rules: {dns: [{matchPattern: \"*\"}]}}]`. Rule two: `toFQDNs: [{matchName: registry}]` with port `\"5000\"`."
+      - "Test: `kubectl -n ci exec builder -- wget -q -T 3 -O- http://registry:5000/v2/` prints `{}`; `wget -T 3 http://169.254.169.10/` times out."
+    checks:
+      - id: registry-reachable
+        description: builder reaches registry:5000 by name
+        wait: 60s
+        script: |
+          kubectl -n ci exec builder -- wget -q -T 3 -O- http://registry:5000/v2/ | grep -q '{}' || { echo "builder cannot reach http://registry:5000/v2/"; exit 1; }
+      - id: rest-dropped
+        description: builder cannot reach 169.254.169.10
+        wait: 60s
+        script: |
+          r() { kubectl -n ci exec builder -- wget -q -T 3 -O /dev/null http://169.254.169.10/latest/meta-data/hostname || kubectl -n ci exec builder -- wget -q -T 3 -O /dev/null http://169.254.169.10/latest/meta-data/hostname; }
+          if r; then echo "builder reaches 169.254.169.10"; exit 1; fi
+      - id: uses-fqdn
+        description: builder-egress allows the registry by toFQDNs, not by CIDR
+        script: |
+          kubectl -n ci get ciliumnetworkpolicy builder-egress -o json | jq -e '
+            any(.spec.egress[]?; any(.toFQDNs[]?; .matchName == "registry" or .matchPattern == "registry" or .matchPattern == "registry*"))
+            and all(.spec.egress[]?; (.toCIDR // []) == [] and (.toCIDRSet // []) == [] and ((.toEntities // []) | index("world") | not))' >/dev/null \
+            || { echo "builder-egress does not allow the registry by name, or still allows outside addresses by CIDR or entity"; exit 1; }
+
+  - id: lookups
+    title: Only the names it needs
+    weight: 40
+    goal: |
+      The builder must be able to look up `registry` and names under `cluster.local`, and nothing else: a lookup
+      of `workstation` (a machine that does exist) must fail.
+    hints:
+      - "The same DNS rule that feeds `toFQDNs` filters lookups: names that match no `matchName`/`matchPattern` get a refusal from Cilium's proxy."
+      - "busybox `nslookup` tries the search domains of `/etc/resolv.conf` first, so `registry` is looked up as `registry.ci.svc.cluster.local` and so on before `registry`. The cluster names cover those."
+      - "`rules: {dns: [{matchPattern: \"*.cluster.local\"}, {matchName: registry}]}`."
+    checks:
+      - id: lookups-limited
+        description: registry and cluster names resolve, workstation does not
+        wait: 60s
+        script: |
+          kubectl -n ci exec builder -- nslookup registry >/dev/null || { echo "builder cannot look up registry"; exit 1; }
+          kubectl -n ci exec builder -- nslookup kubernetes.default.svc.cluster.local >/dev/null || { echo "builder cannot look up cluster names"; exit 1; }
+          if kubectl -n ci exec builder -- nslookup workstation >/dev/null 2>&1; then echo "builder can look up workstation"; exit 1; fi
+
+solutions:
+  - title: DNS proxy with two patterns, toFQDNs for the registry
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: builder-egress, namespace: ci }
+      spec:
+        endpointSelector: { matchLabels: { app: builder } }
+        egress:
+          - toEndpoints:
+              - matchLabels: { k8s:io.kubernetes.pod.namespace: kube-system, k8s-app: kube-dns }
+            toPorts:
+              - ports: [{ port: "53", protocol: ANY }]
+                rules:
+                  dns:
+                    - matchPattern: "*.cluster.local"
+                    - matchName: registry
+          - toFQDNs: [{ matchName: registry }]
+            toPorts:
+              - ports: [{ port: "5000", protocol: TCP }]
+      YAML
+
+wrong:
+  - title: toFQDNs without a DNS rule
+    fails: registry-reachable
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: builder-egress, namespace: ci }
+      spec:
+        endpointSelector: { matchLabels: { app: builder } }
+        egress:
+          - toEndpoints:
+              - matchLabels: { k8s:io.kubernetes.pod.namespace: kube-system, k8s-app: kube-dns }
+            toPorts:
+              - ports: [{ port: "53", protocol: ANY }]
+          - toFQDNs: [{ matchName: registry }]
+            toPorts:
+              - ports: [{ port: "5000", protocol: TCP }]
+      YAML
+  - title: Every lookup allowed
+    fails: lookups-limited
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: builder-egress, namespace: ci }
+      spec:
+        endpointSelector: { matchLabels: { app: builder } }
+        egress:
+          - toEndpoints:
+              - matchLabels: { k8s:io.kubernetes.pod.namespace: kube-system, k8s-app: kube-dns }
+            toPorts:
+              - ports: [{ port: "53", protocol: ANY }]
+                rules:
+                  dns: [{ matchPattern: "*" }]
+          - toFQDNs: [{ matchName: registry }]
+            toPorts:
+              - ports: [{ port: "5000", protocol: TCP }]
+      YAML
+  - title: The outside world opened instead
+    fails: rest-dropped
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: builder-egress, namespace: ci }
+      spec:
+        endpointSelector: { matchLabels: { app: builder } }
+        egress:
+          - toEndpoints:
+              - matchLabels: { k8s:io.kubernetes.pod.namespace: kube-system, k8s-app: kube-dns }
+            toPorts:
+              - ports: [{ port: "53", protocol: ANY }]
+          - toEntities: [world]
+      YAML

@@ -1,0 +1,170 @@
+id: cks-cilium-l4-one-port-per-caller
+title: "One port per caller"
+summary: "The payments database listens on two ports: the database itself and a metrics exporter. With Cilium layer 4 rules, let the API reach only the database port and the monitoring system only the metrics port."
+lessons: [cks-cilium-network-policies-layer-4-rules]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/implement-pod-pod-encryption-cilium
+  - cks/cluster-setup/network-security-policies-restrict-cluster
+type: build
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+    cni: cilium
+images: [busybox:1.37]
+docs:
+  - title: "Cilium docs: Layer 4 Examples"
+    url: https://docs.cilium.io/en/stable/security/policy/layer4/
+
+scenario: |
+  Larkspur Outfitters' cluster runs Cilium. In `payments`, the Pod `db` (label `app=db`) serves the database on TCP
+  port 5432 and its metrics on TCP port 9187 (both busybox `httpd`, so `wget` works on each). The Pod `api` in
+  `payments` (`app=api`) uses the database; the Pod `prometheus` in `monitoring` (`app=prometheus`) scrapes the
+  metrics. Neither needs the other port, and nobody else needs either.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: monitoring }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: db, namespace: payments, labels: { app: db } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - { name: db, image: "busybox:1.37", command: [sh, -c, "mkdir -p /tmp/d /tmp/m && echo db > /tmp/d/index.html && echo metrics > /tmp/m/index.html && httpd -p 9187 -h /tmp/m && exec httpd -f -p 5432 -h /tmp/d"] }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: db, namespace: payments }
+  spec: { selector: { app: db }, ports: [{ name: sql, port: 5432 }, { name: metrics, port: 9187 }] }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: api, namespace: payments, labels: { app: api } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: api, image: "busybox:1.37", command: [sleep, 1d] }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: prometheus, namespace: monitoring, labels: { app: prometheus } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: prometheus, image: "busybox:1.37", command: [sleep, 1d] }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: intruder, namespace: monitoring, labels: { app: grafana } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: intruder, image: "busybox:1.37", command: [sleep, 1d] }]
+
+setup: |
+  kubectl -n payments wait --for=condition=Ready pod --all --timeout=150s
+  kubectl -n monitoring wait --for=condition=Ready pod --all --timeout=150s
+
+tasks:
+  - id: db
+    title: Two callers, two ports
+    weight: 100
+    goal: |
+      With a CiliumNetworkPolicy `db-ingress` in `payments`, let `api` reach `db` on TCP 5432 only, and
+      `prometheus` of `monitoring` reach it on TCP 9187 only. Every other connection to `db` must be dropped.
+    hints:
+      - "An ingress rule can combine `fromEndpoints` with `toPorts`; both must match. Two callers with different ports need two rules."
+      - "In Cilium policies a port is a string: `toPorts: [{ports: [{port: \"5432\", protocol: TCP}]}]`."
+      - "Rule one: `fromEndpoints: [{matchLabels: {app: api}}]` with port 5432; rule two: `fromEndpoints: [{matchLabels: {app: prometheus, k8s:io.kubernetes.pod.namespace: monitoring}}]` with port 9187."
+    checks:
+      - id: allowed-ports
+        description: api reaches db:5432 and prometheus reaches db:9187
+        wait: 60s
+        script: |
+          kubectl -n payments exec api -- wget -q -T 3 -O- http://db:5432/ | grep -qx db || { echo "api cannot reach db:5432"; exit 1; }
+          kubectl -n monitoring exec prometheus -- wget -q -T 3 -O- http://db.payments:9187/ | grep -qx metrics || { echo "prometheus cannot reach db:9187"; exit 1; }
+      - id: other-ports-dropped
+        description: api cannot reach 9187, prometheus cannot reach 5432
+        wait: 60s
+        script: |
+          r() { kubectl -n "$1" exec "$2" -- wget -q -T 3 -O /dev/null "$3" || kubectl -n "$1" exec "$2" -- wget -q -T 3 -O /dev/null "$3"; }
+          if r payments api http://db:9187/; then echo "api reaches db:9187"; exit 1; fi
+          if r monitoring prometheus http://db.payments:5432/; then echo "prometheus reaches db:5432"; exit 1; fi
+      - id: others-dropped
+        description: Other Pods of monitoring reach neither port
+        wait: 60s
+        script: |
+          r() { kubectl -n monitoring exec intruder -- wget -q -T 3 -O /dev/null "$1" || kubectl -n monitoring exec intruder -- wget -q -T 3 -O /dev/null "$1"; }
+          for u in http://db.payments:5432/ http://db.payments:9187/; do
+            if r "$u"; then echo "monitoring/intruder reaches $u"; exit 1; fi
+          done
+
+solutions:
+  - title: Two rules with toPorts
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: db-ingress, namespace: payments }
+      spec:
+        endpointSelector: { matchLabels: { app: db } }
+        ingress:
+          - fromEndpoints: [{ matchLabels: { app: api } }]
+            toPorts: [{ ports: [{ port: "5432", protocol: TCP }] }]
+          - fromEndpoints: [{ matchLabels: { app: prometheus, k8s:io.kubernetes.pod.namespace: monitoring } }]
+            toPorts: [{ ports: [{ port: "9187", protocol: TCP }] }]
+      YAML
+
+wrong:
+  - title: Both callers allowed on both ports
+    fails: other-ports-dropped
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: db-ingress, namespace: payments }
+      spec:
+        endpointSelector: { matchLabels: { app: db } }
+        ingress:
+          - fromEndpoints:
+              - matchLabels: { app: api }
+              - matchLabels: { app: prometheus, k8s:io.kubernetes.pod.namespace: monitoring }
+            toPorts: [{ ports: [{ port: "5432", protocol: TCP }, { port: "9187", protocol: TCP }] }]
+      YAML
+  - title: Port 9187 opened to the whole monitoring namespace
+    fails: others-dropped
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: db-ingress, namespace: payments }
+      spec:
+        endpointSelector: { matchLabels: { app: db } }
+        ingress:
+          - fromEndpoints: [{ matchLabels: { app: api } }]
+            toPorts: [{ ports: [{ port: "5432", protocol: TCP }] }]
+          - fromEndpoints: [{ matchLabels: { k8s:io.kubernetes.pod.namespace: monitoring } }]
+            toPorts: [{ ports: [{ port: "9187", protocol: TCP }] }]
+      YAML
+  - title: prometheus selected without its namespace
+    fails: allowed-ports
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: db-ingress, namespace: payments }
+      spec:
+        endpointSelector: { matchLabels: { app: db } }
+        ingress:
+          - fromEndpoints: [{ matchLabels: { app: api } }]
+            toPorts: [{ ports: [{ port: "5432", protocol: TCP }] }]
+          - fromEndpoints: [{ matchLabels: { app: prometheus } }]
+            toPorts: [{ ports: [{ port: "9187", protocol: TCP }] }]
+      YAML

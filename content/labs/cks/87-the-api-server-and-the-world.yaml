@@ -1,0 +1,184 @@
+id: cks-cilium-entities-api-server-and-the-world
+title: "The API server and the world"
+summary: "Some peers have no labels: the API server, the nodes, everything outside the cluster. Use Cilium entities to let the deploy agent talk to the API server and nothing else, and to let the storefront call the outside world but no Pod in the cluster."
+lessons: [cks-cilium-network-policies-entities-based]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/implement-pod-pod-encryption-cilium
+  - cks/cluster-setup/network-security-policies-restrict-cluster
+type: build
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+    cni: cilium
+images: [busybox:1.37]
+docs:
+  - title: "Cilium docs: Layer 3 Examples (entities based)"
+    url: https://docs.cilium.io/en/stable/security/policy/layer3/#entities-based
+
+scenario: |
+  Larkspur Outfitters' cluster runs Cilium. The Pod `agent` in `ops` (label `app=agent`) talks to the Kubernetes
+  API and to nothing else. The Pod `web` in `shop` (label `app=web`) calls partner services outside the cluster,
+  such as `169.254.169.10`, and must never open connections to other Pods, such as `shop/ledger` (busybox `httpd` on
+  8080). Both resolve names through the cluster DNS. All Pods are busybox: test web pages with `wget -T 3` and the API
+  server with `nc -w 3 kubernetes.default.svc 443 </dev/null` (exit code 0 means it connected).
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: ops }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: agent, namespace: ops, labels: { app: agent } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    automountServiceAccountToken: false
+    containers: [{ name: agent, image: "busybox:1.37", command: [sleep, 1d] }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: web, namespace: shop, labels: { app: web } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: web, image: "busybox:1.37", command: [sleep, 1d] }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: ledger, namespace: shop, labels: { app: ledger } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: ledger, image: "busybox:1.37", command: [sh, -c, "mkdir -p /tmp/w && echo ledger > /tmp/w/index.html && exec httpd -f -p 8080 -h /tmp/w"] }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: ledger, namespace: shop }
+  spec: { selector: { app: ledger }, ports: [{ port: 8080 }] }
+
+setup: |
+  for node in controlplane node01; do ssh "$node" systemctl start lfct-metadata; done
+  kubectl -n ops wait --for=condition=Ready pod --all --timeout=150s
+  kubectl -n shop wait --for=condition=Ready pod --all --timeout=150s
+
+tasks:
+  - id: agent
+    title: The agent reaches the API server only
+    weight: 50
+    goal: |
+      With a CiliumNetworkPolicy `agent-egress` in `ops`, let `agent` reach the Kubernetes API server
+      (`https://kubernetes.default.svc`) and the cluster DNS, and nothing else: not `169.254.169.10`, not the ledger.
+    hints:
+      - "The API server runs on the control plane node's network, not as a Pod with labels. Cilium names it with the entity `kube-apiserver`."
+      - "`egress: [{toEntities: [kube-apiserver]}, {toEndpoints: [...kube-dns...], toPorts: [...]}]`."
+      - "Test: `kubectl -n ops exec agent -- sh -c 'nc -w 3 kubernetes.default.svc 443 </dev/null; echo $?'` prints 0, while `wget -T 3 http://169.254.169.10/` times out."
+    checks:
+      - id: agent-reaches-api
+        description: agent reaches the API server and resolves names
+        wait: 60s
+        script: |
+          kubectl -n ops exec agent -- sh -c 'nc -w 3 kubernetes.default.svc 443 </dev/null' >/dev/null 2>&1 \
+            || { echo "agent cannot open a connection to kubernetes.default.svc:443"; exit 1; }
+      - id: agent-nothing-else
+        description: agent reaches neither 169.254.169.10 nor the ledger
+        wait: 60s
+        script: |
+          if kubectl -n ops exec agent -- wget -q -T 3 -O /dev/null http://169.254.169.10/latest/meta-data/hostname; then echo "agent reaches 169.254.169.10"; exit 1; fi
+          if kubectl -n ops exec agent -- wget -q -T 3 -O /dev/null http://ledger.shop:8080/; then echo "agent reaches the ledger"; exit 1; fi
+
+  - id: web
+    title: The storefront calls the world, not the cluster
+    weight: 50
+    goal: |
+      With a CiliumNetworkPolicy `web-egress` in `shop`, let `web` reach any address outside the cluster and the
+      cluster DNS, but no Pod in the cluster (the ledger among them) and not the API server.
+    hints:
+      - "The entity `world` is everything outside the cluster; `cluster` would include every Pod."
+      - "`egress: [{toEntities: [world]}, ...DNS rule...]`."
+      - "Test: from web, `http://169.254.169.10/latest/meta-data/hostname` works and `http://ledger:8080/` times out."
+    checks:
+      - id: web-world
+        description: web reaches 169.254.169.10 and resolves names
+        wait: 60s
+        script: |
+          kubectl -n shop exec web -- wget -q -T 3 -O /dev/null http://169.254.169.10/latest/meta-data/hostname || { echo "web cannot reach 169.254.169.10"; exit 1; }
+          kubectl -n shop exec web -- nslookup ledger.shop.svc.cluster.local >/dev/null || { echo "web cannot resolve names"; exit 1; }
+      - id: web-no-cluster
+        description: web reaches neither the ledger nor the API server
+        wait: 60s
+        script: |
+          if kubectl -n shop exec web -- wget -q -T 3 -O /dev/null http://ledger:8080/; then echo "web reaches the ledger"; exit 1; fi
+          if kubectl -n shop exec web -- sh -c 'nc -w 3 kubernetes.default.svc 443 </dev/null' >/dev/null 2>&1; then echo "web reaches the API server"; exit 1; fi
+
+solutions:
+  - title: Entities plus a DNS rule
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: agent-egress, namespace: ops }
+      spec:
+        endpointSelector: { matchLabels: { app: agent } }
+        egress:
+          - toEntities: [kube-apiserver]
+          - toEndpoints:
+              - matchLabels: { k8s:io.kubernetes.pod.namespace: kube-system, k8s-app: kube-dns }
+            toPorts:
+              - ports: [{ port: "53", protocol: UDP }, { port: "53", protocol: TCP }]
+      ---
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: web-egress, namespace: shop }
+      spec:
+        endpointSelector: { matchLabels: { app: web } }
+        egress:
+          - toEntities: [world]
+          - toEndpoints:
+              - matchLabels: { k8s:io.kubernetes.pod.namespace: kube-system, k8s-app: kube-dns }
+            toPorts:
+              - ports: [{ port: "53", protocol: UDP }, { port: "53", protocol: TCP }]
+      YAML
+
+wrong:
+  - title: The agent allowed to the whole cluster
+    fails: agent-nothing-else
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: agent-egress, namespace: ops }
+      spec:
+        endpointSelector: { matchLabels: { app: agent } }
+        egress:
+          - toEntities: [cluster, kube-apiserver]
+      YAML
+  - title: The storefront allowed to cluster and world
+    fails: web-no-cluster
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: web-egress, namespace: shop }
+      spec:
+        endpointSelector: { matchLabels: { app: web } }
+        egress:
+          - toEntities: [world, cluster]
+      YAML
+  - title: The agent's DNS forgotten
+    fails: agent-reaches-api
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: agent-egress, namespace: ops }
+      spec:
+        endpointSelector: { matchLabels: { app: agent } }
+        egress:
+          - toEntities: [kube-apiserver]
+      YAML
