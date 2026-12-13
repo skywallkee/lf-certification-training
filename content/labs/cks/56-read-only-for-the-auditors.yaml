@@ -1,0 +1,220 @@
+id: cks-clusterroles-read-only-for-auditors
+title: "Read-only for the auditors"
+summary: "The external auditors need to read workloads and nodes across the cluster, never Secrets, and the payments team the same rights in its own namespace only. Build one aggregated ClusterRole that teams can extend, and bind it at the right scope twice."
+lessons: [cks-clusterroles-and-clusterrolebindings]
+competencies:
+  - cks/cluster-hardening/role-based-access-controls-minimize
+type: build
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Using RBAC Authorization (ClusterRole, aggregated ClusterRoles)"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/#aggregated-clusterroles
+  - title: "Kubernetes docs: kubectl auth can-i"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_auth/kubectl_auth_can-i/
+
+scenario: |
+  Larkspur Outfitters' auditors (group `auditors`) arrive next week. They must be able to read what runs in the
+  cluster, everywhere, without being able to read any Secret or change anything. Teams want to add read access to
+  their own resource types later without editing the auditors' role. The payments developers (group
+  `payments-dev`) asked for the same read view of their namespace `payments`, and only of that one.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+  ---
+  apiVersion: v1
+  kind: Secret
+  metadata: { name: gateway-key, namespace: payments }
+  stringData: { key: gw-live-7f3a }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: storefront, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: storefront } }
+    template:
+      metadata: { labels: { app: storefront } }
+      spec:
+        containers: [{ name: web, image: "nginx:1.29-alpine" }]
+
+tasks:
+  - id: role
+    title: One extensible read-only ClusterRole
+    weight: 50
+    goal: |
+      Create the ClusterRole `larkspur-auditor` as an aggregated role: it collects the rules of every ClusterRole
+      labelled `larkspur.example/aggregate-to-auditor: "true"`. Create one such ClusterRole, `auditor-core`, that
+      allows get, list and watch on Pods, Services, ConfigMaps, Namespaces, Nodes, Deployments, ReplicaSets and
+      StatefulSets. No verb other than get, list and watch, and no Secrets.
+    hints:
+      - "An aggregated ClusterRole has an `aggregationRule.clusterRoleSelectors` and no rules of its own; the controller manager fills in `rules` from the matching ClusterRoles."
+      - "Core resources use the API group `\"\"`, Deployments, ReplicaSets and StatefulSets the group `apps`. Nodes and Namespaces are cluster-scoped, which is why this must be a ClusterRole."
+      - "Check the result with `kubectl get clusterrole larkspur-auditor -o yaml`: its `rules` must show the rules of `auditor-core`."
+    checks:
+      - id: aggregated
+        description: larkspur-auditor aggregates the labelled ClusterRoles, auditor-core among them
+        wait: 30s
+        script: |
+          kubectl get clusterrole larkspur-auditor -o json | jq -e '
+            any(.aggregationRule.clusterRoleSelectors[]?; .matchLabels["larkspur.example/aggregate-to-auditor"] == "true")' >/dev/null \
+            || { echo "larkspur-auditor does not select ClusterRoles labelled larkspur.example/aggregate-to-auditor=true"; exit 1; }
+          [ "$(kubectl get clusterrole auditor-core -o jsonpath='{.metadata.labels.larkspur\.example/aggregate-to-auditor}')" = true ] \
+            || { echo "auditor-core does not carry the label"; exit 1; }
+      - id: read-only-rules
+        description: The rules read the listed resources, with get, list and watch only, and no Secrets
+        wait: 30s
+        script: |
+          r=$(kubectl get clusterrole larkspur-auditor -o json)
+          echo "$r" | jq -e '[.rules[]?.verbs[]] | length > 0 and all(.[]; . == "get" or . == "list" or . == "watch")' >/dev/null \
+            || { echo "larkspur-auditor has verbs beyond get, list and watch"; exit 1; }
+          echo "$r" | jq -e '[.rules[]?.resources[]?] | all(.[]; . != "secrets" and . != "*")' >/dev/null \
+            || { echo "larkspur-auditor covers Secrets"; exit 1; }
+          ok=$(echo "$r" | jq -r '[.rules[] | select(.verbs | index("list")) | (.apiGroups[] as $g | .resources[] | if $g == "" then . else "\(.).\($g)" end)] | unique | join(" ")')
+          for res in pods services configmaps namespaces nodes deployments.apps replicasets.apps statefulsets.apps; do
+            case " $ok " in *" $res "*) ;; *) echo "larkspur-auditor cannot list $res"; exit 1 ;; esac
+          done
+      - id: extensible
+        description: A new labelled ClusterRole adds its rules to larkspur-auditor
+        wait: 60s
+        script: |
+          trap 'kubectl delete clusterrole lab-aggregate-probe --ignore-not-found >/dev/null 2>&1' EXIT
+          kubectl apply -f - >/dev/null <<'YAML'
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRole
+          metadata:
+            name: lab-aggregate-probe
+            labels: { larkspur.example/aggregate-to-auditor: "true" }
+          rules:
+            - { apiGroups: [batch], resources: [cronjobs], verbs: [get, list, watch] }
+          YAML
+          for _ in $(seq 1 20); do
+            kubectl get clusterrole larkspur-auditor -o json | jq -e 'any(.rules[]?; (.resources // []) | index("cronjobs"))' >/dev/null && exit 0
+            sleep 2
+          done
+          echo "a new ClusterRole with the label did not add its rules to larkspur-auditor"
+          exit 1
+
+  - id: bindings
+    title: Bound at two scopes
+    weight: 50
+    goal: |
+      Bind `larkspur-auditor` to the group `auditors` for the whole cluster with a ClusterRoleBinding
+      `auditors`, and to the group `payments-dev` for the namespace `payments` only, with a RoleBinding
+      `payments-dev-read` there.
+    hints:
+      - "A ClusterRoleBinding grants a ClusterRole in every namespace and on cluster-scoped resources. A RoleBinding that references a ClusterRole grants its rules in the RoleBinding's namespace only."
+      - "`kubectl create clusterrolebinding auditors --clusterrole larkspur-auditor --group auditors`, and `kubectl -n payments create rolebinding payments-dev-read --clusterrole larkspur-auditor --group payments-dev`."
+      - "Test: `kubectl auth can-i list nodes --as someone --as-group auditors` (yes) and `kubectl auth can-i list pods -n shop --as someone --as-group payments-dev` (no)."
+    checks:
+      - id: auditors-read
+        description: auditors read Pods in every namespace and Nodes, but not Secrets, and change nothing
+        script: |
+          a="--as=eve --as-group=auditors"
+          # shellcheck disable=SC2086
+          { [ "$(kubectl auth can-i list pods -A $a)" = yes ] && [ "$(kubectl auth can-i list nodes $a)" = yes ] && [ "$(kubectl auth can-i get deployments.apps -n shop $a)" = yes ]; } \
+            || { echo "auditors cannot read Pods everywhere, Nodes or Deployments"; exit 1; }
+          # shellcheck disable=SC2086
+          for v in "get secrets -n payments" "list secrets -A" "delete pods -n shop" "patch deployments.apps -n shop" "create pods --subresource=exec -n shop"; do
+            [ "$(kubectl auth can-i $v $a)" = no ] || { echo "auditors can: $v"; exit 1; }
+          done
+          kubectl get clusterrolebinding auditors -o jsonpath='{.roleRef.name}' | grep -qx larkspur-auditor
+      - id: payments-dev-scoped
+        description: payments-dev reads payments, but not Secrets, other namespaces or Nodes
+        script: |
+          d="--as=ana --as-group=payments-dev"
+          # shellcheck disable=SC2086
+          [ "$(kubectl auth can-i list pods -n payments $d)" = yes ] || { echo "payments-dev cannot list Pods in payments"; exit 1; }
+          # shellcheck disable=SC2086
+          for v in "list pods -n shop" "list nodes" "get secrets -n payments" "list pods -A"; do
+            [ "$(kubectl auth can-i $v $d)" = no ] || { echo "payments-dev can: $v"; exit 1; }
+          done
+          kubectl -n payments get rolebinding payments-dev-read -o jsonpath='{.roleRef.kind}/{.roleRef.name}' | grep -qx ClusterRole/larkspur-auditor
+
+solutions:
+  - title: YAML for both roles, kubectl create for the bindings
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata: { name: larkspur-auditor }
+      aggregationRule:
+        clusterRoleSelectors:
+          - matchLabels: { larkspur.example/aggregate-to-auditor: "true" }
+      rules: []
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: auditor-core
+        labels: { larkspur.example/aggregate-to-auditor: "true" }
+      rules:
+        - apiGroups: [""]
+          resources: [pods, services, configmaps, namespaces, nodes]
+          verbs: [get, list, watch]
+        - apiGroups: [apps]
+          resources: [deployments, replicasets, statefulsets]
+          verbs: [get, list, watch]
+      YAML
+      kubectl create clusterrolebinding auditors --clusterrole larkspur-auditor --group auditors
+      kubectl -n payments create rolebinding payments-dev-read --clusterrole larkspur-auditor --group payments-dev
+
+wrong:
+  - title: The built-in view role copied in, with its Secrets-free rules but no aggregation
+    fails: aggregated
+    script: |
+      kubectl create clusterrole larkspur-auditor --verb=get,list,watch --resource=pods,services,configmaps,namespaces,nodes,deployments.apps,replicasets.apps,statefulsets.apps
+      kubectl create clusterrolebinding auditors --clusterrole larkspur-auditor --group auditors
+      kubectl -n payments create rolebinding payments-dev-read --clusterrole larkspur-auditor --group payments-dev
+  - title: payments-dev bound cluster-wide
+    fails: payments-dev-scoped
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata: { name: larkspur-auditor }
+      aggregationRule:
+        clusterRoleSelectors:
+          - matchLabels: { larkspur.example/aggregate-to-auditor: "true" }
+      rules: []
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: auditor-core
+        labels: { larkspur.example/aggregate-to-auditor: "true" }
+      rules:
+        - { apiGroups: [""], resources: [pods, services, configmaps, namespaces, nodes], verbs: [get, list, watch] }
+        - { apiGroups: [apps], resources: [deployments, replicasets, statefulsets], verbs: [get, list, watch] }
+      YAML
+      kubectl create clusterrolebinding auditors --clusterrole larkspur-auditor --group auditors
+      kubectl create clusterrolebinding payments-dev-read --clusterrole larkspur-auditor --group payments-dev
+      kubectl -n payments create rolebinding payments-dev-read --clusterrole larkspur-auditor --group payments-dev
+  - title: Secrets slipped into the core rules
+    fails: read-only-rules
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata: { name: larkspur-auditor }
+      aggregationRule:
+        clusterRoleSelectors:
+          - matchLabels: { larkspur.example/aggregate-to-auditor: "true" }
+      rules: []
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: auditor-core
+        labels: { larkspur.example/aggregate-to-auditor: "true" }
+      rules:
+        - { apiGroups: [""], resources: [pods, services, configmaps, namespaces, nodes, secrets], verbs: [get, list, watch] }
+        - { apiGroups: [apps], resources: [deployments, replicasets, statefulsets], verbs: [get, list, watch] }
+      YAML

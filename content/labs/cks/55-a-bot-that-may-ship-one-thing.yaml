@@ -1,0 +1,232 @@
+id: cks-roles-rolebindings-bot-ships-one-thing
+title: "A bot that may ship one thing"
+summary: "The release bot needs to roll out new storefront images and read Pods and logs in shop, nothing else. Give it a short-lived token in its own kubeconfig, then the smallest Role that does the job, down to one Deployment by name."
+lessons: [cks-roles-and-rolebindings, cks-creating-token-for-rbac-practicals, cks-revising-rbac]
+competencies:
+  - cks/cluster-hardening/role-based-access-controls-minimize
+  - cks/cluster-hardening/exercise-caution-service-accounts-disable
+type: build
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine, nginx:1.29]
+docs:
+  - title: "Kubernetes docs: Using RBAC Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+  - title: "Kubernetes docs: kubectl create token"
+    url: https://kubernetes.io/docs/reference/kubectl/generated/kubectl_create/kubectl_create_token/
+  - title: "Kubernetes docs: Organizing Cluster Access Using kubeconfig Files"
+    url: https://kubernetes.io/docs/concepts/configuration/organize-cluster-access-kubeconfig/
+
+scenario: |
+  Larkspur Outfitters' release pipeline will deploy the storefront through the ServiceAccount `deploy-bot` in the
+  namespace `shop`. The pipeline team wants a kubeconfig file they can drop into the runner, and the security team
+  wants the bot to be able to ship the storefront and look at what it shipped, but not to touch the checkout,
+  read Secrets or open a shell in a Pod. The API server is at `https://k8s:6443`; its CA is in your own kubeconfig.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata: { name: deploy-bot, namespace: shop }
+  ---
+  apiVersion: v1
+  kind: Secret
+  metadata: { name: storefront-db, namespace: shop }
+  stringData: { password: larkspur-db-pass }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: storefront, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: storefront } }
+    template:
+      metadata: { labels: { app: storefront } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: web, image: "nginx:1.29-alpine" }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: checkout, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: checkout } }
+    template:
+      metadata: { labels: { app: checkout } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: web, image: "nginx:1.29-alpine" }]
+
+setup: |
+  kubectl -n shop wait --for=condition=Available deployment --all --timeout=150s
+
+tasks:
+  - id: kubeconfig
+    title: A kubeconfig for the bot
+    weight: 35
+    goal: |
+      Write `/home/candidate/deploy-bot.kubeconfig`: a self-contained kubeconfig (no references to other files)
+      that logs in to `https://k8s:6443` as `deploy-bot` with a token that expires within one hour of being issued,
+      and whose current context uses the namespace `shop`. Do not create a long-lived token Secret for the bot.
+    hints:
+      - "`kubectl -n shop create token deploy-bot --duration 1h` asks the TokenRequest API for a token that expires. Decode its middle part to see `iat` and `exp`."
+      - "Build the file with `kubectl config --kubeconfig <file> set-cluster ... --embed-certs --certificate-authority <ca file>`, `set-credentials ... --token`, `set-context ... --namespace shop` and `use-context`. Get the CA from your kubeconfig with `kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d`."
+      - "Prove it: `kubectl --kubeconfig ~/deploy-bot.kubeconfig auth whoami` shows `system:serviceaccount:shop:deploy-bot`."
+    checks:
+      - id: kubeconfig-logs-in
+        description: The kubeconfig logs in as deploy-bot, in shop, on its own
+        runIn: workstation
+        wait: 30s
+        script: |
+          f=/home/candidate/deploy-bot.kubeconfig
+          [ -f "$f" ] || { echo "$f does not exist"; exit 1; }
+          if grep -Eq '^ *(certificate-authority|client-certificate|client-key|tokenFile): ' "$f"; then echo "$f refers to other files"; exit 1; fi
+          [ "$(KUBECONFIG=$f kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')" = https://k8s:6443 ] || { echo "the server is not https://k8s:6443"; exit 1; }
+          [ "$(KUBECONFIG=$f kubectl config view --minify -o jsonpath='{.contexts[0].context.namespace}')" = shop ] || { echo "the current context does not use the namespace shop"; exit 1; }
+          who=$(kubectl --kubeconfig "$f" auth whoami -o jsonpath='{.status.userInfo.username}')
+          [ "$who" = system:serviceaccount:shop:deploy-bot ] || { echo "it logs in as: $who"; exit 1; }
+      - id: token-short
+        description: The token expires at most one hour after it was issued, and no token Secret exists for the bot
+        runIn: workstation
+        script: |
+          t=$(KUBECONFIG=/home/candidate/deploy-bot.kubeconfig kubectl config view --raw --minify -o jsonpath='{.users[0].user.token}')
+          p=$(printf '%s' "$t" | cut -d. -f2 | tr '_-' '/+')
+          while [ $(( ${#p} % 4 )) -ne 0 ]; do p="$p="; done
+          life=$(printf '%s' "$p" | base64 -d 2>/dev/null | jq '(.exp // 0) - (.iat // 0)')
+          [ "$life" -gt 0 ] && [ "$life" -le 3600 ] || { echo "the token lives $life seconds"; exit 1; }
+          n=$(kubectl -n shop get secrets --field-selector type=kubernetes.io/service-account-token -o json | jq '[.items[] | select(.metadata.annotations["kubernetes.io/service-account.name"] == "deploy-bot")] | length')
+          [ "$n" = 0 ] || { echo "a long-lived token Secret exists for deploy-bot"; exit 1; }
+
+  - id: role
+    title: The smallest Role that ships
+    weight: 65
+    goal: |
+      With a Role `deployer` and a RoleBinding `deployer` in `shop`, let `deploy-bot` read (get, list, watch)
+      Deployments and Pods and read Pod logs in `shop`, and change (patch and update) the Deployment `storefront`
+      only. Nothing more: no other Deployment, no deletes, no Secrets, no `exec`, nothing outside `shop`.
+    hints:
+      - "Logs are the subresource `pods/log`; `kubectl set image` sends a patch. Deployments live in the API group `apps`, Pods in the core group `\"\"`."
+      - "A rule with `resourceNames: [storefront]` limits verbs on named objects. `list` and `watch` cannot be limited by name, so keep them in a separate rule."
+      - "Check yourself with `kubectl auth can-i patch deployments/checkout -n shop --as system:serviceaccount:shop:deploy-bot` (no) and `kubectl auth can-i --list -n shop --as ...`."
+    checks:
+      - id: can-ship
+        description: deploy-bot can read Deployments, Pods and logs, and change storefront's image
+        script: |
+          sa=system:serviceaccount:shop:deploy-bot
+          for v in "get deployments" "list deployments" "watch deployments" "get pods" "list pods" "watch pods" "get pods --subresource=log" "patch deployments/storefront" "update deployments/storefront"; do
+            # shellcheck disable=SC2086
+            [ "$(kubectl auth can-i $v -n shop --as=$sa)" = yes ] || { echo "deploy-bot cannot: $v"; exit 1; }
+          done
+          kubectl -n shop set image deployment/storefront web=nginx:1.29 --as=$sa --dry-run=server >/dev/null
+      - id: nothing-more
+        description: deploy-bot cannot change checkout, delete, read Secrets, exec, create Pods or act outside shop
+        script: |
+          sa=system:serviceaccount:shop:deploy-bot
+          for v in "patch deployments/checkout" "update deployments/checkout" "delete deployments/storefront" "create deployments" \
+                   "get secrets" "list secrets" "create pods --subresource=exec" "create pods" "delete pods" \
+                   "create roles" "create rolebindings" "escalate roles" "bind roles"; do
+            # shellcheck disable=SC2086
+            [ "$(kubectl auth can-i $v -n shop --as=$sa)" = no ] || { echo "deploy-bot can: $v in shop"; exit 1; }
+          done
+          [ "$(kubectl auth can-i list pods -n payments --as=$sa)" = no ] || { echo "deploy-bot can list pods in payments"; exit 1; }
+          [ "$(kubectl auth can-i list nodes --as=$sa)" = no ] || { echo "deploy-bot can list nodes"; exit 1; }
+      - id: named-objects
+        description: The Role deployer and RoleBinding deployer in shop grant it to deploy-bot
+        script: |
+          kubectl -n shop get role deployer -o name >/dev/null
+          kubectl -n shop get rolebinding deployer -o json | jq -e '.roleRef.kind == "Role" and .roleRef.name == "deployer"
+            and any(.subjects[]; .kind == "ServiceAccount" and .name == "deploy-bot" and (.namespace // "shop") == "shop")' >/dev/null
+
+solutions:
+  - title: kubectl create token, kubectl config, and a Role in YAML
+    script: |
+      f=/home/candidate/deploy-bot.kubeconfig
+      ca=$(mktemp)
+      kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > "$ca"
+      kubectl config --kubeconfig "$f" set-cluster larkspur --server https://k8s:6443 --certificate-authority "$ca" --embed-certs
+      kubectl config --kubeconfig "$f" set-credentials deploy-bot --token "$(kubectl -n shop create token deploy-bot --duration 1h)"
+      kubectl config --kubeconfig "$f" set-context deploy-bot --cluster larkspur --user deploy-bot --namespace shop
+      kubectl config --kubeconfig "$f" use-context deploy-bot
+      kubectl apply -f - <<'YAML'
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata: { name: deployer, namespace: shop }
+      rules:
+        - apiGroups: [apps]
+          resources: [deployments]
+          verbs: [get, list, watch]
+        - apiGroups: [apps]
+          resources: [deployments]
+          resourceNames: [storefront]
+          verbs: [patch, update]
+        - apiGroups: [""]
+          resources: [pods, pods/log]
+          verbs: [get, list, watch]
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata: { name: deployer, namespace: shop }
+      roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: deployer }
+      subjects:
+        - { kind: ServiceAccount, name: deploy-bot, namespace: shop }
+      YAML
+  - title: Imperative Role, a file written by hand
+    script: |
+      kubectl -n shop create role deployer --verb=get,list,watch --resource=deployments.apps,pods,pods/log
+      kubectl -n shop patch role deployer --type=json -p '[{"op":"add","path":"/rules/-","value":{"apiGroups":["apps"],"resources":["deployments"],"resourceNames":["storefront"],"verbs":["patch","update"]}}]'
+      kubectl -n shop create rolebinding deployer --role=deployer --serviceaccount=shop:deploy-bot
+      ca=$(kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')
+      token=$(kubectl -n shop create token deploy-bot --duration 30m)
+      cat > /home/candidate/deploy-bot.kubeconfig <<EOF
+      apiVersion: v1
+      kind: Config
+      clusters:
+        - name: k8s
+          cluster: { server: "https://k8s:6443", certificate-authority-data: "$ca" }
+      users:
+        - name: deploy-bot
+          user: { token: "$token" }
+      contexts:
+        - name: deploy-bot
+          context: { cluster: k8s, user: deploy-bot, namespace: shop }
+      current-context: deploy-bot
+      EOF
+
+wrong:
+  - title: A kubeconfig that points at the CA file instead of embedding it
+    fails: kubeconfig-logs-in
+    script: |
+      f=/home/candidate/deploy-bot.kubeconfig
+      kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > /home/candidate/ca.crt
+      kubectl config --kubeconfig "$f" set-cluster larkspur --server https://k8s:6443 --certificate-authority /home/candidate/ca.crt
+      kubectl config --kubeconfig "$f" set-credentials deploy-bot --token "$(kubectl -n shop create token deploy-bot)"
+      kubectl config --kubeconfig "$f" set-context deploy-bot --cluster larkspur --user deploy-bot --namespace shop
+      kubectl config --kubeconfig "$f" use-context deploy-bot
+  - title: A token that lives a day
+    fails: token-short
+    script: |
+      f=/home/candidate/deploy-bot.kubeconfig
+      ca=$(mktemp)
+      kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > "$ca"
+      kubectl config --kubeconfig "$f" set-cluster larkspur --server https://k8s:6443 --certificate-authority "$ca" --embed-certs
+      kubectl config --kubeconfig "$f" set-credentials deploy-bot --token "$(kubectl -n shop create token deploy-bot --duration 24h)"
+      kubectl config --kubeconfig "$f" set-context deploy-bot --cluster larkspur --user deploy-bot --namespace shop
+      kubectl config --kubeconfig "$f" use-context deploy-bot
+  - title: patch and update on every Deployment
+    fails: nothing-more
+    script: |
+      kubectl -n shop create role deployer --verb=get,list,watch,patch,update --resource=deployments.apps,pods,pods/log
+      kubectl -n shop create rolebinding deployer --role=deployer --serviceaccount=shop:deploy-bot
+  - title: The built-in edit ClusterRole bound in shop
+    fails: nothing-more
+    script: |
+      kubectl -n shop create role deployer --verb=get --resource=pods
+      kubectl -n shop create rolebinding deployer --clusterrole=edit --serviceaccount=shop:deploy-bot
