@@ -1,0 +1,239 @@
+id: cks-immutability-nothing-writes-in-shop
+title: "Nothing writes in the shop"
+summary: "After the last incident, Larkspur wants every container in shop immutable. Give the storefront a read-only root filesystem without breaking it, remove the workloads that cannot be immutable, and make the API server refuse new ones."
+lessons: [cks-ensuring-container-immutability-at-runtime]
+competencies:
+  - cks/monitoring-logging-runtime-security/ensure-immutability-containers-at-runtime
+  - cks/minimize-microservice-vulnerabilities/appropriate-pod-security-standards
+type: build
+level: 2
+minutes: 25
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Configure a Security Context for a Pod or Container"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/
+  - title: "Kubernetes docs: Validating Admission Policy"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/
+
+scenario: |
+  Namespace `shop` runs the Deployments `storefront` (nginx), `catalog` and `report`, and a standalone Pod
+  `debug-shell` someone left behind. An attacker who lands in a container should not be able to drop files into
+  it: from now on, every container in `shop` runs with a read-only root filesystem and no privileges, and only
+  volumes take writes.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: storefront, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: storefront } }
+    template:
+      metadata: { labels: { app: storefront } }
+      spec:
+        containers:
+          - { name: nginx, image: "nginx:1.29-alpine", ports: [{ containerPort: 80 }] }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: catalog, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: catalog } }
+    template:
+      metadata: { labels: { app: catalog } }
+      spec:
+        containers:
+          - name: catalog
+            image: busybox:1.37
+            command: [sh, -c, "while true; do date > /cache/last-sync; sleep 10; done"]
+            securityContext: { readOnlyRootFilesystem: true, allowPrivilegeEscalation: false }
+            volumeMounts: [{ name: cache, mountPath: /cache }]
+        volumes: [{ name: cache, emptyDir: {} }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: report, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: report } }
+    template:
+      metadata: { labels: { app: report } }
+      spec:
+        containers:
+          - name: report
+            image: busybox:1.37
+            command: [sh, -c, "while true; do ls /host-logs >/dev/null; sleep 10; done"]
+            securityContext: { privileged: true, readOnlyRootFilesystem: true }
+            volumeMounts: [{ name: logs, mountPath: /host-logs }]
+        volumes: [{ name: logs, hostPath: { path: /var/log } }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: debug-shell, namespace: shop }
+  spec:
+    containers:
+      - { name: shell, image: busybox:1.37, command: [sleep, 1d] }
+
+setup: |
+  kubectl -n shop rollout status deployment --timeout=150s
+  kubectl -n shop wait --for=condition=Ready pod/debug-shell --timeout=120s
+
+tasks:
+  - id: storefront
+    title: An immutable storefront that still serves
+    weight: 40
+    goal: |
+      Give the `storefront` container a read-only root filesystem and forbid privilege escalation. nginx must keep
+      serving on port 80; give it writable volumes only where it needs to write.
+    hints:
+      - "Set the field, roll out and read the logs: nginx names each path it cannot write."
+      - "nginx writes its cache to `/var/cache/nginx` and its PID file to `/run` (`/var/run`); two `emptyDir` volumes cover them."
+      - "`securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false}` and emptyDir mounts at `/var/cache/nginx` and `/run`; test with `kubectl -n shop exec deploy/storefront -- wget -qO- localhost`."
+    checks:
+      - id: storefront-readonly
+        description: storefront runs read-only, without privilege escalation, and still answers on port 80
+        wait: 60s
+        script: |
+          sc=$(kubectl -n shop get deploy storefront -o jsonpath='{.spec.template.spec.containers[0].securityContext}')
+          [ "$(echo "$sc" | jq -r '.readOnlyRootFilesystem // false')" = true ] || { echo "the template does not set readOnlyRootFilesystem: true"; exit 1; }
+          [ "$(echo "$sc" | jq -r '.allowPrivilegeEscalation // true')" = false ] || { echo "the template does not set allowPrivilegeEscalation: false"; exit 1; }
+          kubectl -n shop rollout status deploy/storefront --timeout=10s >/dev/null || { echo "the storefront rollout does not finish: look at the new Pod's logs"; exit 1; }
+          kubectl -n shop exec deploy/storefront -- wget -qO- -T 3 http://127.0.0.1:80/ | grep -qi nginx || { echo "storefront does not answer on port 80"; exit 1; }
+          if kubectl -n shop exec deploy/storefront -- sh -c 'touch /usr/share/nginx/html/dropped' 2>/dev/null; then echo "a file could be written to /usr/share/nginx/html"; exit 1; fi
+          true
+
+  - id: remove
+    title: Remove what cannot be immutable
+    weight: 25
+    goal: |
+      `report` needs a privileged container and the host's logs, so it cannot stay in `shop`: scale it to 0 and
+      keep the Deployment for the platform team. Delete `debug-shell`. `catalog` is already immutable and stays.
+    hints:
+      - "Act on the owner: deleting a Pod of a Deployment only brings a new one."
+      - "A standalone Pod is simply deleted."
+      - "`kubectl -n shop scale deploy report --replicas=0` and `kubectl -n shop delete pod debug-shell`."
+    checks:
+      - id: removed
+        description: report is scaled to 0, debug-shell is gone, and catalog still runs
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deploy report -o jsonpath='{.spec.replicas}' 2>/dev/null)" = 0 ] || { echo "report is not a Deployment scaled to 0"; exit 1; }
+          ! kubectl -n shop get pod debug-shell >/dev/null 2>&1 || { echo "debug-shell still exists"; exit 1; }
+          [ -z "$(kubectl -n shop get pods -l app=report -o name)" ] || { echo "Pods of report are still there"; exit 1; }
+          [ "$(kubectl -n shop get deploy catalog -o jsonpath='{.status.readyReplicas}')" = 1 ] || { echo "catalog no longer runs"; exit 1; }
+
+  - id: admission
+    title: The API server says no
+    weight: 35
+    goal: |
+      Create a ValidatingAdmissionPolicy `immutable-containers` and a binding `immutable-containers-shop` that
+      deny, in namespace `shop` only, any Pod with a container (init containers included) that does not set
+      `readOnlyRootFilesystem: true` or that is privileged.
+    hints:
+      - "Match `pods` on CREATE and UPDATE; bind with `validationActions: [Deny]` and a `namespaceSelector` on `kubernetes.io/metadata.name: shop`."
+      - "Use `has()` before reading an optional field: `has(c.securityContext) && has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem == true`."
+      - "Privileged: `!(has(c.securityContext) && has(c.securityContext.privileged) && c.securityContext.privileged)`. Combine containers and initContainers with `+`, as in the lesson."
+    checks:
+      - id: admission-denies
+        description: In shop, Pods with a writable root, a privileged container or a writable init container are refused; an immutable Pod and other namespaces are not
+        wait: 30s
+        script: |
+          kubectl get validatingadmissionpolicy immutable-containers >/dev/null 2>&1 || { echo "no ValidatingAdmissionPolicy immutable-containers"; exit 1; }
+          kubectl get validatingadmissionpolicybinding immutable-containers-shop >/dev/null 2>&1 || { echo "no binding immutable-containers-shop"; exit 1; }
+          try() { # $1 namespace, $2 container JSON, $3 init containers JSON
+            jq -n --arg ns "$1" --argjson c "$2" --argjson i "$3" '{apiVersion: "v1", kind: "Pod", metadata: {name: "lab-probe", namespace: $ns}, spec: ({containers: [$c]} + (if $i == null then {} else {initContainers: [$i]} end))}' \
+              | kubectl create --dry-run=server -f - >/dev/null 2>&1
+          }
+          ro='{"name":"c","image":"busybox:1.37","securityContext":{"readOnlyRootFilesystem":true}}'
+          rw='{"name":"c","image":"busybox:1.37"}'
+          priv='{"name":"c","image":"busybox:1.37","securityContext":{"readOnlyRootFilesystem":true,"privileged":true}}'
+          rwinit='{"name":"i","image":"busybox:1.37"}'
+          try shop "$ro" null || { echo "an immutable Pod is refused in shop"; exit 1; }
+          if try shop "$rw" null; then echo "a Pod with a writable root filesystem is admitted in shop"; exit 1; fi
+          if try shop "$priv" null; then echo "a privileged Pod is admitted in shop"; exit 1; fi
+          if try shop "$ro" "$rwinit"; then echo "a Pod with a writable init container is admitted in shop"; exit 1; fi
+          try default "$rw" null || { echo "the policy also refuses Pods outside shop"; exit 1; }
+
+solution: |
+  kubectl -n shop patch deployment storefront --type=strategic -p '
+  spec:
+    template:
+      spec:
+        containers:
+          - name: nginx
+            securityContext: { readOnlyRootFilesystem: true, allowPrivilegeEscalation: false }
+            volumeMounts:
+              - { name: cache, mountPath: /var/cache/nginx }
+              - { name: run, mountPath: /run }
+        volumes:
+          - { name: cache, emptyDir: {} }
+          - { name: run, emptyDir: {} }
+  '
+  kubectl -n shop rollout status deployment storefront --timeout=120s
+  kubectl -n shop scale deployment report --replicas=0
+  kubectl -n shop delete pod debug-shell --wait=false
+  kubectl apply -f - <<'YAML'
+  apiVersion: admissionregistration.k8s.io/v1
+  kind: ValidatingAdmissionPolicy
+  metadata: { name: immutable-containers }
+  spec:
+    failurePolicy: Fail
+    matchConstraints:
+      resourceRules:
+        - { apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [pods] }
+    variables:
+      - name: all
+        expression: "object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])"
+    validations:
+      - expression: "variables.all.all(c, has(c.securityContext) && has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem == true)"
+        message: "every container must set securityContext.readOnlyRootFilesystem: true"
+      - expression: "variables.all.all(c, !(has(c.securityContext) && has(c.securityContext.privileged) && c.securityContext.privileged == true))"
+        message: "privileged containers are not allowed in shop"
+  ---
+  apiVersion: admissionregistration.k8s.io/v1
+  kind: ValidatingAdmissionPolicyBinding
+  metadata: { name: immutable-containers-shop }
+  spec:
+    policyName: immutable-containers
+    validationActions: [Deny]
+    matchResources:
+      namespaceSelector:
+        matchLabels: { kubernetes.io/metadata.name: shop }
+  YAML
+  sleep 5
+
+wrong:
+  - title: The field switched on, nginx left without its volumes
+    fails: storefront-readonly
+    script: |
+      kubectl -n shop patch deployment storefront --type=strategic -p '{"spec":{"template":{"spec":{"containers":[{"name":"nginx","securityContext":{"readOnlyRootFilesystem":true,"allowPrivilegeEscalation":false}}]}}}}'
+  - title: A policy that forgets the init containers
+    fails: admission-denies
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicy
+      metadata: { name: immutable-containers }
+      spec:
+        matchConstraints:
+          resourceRules:
+            - { apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [pods] }
+        validations:
+          - expression: "object.spec.containers.all(c, has(c.securityContext) && has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem == true && !(has(c.securityContext.privileged) && c.securityContext.privileged == true))"
+      ---
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicyBinding
+      metadata: { name: immutable-containers-shop }
+      spec:
+        policyName: immutable-containers
+        validationActions: [Deny]
+        matchResources:
+          namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: shop }
+      YAML
+      sleep 5
