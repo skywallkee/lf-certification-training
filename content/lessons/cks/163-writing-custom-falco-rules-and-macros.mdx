@@ -1,0 +1,444 @@
+---
+id: cks-writing-custom-falco-rules-and-macros
+section: runtime-security
+title: "Writing Custom Falco Rules and Macros"
+summary: "Write your own Falco detections: lists, macros and rules in falco_rules.local.yaml, the condition syntax and its operators, output formatting with fields, overriding default rules with append and replace, validating a rules file, reloading Falco and testing the result."
+minutes: 17
+competencies:
+  - cks/monitoring-logging-runtime-security/perform-behavioral-analytics-detect-malicious
+  - cks/monitoring-logging-runtime-security/detect-threats-physical-infrastructure-apps
+docs:
+  - title: "Falco docs: Basic elements of Falco rules"
+    url: https://falco.org/docs/concepts/rules/basic-elements/
+  - title: "Falco docs: Condition syntax"
+    url: https://falco.org/docs/concepts/rules/conditions/
+  - title: "Falco docs: Overriding rules"
+    url: https://falco.org/docs/concepts/rules/overriding/
+diagrams:
+  files:
+    title: "Where rules come from"
+    caption: "Falco loads the default rules first, then your local file, then the files in rules.d. A later file can use what earlier files define, add to it or replace it, so your changes survive an upgrade of the defaults."
+    nodes:
+      - { id: def, label: "falco_rules.yaml", sub: "defaults: never edit", icon: file, col: 0, row: 0 }
+      - { id: local, label: "falco_rules.local.yaml", sub: "your rules and overrides", icon: file, col: 1, row: 0, tone: primary }
+      - { id: dir, label: "rules.d/*.yaml", sub: "more files, loaded last", icon: file, col: 2, row: 0, tone: primary }
+      - { id: eng, label: "Rules engine", sub: "one merged rule set", icon: policy, col: 2, row: 1, tone: success }
+    edges:
+      - { from: def, to: local }
+      - { from: local, to: dir }
+      - { from: dir, to: eng }
+  cycle:
+    title: "The edit cycle"
+    caption: "Write the rule, validate the file together with the defaults it builds on, let Falco load it, cause the event, and check that the alert has the expected text."
+    nodes:
+      - { id: write, label: "Write", sub: "list, macro, rule", icon: file, col: 0, row: 0, tone: primary }
+      - { id: val, label: "Validate", sub: "falco -V <files>", icon: policy, col: 1, row: 0, tone: warning }
+      - { id: load, label: "Load", sub: "auto reload or restart", icon: process, col: 2, row: 0 }
+      - { id: test, label: "Trigger", sub: "cause the event", icon: user, col: 2, row: 1 }
+      - { id: check, label: "Check the alert", sub: "rule text and fields", icon: file, col: 1, row: 1, tone: success }
+    edges:
+      - { from: write, to: val }
+      - { from: val, to: load }
+      - { from: load, to: test }
+      - { from: test, to: check }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Your own detections"
+      narration: >-
+        The default rules cover the classics. Your environment has its own definition of suspicious. Writing a
+        rule for it takes three building blocks and a few minutes.
+      visual:
+        kind: title
+        heading: "Writing Custom Falco Rules and Macros"
+        subheading: "Lists, macros, rules and overrides"
+    - id: files
+      title: "Where to write"
+      narration: >-
+        The default rules file is loaded first and must not be edited. Your rules go into the local rules file.
+        More files can live in the rules directory. The engine merges them into one rule set.
+      visual:
+        kind: diagram
+        diagram: files
+        steps:
+          - [def]
+          - [local, def-local]
+          - [dir, local-dir]
+          - [eng, dir-eng]
+    - id: blocks
+      title: "Three building blocks"
+      narration: >-
+        A list is a named set of values. A macro is a named condition. A rule has a condition, an output and a
+        priority.
+      visual:
+        kind: points
+        heading: "Building blocks"
+        items:
+          - "list: items: [sh, bash, ash]"
+          - "macro: condition: (proc.name in (my_shells))"
+          - "rule: desc, condition, output, priority"
+    - id: cycle
+      title: "The edit cycle"
+      narration: >-
+        Write the rule. Validate the file. Let Falco load it. Trigger the event. Then check the alert.
+      visual:
+        kind: diagram
+        diagram: cycle
+        steps:
+          - [write]
+          - [val, write-val]
+          - [load, val-load]
+          - [test, load-test]
+          - [check, test-check]
+    - id: validate
+      title: "Validate first"
+      narration: >-
+        Validation needs the default file too, because your rule uses its macros. Each file is reported as
+        okay or with the exact error.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "sudo falco -V /etc/falco/falco_rules.yaml -V /etc/falco/falco_rules.local.yaml"
+            out: "/etc/falco/falco_rules.yaml: Ok\n/etc/falco/falco_rules.local.yaml: Ok"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Put your rules in the local file. Build them from lists and macros. Change default rules with an
+        override, not by editing them. And validate before Falco loads the file.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "falco_rules.local.yaml or rules.d"
+          - "list, macro, rule"
+          - "override: append or replace"
+          - "falco -V before reload, then test"
+---
+
+## Why custom rules
+
+Falco's default rules know nothing about your cluster: that nobody should ever open a shell in the `payments`
+namespace, that the `reports` Pods must not start `curl`, that a certain alert has to carry the fields your
+log pipeline expects. Typical exam tasks are exactly of this kind: *write a rule that detects X*, or *change
+the output of an existing rule to this format*.
+
+<KeyIdea>
+Custom rules go into **`/etc/falco/falco_rules.local.yaml`** (or a file under `/etc/falco/rules.d/`), never
+into the default file. Build them from **lists** (values), **macros** (conditions) and **rules** (condition +
+output + priority). To change a default rule, repeat its name with an **`override`** section. **Validate** with
+`falco -V`, let Falco reload, and **test** by causing the event.
+</KeyIdea>
+
+## What a rule is made of
+
+<Diagram id="files" />
+
+```yaml
+- list: larkspur_shells
+  items: [sh, bash, ash, dash, zsh]
+
+- macro: shell_started
+  condition: (evt.type in (execve, execveat) and proc.name in (larkspur_shells))
+
+- macro: in_shop_namespace
+  condition: (k8s.ns.name = "shop")
+
+- rule: Shell in a shop container
+  desc: A shell process was started in a container of the shop namespace, with or without a terminal
+  condition: shell_started and container and in_shop_namespace
+  output: Shell in shop container | user=%user.name command=%proc.cmdline parent=%proc.pname pod=%k8s.pod.name ns=%k8s.ns.name image=%container.image.repository
+  priority: WARNING
+  tags: [container, shell, larkspur]
+```
+
+`container` is a macro from the default rules (`container.id != host`); because the default file is loaded
+first, the local file can use everything it defines.
+
+### Required keys
+
+| Entry | Required | Optional |
+|---|---|---|
+| `list` | `items` | |
+| `macro` | `condition` | |
+| `rule` | `desc`, `condition`, `output`, `priority` | `tags`, `enabled`, `exceptions`, `source` |
+
+A rule missing one of the four required keys does not load.
+
+### Conditions
+
+A condition is a boolean expression over **fields**. Give it an event type first (`evt.type ...`, directly or
+through a macro), so that Falco knows which system calls to look at; a rule without one works but draws a
+performance warning.
+
+| Operator | Example |
+|---|---|
+| `=`, `!=` | `proc.name = nc`, `container.id != host` |
+| `<`, `<=`, `>`, `>=` | `fd.sport >= 30000` |
+| `in (...)` | `proc.name in (sh, bash)`, `proc.name in (my_list)` |
+| `contains`, `icontains` | `proc.cmdline contains "-e /bin/sh"` |
+| `startswith`, `endswith` | `fd.name startswith /etc/` |
+| `pmatch (...)` | `fd.name pmatch (/usr/bin, /usr/sbin)`: path prefix match |
+| `glob` | `fd.name glob "/home/*/.ssh/*"` |
+| `exists` | `k8s.pod.name exists` |
+| `and`, `or`, `not`, parentheses | `spawned_process and container and not proc.pname = runc` |
+
+Values with spaces or special characters need quotes. Useful macros that the default file already has:
+`spawned_process` (a program was executed), `open_read`, `open_write`, `container`, `shell_procs`,
+`sensitive_files`, and lists such as `shell_binaries` and `package_mgmt_binaries`.
+
+### Output
+
+The `output` is free text with `%field` placeholders. Convention: a sentence, then `name=%field` pairs.
+A task may dictate the format, for example "timestamp, user name, container ID, image, comma separated":
+
+```yaml
+  output: "%evt.time,%user.name,%container.id,%container.image.repository"
+```
+
+<Callout kind="warning" title="Fields Falco appends by itself">
+Recent Falco versions append the container plugin's suggested fields (`container_id=...`,
+`container_name=...`, `k8s_pod_name=...`, `k8s_ns_name=...`) to **every** rule's output. That is convenient
+until a task demands an exact format. The switch is in `falco.yaml` (`append_output` with
+`suggested_output: true`); the lesson on the configuration file shows how to turn it off. Check the real alert
+line, not only your `output` key.
+</Callout>
+
+### Changing a default rule: override
+
+Repeat the entry's name in your local file, give only the keys you change, and say how they combine:
+
+```yaml
+# stricter: a shell in a container is critical here
+- rule: Terminal shell in container
+  priority: CRITICAL
+  override:
+    priority: replace
+
+# a new output format for an existing rule
+- rule: Terminal shell in container
+  output: "%evt.time,%user.name,%container.id,%container.image.repository"
+  override:
+    output: replace
+
+# an exception: add to the end of the existing condition
+- rule: Terminal shell in container
+  condition: and not k8s.ns.name = "ops-debug"
+  override:
+    condition: append
+
+# more values for a default list
+- list: shell_binaries
+  items: [fish, nu]
+  override:
+    items: append
+
+# switch a rule off
+- rule: Contact K8S API Server From Container
+  enabled: false
+  override:
+    enabled: replace
+```
+
+| Entry | `append` | `replace` |
+|---|---|---|
+| list | `items` | `items` |
+| macro | `condition` | `condition` |
+| rule | `condition`, `output`, `desc`, `tags`, `exceptions` | the same, plus `priority` and `enabled` |
+
+`append` and `replace` cannot be mixed for the same key. Without an `override` section, an entry with an
+existing name **replaces the whole entry**, so a rule must then be complete again, with all four required keys.
+
+<DeepDive title="Hooks in the default rules, exceptions, and load errors">
+**Built-in hooks.** Many default rules end with a macro that exists only to be overridden:
+`user_expected_terminal_shell_in_container_conditions`, `user_known_read_sensitive_files_activities`, and so
+on, each defined as `(never_true)`. Redefining such a macro in your local file is the cleanest way to add an
+exception: the rule itself stays untouched.
+
+```yaml
+- macro: user_expected_terminal_shell_in_container_conditions
+  condition: (k8s.ns.name = "ops-debug")
+```
+
+**Exceptions.** A rule can carry an `exceptions` list of field/value tuples (process name and directory, for
+example) that are subtracted from its condition. They do the same as `and not ...` clauses in a more
+structured form, and can be extended with `override: exceptions: append`.
+
+**Order.** An entry can only use what was loaded before it: a macro before the rule that uses it, a list
+before the macro. Within your file, define lists, then macros, then rules.
+
+**Load errors.** With an invalid file Falco does not start, or stops when it reloads. The journal names file,
+line and reason, for example `LOAD_ERR_COMPILE_CONDITION (Error compiling condition): Undefined macro
+'shel_started' used in filter.` or `LOAD_ERR_YAML_PARSE`. A warning such as `LOAD_NO_EVTTYPE` (no event type in
+the condition) does not stop the load.
+
+**Reloading.** With `watch_config_files: true` (the default) Falco notices changes to its configuration and
+rules files and restarts itself. `sudo systemctl restart falco` does it explicitly and is the safe habit: the
+`systemctl status` right after tells you whether your file loaded.
+</DeepDive>
+
+## How to add a rule
+
+<Diagram id="cycle" />
+
+1. **State the behaviour** as fields: which event, which process or file, where (container, namespace).
+2. **Write** it into `/etc/falco/falco_rules.local.yaml`: lists, macros, rule.
+3. **Validate**: `sudo falco -V /etc/falco/falco_rules.yaml -V /etc/falco/falco_rules.local.yaml`.
+4. **Load**: `sudo systemctl restart falco`, then `systemctl is-active falco-modern-bpf`.
+5. **Trigger** the behaviour from a Pod on that node.
+6. **Check** the alert's text, priority and fields in the journal.
+
+## Using it
+
+<Example title="A rule and a macro that catch a shell in a container">
+```bash
+# on node01
+sudo tee -a /etc/falco/falco_rules.local.yaml >/dev/null <<'RULES'
+- list: larkspur_shells
+  items: [sh, bash, ash, dash, zsh]
+
+- macro: shell_started
+  condition: (evt.type in (execve, execveat) and proc.name in (larkspur_shells))
+
+- macro: in_shop_namespace
+  condition: (k8s.ns.name = "shop")
+
+- rule: Shell in a shop container
+  desc: A shell process was started in a container of the shop namespace, with or without a terminal
+  condition: shell_started and container and in_shop_namespace
+  output: Shell in shop container | user=%user.name command=%proc.cmdline parent=%proc.pname pod=%k8s.pod.name ns=%k8s.ns.name image=%container.image.repository
+  priority: WARNING
+  tags: [container, shell, larkspur]
+RULES
+sudo falco -V /etc/falco/falco_rules.yaml -V /etc/falco/falco_rules.local.yaml
+# /etc/falco/falco_rules.yaml: Ok
+# /etc/falco/falco_rules.local.yaml: Ok
+sudo systemctl restart falco && systemctl is-active falco-modern-bpf
+# active
+```
+
+Trigger it without a terminal, which the default rule would not catch:
+
+```bash
+kubectl -n shop exec deploy/web -- sh -c 'id'
+```
+
+```bash
+# on node01
+sudo journalctl -u falco-modern-bpf --no-pager --since "2 minutes ago" | grep 'Shell in shop container'
+# 11:12:40.801155302: Warning Shell in shop container | user=root command=sh -c id parent=containerd-shim
+#   pod=web-5d8c7b6f9-xk2p4 ns=shop image=docker.io/library/nginx container_id=3f9c2a1b7d4e ...
+```
+
+`tee -a` appends, so existing content of the local file is kept. The `sudo falco -V` output format varies
+slightly between versions; what matters is `Ok` for both files.
+</Example>
+
+<Example title="Change the output of a default rule">
+The task: alerts of "Terminal shell in container" must have the format `time,user,container id,image`.
+
+```yaml
+- rule: Terminal shell in container
+  output: "%evt.time,%user.name,%container.id,%container.image.repository"
+  override:
+    output: replace
+```
+
+Append it to the local file, validate and restart as before, then:
+
+```bash
+kubectl -n shop exec -it deploy/web -- sh -c 'exit'
+```
+
+```bash
+# on node01
+sudo journalctl -u falco-modern-bpf --no-pager --since "1 minute ago" | grep ' Notice '
+# 11:20:03.116420771: Notice 11:20:03.116420771,root,3f9c2a1b7d4e,docker.io/library/nginx container_id=...
+```
+
+The message is now the requested list. The time appears twice: once as Falco's own prefix, once from
+`%evt.time`. The appended `container_id=...` fields at the end are the automatic ones from the callout above.
+</Example>
+
+<Example title="Detect a package manager, with a default list">
+```yaml
+- rule: Package manager started in container
+  desc: A package management tool was executed inside a container
+  condition: spawned_process and container and proc.name in (package_mgmt_binaries)
+  output: Package manager in container | command=%proc.cmdline user=%user.name pod=%k8s.pod.name ns=%k8s.ns.name
+  priority: ERROR
+  tags: [container, software_mgmt, mitre_persistence]
+```
+
+```bash
+kubectl -n shop exec deploy/web -- apk --version
+```
+
+```bash
+# on node01
+sudo journalctl -u falco-modern-bpf --no-pager --since "1 minute ago" | grep 'Package manager in container'
+# 11:26:51.530017644: Error Package manager in container | command=apk --version user=root pod=web-... ns=shop ...
+```
+
+`spawned_process`, `container` and the list `package_mgmt_binaries` all come from the default file: three
+words of condition do the work.
+</Example>
+
+<Example title="A broken rule, and how Falco tells you">
+```bash
+# on node01
+printf -- '- rule: Broken\n  desc: x\n  condition: shel_started and container\n  output: x\n  priority: INFO\n' | sudo tee /etc/falco/rules.d/broken.yaml >/dev/null
+sudo falco -V /etc/falco/falco_rules.yaml -V /etc/falco/falco_rules.local.yaml -V /etc/falco/rules.d/broken.yaml 2>&1 | tail -6
+# /etc/falco/rules.d/broken.yaml: Invalid
+# 1 Errors:
+# In rules content: (/etc/falco/rules.d/broken.yaml:0:0)
+#     rule 'Broken': (/etc/falco/rules.d/broken.yaml:0:2)
+#     condition expression: ("shel_started and c..."):(/etc/falco/rules.d/broken.yaml:2:13)
+# ------
+# LOAD_ERR_COMPILE_CONDITION (Error compiling condition): Undefined macro 'shel_started' used in filter.
+sudo rm /etc/falco/rules.d/broken.yaml
+```
+
+The validation names the file, the rule and the reason (the layout of the message differs between versions;
+the last line is the one to read). Had Falco been restarted with this file in place, the
+service would have failed and no rule at all would be active, which is why validation comes first.
+</Example>
+
+## Tricks
+
+<Trick title="Copy a default rule as a template">
+`grep -n -A14 '^- rule: Terminal shell in container' /etc/falco/falco_rules.yaml` gives you a complete, valid
+rule with the right indentation. Copy it into the local file, rename it, and change the condition and output.
+</Trick>
+
+<Trick title="Test a condition quickly in the foreground">
+Put a trial rule in a scratch file and run
+`sudo falco -r /etc/falco/falco_rules.yaml -r /tmp/try.yaml -M 30 2>/dev/null | grep '<your text>'` while you
+trigger the event. Nothing in `/etc/falco` changes until you are satisfied.
+</Trick>
+
+## Common mistakes
+
+- **Editing `falco_rules.yaml`** instead of the local file.
+- **A rule without `desc`, `output` or `priority`**; all four keys are required.
+- **Redefining a default rule without `override`** and without repeating its condition, which replaces the
+  whole rule or fails to load.
+- **Using a macro or list before it is defined**, or with a typo in its name.
+- **Validating only the local file**, so that every default macro counts as undefined.
+- **Overwriting the local file with `>` or `tee`** without `-a`, losing earlier rules.
+- **Not restarting, or not checking the service after the restart**: a file with an error leaves Falco
+  stopped.
+- **Testing a terminal rule without `-it`**, or testing on a Pod that runs on another node.
+- **Unquoted values with spaces or special characters** in conditions and outputs.
+
+## Recap
+
+- Own rules: **`/etc/falco/falco_rules.local.yaml`** or **`/etc/falco/rules.d/`**; loaded after the defaults.
+- **list** (`items`), **macro** (`condition`), **rule** (`desc`, `condition`, `output`, `priority`).
+- Conditions: fields with `=`, `in`, `contains`, `startswith`, `pmatch`, `and`/`or`/`not`; start from an event
+  type or a macro like `spawned_process`.
+- Change defaults with **`override`**: `append` or `replace` per key; `enabled: false` switches a rule off.
+- **`sudo falco -V <defaults> -V <local>`**, `sudo systemctl restart falco`, trigger, read the journal.
+
+Next, **Falco Rule for /dev/mem Access**: a complete detection task from rule to offending Pod.
