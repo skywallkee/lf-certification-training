@@ -1,0 +1,154 @@
+id: cks-containerd-low-ports-are-for-root
+title: "Low ports are for root"
+summary: "containerd 2 lets non-root processes in every Pod bind ports below 1024 and ping. Turn both off on the worker in the CRI configuration, restart the runtime without losing Pods, and move the workload that relied on port 80 to an unprivileged port."
+lessons: [cks-configuring-containerd-and-runc, cks-container-runtime-interface]
+competencies:
+  - cks/system-hardening/appropriately-kernel-hardening-tools-such
+  - cks/system-hardening/minimize-host-os-footprint-reduce
+type: fix
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Container Runtimes (containerd)"
+    url: https://kubernetes.io/docs/setup/production-environment/container-runtimes/#containerd
+  - title: "Kubernetes docs: Using sysctls in a Kubernetes Cluster"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/sysctl-cluster/
+
+scenario: |
+  Larkspur Outfitters' hardening guide says that ports below 1024 and raw ICMP are privileges. containerd 2.x grants
+  both to every Pod by default: it sets `net.ipv4.ip_unprivileged_port_start=0` and an open `ping_group_range` in
+  each Pod's network namespace. The worker `node01` (`ssh node01`, `sudo`) must stop doing that.
+
+  One workload depends on it today: the Deployment `gateway` in `shop` runs as user `101` and listens on port 80
+  (Service `gateway`, port 80). Clients must keep reaching it on the Service's port 80.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: gateway, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: gateway } }
+    template:
+      metadata: { labels: { app: gateway } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        nodeSelector: { kubernetes.io/hostname: node01 }
+        securityContext: { runAsUser: 101, runAsGroup: 101, runAsNonRoot: true }
+        containers:
+          - name: gateway
+            image: busybox:1.37
+            command: [sh, -c, "mkdir -p /tmp/www && echo gateway > /tmp/www/index.html && exec httpd -f -p 80 -h /tmp/www"]
+            ports: [{ containerPort: 80 }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: gateway, namespace: shop }
+  spec: { selector: { app: gateway }, ports: [{ port: 80, targetPort: 80 }] }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: client, namespace: shop }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: client, image: "busybox:1.37", command: [sleep, 1d] }]
+
+setup: |
+  kubectl -n shop rollout status deployment gateway --timeout=150s
+  kubectl -n shop wait --for=condition=Ready pod/client --timeout=150s
+  timeout 120 sh -c 'until kubectl -n shop exec client -- wget -q -T 3 -O /dev/null http://gateway/; do sleep 3; done'
+  mkdir -p /var/lab && kubectl -n shop get pod client -o jsonpath='{.metadata.uid}' > /var/lab/client-uid
+
+tasks:
+  - id: runtime
+    title: containerd stops granting low ports and ping
+    weight: 60
+    goal: |
+      In `node01`'s containerd configuration, turn off `enable_unprivileged_ports` and `enable_unprivileged_icmp` for
+      the CRI plugin and restart containerd so that it uses them. New Pods on `node01` must get the kernel defaults
+      again (`ip_unprivileged_port_start` 1024, `ping_group_range` `1 0`). Running Pods must survive the restart.
+    hints:
+      - "The file is `/etc/containerd/config.toml` (here a `version = 2` file). Both settings belong to the table `[plugins.\"io.containerd.grpc.v1.cri\"]`. `sudo crictl info | grep -i unprivileged` shows the current values."
+      - "Back up the file first, add each key once, check with `sudo containerd config dump >/dev/null`, then `sudo systemctl restart containerd`. Restarting containerd does not stop running containers."
+      - "`sudo sed -i '/^\\[plugins.\"io.containerd.grpc.v1.cri\"\\]/a \\  enable_unprivileged_ports = false\\n  enable_unprivileged_icmp = false' /etc/containerd/config.toml`, restart, then start a test Pod with `nodeName: node01` and `cat /proc/sys/net/ipv4/ip_unprivileged_port_start`."
+    checks:
+      - id: unpriv-off
+        description: containerd on node01 runs with both settings off, and a new Pod there gets the kernel defaults
+        wait: 60s
+        script: |
+          i=$(ssh node01 crictl info 2>/dev/null) || { echo "crictl info fails on node01: is containerd running?"; exit 1; }
+          echo "$i" | grep -q '"enableUnprivilegedPorts": false' || { echo "containerd on node01 still enables unprivileged ports"; exit 1; }
+          echo "$i" | grep -q '"enableUnprivilegedICMP": false' || { echo "containerd on node01 still enables unprivileged ICMP"; exit 1; }
+          p=lab-sysctl-probe-$(date +%s)
+          trap 'kubectl -n default delete pod "$p" --wait=false >/dev/null 2>&1' EXIT
+          kubectl -n default run "$p" --image=busybox:1.37 --restart=Never --overrides='{"apiVersion":"v1","spec":{"nodeName":"node01","terminationGracePeriodSeconds":1}}' -- sleep 120 >/dev/null
+          kubectl -n default wait --for=condition=Ready pod/"$p" --timeout=60s >/dev/null || { echo "a test Pod on node01 did not start"; exit 1; }
+          [ "$(kubectl -n default exec "$p" -- cat /proc/sys/net/ipv4/ip_unprivileged_port_start)" = 1024 ] || { echo "new Pods on node01 still get ip_unprivileged_port_start=0"; exit 1; }
+          [ "$(kubectl -n default exec "$p" -- cat /proc/sys/net/ipv4/ping_group_range | tr -s ' \t' ' ')" = "1 0" ] || { echo "new Pods on node01 still get an open ping_group_range"; exit 1; }
+      - id: survived
+        guard: true
+        description: containerd and the kubelet run on node01, and the client Pod is the original one
+        failMessage: containerd or the kubelet on node01 is down, or running Pods were lost.
+        script: |
+          ssh node01 systemctl is-active -q containerd
+          ssh node01 systemctl is-active -q kubelet
+          [ "$(kubectl -n shop get pod client -o jsonpath='{.metadata.uid} {.status.phase}')" = "$(cat /var/lab/client-uid) Running" ]
+
+  - id: gateway
+    title: The gateway on an unprivileged port
+    weight: 40
+    goal: |
+      Move `gateway` to an unprivileged port (1024 or above) inside its container, still as user `101`, and keep the
+      Service `gateway` answering on port 80. Its Pod must be one created after your containerd change.
+    hints:
+      - "Once containerd no longer grants low ports, a new gateway Pod fails with `bind: Permission denied`. Giving it root, or a capability that a non-root process does not get anyway, is not the answer."
+      - "Clients use the Service port; only the Service's `targetPort` must follow the container."
+      - "Change the container to `httpd -f -p 8080 ...` (and `containerPort: 8080`), patch the Service to `targetPort: 8080`, then `kubectl -n shop exec client -- wget -qO- http://gateway/`."
+    checks:
+      - id: gateway-moved
+        description: gateway runs as 101 on a port >= 1024 in a Pod newer than the containerd change, and the Service answers on 80
+        wait: 60s
+        script: |
+          ssh node01 crictl info 2>/dev/null | grep -q '"enableUnprivilegedPorts": false' || { echo "containerd on node01 still grants low ports, so this proves nothing yet"; exit 1; }
+          kubectl -n shop rollout status deploy/gateway --timeout=10s >/dev/null || { echo "gateway's new Pod does not start"; exit 1; }
+          [ "$(kubectl -n shop exec deploy/gateway -- id -u)" = 101 ] || { echo "gateway no longer runs as user 101"; exit 1; }
+          ports=$(kubectl -n shop exec deploy/gateway -- netstat -ltn | awk 'NR>2 {n=split($4,a,":"); print a[n]}')
+          for p in $ports; do [ "$p" -ge 1024 ] || { echo "gateway still listens on port $p"; exit 1; }; done
+          [ "$(kubectl -n shop exec deploy/gateway -- cat /proc/sys/net/ipv4/ip_unprivileged_port_start)" = 1024 ] || { echo "the gateway Pod was created before containerd was changed"; exit 1; }
+          [ "$(kubectl -n shop get svc gateway -o jsonpath='{.spec.ports[0].port}')" = 80 ] || { echo "the Service gateway no longer uses port 80"; exit 1; }
+          kubectl -n shop exec client -- wget -q -T 3 -O- http://gateway/ | grep -q gateway || { echo "client cannot reach http://gateway/ on port 80"; exit 1; }
+
+solutions:
+  - title: Two CRI settings, a restart, and port 8080
+    script: |
+      ssh node01 'sudo cp /etc/containerd/config.toml ~/config.toml.bak'
+      ssh node01 "sudo sed -i '/^\[plugins.\"io.containerd.grpc.v1.cri\"\]/a \  enable_unprivileged_ports = false\n  enable_unprivileged_icmp = false' /etc/containerd/config.toml"
+      ssh node01 'sudo containerd config dump >/dev/null && sudo systemctl restart containerd && sudo crictl info | grep -i unprivileged'
+      kubectl -n shop patch deployment gateway --type json -p '[
+        {"op":"replace","path":"/spec/template/spec/containers/0/command/2","value":"mkdir -p /tmp/www && echo gateway > /tmp/www/index.html && exec httpd -f -p 8080 -h /tmp/www"},
+        {"op":"replace","path":"/spec/template/spec/containers/0/ports/0/containerPort","value":8080}]'
+      kubectl -n shop patch service gateway --type json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":8080}]'
+      kubectl -n shop rollout status deployment gateway --timeout=120s
+      kubectl -n shop exec client -- wget -qO- http://gateway/
+
+wrong:
+  - title: The settings written, containerd never restarted
+    fails: unpriv-off
+    script: |
+      ssh node01 "sudo sed -i '/^\[plugins.\"io.containerd.grpc.v1.cri\"\]/a \  enable_unprivileged_ports = false\n  enable_unprivileged_icmp = false' /etc/containerd/config.toml"
+  - title: containerd changed, the gateway restarted as root on port 80
+    fails: gateway-moved
+    script: |
+      ssh node01 "sudo sed -i '/^\[plugins.\"io.containerd.grpc.v1.cri\"\]/a \  enable_unprivileged_ports = false\n  enable_unprivileged_icmp = false' /etc/containerd/config.toml && sudo systemctl restart containerd"
+      kubectl -n shop patch deployment gateway --type merge -p '{"spec":{"template":{"spec":{"securityContext":{"runAsUser":0,"runAsNonRoot":false}}}}}'
+      kubectl -n shop rollout status deployment gateway --timeout=120s
