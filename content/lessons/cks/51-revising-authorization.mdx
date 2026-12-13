@@ -1,0 +1,285 @@
+---
+id: cks-revising-authorization
+section: cluster-hardening
+title: "Revising Authorization"
+summary: "A recap of the API server's authorization gate for hardening work: the request attributes it decides on, the authorizer chain with Node and RBAC, what bypasses it, and how to question it with kubectl auth can-i before and after every change."
+minutes: 12
+competencies:
+  - cks/cluster-hardening/restrict-access-kubernetes-api
+  - cks/cluster-hardening/role-based-access-controls-minimize
+docs:
+  - title: "Kubernetes docs: Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/authorization/
+  - title: "Kubernetes docs: Using Node Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/node/
+  - title: "Kubernetes docs: Using RBAC Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+  - title: "Kubernetes docs: Webhook Mode"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/webhook/
+diagrams:
+  chain:
+    title: "The authorizer chain"
+    caption: "Each authorizer may allow, deny or pass. The first allow or deny ends the chain. If all pass, the request is denied."
+    nodes:
+      - { id: req, label: "Authenticated request", sub: "user, groups, verb, resource", icon: user, col: 0, row: 0 }
+      - { id: node, label: "Node authorizer", sub: "kubelets, own objects only", icon: node, col: 1, row: 0, tone: primary }
+      - { id: rbac, label: "RBAC authorizer", sub: "Roles and bindings", icon: policy, col: 2, row: 0, tone: primary }
+      - { id: allow, label: "Allowed", sub: "on to admission", icon: control-plane, col: 1, row: 1, tone: success }
+      - { id: deny, label: "403 Forbidden", sub: "nobody allowed it", icon: policy, col: 2, row: 1, tone: warning }
+    edges:
+      - { from: req, to: node }
+      - { from: node, to: rbac, label: "pass" }
+      - { from: node, to: allow }
+      - { from: rbac, to: allow }
+      - { from: rbac, to: deny, dashed: true }
+  attributes:
+    title: "What a decision is made on"
+    caption: "Authorization never looks at the content of an object. It sees who, which verb, and which resource, name and namespace."
+    nodes:
+      - { id: who, label: "Who", sub: "user, groups", icon: user, col: 0, row: 0, tone: primary }
+      - { id: verb, label: "Verb", sub: "get, list, create, delete ...", icon: process, col: 1, row: 0, tone: primary }
+      - { id: what, label: "What", sub: "group, resource, subresource", icon: file, col: 2, row: 0, tone: primary }
+      - { id: where, label: "Where", sub: "namespace, object name", icon: cluster, col: 2, row: 1 }
+    edges:
+      - { from: who, to: verb }
+      - { from: verb, to: what }
+      - { from: what, to: where }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Known, but allowed?"
+      narration: >-
+        Authentication answered who is calling. Authorization answers the next question. May this caller do this
+        action on this resource? On a hardened cluster the answer is no, unless something explicitly says yes.
+      visual:
+        kind: title
+        heading: "Revising Authorization"
+        subheading: "Deny unless explicitly allowed"
+    - id: attributes
+      title: "What is decided"
+      narration: >-
+        Every decision uses the same attributes. Who is calling, with which groups. Which verb. Which resource and
+        subresource. And where, meaning the namespace and the object name.
+      visual:
+        kind: diagram
+        diagram: attributes
+        steps:
+          - [who]
+          - [who]
+          - [verb, who-verb]
+          - [what, verb-what]
+          - [where, what-where]
+    - id: chain
+      title: "The chain"
+      narration: >-
+        The request passes the authorizers in the order of the flag. The Node authorizer answers for kubelets and
+        passes on everything else. R B A C allows what a role grants. If no authorizer allows the request, it is
+        denied.
+      visual:
+        kind: diagram
+        diagram: chain
+        steps:
+          - [req, node, req-node]
+          - [node, allow, node-allow]
+          - [rbac, node-rbac, rbac-allow]
+          - [deny, rbac-deny]
+    - id: ask
+      title: "Ask the gate"
+      narration: >-
+        You can ask the gate directly, for yourself or for anyone else. Use it before a change to see the problem, and
+        after the change to prove the fix.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl auth can-i delete secrets -n payments --as nadia --as-group payments-dev"
+            out: "no"
+          - cmd: "kubectl auth can-i --list -n payments --as system:serviceaccount:shop:deploy-bot | head -4"
+            out: "Resources                 Non-Resource URLs   Resource Names   Verbs\ndeployments.apps          []                  []               [get list patch]\nselfsubjectreviews...     []                  []               [create]\npods                      []                  []               [get list]"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Authorization decides on who, verb and resource. The mode is Node and R B A C, and never Always Allow. The
+        default is deny. The group system masters bypasses everything. And kubectl auth can-i tests any identity.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Attributes: user, groups, verb, resource, namespace, name"
+          - "--authorization-mode=Node,RBAC"
+          - "Default deny; RBAC only allows"
+          - "system:masters bypasses authorization"
+          - "kubectl auth can-i ... --as"
+---
+
+## Why revise authorization here
+
+Lesson 29 repaired the `--authorization-mode` flag. The rest of this section, RBAC and ServiceAccounts, lives
+entirely inside the authorization gate, so it pays to have its rules in one place before going into detail: what the
+gate looks at, what it cannot see, what goes around it, and how to test it. "Use Role Based Access Controls to
+minimize exposure" is a curriculum line of its own, and every such task ends with a proof by `kubectl auth can-i`.
+
+This is a standalone recap; the CKA lesson [Authorization](/certs/cka/lessons/cka-authorization) and lesson 29 have
+the long form.
+
+<KeyIdea>
+Authorization decides on **request attributes only**: user, groups, verb, API group, resource, subresource,
+namespace and name. With `--authorization-mode=Node,RBAC`, a request is allowed only if the **Node authorizer** or an
+**RBAC rule** allows it; otherwise it is **denied**. RBAC has no deny rules, so least privilege means **granting
+less**.
+</KeyIdea>
+
+## What the gate sees
+
+<Diagram id="attributes" />
+
+| Attribute | Example | Notes |
+|-----------|---------|-------|
+| User | `nadia`, `system:serviceaccount:shop:deploy-bot`, `system:node:node01` | From authentication |
+| Groups | `payments-dev`, `system:authenticated`, `system:serviceaccounts:shop` | From authentication |
+| Verb | `get`, `list`, `watch`, `create`, `update`, `patch`, `delete`, `deletecollection` | Special verbs: `impersonate`, `bind`, `escalate`, `approve`, `sign`, `use` |
+| API group and resource | `""` + `pods`, `apps` + `deployments` | `kubectl api-resources` lists both |
+| Subresource | `pods/log`, `pods/exec`, `deployments/scale`, `serviceaccounts/token` | Authorized separately from the parent resource |
+| Namespace | `payments` | Empty for cluster-scoped resources |
+| Resource name | `db-credentials` | Not available for `list`, `create` or `deletecollection` requests |
+| Non-resource URL | `/healthz`, `/metrics`, `/version` | Only in ClusterRoles |
+
+What it does **not** see: the object's content. Authorization cannot say "may create Pods, but not privileged ones"
+or "may read Secrets with label X". Content rules are the job of **admission** (Pod Security, validating policies).
+And `list` on Secrets returns the full objects, so `list` and `watch` are as strong as `get` on every item.
+
+## How the decision is made
+
+<Diagram id="chain" />
+
+`--authorization-mode` names the authorizers, consulted in order:
+
+| Mode | Decides |
+|------|---------|
+| `Node` | Requests from kubelets (`system:node:<name>` in `system:nodes`): only objects related to Pods on that node. Works with the **NodeRestriction** admission plugin (lesson 52) |
+| `RBAC` | Everything granted through Roles, ClusterRoles and their bindings |
+| `Webhook` | An external service answers a `SubjectAccessReview` (used by managed platforms) |
+| `ABAC` | A static policy file; legacy |
+| `AlwaysAllow`, `AlwaysDeny` | Unconditional; `AlwaysAllow` anywhere in the list disables authorization |
+
+Each authorizer answers allow, deny or no opinion. The first allow or deny wins; if every authorizer has no opinion,
+the request is denied with **403**. Node and RBAC never deny, they only allow or pass, which is why access exists
+only where a grant exists. Since Kubernetes 1.32 the chain can also be defined in an `AuthorizationConfiguration`
+file (`--authorization-config`), which allows several webhooks with match conditions.
+
+<DeepDive title="What goes around the gate">
+- **`system:masters`.** Members of this group are allowed everything before any authorizer is asked. No binding
+  exists to remove. `super-admin.conf` carries it (lesson 32).
+- **Other ports and files.** The kubelet API (lesson 34), etcd (lessons 19 and 20), and files on the control plane
+  node (lesson 44) are not behind this gate at all.
+- **Indirect power.** Someone who may create Pods can mount any Secret and use any ServiceAccount in that
+  namespace, without `get secrets`. Someone who may create Pods on the control plane node or with `hostPath` can
+  read the CA key. Permissions must be read by what they **lead to**, not only by their name (lesson 57).
+- **Impersonation, bind and escalate.** Three verbs that let a subject obtain permissions it was not given
+  directly.
+- **Aggregated API servers and webhooks** make their own decisions for their own resources.
+</DeepDive>
+
+## Using it
+
+<Example title="Read the mode and the bindings that matter most">
+```bash
+sudo grep authorization /etc/kubernetes/manifests/kube-apiserver.yaml
+#     - --authorization-mode=Node,RBAC
+
+kubectl get clusterrolebindings -o wide | grep -E 'NAME|cluster-admin'
+# NAME                     ROLE                        AGE   USERS   GROUPS                   SERVICEACCOUNTS
+# cluster-admin            ClusterRole/cluster-admin   3d            system:masters
+# kubeadm:cluster-admins   ClusterRole/cluster-admin   3d            kubeadm:cluster-admins
+```
+
+Two questions open every authorization review: is the mode `Node,RBAC`, and who is bound to `cluster-admin`? Any
+third line in that output needs a reason.
+</Example>
+
+<Example title="Ask for yourself and for others">
+```bash
+kubectl auth can-i create deployments -n shop
+# yes
+kubectl auth can-i get secrets -n payments --as nadia --as-group payments-dev
+# no
+kubectl auth can-i get pods --subresource=log -n payments --as nadia --as-group payments-dev
+# yes
+kubectl auth can-i get secret/db-credentials -n payments --as system:serviceaccount:shop:deploy-bot
+# no
+kubectl auth can-i '*' '*' --all-namespaces --as system:serviceaccount:shop:deploy-bot
+# no
+```
+
+`--as` needs the `impersonate` permission, which administrators have. Always pass the groups with `--as-group` when
+the grant is group-based: impersonation does not look them up. For ServiceAccounts the full name
+`system:serviceaccount:<namespace>:<name>` is required.
+</Example>
+
+<Example title="List everything an identity can do in a namespace">
+```bash
+kubectl auth can-i --list -n payments --as nadia --as-group payments-dev
+# Resources                                       Non-Resource URLs   Resource Names   Verbs
+# pods                                            []                  []               [get list watch]
+# pods/log                                        []                  []               [get]
+# selfsubjectreviews.authentication.k8s.io        []                  []               [create]
+# selfsubjectaccessreviews.authorization.k8s.io   []                  []               [create]
+# selfsubjectrulesreviews.authorization.k8s.io    []                  []               [create]
+#                                                 [/healthz]          []               [get]
+# ...
+```
+
+The `selfsubject...` lines and the health URLs come from default bindings every authenticated user has. Everything
+else is what you or someone else granted.
+</Example>
+
+<Example title="Why was this allowed? Find the grant">
+```bash
+kubectl auth can-i delete pods -n shop --as system:serviceaccount:shop:deploy-bot
+# yes                                                     unexpected
+
+kubectl get rolebindings,clusterrolebindings -A -o json | jq -r '
+  .items[] | select(any(.subjects[]?; .kind=="ServiceAccount" and .name=="deploy-bot" and .namespace=="shop"))
+  | "\(.kind) \(.metadata.namespace // "-")/\(.metadata.name) -> \(.roleRef.kind)/\(.roleRef.name)"'
+# RoleBinding shop/deploy-bot -> Role/deployer
+# ClusterRoleBinding -/ci-tools -> ClusterRole/edit            <- cluster-wide edit: the cause
+```
+
+`can-i` says yes or no but not why. The reason is always a binding whose subject matches the user, one of its
+groups, or (for ServiceAccounts) the groups `system:serviceaccounts` and `system:serviceaccounts:<namespace>`.
+</Example>
+
+## Tricks
+
+<Trick title="Test before and after">
+Run the `can-i` that should fail before your change, and again after it. A task that says "ensure X can no longer
+delete Pods" is finished only when `kubectl auth can-i delete pods --as X` prints `no`, and the things X should still
+do print `yes`.
+</Trick>
+
+<Trick title="Check the exit code in scripts">
+`kubectl auth can-i` exits 0 for yes and 1 for no, and `-q` suppresses the output:
+`kubectl auth can-i get secrets --as nadia -q && echo "TOO MUCH"`. Useful for checking a list of identities in a
+loop.
+</Trick>
+
+## Common mistakes
+
+- **Looking for a deny rule.** RBAC cannot deny; find and remove the grant.
+- **Forgetting `--as-group`** and concluding a group-bound user has no access.
+- **Checking the resource but not the subresource** (`pods/exec`, `pods/log`, `serviceaccounts/token`).
+- **Treating `list secrets` as harmless** compared to `get`.
+- **Reading permissions literally**: `create pods` implies access to the namespace's Secrets and ServiceAccounts.
+- **Assuming authorization inspects object content.** That is admission.
+- **Using `super-admin.conf`** for tests: `system:masters` makes every `can-i` say yes.
+
+## Recap
+
+- Decisions use **who, verb, resource (and subresource), namespace, name**; never object content.
+- **`Node,RBAC`**: allowed only if something grants it; otherwise 403. No deny rules exist.
+- **Around the gate**: `system:masters`, node and etcd access, indirect power through Pods, and the verbs
+  `impersonate`, `bind`, `escalate`.
+- **`kubectl auth can-i`** with `--as`, `--as-group`, `--list` and `--subresource` tests any identity.
+
+Next, **Restricting access to the API server**: fewer ways to reach it, and fewer anonymous answers when someone does.

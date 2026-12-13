@@ -1,0 +1,384 @@
+---
+id: cks-restricting-access-to-the-api-server
+section: cluster-hardening
+title: "Restricting access to the API server"
+summary: "Shrink the ways anyone can reach and use the API server: no anonymous answers beyond health checks, NodeRestriction so a kubelet can only touch its own node, no NodePort or public exposure of port 6443, and no leftover bindings for unauthenticated users."
+minutes: 16
+competencies:
+  - cks/cluster-hardening/restrict-access-kubernetes-api
+docs:
+  - title: "Kubernetes docs: Controlling Access to the Kubernetes API"
+    url: https://kubernetes.io/docs/concepts/security/controlling-access/
+  - title: "Kubernetes docs: Authenticating (anonymous requests)"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/authentication/#anonymous-requests
+  - title: "Kubernetes docs: Admission controllers (NodeRestriction)"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/#noderestriction
+  - title: "Kubernetes docs: kube-apiserver reference"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
+diagrams:
+  layers:
+    title: "Four places to restrict access"
+    caption: "A request has to get through the network, authentication, authorization and admission. Each layer can turn away callers the others would let through."
+    nodes:
+      - { id: net, label: "Network", sub: "who can reach port 6443", icon: internet, col: 0, row: 0, tone: primary }
+      - { id: authn, label: "Authentication", sub: "anonymous off or narrowed", icon: user, col: 1, row: 0, tone: primary }
+      - { id: authz, label: "Authorization", sub: "no grants to anonymous", icon: policy, col: 2, row: 0, tone: primary }
+      - { id: adm, label: "Admission", sub: "NodeRestriction", icon: policy, col: 2, row: 1, tone: success }
+      - { id: etcd, label: "etcd", sub: "the change is stored", icon: database, col: 1, row: 1 }
+    edges:
+      - { from: net, to: authn }
+      - { from: authn, to: authz }
+      - { from: authz, to: adm }
+      - { from: adm, to: etcd }
+  noderestriction:
+    title: "What NodeRestriction stops"
+    caption: "With the Node authorizer alone, a kubelet credential can still modify other Node objects. NodeRestriction limits each kubelet to its own Node and Pods."
+    nodes:
+      - { id: kubelet, label: "kubelet on node01", sub: "system:node:node01", icon: node, col: 0, row: 0, tone: warning }
+      - { id: own, label: "Node node01", sub: "own object: allowed", icon: node, col: 1, row: 0, tone: success }
+      - { id: other, label: "Node node02", sub: "other node: rejected", icon: node, col: 1, row: 1 }
+      - { id: labels, label: "Restricted labels", sub: "node-restriction.kubernetes.io/*", icon: config, col: 2, row: 0 }
+    edges:
+      - { from: kubelet, to: own }
+      - { from: kubelet, to: other, dashed: true }
+      - { from: own, to: labels, dashed: true }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Fewer doors"
+      narration: >-
+        The API server is the one component every attacker wants to talk to. Authentication and R B A C decide what a
+        caller may do. This lesson is about something earlier. Who can reach the API server at all, and what it tells
+        a stranger.
+      visual:
+        kind: title
+        heading: "Restricting access to the API server"
+        subheading: "Network, anonymous access, NodeRestriction"
+    - id: layers
+      title: "Four layers"
+      narration: >-
+        Think in four layers. The network decides who can reach port six four four three. Authentication should not
+        hand out the anonymous identity freely. Authorization must grant nothing to unauthenticated users. And
+        admission holds one more control, the Node Restriction plugin.
+      visual:
+        kind: diagram
+        diagram: layers
+        steps:
+          - [net]
+          - [authn, net-authn]
+          - [authz, authn-authz]
+          - [adm, etcd, authz-adm, adm-etcd]
+    - id: exposure
+      title: "Find the exposure"
+      narration: >-
+        Check the Service named kubernetes first. It must be of type Cluster I P. Here it is a Node Port, so the API
+        is published on every node.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get svc kubernetes"
+            out: "NAME         TYPE       CLUSTER-IP   EXTERNAL-IP   PORT(S)         AGE\nkubernetes   NodePort   10.96.0.1    <none>        443:31000/TCP   3d"
+          - cmd: "sudo grep node-port /etc/kubernetes/manifests/kube-apiserver.yaml"
+            out: "    - --kubernetes-service-node-port=31000"
+    - id: noderestriction
+      title: "NodeRestriction"
+      narration: >-
+        Now the kubelets. A kubelet may update its own Node object. Without Node Restriction it can also change other
+        nodes. And with the plugin, it cannot set the labels reserved for administrators.
+      visual:
+        kind: diagram
+        diagram: noderestriction
+        steps:
+          - [kubelet, own, kubelet-own]
+          - [other, kubelet-other]
+          - [labels, own-labels]
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Keep the API server off public networks, and keep the kubernetes Service a Cluster I P. Limit anonymous
+        requests to health checks. Bind nothing to unauthenticated users. Enable Node Restriction. And test each
+        point from the outside.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "kubernetes Service: ClusterIP, no --kubernetes-service-node-port"
+          - "Anonymous: off, or health endpoints only"
+          - "No bindings to system:anonymous / system:unauthenticated"
+          - "--enable-admission-plugins=NodeRestriction"
+          - "Test with curl and with the kubelet's kubeconfig"
+---
+
+## Why restrict access at all
+
+"Restrict access to the Kubernetes API" is its own line in the CKS curriculum. Authentication and RBAC already decide
+what an identified caller may do, so what is left to restrict? Three things that sit around them:
+
+- **Reachability.** A vulnerability in the API server, a leaked token or a weak credential only matters to someone
+  who can open a connection to port 6443. Thousands of API servers are reachable from the whole internet; most of
+  their owners never decided that.
+- **Anonymous access.** By default the API server answers requests that carry no credential at all, as the user
+  `system:anonymous`. How much it answers depends on RBAC, and one careless binding makes the cluster public.
+- **Node credentials.** Every kubelet holds a credential for the API server. If a worker node is compromised, that
+  credential should be worth as little as possible.
+
+<KeyIdea>
+Restricting API access means: let only the **networks that need it** reach port 6443 (and never publish the
+`kubernetes` Service as a NodePort); allow **anonymous requests at most for health endpoints**, with no RBAC grants
+to unauthenticated users; and enable the **NodeRestriction** admission plugin so that a kubelet can modify only its
+own Node and Pods.
+</KeyIdea>
+
+## What can be restricted, layer by layer
+
+<Diagram id="layers" />
+
+| Layer | Setting | Hardened state |
+|-------|---------|----------------|
+| Network | Firewall or security group in front of port 6443 | Only administrators' networks, the nodes, and Pods through the Service |
+| Network | `--bind-address`, `--advertise-address` | An internal interface; not a public address |
+| Network | `--kubernetes-service-node-port` | **Absent** (0). The `kubernetes` Service is `ClusterIP` |
+| Network | `kubectl proxy`, `kubectl port-forward` to the API | Never with `--address 0.0.0.0`: it publishes your own admin session without authentication |
+| Authentication | `--anonymous-auth` or `anonymous` in `--authentication-config` | `false`, or limited to `/livez`, `/readyz`, `/healthz` (CIS 1.2.1) |
+| Authentication | `--token-auth-file` | Absent (CIS 1.2.2) |
+| Authorization | `--authorization-mode` | `Node,RBAC` (CIS 1.2.6 to 1.2.8) |
+| Authorization | Bindings to `system:anonymous`, `system:unauthenticated`, `system:authenticated` | Only the built-in `system:public-info-viewer`, `system:discovery` and `system:basic-user` |
+| Admission | `--enable-admission-plugins` | Includes `NodeRestriction` (CIS 1.2.14) |
+
+## How each restriction works
+
+### The network
+
+The API server listens on all interfaces of the control plane node by default. Kubernetes cannot firewall its own
+host port (NetworkPolicy does not apply to `hostNetwork` Pods), so this is done **outside**: a cloud security group,
+a host firewall on the node (section 5), or a private endpoint with a bastion or VPN for administrators.
+
+Inside the cluster, Pods reach the API through the Service `kubernetes` in `default` (`10.96.0.1:443`). The API
+server itself maintains that Service. With `--kubernetes-service-node-port=<port>` it makes the Service a
+**NodePort**, which opens the API on that port on **every node's address**, including nodes in less protected
+networks. Nothing needs that; remove it.
+
+### Anonymous requests
+
+A request without credentials is not rejected by default: it becomes `system:anonymous` in group
+`system:unauthenticated` and goes on to authorization. The built-in binding `system:public-info-viewer` lets that
+group read `/healthz`, `/livez`, `/readyz` and `/version`, and nothing else. The risk is twofold: version disclosure
+to anyone who can connect, and the standing possibility that someone binds a role to `system:unauthenticated`
+"temporarily".
+
+Two ways to close it:
+
+| Option | Effect | Cost |
+|--------|--------|------|
+| `--anonymous-auth=false` | Every credential-less request gets **401** | Health checks without credentials fail too. On kubeadm, the API server's own liveness, readiness and startup probes are anonymous HTTPS requests from the kubelet: with anonymous access fully off they receive 401, which the kubelet counts as a failed probe, so the API server is restarted again and again |
+| `--authentication-config` with `anonymous.conditions` | Anonymous requests are accepted **only for the listed paths** | A file to mount (lesson 23). Mutually exclusive with `--anonymous-auth` |
+
+```yaml
+# /etc/kubernetes/authn/config.yaml
+apiVersion: apiserver.config.k8s.io/v1
+kind: AuthenticationConfiguration
+anonymous:
+  enabled: true
+  conditions:
+  - path: /livez
+  - path: /readyz
+  - path: /healthz
+```
+
+With this file, `/version` and every API path answer 401 to anonymous callers, while probes and load balancer health
+checks keep working. When an exam task says literally "set `--anonymous-auth=false`", do that: the task defines the
+expected state. On your own clusters the configuration file is the safer way to the same goal.
+
+### NodeRestriction
+
+<Diagram id="noderestriction" />
+
+Kubelets authenticate as `system:node:<name>` in group `system:nodes`. The **Node authorizer** limits what they may
+**read** (Secrets and ConfigMaps of their own Pods), but for **writes** to Node and Pod objects it is the
+**NodeRestriction** admission plugin that draws the line. With it, a kubelet:
+
+- may modify only **its own** Node object and Pods bound to itself;
+- may not delete its Node object or remove its taints;
+- may not set or change labels with the prefix **`node-restriction.kubernetes.io/`**, nor
+  `node-role.kubernetes.io/` labels.
+
+That last rule is what makes node labels usable for security. If you schedule sensitive workloads with a
+`nodeSelector` on `node-restriction.kubernetes.io/team=payments`, a compromised node cannot relabel itself to attract
+them. A label such as `team=payments` without the prefix gives no such protection.
+
+kubeadm enables the plugin by default (`--enable-admission-plugins=NodeRestriction`). In the exam it is typically
+missing, or replaced by a list that forgot it.
+
+<DeepDive title="More ways to narrow access">
+- **Admission plugins are a list, not a switch.** `--enable-admission-plugins=PodSecurity` replaces the flag's
+  previous value: write `NodeRestriction,PodSecurity`. The default-on plugins (NamespaceLifecycle, ServiceAccount,
+  LimitRanger and others) stay on unless named in `--disable-admission-plugins`.
+- **`system:authenticated` is almost as wide as anonymous.** Every ServiceAccount in every namespace and every user
+  belongs to it. A binding of `view` or `edit` to that group is a cluster-wide grant.
+- **API Priority and Fairness** throttles callers so that one client, anonymous probes included, cannot starve the
+  API server. It is on by default; do not disable it.
+- **`--profiling=false`** (lesson 22) removes debug endpoints; **audit logging** (lesson 31) records who still gets
+  through.
+- **Managed clusters** expose the same ideas as provider settings: private endpoint, authorized networks. The
+  questions are identical: who can connect, and what does an unauthenticated caller see?
+- **The kubelet (10250) and etcd (2379)** are separate doors with their own lessons (34, 19 and 20). Restricting
+  the API server does not close them.
+</DeepDive>
+
+## Using it
+
+Node work happens on `controlplane`; follow the edit routine from lesson 23 (backup in your home directory, one
+change, watch the container, verify).
+
+<Example title="See what a stranger sees">
+```bash
+# from the workstation, with no credentials
+curl -sk https://controlplane:6443/version | head -4
+# {
+#   "major": "1",
+#   "minor": "37",
+#   "gitVersion": "v1.37.4",
+
+curl -sk https://controlplane:6443/api/v1/namespaces | grep -E '"(message|code)"'
+#   "message": "namespaces is forbidden: User \"system:anonymous\" cannot list resource \"namespaces\" ...",
+#   "code": 403
+
+kubectl get clusterrolebindings,rolebindings -A -o json | jq -r '
+  .items[] | select(any(.subjects[]?; .name=="system:anonymous" or .name=="system:unauthenticated"))
+  | "\(.kind)/\(.metadata.name) -> \(.roleRef.name)"'
+# ClusterRoleBinding/system:public-info-viewer -> system:public-info-viewer
+```
+
+403 with the name `system:anonymous` shows that anonymous authentication is on and RBAC stopped the request. Exactly
+one binding to the anonymous identities is the healthy state. A second one, for example to `view` or
+`cluster-admin`, is an open cluster: delete it first.
+</Example>
+
+<Example title="Limit anonymous access to health endpoints">
+```bash
+sudo mkdir -p /etc/kubernetes/authn
+sudo tee /etc/kubernetes/authn/config.yaml >/dev/null <<'EOF'
+apiVersion: apiserver.config.k8s.io/v1
+kind: AuthenticationConfiguration
+anonymous:
+  enabled: true
+  conditions:
+  - path: /livez
+  - path: /readyz
+  - path: /healthz
+EOF
+sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml ~/kube-apiserver.yaml.bak
+sudo vim /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+```yaml
+    - --authentication-config=/etc/kubernetes/authn/config.yaml     # and remove any --anonymous-auth line
+    volumeMounts:
+    - {name: authn, mountPath: /etc/kubernetes/authn, readOnly: true}
+  volumes:
+  - name: authn
+    hostPath: {path: /etc/kubernetes/authn, type: DirectoryOrCreate}
+```
+
+```bash
+watch -n 2 'sudo crictl ps --name kube-apiserver'
+curl -sk -o /dev/null -w '%{http_code}\n' https://controlplane:6443/version      # 401
+curl -sk -o /dev/null -w '%{http_code}\n' https://controlplane:6443/livez        # 200
+kubectl get nodes                                                                # still works with credentials
+```
+
+If the task instead demands `--anonymous-auth=false`, add that flag (and no configuration file), then verify with the
+same `curl`: `/version` must answer 401.
+</Example>
+
+<Example title="Remove the NodePort exposure">
+```bash
+kubectl get svc kubernetes
+# kubernetes   NodePort   10.96.0.1   <none>   443:31000/TCP   3d
+curl -sk https://node02:31000/version | grep gitVersion
+#   "gitVersion": "v1.37.4",                    the API answers on a worker's address
+
+sudo sed -i '/--kubernetes-service-node-port/d' /etc/kubernetes/manifests/kube-apiserver.yaml
+watch -n 2 'sudo crictl ps --name kube-apiserver'
+
+kubectl delete svc kubernetes                  # the API server recreates it within seconds, now as ClusterIP
+kubectl get svc kubernetes
+# kubernetes   ClusterIP   10.96.0.1   <none>   443/TCP   4s
+curl -sk -m 3 https://node02:31000/version || echo closed
+# closed
+```
+
+Removing the flag alone is not enough: the existing Service keeps its type until it is deleted and recreated (or
+edited to `ClusterIP`).
+</Example>
+
+<Example title="Enable NodeRestriction and prove it">
+Use two terminals: one on `controlplane` for the manifest, one on `node01` to act with that node's kubelet credential.
+
+```bash
+# on controlplane
+sudo grep admission-plugins /etc/kubernetes/manifests/kube-apiserver.yaml
+#     - --enable-admission-plugins=NamespaceAutoProvision          <- NodeRestriction is missing
+
+# on node01, before the fix: the kubelet's credential against another node
+sudo kubectl --kubeconfig /etc/kubernetes/kubelet.conf label node node02 probe=1
+# node/node02 labeled                                               a kubelet changed a foreign node
+
+# on controlplane
+sudo sed -i 's/--enable-admission-plugins=.*/--enable-admission-plugins=NodeRestriction/' /etc/kubernetes/manifests/kube-apiserver.yaml
+watch -n 2 'sudo crictl ps --name kube-apiserver'
+
+# on node01, after the fix
+sudo kubectl --kubeconfig /etc/kubernetes/kubelet.conf label node node02 probe=2 --overwrite
+# Error from server (Forbidden): nodes "node02" is forbidden: node "node01" is not allowed to modify node "node02"
+sudo kubectl --kubeconfig /etc/kubernetes/kubelet.conf label node node01 node-restriction.kubernetes.io/team=payments
+# Error from server (Forbidden): nodes "node01" is forbidden: is not allowed to modify labels: node-restriction.kubernetes.io/team
+
+# as administrator: clean up
+kubectl label node node02 probe-
+```
+
+The kubelet's kubeconfig is the realistic test: it is exactly the credential an attacker gets from a compromised
+node. If the task asks to keep an existing plugin, append instead of replacing: `...=NamespaceAutoProvision,NodeRestriction`.
+</Example>
+
+## Tricks
+
+<Trick title="One grep for the access-related flags">
+`sudo grep -E 'anonymous|authentication-config|token-auth|authorization-mode|admission-plugins|node-port|bind-address' /etc/kubernetes/manifests/kube-apiserver.yaml`
+shows every flag from this lesson at once. Compare it with the table above before changing anything.
+</Trick>
+
+<Trick title="Read the status code, not the body">
+`curl -sk -o /dev/null -w '%{http_code}\n' https://<host>:6443/<path>` reduces each test to one number:
+**401** = anonymous rejected, **403** = anonymous accepted but not authorized, **200** = served. For a hardened API
+server, `/version` gives 401 and `/livez` gives 200.
+</Trick>
+
+## Common mistakes
+
+- **Replacing the admission plugin list** and dropping `NodeRestriction` (or dropping the plugin a previous task
+  added).
+- **Removing the NodePort flag without recreating the `kubernetes` Service.**
+- **Setting both `--anonymous-auth` and an `anonymous` section** in the authentication configuration: the API
+  server refuses to start.
+- **Turning anonymous access off on a production kubeadm cluster** without thinking about the probes and external
+  health checks.
+- **Accepting 403 as proof** that anonymous access is disabled. It proves the opposite.
+- **Relying on node labels without the `node-restriction.kubernetes.io/` prefix** for isolation.
+- **Using `kubectl proxy --address 0.0.0.0 --accept-hosts '.*'`** to "share" access.
+- **Forgetting the network layer** because RBAC is in place.
+
+## Recap
+
+- **Network**: port 6443 reachable only from where it must be; `kubernetes` Service is `ClusterIP`; no
+  `--kubernetes-service-node-port`.
+- **Anonymous**: `--anonymous-auth=false`, or better an `AuthenticationConfiguration` that allows only health paths.
+  No extra bindings to `system:anonymous` or `system:unauthenticated`.
+- **NodeRestriction** in `--enable-admission-plugins`: kubelets modify only their own Node and Pods, and cannot set
+  `node-restriction.kubernetes.io/` labels.
+- **Test** from outside with `curl` status codes, and with a kubelet's kubeconfig.
+
+Next, **Revising RBAC**: the objects that grant everything authorization allows.
