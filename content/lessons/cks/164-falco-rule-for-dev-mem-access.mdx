@@ -1,0 +1,349 @@
+---
+id: cks-falco-rule-for-dev-mem-access
+section: runtime-security
+title: "Falco Rule for /dev/mem Access"
+summary: "A complete detection task: understand why a container that opens /dev/mem is alarming, write a Falco rule for it, load and test the rule, find the offending Pod from the alert, and stop the workload while keeping what you need as evidence."
+minutes: 14
+competencies:
+  - cks/monitoring-logging-runtime-security/perform-behavioral-analytics-detect-malicious
+  - cks/monitoring-logging-runtime-security/detect-threats-physical-infrastructure-apps
+  - cks/monitoring-logging-runtime-security/investigate-identify-phases-attack-bad
+docs:
+  - title: "Falco docs: Condition syntax"
+    url: https://falco.org/docs/concepts/rules/conditions/
+  - title: "Falco docs: Supported fields for conditions and outputs"
+    url: https://falco.org/docs/reference/rules/supported-fields/
+  - title: "Kubernetes docs: Pod Security Standards"
+    url: https://kubernetes.io/docs/concepts/security/pod-security-standards/
+diagrams:
+  mem:
+    title: "Why /dev/mem matters"
+    caption: "The device files /dev/mem, /dev/kmem and /dev/port give direct access to the machine's memory and I/O ports. A normal container cannot open them; a privileged one can, and whoever reads physical memory reads every process on the node."
+    nodes:
+      - { id: pod, label: "Privileged container", sub: "all devices, all capabilities", icon: container, col: 0, row: 0, tone: warning }
+      - { id: dev, label: "/dev/mem", sub: "physical memory as a file", icon: file, col: 1, row: 0, tone: warning }
+      - { id: ram, label: "Node memory", sub: "kernel and every process", icon: node, col: 2, row: 0, tone: primary }
+      - { id: loot, label: "Secrets in memory", sub: "keys, tokens, passwords", icon: secret, col: 2, row: 1 }
+    edges:
+      - { from: pod, to: dev, label: "open" }
+      - { from: dev, to: ram }
+      - { from: ram, to: loot }
+  task:
+    title: "From rule to Pod"
+    caption: "Write the rule, load it, read the alerts, take namespace and Pod from the alert's fields, find the controller that owns the Pod, and stop it."
+    nodes:
+      - { id: rule, label: "Rule", sub: "open of /dev/mem in a container", icon: policy, col: 0, row: 0, tone: primary }
+      - { id: alert, label: "Alert", sub: "journal on the node", icon: file, col: 1, row: 0, tone: warning }
+      - { id: pod, label: "Pod", sub: "k8s_ns_name, k8s_pod_name", icon: pod, col: 2, row: 0 }
+      - { id: owner, label: "Owner", sub: "Deployment, DaemonSet, Job", icon: deployment, col: 2, row: 1 }
+      - { id: stop, label: "Stop", sub: "scale to 0 or delete", icon: policy, col: 1, row: 1, tone: success }
+    edges:
+      - { from: rule, to: alert }
+      - { from: alert, to: pod }
+      - { from: pod, to: owner }
+      - { from: owner, to: stop }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "One rule, start to finish"
+      narration: >-
+        This lesson is a single task, done completely. Something on a node opens the device that exposes
+        physical memory. You will detect it with a rule and trace it to its Pod.
+      visual:
+        kind: title
+        heading: "Falco Rule for /dev/mem Access"
+        subheading: "Detect, identify, stop"
+    - id: mem
+      title: "Why it matters"
+      narration: >-
+        A privileged container has access to all devices of the host. One of them presents physical memory as a
+        file. Behind it is the memory of the kernel and of every process. That memory holds keys, tokens and
+        passwords.
+      visual:
+        kind: diagram
+        diagram: mem
+        steps:
+          - [pod]
+          - [dev, pod-dev]
+          - [ram, dev-ram]
+          - [loot, ram-loot]
+    - id: rule
+      title: "The rule"
+      narration: >-
+        The condition has three parts. An open system call. A file name of dev mem. And a container.
+      visual:
+        kind: points
+        heading: "Condition"
+        items:
+          - "evt.type in (open, openat, openat2)"
+          - "fd.name = /dev/mem"
+          - "container"
+    - id: task
+      title: "From rule to Pod"
+      narration: >-
+        The rule produces alerts in the journal. Each alert names the namespace and the Pod. The Pod has an
+        owner. Stopping the owner stops the behaviour.
+      visual:
+        kind: diagram
+        diagram: task
+        steps:
+          - [rule, alert, rule-alert]
+          - [pod, alert-pod]
+          - [owner, pod-owner]
+          - [stop, owner-stop]
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Know why the behaviour is dangerous. Express it as event, file and scope. Read namespace and Pod from
+        the alert. And act on the controller, not only on the Pod.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "/dev/mem = physical memory of the node"
+          - "Rule: open event + fd.name + container"
+          - "Alert fields name the Pod"
+          - "Stop the owner, keep the evidence"
+---
+
+## Why /dev/mem
+
+`/dev/mem` is a character device that presents the machine's **physical memory** as a file. Its relatives are
+`/dev/kmem` (kernel virtual memory, absent on modern kernels) and `/dev/port` (I/O ports). A process that can
+read `/dev/mem` can read memory that belongs to the kernel and to other processes: credentials, keys, the
+contents of Secrets that some Pod has mounted. A process that can write to it can change the running kernel.
+
+A normal container cannot open it: the device is not in its `/dev`, the device cgroup denies it, and the
+capability `CAP_SYS_RAWIO` is missing. A **privileged** container has all three. So an open of `/dev/mem` from
+a container means two things at once: a Pod is running privileged, and something in it is reaching for the
+node's memory. No ordinary workload does that.
+
+There is no stable default Falco rule for it, which makes it a good exercise and a favourite task: write the
+rule, find the Pod.
+
+<KeyIdea>
+A detection task has four parts. **Understand** the behaviour (a container opens `/dev/mem`). **Express** it
+as a condition: an open event, the file name, the container scope. **Read** the alert: its fields name the
+namespace and the Pod. **Act** on the owner of the Pod, after noting what you need as evidence.
+</KeyIdea>
+
+## What the rule looks like
+
+<Diagram id="mem" />
+
+```yaml
+- list: raw_memory_devices
+  items: [/dev/mem, /dev/kmem, /dev/port]
+
+- macro: open_raw_memory_device
+  condition: (evt.type in (open, openat, openat2) and fd.name in (raw_memory_devices))
+
+- rule: Raw memory device opened in container
+  desc: A process in a container opened /dev/mem, /dev/kmem or /dev/port, which gives direct access to the node's memory
+  condition: open_raw_memory_device and container
+  output: Raw memory device opened in container | file=%fd.name user=%user.name command=%proc.cmdline parent=%proc.pname pod=%k8s.pod.name ns=%k8s.ns.name image=%container.image.repository
+  priority: CRITICAL
+  tags: [container, filesystem, mitre_credential_access]
+```
+
+| Part | Why |
+|---|---|
+| `evt.type in (open, openat, openat2)` | the system calls that open files; modern C libraries use `openat` for everything |
+| `fd.name in (raw_memory_devices)` | the path being opened |
+| `container` | default macro, `container.id != host`: host processes are out of scope |
+| `priority: CRITICAL` | nothing legitimate does this from a container |
+| output fields | what the next step needs: file, command, Pod, namespace, image |
+
+The condition matches the **attempt**: the event is reported whether the open succeeds or the kernel refuses
+it. For this behaviour an attempt is already worth an alert.
+
+Variations a task might ask for:
+
+- **Only `/dev/mem`**: `fd.name = /dev/mem` instead of the list.
+- **On the host as well**: drop `and container`.
+- **Only reads** or **only writes**: the default macros `open_read` and `open_write` in place of the event
+  type test, for example `open_read and fd.name = /dev/mem and container`.
+- **A fixed output format**, such as `%evt.time,%container.id,%proc.name`.
+
+<Callout kind="note" title="Detection and prevention are different lessons">
+Falco tells you that it happened. That it **could** happen is a configuration fault: the Pod is privileged.
+Pod Security `baseline` forbids privileged containers and would have rejected the Pod; see
+[Overview of Pod Security Standards](/certs/cks/lessons/cks-overview-of-pod-security-standards). After the
+incident, fix both: remove the workload, and enforce the level so that it cannot return.
+</Callout>
+
+<DeepDive title="What else touches memory, and why the read may fail anyway">
+Kernels are commonly built with `CONFIG_STRICT_DEVMEM`, which limits what `/dev/mem` returns even to root, and
+kernel lockdown mode blocks it further. A `dd` from `/dev/mem` in a privileged container may therefore stop
+with an error after a few bytes. The rule still fires, because the `open` happened, and the finding stands:
+the workload tried.
+
+Related ways to reach other processes' memory, each with its own trace:
+
+- `/proc/<pid>/mem` and `ptrace`: Falco's default rule "PTRACE attached to process" covers the latter;
+- `/proc/kcore`: an ELF view of kernel memory, readable by root;
+- loading a kernel module: default rule "Linux Kernel Module Injection Detected";
+- `debugfs` on a host block device: default rule "Debugfs Launched in Privileged Container".
+
+A broader custom rule can combine the file-based ones:
+`fd.name in (/dev/mem, /dev/kmem, /dev/port, /proc/kcore)`.
+
+The underlying lesson is about **privileged** containers: almost every node-level attack from a Pod starts
+there. `kubectl get pods -A -o json | jq -r '.items[] | select(any(.spec.containers[]; .securityContext.privileged == true)) | .metadata.namespace + "/" + .metadata.name'`
+lists them without waiting for an alert.
+</DeepDive>
+
+## How to work the task
+
+<Diagram id="task" />
+
+1. **Write** the rule into `/etc/falco/falco_rules.local.yaml` on the node named in the task.
+2. **Validate and load**: `falco -V`, restart, check that the service is active.
+3. **Wait or trigger**: an offending Pod that loops will fire within seconds.
+4. **Read** the alert: namespace, Pod, container ID, command.
+5. **Identify the owner**: `kubectl get pod ... -o jsonpath='{.metadata.ownerReferences[0].kind}'`.
+6. **Record** what is asked (Pod name to a file, the alert lines), then **stop** the workload as instructed.
+
+## Using it
+
+<Example title="Add the rule and load it">
+```bash
+# on node01
+sudo tee -a /etc/falco/falco_rules.local.yaml >/dev/null <<'RULES'
+- list: raw_memory_devices
+  items: [/dev/mem, /dev/kmem, /dev/port]
+
+- macro: open_raw_memory_device
+  condition: (evt.type in (open, openat, openat2) and fd.name in (raw_memory_devices))
+
+- rule: Raw memory device opened in container
+  desc: A process in a container opened /dev/mem, /dev/kmem or /dev/port, which gives direct access to the node's memory
+  condition: open_raw_memory_device and container
+  output: Raw memory device opened in container | file=%fd.name user=%user.name command=%proc.cmdline parent=%proc.pname pod=%k8s.pod.name ns=%k8s.ns.name image=%container.image.repository
+  priority: CRITICAL
+  tags: [container, filesystem, mitre_credential_access]
+RULES
+sudo falco -V /etc/falco/falco_rules.yaml -V /etc/falco/falco_rules.local.yaml
+sudo systemctl restart falco && systemctl is-active falco-modern-bpf
+# active
+```
+</Example>
+
+<Example title="A test Pod that shows the rule works">
+If nothing is misbehaving yet, cause the event yourself with a privileged Pod on that node:
+
+```bash
+kubectl apply -f - <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: memtest
+  namespace: default
+spec:
+  nodeName: node01
+  restartPolicy: Never
+  containers:
+  - name: memtest
+    image: busybox:1.37
+    command: ["sh", "-c", "dd if=/dev/mem of=/dev/null bs=1 count=1; sleep 30"]
+    securityContext:
+      privileged: true
+YAML
+```
+
+```bash
+# on node01
+sudo journalctl -u falco-modern-bpf --no-pager --since "2 minutes ago" | grep 'Raw memory device'
+# 11:48:22.300418556: Critical Raw memory device opened in container | file=/dev/mem user=root
+#   command=dd if=/dev/mem of=/dev/null bs=1 count=1 parent=sh pod=memtest ns=default
+#   image=docker.io/library/busybox container_id=5c0d7e19ab42 ...
+```
+
+```bash
+kubectl delete pod memtest
+```
+
+`nodeName` pins the Pod to the node where you loaded the rule. Remove the test Pod again; it is privileged.
+</Example>
+
+<Example title="Find the offending Pod and its owner">
+With the rule active, alerts keep arriving from a workload you did not create:
+
+```bash
+# on node01
+sudo journalctl -u falco-modern-bpf --no-pager --since "10 minutes ago" | grep 'Raw memory device' \
+  | grep -o 'pod=[^ ]* ns=[^ ]*' | sort | uniq -c
+#      37 pod=metrics-agent-7c5d9f8b6-2hvtq ns=reports
+```
+
+```bash
+kubectl -n reports get pod metrics-agent-7c5d9f8b6-2hvtq -o jsonpath='{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}{"\n"}'
+# ReplicaSet/metrics-agent-7c5d9f8b6
+kubectl -n reports get replicaset metrics-agent-7c5d9f8b6 -o jsonpath='{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}{"\n"}'
+# Deployment/metrics-agent
+kubectl -n reports get deploy metrics-agent -o jsonpath='{.spec.template.spec.containers[*].securityContext}{"\n"}'
+# {"privileged":true}
+```
+
+One Pod in `reports` produces all the alerts; it belongs to the Deployment `metrics-agent`, whose container is
+privileged. Names and counts are illustrative.
+</Example>
+
+<Example title="Record and stop">
+A task typically asks for both: write the name somewhere, and stop the workload.
+
+```bash
+# on node01
+sudo journalctl -u falco-modern-bpf --no-pager --since "10 minutes ago" | grep 'Raw memory device' | tail -3 > /tmp/devmem-alerts.log
+```
+
+```bash
+echo "reports/metrics-agent-7c5d9f8b6-2hvtq" > /home/candidate/devmem-pod.txt
+kubectl -n reports get deploy metrics-agent -o yaml > /home/candidate/metrics-agent.yaml
+kubectl -n reports scale deployment metrics-agent --replicas=0
+kubectl -n reports get pods -l app=metrics-agent
+# No resources found in reports namespace.
+```
+
+Scaling to zero stops the behaviour and keeps the object for whoever investigates; deleting only the Pod would
+have the ReplicaSet start a new one within seconds. If the task says "delete the Deployment", do exactly that.
+After a minute, the journal on the node shows no new alerts.
+</Example>
+
+## Tricks
+
+<Trick title="Let the output carry the answer">
+Put `pod=%k8s.pod.name ns=%k8s.ns.name` in your rule's output, in that order. Then
+`grep -o 'pod=[^ ]* ns=[^ ]*' | sort | uniq -c` turns hundreds of alert lines into one line per offender.
+</Trick>
+
+<Trick title="No Pod name in the alert? Use the container ID">
+If the Pod fields are empty, the `container_id` still identifies the container on that node:
+`sudo crictl ps --id <id>` shows its name and Pod, and
+`sudo crictl inspect <id> | grep -E 'io.kubernetes.pod.(name|namespace)'` its labels.
+</Trick>
+
+## Common mistakes
+
+- **Matching only `open`**: programs use `openat`; include `open`, `openat` and `openat2`.
+- **Forgetting `and container`** (or adding it when the task wants host processes too).
+- **A rule on the wrong node**: Falco on `node01` never sees a Pod on `node02`.
+- **Deleting the Pod and moving on**, while its Deployment recreates it.
+- **Stopping the workload before recording** the Pod name or alert lines the task asked for.
+- **Leaving the privileged test Pod** behind.
+- **Reporting the first Pod name seen** without checking that the alert is from your rule and the right time
+  window.
+
+## Recap
+
+- `/dev/mem` exposes **physical memory**; only a **privileged** container can open it, and none should.
+- Rule: `evt.type in (open, openat, openat2) and fd.name = /dev/mem and container`, priority `CRITICAL`,
+  output with file, command, Pod, namespace, image.
+- Load it on the node in question: local rules file, `falco -V`, restart.
+- From the alert: `pod=` and `ns=` (or `container_id` with `crictl`), then the **owner** through
+  `ownerReferences`.
+- **Record**, then **stop the owner** (scale to zero or delete, as the task says); prevent with Pod Security.
+
+Next, **Falco Configuration File**: `falco.yaml`, where outputs, formats and rule files are set.
