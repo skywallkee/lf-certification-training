@@ -1,0 +1,199 @@
+id: cks-projected-sa-token-only-vault-accepts
+title: "A token only the vault accepts"
+summary: "The inventory sync talks to Larkspur's secrets vault, not to Kubernetes, yet it carries the default hour-long API token. Replace it with a projected token for the vault's audience that lives ten minutes, next to the vault's CA and the Pod's namespace in one directory."
+lessons: [cks-mounting-service-accounts-using-projected-volumes, cks-overview-of-projected-volumes]
+competencies:
+  - cks/cluster-hardening/exercise-caution-service-accounts-disable
+type: build
+level: 2
+minutes: 20
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Projected Volumes"
+    url: https://kubernetes.io/docs/concepts/storage/projected-volumes/
+  - title: "Kubernetes docs: Configure Service Accounts for Pods (ServiceAccount token volume projection)"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#serviceaccount-token-volume-projection
+
+scenario: |
+  Larkspur Outfitters' Deployment `inventory-sync` in `shop` (busybox) logs in to the company's secrets vault at
+  `https://vault.larkspur.example` with a Kubernetes token: the vault checks the token's audience, which must be
+  `vault.larkspur.example`. The sync never calls the Kubernetes API. Today it runs as the ServiceAccount
+  `inventory-sync` and gets the standard API token like every Pod. The vault's CA certificate is in the ConfigMap
+  `vault-ca`, and the vault client expects everything in one directory, `/var/run/vault`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata: { name: inventory-sync, namespace: shop }
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata: { name: vault-ca, namespace: shop }
+  data:
+    ca.crt: |
+      -----BEGIN CERTIFICATE-----
+      MIIBdzCCAR2gAwIBAgIUTGFya3NwdXIgVmF1bHQgQ0EwCgYIKoZIzj0EAwIwGjEY
+      -----END CERTIFICATE-----
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: inventory-sync, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: inventory-sync } }
+    template:
+      metadata: { labels: { app: inventory-sync } }
+      spec:
+        serviceAccountName: inventory-sync
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: sync
+            image: busybox:1.37
+            command: [sleep, 1d]
+
+setup: |
+  kubectl -n shop rollout status deployment inventory-sync --timeout=150s
+
+tasks:
+  - id: token
+    title: A vault token instead of the API token
+    weight: 60
+    goal: |
+      The Pods of `inventory-sync` must have no Kubernetes API token in the standard place
+      (`/var/run/secrets/kubernetes.io/serviceaccount`). Instead they get, at `/var/run/vault/token`, a token of
+      their ServiceAccount whose audience is `vault.larkspur.example` and that is valid for ten minutes.
+    hints:
+      - "Two steps: switch the automatic mount off for this Pod (`automountServiceAccountToken: false`), then mount a `projected` volume with a `serviceAccountToken` source yourself."
+      - "A `serviceAccountToken` source takes `path`, `audience` and `expirationSeconds` (at least 600). The kubelet renews the file before it expires."
+      - "Decode the token to check: `kubectl -n shop exec deploy/inventory-sync -- cat /var/run/vault/token | cut -d. -f2 | base64 -d` shows `aud`, `iat` and `exp` (add `=` padding if base64 complains)."
+    checks:
+      - id: no-api-token
+        description: inventory-sync Pods have no token in the standard place
+        wait: 90s
+        script: |
+          kubectl -n shop rollout status deploy/inventory-sync --timeout=10s >/dev/null
+          if kubectl -n shop exec deploy/inventory-sync -- ls /var/run/secrets/kubernetes.io/serviceaccount/token >/dev/null 2>&1; then
+            echo "the Pod still has the standard API token"; exit 1
+          fi
+      - id: vault-token
+        description: /var/run/vault/token is a token of inventory-sync for vault.larkspur.example, valid ten minutes
+        wait: 90s
+        script: |
+          kubectl -n shop rollout status deploy/inventory-sync --timeout=10s >/dev/null
+          t=$(kubectl -n shop exec deploy/inventory-sync -- cat /var/run/vault/token) || { echo "no /var/run/vault/token in the Pod"; exit 1; }
+          p=$(printf '%s' "$t" | cut -d. -f2 | tr '_-' '/+')
+          while [ $(( ${#p} % 4 )) -ne 0 ]; do p="$p="; done
+          claims=$(printf '%s' "$p" | base64 -d)
+          echo "$claims" | jq -e '(.aud | if type == "array" then . else [.] end) == ["vault.larkspur.example"]' >/dev/null \
+            || { echo "the token's audience is $(echo "$claims" | jq -c .aud)"; exit 1; }
+          echo "$claims" | jq -e '.sub == "system:serviceaccount:shop:inventory-sync"' >/dev/null || { echo "the token belongs to $(echo "$claims" | jq -r .sub)"; exit 1; }
+          life=$(echo "$claims" | jq '.exp - .iat')
+          [ "$life" -ge 600 ] && [ "$life" -le 660 ] || { echo "the token lives $life seconds"; exit 1; }
+
+  - id: directory
+    title: One directory for the vault client
+    weight: 40
+    goal: |
+      In the same directory, `/var/run/vault`, the Pods must also find the vault's CA certificate as `ca.crt`
+      (from the ConfigMap `vault-ca`) and their own namespace as `namespace`, all from one volume.
+    hints:
+      - "A projected volume merges several `sources` into one directory: `serviceAccountToken`, `configMap`, `secret`, `downwardAPI` and `clusterTrustBundle`."
+      - "The downward API source takes `items: [{path: namespace, fieldRef: {fieldPath: metadata.namespace}}]`."
+      - "Add `{configMap: {name: vault-ca}}` and the `downwardAPI` source to the `sources` list of the volume that already holds the token."
+    checks:
+      - id: one-volume
+        description: /var/run/vault holds token, ca.crt and namespace from one projected volume
+        wait: 90s
+        script: |
+          kubectl -n shop rollout status deploy/inventory-sync --timeout=10s >/dev/null
+          kubectl -n shop exec deploy/inventory-sync -- grep -q 'BEGIN CERTIFICATE' /var/run/vault/ca.crt || { echo "no ca.crt from vault-ca in /var/run/vault"; exit 1; }
+          [ "$(kubectl -n shop exec deploy/inventory-sync -- cat /var/run/vault/namespace)" = shop ] || { echo "/var/run/vault/namespace does not say shop"; exit 1; }
+          spec=$(kubectl -n shop get deploy inventory-sync -o json)
+          vol=$(echo "$spec" | jq -r '.spec.template.spec.containers[0].volumeMounts[] | select(.mountPath == "/var/run/vault" or .mountPath == "/var/run/vault/") | .name')
+          echo "$spec" | jq -e --arg v "$vol" '.spec.template.spec.volumes[] | select(.name == $v) | .projected.sources | length >= 3' >/dev/null \
+            || { echo "/var/run/vault is not one projected volume with three sources"; exit 1; }
+
+solutions:
+  - title: Automount off and one projected volume with three sources
+    script: |
+      kubectl -n shop patch deployment inventory-sync --type=strategic -p '
+      spec:
+        template:
+          spec:
+            automountServiceAccountToken: false
+            containers:
+              - name: sync
+                volumeMounts:
+                  - { name: vault, mountPath: /var/run/vault, readOnly: true }
+            volumes:
+              - name: vault
+                projected:
+                  sources:
+                    - serviceAccountToken: { path: token, audience: vault.larkspur.example, expirationSeconds: 600 }
+                    - configMap: { name: vault-ca, items: [{ key: ca.crt, path: ca.crt }] }
+                    - downwardAPI: { items: [{ path: namespace, fieldRef: { fieldPath: metadata.namespace } }] }
+      '
+      kubectl -n shop rollout status deployment inventory-sync --timeout=120s
+
+wrong:
+  - title: The projected token added, the standard token left in place
+    fails: no-api-token
+    script: |
+      kubectl -n shop patch deployment inventory-sync --type=strategic -p '
+      spec:
+        template:
+          spec:
+            containers:
+              - name: sync
+                volumeMounts:
+                  - { name: vault, mountPath: /var/run/vault, readOnly: true }
+            volumes:
+              - name: vault
+                projected:
+                  sources:
+                    - serviceAccountToken: { path: token, audience: vault.larkspur.example, expirationSeconds: 600 }
+                    - configMap: { name: vault-ca }
+                    - downwardAPI: { items: [{ path: namespace, fieldRef: { fieldPath: metadata.namespace } }] }
+      '
+  - title: A projected token without an audience
+    fails: vault-token
+    script: |
+      kubectl -n shop patch deployment inventory-sync --type=strategic -p '
+      spec:
+        template:
+          spec:
+            automountServiceAccountToken: false
+            containers:
+              - name: sync
+                volumeMounts:
+                  - { name: vault, mountPath: /var/run/vault, readOnly: true }
+            volumes:
+              - name: vault
+                projected:
+                  sources:
+                    - serviceAccountToken: { path: token, expirationSeconds: 600 }
+                    - configMap: { name: vault-ca }
+                    - downwardAPI: { items: [{ path: namespace, fieldRef: { fieldPath: metadata.namespace } }] }
+      '
+  - title: The token alone in its directory
+    fails: one-volume
+    script: |
+      kubectl -n shop patch deployment inventory-sync --type=strategic -p '
+      spec:
+        template:
+          spec:
+            automountServiceAccountToken: false
+            containers:
+              - name: sync
+                volumeMounts:
+                  - { name: vault, mountPath: /var/run/vault, readOnly: true }
+            volumes:
+              - name: vault
+                projected:
+                  sources:
+                    - serviceAccountToken: { path: token, audience: vault.larkspur.example, expirationSeconds: 600 }
+      '
