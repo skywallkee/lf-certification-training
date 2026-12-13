@@ -1,0 +1,348 @@
+---
+id: cks-docker-daemon-socket-on-tls
+section: supply-chain-security
+title: "Docker Daemon Socket on TLS"
+summary: "When the Docker API must be reachable over the network, mutual TLS decides who gets in. Build a CA, a server and a client certificate with openssl, start dockerd with tlsverify on port 2376, connect with the docker client and curl, and tell tls from tlsverify."
+minutes: 16
+competencies:
+  - cks/system-hardening/minimize-external-access-network
+  - cks/system-hardening/least-privilege-identity-access-management
+docs:
+  - title: "Kubernetes docs: PKI certificates and requirements"
+    url: https://kubernetes.io/docs/setup/best-practices/certificates/
+  - title: "Kubernetes docs: Generate Certificates Manually"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/certificates/
+  - title: "Kubernetes docs: Security Checklist"
+    url: https://kubernetes.io/docs/concepts/security/security-checklist/
+diagrams:
+  mtls:
+    title: "Mutual TLS for the Docker API"
+    caption: "One CA signs a server certificate for the daemon and a client certificate for each administrator. The client checks the daemon's certificate against the CA, and with tlsverify the daemon checks the client's. A client without a certificate from this CA is turned away during the handshake."
+    nodes:
+      - { id: ca, label: "CA", sub: "ca.pem, ca-key.pem", icon: secret, col: 1, row: 0, tone: primary }
+      - { id: client, label: "docker client", sub: "cert.pem, key.pem (clientAuth)", icon: user, col: 0, row: 1 }
+      - { id: daemon, label: "dockerd :2376", sub: "server-cert.pem, --tlsverify", icon: process, col: 2, row: 1, tone: success }
+      - { id: nocert, label: "Client without cert", sub: "handshake fails", icon: internet, col: 2, row: 2, tone: warning }
+    edges:
+      - { from: ca, to: client, label: "signs", dashed: true }
+      - { from: ca, to: daemon, label: "signs", dashed: true }
+      - { from: client, to: daemon, label: "mTLS" }
+      - { from: nocert, to: daemon, dashed: true }
+  modes:
+    title: "Three ways to listen on TCP"
+    caption: "Port 2375 without TLS gives root to anyone who reaches it. The tls option encrypts the connection but lets every client in. Only tlsverify with a CA authenticates clients."
+    nodes:
+      - { id: plain, label: "tcp://:2375", sub: "no TLS: open root API", icon: internet, col: 0, row: 0, tone: warning }
+      - { id: tls, label: "--tls", sub: "encrypted, clients not checked", icon: secret, col: 1, row: 0, tone: warning }
+      - { id: verify, label: "--tlsverify --tlscacert", sub: "clients need a cert from the CA", icon: secret, col: 2, row: 0, tone: success }
+    edges:
+      - { from: plain, to: tls }
+      - { from: tls, to: verify }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "The API on the network"
+      narration: >-
+        Sometimes the Docker daemon has to be reached from another machine. On the network, file permissions no
+        longer protect it. Certificates have to do that job.
+      visual:
+        kind: title
+        heading: "Docker Daemon Socket on TLS"
+        subheading: "Port 2376, tlsverify and client certificates"
+    - id: modes
+      title: "Three modes"
+      narration: >-
+        A plain listener on port 2375 is an open root A P I. The T L S option alone encrypts the traffic but
+        accepts any client. Only T L S verify with a certificate authority checks who is connecting.
+      visual:
+        kind: diagram
+        diagram: modes
+        steps:
+          - [plain]
+          - [tls, plain-tls]
+          - [verify, tls-verify]
+    - id: mtls
+      title: "Who holds what"
+      narration: >-
+        One certificate authority signs everything. The daemon gets a server certificate for its host name. Each
+        administrator gets a client certificate. A client without one fails in the handshake.
+      visual:
+        kind: diagram
+        diagram: mtls
+        steps:
+          - [ca]
+          - [daemon, ca-daemon]
+          - [client, ca-client, client-daemon]
+          - [nocert, nocert-daemon]
+    - id: connect
+      title: "Connect with a certificate"
+      narration: >-
+        The client names the authority, its own certificate and its key. Without them, the same request is
+        refused.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "docker --tlsverify --tlscacert=ca.pem --tlscert=cert.pem --tlskey=key.pem -H tcp://node01:2376 version --format '{{.Server.Version}}'"
+            out: "29.10.2"
+          - cmd: "curl -s https://node01:2376/version --cacert ca.pem"
+            out: "curl: (56) ... alert certificate required"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Use port 2376 with T L S verify, never 2375. Give the server certificate the names clients connect to.
+        Give each client its own certificate. And guard client keys like a root password.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "2376 with --tlsverify, never plain 2375"
+          - "Server cert: SAN and serverAuth"
+          - "Client cert: clientAuth, one per person"
+          - "A client key is a root password"
+---
+
+## Why TLS for the daemon
+
+The Unix socket is protected by file permissions, and the previous lesson kept them tight. A TCP listener has
+no file permissions. `dockerd -H tcp://0.0.0.0:2375` hands the root API to every machine that can reach the
+port, and exposed 2375 ports are found and abused by automated scans within hours.
+
+If remote access is needed, there are two sound options: **SSH** (`docker -H ssh://user@host`), which needs no
+listener at all, and **mutual TLS**, where the daemon accepts only clients that present a certificate signed by
+your CA. This lesson builds the second, the task "expose the daemon only over TLS".
+
+<KeyIdea>
+A Docker daemon on TCP must use **`--tlsverify`** with **`--tlscacert`**, **`--tlscert`** and **`--tlskey`**,
+conventionally on port **2376**. The daemon then authenticates every client by certificate. `--tls` without
+verification only encrypts. Anyone who holds a valid client key is root on that host.
+</KeyIdea>
+
+## What the pieces are
+
+<Diagram id="modes" />
+
+| Daemon flags | daemon.json keys | Result |
+|---|---|---|
+| `-H tcp://0.0.0.0:2375` | `"hosts"` | plain HTTP, no authentication; deprecated by Docker and scheduled to stop working |
+| `--tls --tlscert --tlskey` | `"tls": true`, `"tlscert"`, `"tlskey"` | encrypted; **clients are not authenticated** |
+| `--tlsverify --tlscacert --tlscert --tlskey` | `"tlsverify": true`, `"tlscacert"`, `"tlscert"`, `"tlskey"` | encrypted and **clients must present a certificate signed by the CA** |
+
+Ports are a convention: **2375** for plain HTTP, **2376** for TLS. The daemon does not enforce it, so judge a
+listener by its flags, not by its number.
+
+<Diagram id="mtls" />
+
+Three key pairs, as in every PKI you built for etcd and the API server earlier in the course:
+
+| File | Holder | Requirements |
+|---|---|---|
+| `ca.pem`, `ca-key.pem` | the CA; the key stays offline or at least root-only | signs the other two |
+| `server-cert.pem`, `server-key.pem` | the daemon | **subjectAltName** with every DNS name and IP that clients use; `extendedKeyUsage = serverAuth` |
+| `cert.pem`, `key.pem` | a client | `extendedKeyUsage = clientAuth`; one pair per person or system |
+
+On the client side, the `docker` command takes `--tlsverify --tlscacert --tlscert --tlskey -H tcp://host:2376`,
+or, more conveniently, the environment variables `DOCKER_HOST=tcp://host:2376` and `DOCKER_TLS_VERIFY=1` with
+the three files in `~/.docker/` named exactly `ca.pem`, `cert.pem` and `key.pem` (another directory is given
+with `DOCKER_CERT_PATH`).
+
+<Callout kind="warning" title="A client certificate is a root password">
+Certificate authentication does not involve the `docker` group or sudo: whoever has `cert.pem` and `key.pem`
+can instruct the daemon, from anywhere the port is reachable. There is no per-user authorization and no
+revocation list in the daemon. Issue short-lived certificates, one per client, keep keys at mode `0400`, limit
+who can reach the port with a firewall, and rotate the CA if a key leaks.
+</Callout>
+
+<DeepDive title="tls versus tlsverify on both sides, and what Docker is phasing out">
+The two options mean different things on each side.
+
+On the **daemon**: `--tls` enables TLS with the server certificate and accepts every client. `--tlsverify`
+additionally requires a client certificate that chains to `--tlscacert`.
+
+On the **client**: `--tls` verifies the server against the system's public CA pool; `--tlsverify --tlscacert`
+verifies it against your CA, which is what a private PKI needs; `--tlscert` and `--tlskey` present the client
+certificate.
+
+Docker has deprecated unauthenticated TCP connections: since version 27 the daemon refuses to start when TLS
+verification is explicitly switched off while a remote TCP address is configured, and the requirement is
+planned to become mandatory for every TCP address except `tcp://localhost`. An old habit like
+`-H tcp://0.0.0.0:2375` is therefore both a vulnerability and a configuration that stops working.
+
+Where the settings go: the listener (`-H`) is usually already on the unit's command line as `-H fd://`, so a
+second `-H tcp://...` is added there with a drop-in. The TLS options can live in `daemon.json`, as long as they
+are not also given as flags (see
+[Docker Daemon Configuration File](/certs/cks/lessons/cks-docker-daemon-configuration-file)).
+</DeepDive>
+
+## How to set it up
+
+1. **Create the CA** (key and self-signed certificate).
+2. **Create the server certificate** with the right SANs and `serverAuth`.
+3. **Create a client certificate** with `clientAuth`.
+4. **Protect the files**: keys `0400`, certificates `0444`, server files root-owned in `/etc/docker/tls`.
+5. **Configure the daemon**: TLS keys in `daemon.json`, TCP listener on the unit, validate, restart.
+6. **Verify**: the port listens, a client with certificate succeeds, a client without is refused, and no 2375
+   listener exists.
+
+## Using it
+
+The examples run on a lab node with Docker Engine started (`sudo systemctl start docker`); `openssl` is on the
+node.
+
+<Example title="Create the CA, the server and the client certificate">
+```bash
+# on node01
+sudo mkdir -p /etc/docker/tls && cd /etc/docker/tls
+
+# CA
+sudo openssl genrsa -out ca-key.pem 4096
+sudo openssl req -new -x509 -days 365 -sha256 -key ca-key.pem -subj "/CN=larkspur-docker-ca" -out ca.pem
+
+# server: names and addresses that clients will use
+sudo openssl genrsa -out server-key.pem 4096
+sudo openssl req -new -sha256 -key server-key.pem -subj "/CN=node01" -out server.csr
+printf 'subjectAltName = DNS:node01,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage = serverAuth\n' | sudo tee server.ext >/dev/null
+sudo openssl x509 -req -days 365 -sha256 -in server.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial \
+  -out server-cert.pem -extfile server.ext
+
+# client
+sudo openssl genrsa -out key.pem 4096
+sudo openssl req -new -key key.pem -subj "/CN=docker-admin" -out client.csr
+echo 'extendedKeyUsage = clientAuth' | sudo tee client.ext >/dev/null
+sudo openssl x509 -req -days 365 -sha256 -in client.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial \
+  -out cert.pem -extfile client.ext
+
+sudo rm server.csr client.csr server.ext client.ext
+sudo chmod 0400 ca-key.pem server-key.pem key.pem
+sudo chmod 0444 ca.pem server-cert.pem cert.pem
+sudo openssl x509 -in server-cert.pem -noout -ext subjectAltName,extendedKeyUsage
+# X509v3 Subject Alternative Name:
+#     DNS:node01, DNS:localhost, IP Address:127.0.0.1
+# X509v3 Extended Key Usage:
+#     TLS Web Server Authentication
+```
+
+A production CA key would carry a passphrase (`openssl genrsa -aes256`) and would not live on the Docker host.
+Add the node's IP address to the SAN list if clients connect by IP.
+</Example>
+
+<Example title="Start the daemon with tlsverify on port 2376">
+The TLS settings go into `daemon.json` next to whatever is already there:
+
+```json
+{
+  "tlsverify": true,
+  "tlscacert": "/etc/docker/tls/ca.pem",
+  "tlscert": "/etc/docker/tls/server-cert.pem",
+  "tlskey": "/etc/docker/tls/server-key.pem"
+}
+```
+
+The listener is added to the unit's command line with a drop-in. Take the `ExecStart` line that
+`systemctl cat docker` shows and append the TCP address:
+
+```bash
+systemctl cat docker | grep '^ExecStart='
+# ExecStart=/usr/local/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock ...
+sudo mkdir -p /etc/systemd/system/docker.service.d
+sudo tee /etc/systemd/system/docker.service.d/tls.conf >/dev/null <<'UNIT'
+[Service]
+ExecStart=
+ExecStart=<the existing ExecStart line> -H tcp://0.0.0.0:2376
+UNIT
+sudo dockerd --validate --config-file=/etc/docker/daemon.json
+# configuration OK
+sudo systemctl daemon-reload
+sudo systemctl restart docker
+sudo ss -ltnp | grep -E ':237[56]\b'
+# LISTEN 0 4096 *:2376 *:* users:(("dockerd",pid=4312,fd=7))
+```
+
+Replace the placeholder with the real line, keeping `-H fd://`, so that the local socket still works. Only
+2376 listens; there is no 2375.
+</Example>
+
+<Example title="Connect with and without a client certificate">
+```bash
+# on node01
+cd /etc/docker/tls
+sudo docker --tlsverify --tlscacert=ca.pem --tlscert=cert.pem --tlskey=key.pem \
+  -H tcp://127.0.0.1:2376 version --format '{{.Server.Version}}'
+# 29.10.2
+
+sudo curl -s https://127.0.0.1:2376/version --cacert ca.pem --cert cert.pem --key key.pem | head -c 60; echo
+# {"Platform":{"Name":"Docker Engine - Community"},"Version":"29.10.2",...
+
+sudo curl -sS https://127.0.0.1:2376/version --cacert ca.pem
+# curl: (56) ... tlsv13 alert certificate required
+sudo curl -sS http://127.0.0.1:2376/version
+# Client sent an HTTP request to an HTTPS server.
+```
+
+With the client certificate the API answers; without it the handshake fails; plain HTTP is not spoken at all.
+From another machine the same works with the node's name, because `node01` is in the certificate's SAN list.
+The exact wording of the curl error depends on its version.
+</Example>
+
+<Example title="Set up a client for daily use">
+```bash
+# on the administrator's machine, with ca.pem, cert.pem and key.pem copied over a secure channel
+mkdir -p ~/.docker && chmod 700 ~/.docker
+cp ca.pem cert.pem key.pem ~/.docker/ && chmod 0400 ~/.docker/key.pem
+export DOCKER_HOST=tcp://node01:2376 DOCKER_TLS_VERIFY=1
+docker info --format '{{.Name}} {{.ServerVersion}}'
+# node01 29.10.2
+```
+
+Only the client's own key pair and the CA certificate are copied. The CA key and the server key never leave
+the host that needs them.
+</Example>
+
+<Example title="Review a listener">
+```bash
+ps -ef | grep '[d]ockerd'
+# root 912 1 ... /usr/bin/dockerd -H fd:// -H tcp://0.0.0.0:2376 --tls --tlscert=/etc/docker/server-cert.pem --tlskey=/etc/docker/server-key.pem
+```
+
+Port 2376 and certificates look right, but the flag is `--tls`, not `--tlsverify`, and there is no
+`--tlscacert`: every client that can reach the port is accepted. The fix is `--tlsverify
+--tlscacert=<ca.pem>` and client certificates for the administrators.
+</Example>
+
+## Tricks
+
+<Trick title="Test like an outsider">
+The quickest proof that client authentication is on is a request **without** a certificate:
+`curl -sk https://<host>:2376/version`. An answer with a version number means the daemon is open; a handshake
+error means `tlsverify` is doing its job.
+</Trick>
+
+<Trick title="Read a certificate's purpose before blaming the daemon">
+`openssl x509 -in <cert> -noout -subject -issuer -dates -ext subjectAltName,extendedKeyUsage` answers most TLS
+problems: wrong name in the SAN list, wrong key usage (server instead of client), wrong CA, or expired.
+</Trick>
+
+## Common mistakes
+
+- **A plain listener on 2375**, "only for testing" or "only internally".
+- **`--tls` instead of `--tlsverify`**: encryption without client authentication.
+- **No SAN for the name or IP that clients use**, so that clients fail with a certificate name mismatch and
+  someone "fixes" it by disabling verification.
+- **One client certificate shared by everybody**, or client keys with open file permissions.
+- **Copying `ca-key.pem` to client machines**: whoever has it can mint new client certificates.
+- **Replacing `-H fd://` instead of adding to it**, which breaks the local socket and socket activation.
+- **TLS options as flags and in `daemon.json`** at the same time: the daemon does not start.
+- **Forgetting the firewall**: TLS decides who may talk, not who may connect.
+
+## Recap
+
+- Remote access to the daemon: prefer **SSH**; otherwise **mutual TLS** on port **2376**. Never plain **2375**.
+- Daemon: **`--tlsverify --tlscacert --tlscert --tlskey`** (or the same keys in `daemon.json`) plus
+  `-H tcp://...:2376`; `--tls` alone does not authenticate clients.
+- PKI: a CA; a **server** certificate with SANs and `serverAuth`; **client** certificates with `clientAuth`.
+- Client: the same four options, or `DOCKER_HOST` and `DOCKER_TLS_VERIFY=1` with `~/.docker/{ca,cert,key}.pem`.
+- Verify: only 2376 listens, a request with certificate works, one without fails; a client key equals root.
+
+Next, **BOM vs SBOM**: from the daemon back to the supply chain, and the question of what exactly is inside an
+image.

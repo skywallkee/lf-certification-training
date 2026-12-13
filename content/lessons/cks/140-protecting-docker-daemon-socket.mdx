@@ -1,0 +1,351 @@
+---
+id: cks-protecting-docker-daemon-socket
+section: supply-chain-security
+title: "Protecting Docker Daemon Socket"
+summary: "Whoever can write to the runtime socket controls the host. Learn to check the socket's owner, mode and group, to find Pods that mount docker.sock or containerd.sock through hostPath, to remove the mount, and to stop new ones with Pod Security and linters."
+minutes: 14
+competencies:
+  - cks/system-hardening/minimize-host-os-footprint-reduce
+  - cks/system-hardening/least-privilege-identity-access-management
+docs:
+  - title: "Kubernetes docs: Volumes (hostPath)"
+    url: https://kubernetes.io/docs/concepts/storage/volumes/#hostpath
+  - title: "Kubernetes docs: Pod Security Standards"
+    url: https://kubernetes.io/docs/concepts/security/pod-security-standards/
+  - title: "Kubernetes docs: Security Checklist"
+    url: https://kubernetes.io/docs/concepts/security/security-checklist/
+diagrams:
+  escape:
+    title: "From a mounted socket to the node"
+    caption: "A Pod that mounts the runtime socket can ask the runtime for a new container of its own design: privileged, with the host's root file system mounted. The Pod's own restrictions do not apply to that container."
+    nodes:
+      - { id: pod, label: "Pod with hostPath", sub: "mounts /var/run/docker.sock", icon: pod, col: 0, row: 0, tone: warning }
+      - { id: sock, label: "Runtime socket", sub: "the runtime's API, no questions", icon: file, col: 1, row: 0, tone: warning }
+      - { id: rt, label: "Runtime daemon", sub: "runs as root on the node", icon: process, col: 2, row: 0 }
+      - { id: evil, label: "New container", sub: "privileged, host / mounted", icon: container, col: 2, row: 1, tone: warning }
+      - { id: node, label: "Node", sub: "kubelet keys, every Pod's data", icon: node, col: 1, row: 1, tone: primary }
+    edges:
+      - { from: pod, to: sock }
+      - { from: sock, to: rt }
+      - { from: rt, to: evil }
+      - { from: evil, to: node }
+  layers:
+    title: "Three places to protect the socket"
+    caption: "On the host, file permissions and group membership decide who may use the socket. In workloads, no Pod may mount it. At admission, a policy refuses Pods that try."
+    nodes:
+      - { id: host, label: "Host", sub: "root-owned, 0660, small group", icon: node, col: 0, row: 0, tone: primary }
+      - { id: work, label: "Workloads", sub: "no hostPath to the socket", icon: pod, col: 1, row: 0, tone: primary }
+      - { id: adm, label: "Admission", sub: "Pod Security baseline or policy", icon: policy, col: 2, row: 0, tone: success }
+    edges:
+      - { from: host, to: work }
+      - { from: work, to: adm }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "A file that is a root shell"
+      narration: >-
+        The container runtime takes its orders through a socket file. Whoever can write to that file can start
+        any container on the host. This lesson shows how to protect it, on the host and in the cluster.
+      visual:
+        kind: title
+        heading: "Protecting Docker Daemon Socket"
+        subheading: "docker.sock, containerd.sock and hostPath"
+    - id: escape
+      title: "How a mount becomes an escape"
+      narration: >-
+        A Pod mounts the socket from the host. Through it, the Pod talks to the runtime daemon, which runs as
+        root. The daemon starts whatever container is requested, for example a privileged one with the host file
+        system. From there the whole node is open.
+      visual:
+        kind: diagram
+        diagram: escape
+        steps:
+          - [pod, sock, pod-sock]
+          - [rt, sock-rt]
+          - [evil, rt-evil]
+          - [node, evil-node]
+    - id: layers
+      title: "Three layers of protection"
+      narration: >-
+        On the host, the socket belongs to root and a small group. In workloads, no Pod mounts it. At admission,
+        a policy refuses any Pod that tries.
+      visual:
+        kind: diagram
+        diagram: layers
+        steps:
+          - [host]
+          - [work, host-work]
+          - [adm, work-adm]
+    - id: find
+      title: "Find the mounts"
+      narration: >-
+        One query lists every Pod with a host path volume and the path it mounts. Look for socket files and for
+        the directories that contain them.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get pods -A -o json | jq -r '.items[] | .metadata.namespace + \"/\" + .metadata.name + \" \" + (.spec.volumes[]?.hostPath.path // empty)'"
+            out: "kube-system/cilium-7xk2p /run/cilium/cgroupv2\nreports/build-agent-6c9d7f5b8-qm4zt /var/run/docker.sock"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Access to the socket is root on the host. Keep its permissions tight. Find and remove host path mounts of
+        it. And let Pod Security refuse new ones.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Socket access = root on the host"
+          - "root-owned, mode 0660, minimal group"
+          - "No hostPath to runtime sockets"
+          - "Baseline Pod Security forbids hostPath"
+---
+
+## Why the socket needs protection
+
+The Docker daemon, and containerd just the same, has no notion of "this caller may only list containers". Its
+API is offered on a Unix socket, and the file permissions of that socket are the entire access control. In
+[Securing the Docker Daemon](/certs/cks/lessons/cks-securing-the-docker-daemon) you saw what that means on a
+host: the `docker` group is root.
+
+In a cluster there is a second way to reach the socket: a Pod mounts it with a `hostPath` volume. CI agents,
+log shippers and monitoring tools ask for exactly that, and every such Pod is one compromise away from owning
+its node.
+
+<KeyIdea>
+The runtime socket is a **root API without authorization**. Protect it in three places: on the **host** (owner
+root, mode `0660`, almost nobody in the group, no TCP listener), in **workloads** (no `hostPath` mount of the
+socket or of a directory that contains it), and at **admission** (a policy that refuses such Pods).
+</KeyIdea>
+
+## What can go wrong
+
+<Diagram id="escape" />
+
+The sockets to know:
+
+| Runtime | Socket | Client |
+|---|---|---|
+| Docker Engine | `/var/run/docker.sock` (same file as `/run/docker.sock`) | `docker`, or `curl --unix-socket` |
+| containerd | `/run/containerd/containerd.sock` | `ctr`, `crictl`, `nerdctl` |
+| CRI-O | `/var/run/crio/crio.sock` | `crictl` |
+
+A process that can write to one of them can create a container with any options: `--privileged`,
+`--pid=host`, `-v /:/host`. The security context, the Pod Security level and the NetworkPolicy of the Pod that
+*holds* the socket say nothing about the container it *creates*, because that container is made by the runtime
+directly, behind the API server's back. It does not even show up as a Pod.
+
+Mounting the socket **read-only** does not help: `readOnly: true` stops the socket file from being deleted or
+replaced, but connecting to a socket and sending requests is still possible.
+
+<Callout kind="warning" title="A parent directory is the socket, too">
+A `hostPath` of `/var/run`, `/run`, `/var` or `/` contains the socket. When you search for dangerous mounts,
+look at every hostPath volume, not only at paths that end in `.sock`.
+</Callout>
+
+### On the host
+
+```bash
+ls -l /run/docker.sock /run/containerd/containerd.sock
+# srw-rw---- 1 root docker 0 ... /run/docker.sock
+# srw-rw---- 1 root root   0 ... /run/containerd/containerd.sock
+getent group docker
+# docker:x:988:
+```
+
+- **Owner `root`, mode `0660`** (or stricter). Mode `0666` gives the root API to every local user and is never
+  a fix for "permission denied".
+- **Group**: the Docker socket belongs to group `docker`; every member is root in practice. Keep the group
+  empty or minimal, and let administrators use `sudo docker ...`, which is logged. The containerd socket
+  belongs to `root:root`.
+- **No network listener** unless it is protected with mutual TLS, which the next lesson sets up. For remote
+  administration, SSH (`docker -H ssh://user@host`) reuses existing access control.
+- **Audit access**: the CIS Docker Benchmark asks for audit rules on the daemon, its socket and its
+  configuration files.
+
+### In workloads
+
+<Diagram id="layers" />
+
+A workload that wants the socket almost always wants one of three things, and each has a safer answer:
+
+| Wish | Instead |
+|---|---|
+| Build images inside the cluster | a daemonless builder (BuildKit rootless, Kaniko-style builders, Buildah), or build outside the cluster |
+| Read container logs or metrics | the kubelet's log files and metrics endpoints, or the Kubernetes API with a narrowly scoped ServiceAccount |
+| Start helper containers | create Pods or Jobs through the API, with RBAC |
+
+Where a node agent truly needs the socket (some security and monitoring agents do), it runs in its own
+namespace, on a privileged Pod Security level that only that namespace has, from a trusted image, and nothing
+else is scheduled like it.
+
+### At admission
+
+- **Pod Security Standards**: the **baseline** level forbids `hostPath` volumes altogether, and so does
+  restricted. A namespace with `pod-security.kubernetes.io/enforce: baseline` rejects any Pod that mounts the
+  socket.
+- **Policies**: a ValidatingAdmissionPolicy, Gatekeeper or Kyverno rule can forbid specific host paths where
+  hostPath cannot be banned completely.
+- **Static analysis** catches it before deployment: KubeLinter's `docker-sock` and `sensitive-host-mounts`
+  checks, and Kubesec, which subtracts points for a mounted Docker socket (see
+  [Static analysis with Kubesec and KubeLinter](/certs/cks/lessons/cks-static-analysis-with-kubesec-and-kubelinter)).
+
+<DeepDive title="Why the kubelet's nodes still have a socket nobody may touch">
+On a Kubernetes node, the kubelet itself is the legitimate client of the runtime socket: it talks CRI to
+containerd over `/run/containerd/containerd.sock`. That socket therefore must exist, and must stay
+`root:root`. `crictl` on a node needs `sudo` for exactly that reason.
+
+Docker Engine is not needed on a node at all since the dockershim was removed in Kubernetes 1.24. If a node has
+a Docker socket, either Docker was installed for another purpose (image builds, an old agent) or it was left
+over. The first question in a review is whether it can go: `systemctl disable --now docker.socket
+docker.service`.
+
+One more place where the socket hides: the **`docker.socket`** systemd unit creates the file and starts the
+daemon on the first connection. Its `SocketMode=` and `SocketGroup=` settings are where the mode and group come
+from; a `chmod` on the file lasts only until the unit restarts. Change the unit (with a drop-in), not the file.
+</DeepDive>
+
+## How to find and fix a mounted socket
+
+1. **List hostPath volumes** of all Pods and pick the ones that reach a socket.
+2. **Find the owner** of each Pod (Deployment, DaemonSet, Job), because that is what you must change.
+3. **Remove** the volume and its `volumeMounts`, or delete the workload if the task says so.
+4. **Verify** that the new Pods run without the mount.
+5. **Prevent**: enforce Pod Security `baseline` on the namespace when its other workloads allow it.
+
+## Using it
+
+<Example title="Find Pods that mount a runtime socket">
+```bash
+kubectl get pods -A -o json | jq -r '
+  .items[]
+  | select(any(.spec.volumes[]?; (.hostPath.path? // "") | test("docker\\.sock|containerd\\.sock|crio\\.sock")))
+  | .metadata.namespace + "/" + .metadata.name'
+# reports/build-agent-6c9d7f5b8-qm4zt
+```
+
+To see all hostPath volumes, including parent directories, print every path instead of filtering:
+
+```bash
+kubectl get pods -A -o json | jq -r '
+  .items[] | .metadata.namespace + "/" + .metadata.name + " " + (.spec.volumes[]?.hostPath.path // empty)'
+# kube-system/cilium-7xk2p /run/cilium/cgroupv2
+# kube-system/cilium-7xk2p /sys/fs/bpf
+# kube-system/kube-proxy-9d8kq /lib/modules
+# reports/build-agent-6c9d7f5b8-qm4zt /var/run/docker.sock
+```
+
+System components in `kube-system` mount host paths legitimately. The Pod in `reports` is the finding. The Pod
+list is illustrative.
+</Example>
+
+<Example title="Remove the mount from the Deployment">
+```bash
+kubectl -n reports get pod build-agent-6c9d7f5b8-qm4zt -o jsonpath='{.metadata.ownerReferences[0].kind}{"\n"}'
+# ReplicaSet
+kubectl -n reports get deployment build-agent -o yaml | grep -n -B2 -A6 -E 'volumeMounts|volumes:'
+```
+
+```yaml
+        volumeMounts:
+        - name: dockersock
+          mountPath: /var/run/docker.sock
+      volumes:
+      - name: dockersock
+        hostPath:
+          path: /var/run/docker.sock
+```
+
+Remove both blocks with `kubectl -n reports edit deployment build-agent`, or with a patch when you know the
+positions:
+
+```bash
+kubectl -n reports patch deployment build-agent --type=json -p='[
+  {"op":"remove","path":"/spec/template/spec/containers/0/volumeMounts/0"},
+  {"op":"remove","path":"/spec/template/spec/volumes/0"}]'
+kubectl -n reports rollout status deployment build-agent
+kubectl -n reports get pods -l app=build-agent -o jsonpath='{.items[*].spec.volumes[*].hostPath.path}'
+# (empty)
+```
+
+The volume and its mount go together: removing only one of them makes the Deployment invalid. A bare Pod cannot
+be changed this way, because a Pod's volumes are immutable: save its manifest, delete the Pod, remove the mount
+and create it again.
+</Example>
+
+<Example title="Stop it from coming back">
+```bash
+kubectl label namespace reports pod-security.kubernetes.io/enforce=baseline --dry-run=server --overwrite
+# namespace/reports labeled (server dry run)
+kubectl label namespace reports pod-security.kubernetes.io/enforce=baseline --overwrite
+```
+
+The dry run prints warnings for existing Pods that would violate the level; none here, now that the mount is
+gone. Test it:
+
+```bash
+kubectl -n reports run sock-test --image=busybox:1.37 --restart=Never --overrides='
+{"spec":{"containers":[{"name":"sock-test","image":"busybox:1.37","command":["sleep","300"],
+"volumeMounts":[{"name":"s","mountPath":"/var/run/docker.sock"}]}],
+"volumes":[{"name":"s","hostPath":{"path":"/var/run/docker.sock"}}]}}'
+# Error from server (Forbidden): pods "sock-test" is forbidden: violates PodSecurity "baseline:latest":
+# hostPath volumes (volume "s")
+```
+</Example>
+
+<Example title="Check the socket on a node">
+```bash
+# on node01
+ls -l /run/docker.sock /run/containerd/containerd.sock 2>/dev/null
+getent group docker
+systemctl cat docker.socket 2>/dev/null | grep -E 'ListenStream|SocketMode|SocketGroup'
+# ListenStream=/run/docker.sock
+# SocketMode=0660
+# SocketGroup=docker
+sudo ss -ltnp | grep -E ':(2375|2376)\b' || echo "no TCP listener"
+```
+
+Findings would be: a mode wider than `0660`, members in the `docker` group who are not administrators, or a
+listener on 2375. If Docker is not needed on the node, `sudo systemctl disable --now docker.socket
+docker.service` removes the socket altogether.
+</Example>
+
+## Tricks
+
+<Trick title="Search the manifests, too">
+`grep -rn -E 'docker\.sock|containerd\.sock|hostPath' <dir>` over a directory of manifests finds the mounts
+before they are applied; `kube-linter lint <dir>` reports them as `docker-sock` or `sensitive-host-mounts`.
+</Trick>
+
+<Trick title="Prove the danger with one request">
+Inside a Pod that has the Docker socket, `curl --unix-socket /var/run/docker.sock http://localhost/version`
+answers with the daemon's version. If that works, so does creating a container. No Docker client is needed in
+the image, which is why "there is no docker binary in that Pod" is not a defence.
+</Trick>
+
+## Common mistakes
+
+- **`chmod 666` on the socket** to fix a permission error.
+- **Adding service accounts or developers to the `docker` group** for convenience.
+- **Believing `readOnly: true` on the mount** protects the socket.
+- **Searching only for `docker.sock`** and missing `containerd.sock`, `crio.sock` or a mounted parent
+  directory.
+- **Removing the volume but not the volumeMount** (or the reverse), so that the rollout fails.
+- **Editing the Pod instead of its controller**, which simply recreates the old Pod.
+- **Enforcing `baseline` on `kube-system`**, where node components need host access.
+
+## Recap
+
+- The runtime socket (`docker.sock`, `containerd.sock`, `crio.sock`) is a **root API**; file permissions are
+  its only access control.
+- **Host**: `root`-owned, mode `0660`, empty or minimal `docker` group, no unprotected TCP listener; switch
+  Docker off where it is not needed.
+- **Workloads**: no `hostPath` to the socket or to a directory that contains it; read-only does not help.
+- **Find** with `kubectl get pods -A -o json | jq` over `.spec.volumes[].hostPath.path`; **fix** the owning
+  controller by removing volume and volumeMount.
+- **Prevent** with Pod Security `baseline` (forbids hostPath), admission policies and linters.
+
+Next, **Docker Daemon Socket on TLS**: when the daemon must be reachable over the network, certificates decide
+who gets in.
