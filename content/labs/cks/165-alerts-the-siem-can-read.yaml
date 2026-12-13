@@ -1,0 +1,164 @@
+id: cks-falco-config-alerts-siem
+title: "Alerts the SIEM can read"
+summary: "Larkspur's log shipper wants Falco's alerts as JSON lines in a file, the security team has its own rules file to load, and nobody wants NOTICE noise. Change Falco's configuration with drop-in files, not falco.yaml, and keep the stock rules loaded."
+lessons: [cks-falco-configuration-file]
+competencies:
+  - cks/monitoring-logging-runtime-security/perform-behavioral-analytics-detect-malicious
+  - cks/monitoring-logging-runtime-security/detect-threats-physical-infrastructure-apps
+type: build
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+    version: latest
+images: [busybox:1.37]
+docs:
+  - title: "Falco docs: Falco configuration options"
+    url: https://falco.org/docs/concepts/configuration/
+  - title: "Falco docs: Falco outputs (file, JSON)"
+    url: https://falco.org/docs/concepts/outputs/channels/
+
+scenario: |
+  Falco runs on `controlplane` (unit `falco-modern-bpf`). Its main configuration `/etc/falco/falco.yaml` stays
+  as shipped: Larkspur changes Falco only through drop-in files in `/etc/falco/config.d/`. The security team's
+  rules are in `/home/candidate/team-rules.yaml` on `controlplane`; keep a copy in `/opt/falco-rules/`, since the
+  service may not read home directories.
+
+  In namespace `shop`, the Deployment `snoop` reads `/etc/shadow`, `badge` reads `/etc/hostname` and `clock`
+  runs `date`, each every few seconds. From the workstation, `ssh controlplane` and use `sudo`. The nodes have no
+  `jq`; the workstation does.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+
+setup: |
+  until kubectl -n shop get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl -n shop create deployment snoop --image=busybox:1.37 -- sh -c 'while true; do cat /etc/shadow >/dev/null; sleep 3; done'
+  kubectl -n shop create deployment badge --image=busybox:1.37 -- sh -c 'while true; do cat /etc/hostname >/dev/null; sleep 3; done'
+  kubectl -n shop create deployment clock --image=busybox:1.37 -- sh -c 'while true; do date >/dev/null; sleep 3; done'
+  kubectl -n shop rollout status deployment --timeout=180s
+  ssh controlplane 'cat > /home/candidate/team-rules.yaml && chown candidate: /home/candidate/team-rules.yaml' <<'RULES'
+  # Larkspur security team rules
+  - rule: Larkspur hostname read
+    desc: Something in the shop reads /etc/hostname (badge reader test)
+    condition: evt.type in (open, openat, openat2) and fd.name = /etc/hostname and container and k8s.ns.name = "shop"
+    output: Larkspur hostname read | pod=%k8s.pod.name command=%proc.cmdline
+    priority: WARNING
+    tags: [larkspur]
+
+  - rule: Larkspur date run
+    desc: date ran in a shop container (noisy, informational)
+    condition: evt.type in (execve, execveat) and proc.name = date and container and k8s.ns.name = "shop"
+    output: Larkspur date run | pod=%k8s.pod.name
+    priority: NOTICE
+    tags: [larkspur]
+  RULES
+  ssh controlplane 'sha256sum /etc/falco/falco.yaml > /var/lib/lfct-falco-yaml.sum; systemctl start falco'
+
+tasks:
+  - id: json-file
+    title: JSON lines in a file
+    weight: 35
+    goal: |
+      Make Falco write every alert as one JSON object per line to `/var/log/falco/alerts.json`, with a drop-in in
+      `/etc/falco/config.d/`. The journal may keep getting alerts too.
+    hints:
+      - "Two settings: `json_output: true` and a `file_output` block with `enabled: true` and `filename`."
+      - "The unit is sandboxed (`ProtectSystem=full`, `PrivateTmp=true`); `/var/log` is writable, but Falco does not create parent directories: `sudo mkdir -p /var/log/falco`."
+      - "Restart Falco and read a line from the workstation: `ssh controlplane sudo tail -1 /var/log/falco/alerts.json | jq .`"
+    checks:
+      - id: falco-yaml-untouched
+        guard: true
+        description: /etc/falco/falco.yaml is unchanged
+        script: |
+          ssh controlplane 'sha256sum -c --quiet /var/lib/lfct-falco-yaml.sum' || { echo "/etc/falco/falco.yaml was changed: use /etc/falco/config.d/"; exit 1; }
+      - id: json-alerts
+        description: /var/log/falco/alerts.json holds JSON alerts for /etc/shadow
+        wait: 90s
+        script: |
+          ssh controlplane 'systemctl is-active --quiet falco-modern-bpf' || { echo "Falco is not running"; exit 1; }
+          ssh controlplane 'test -s /var/log/falco/alerts.json' || { echo "/var/log/falco/alerts.json is missing or empty"; exit 1; }
+          ssh controlplane 'tail -20 /var/log/falco/alerts.json' | jq -se 'length > 0 and all(.rule and .priority and .output_fields)' >/dev/null || { echo "the last lines of alerts.json are not JSON alerts"; exit 1; }
+          ssh controlplane 'cat /var/log/falco/alerts.json' | jq -e 'select(.output_fields["fd.name"] == "/etc/shadow")' >/dev/null || { echo "no JSON alert for /etc/shadow yet"; exit 1; }
+
+  - id: team-rules
+    title: The team's rules, next to the stock ones
+    weight: 35
+    goal: |
+      Load the security team's rules from `/opt/falco-rules/team-rules.yaml`, through a drop-in. The stock rules
+      in `/etc/falco/falco_rules.yaml` must stay loaded.
+    hints:
+      - "`rules_files` is a list; in a drop-in, Falco's default merge strategy adds your entries to the defaults."
+      - "`sudo mkdir -p /opt/falco-rules && sudo cp ~/team-rules.yaml /opt/falco-rules/`, then a drop-in with `rules_files: [/opt/falco-rules/team-rules.yaml]`."
+      - "After a restart, the file should get both `Larkspur hostname read` and `Read sensitive file untrusted` alerts."
+    checks:
+      - id: both-rule-sets
+        description: alerts.json has alerts from the team's rule and from the stock rules
+        wait: 90s
+        script: |
+          a=$(ssh controlplane 'tail -200 /var/log/falco/alerts.json 2>/dev/null' || true)
+          [ -n "$a" ] || { echo "/var/log/falco/alerts.json is missing or empty"; exit 1; }
+          echo "$a" | jq -e 'select(.rule == "Larkspur hostname read")' >/dev/null 2>&1 || { echo "no 'Larkspur hostname read' alert in the last 200 lines"; exit 1; }
+          echo "$a" | jq -e 'select(.output_fields["fd.name"] == "/etc/shadow")' >/dev/null 2>&1 || { echo "no alert from the stock rules in the last 200 lines: are they still loaded?"; exit 1; }
+          ssh controlplane 'test -f /opt/falco-rules/team-rules.yaml' || { echo "no /opt/falco-rules/team-rules.yaml"; exit 1; }
+
+  - id: warning-up
+    title: WARNING and above only
+    weight: 30
+    goal: |
+      Make Falco skip rules below `WARNING`, again with a drop-in: `Larkspur date run` (`NOTICE`) must stop
+      appearing, the `WARNING` rules keep firing.
+    hints:
+      - "One scalar setting sets the minimum rule priority Falco loads."
+      - "`priority: warning`"
+      - "After the restart, the newest lines of alerts.json should have no `Notice` priority."
+    checks:
+      - id: no-notice
+        description: The newest 40 alerts include a WARNING and no NOTICE
+        wait: 90s
+        script: |
+          a=$(ssh controlplane 'tail -40 /var/log/falco/alerts.json 2>/dev/null' || true)
+          [ -n "$a" ] || { echo "/var/log/falco/alerts.json is missing or empty"; exit 1; }
+          echo "$a" | jq -e 'select(.priority == "Warning")' >/dev/null 2>&1 || { echo "no Warning alert among the newest 40"; exit 1; }
+          if echo "$a" | jq -e 'select(.priority == "Notice" or .priority == "Informational" or .priority == "Debug")' >/dev/null 2>&1; then echo "the newest alerts still include ones below WARNING"; exit 1; fi
+          ssh controlplane 'grep -rqsE "^priority:\s*(warning|WARNING)" /etc/falco/config.d/' || { echo "no drop-in sets priority: warning"; exit 1; }
+
+solution: |
+  ssh controlplane 'sudo mkdir -p /var/log/falco /opt/falco-rules /etc/falco/config.d && sudo cp /home/candidate/team-rules.yaml /opt/falco-rules/'
+  ssh controlplane 'sudo tee /etc/falco/config.d/50-larkspur.yaml >/dev/null' <<'CFG'
+  json_output: true
+  priority: warning
+  file_output:
+    enabled: true
+    keep_alive: false
+    filename: /var/log/falco/alerts.json
+  rules_files:
+    - /opt/falco-rules/team-rules.yaml
+  CFG
+  ssh controlplane 'sudo systemctl restart falco'
+  sleep 45
+
+wrong:
+  - title: falco.yaml edited instead of a drop-in
+    fails: falco-yaml-untouched
+    script: |
+      ssh controlplane 'echo "# json_output wanted by the SIEM team" | sudo tee -a /etc/falco/falco.yaml >/dev/null && sudo systemctl restart falco'
+  - title: Everything but the priority
+    fails: no-notice
+    script: |
+      ssh controlplane 'sudo mkdir -p /var/log/falco /opt/falco-rules /etc/falco/config.d && sudo cp /home/candidate/team-rules.yaml /opt/falco-rules/'
+      ssh controlplane 'sudo tee /etc/falco/config.d/50-larkspur.yaml >/dev/null' <<'CFG'
+      json_output: true
+      file_output:
+        enabled: true
+        keep_alive: false
+        filename: /var/log/falco/alerts.json
+      rules_files:
+        - /opt/falco-rules/team-rules.yaml
+      CFG
+      ssh controlplane 'sudo systemctl restart falco'
+      sleep 30

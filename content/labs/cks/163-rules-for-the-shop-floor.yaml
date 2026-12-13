@@ -1,0 +1,165 @@
+id: cks-custom-falco-rules-shop-floor
+title: "Rules for the shop floor"
+summary: "The shop team wants Falco to flag shells in its containers, and the nightly backup keeps setting off the stock sensitive-file rule. Write a list, a macro and a rule of your own, and quiet the backup with an override instead of editing Falco's stock rules."
+lessons: [cks-writing-custom-falco-rules-and-macros]
+competencies:
+  - cks/monitoring-logging-runtime-security/perform-behavioral-analytics-detect-malicious
+  - cks/monitoring-logging-runtime-security/detect-threats-physical-infrastructure-apps
+type: build
+level: 3
+minutes: 30
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+    version: latest
+images: [busybox:1.37]
+docs:
+  - title: "Falco docs: Rules basic elements"
+    url: https://falco.org/docs/concepts/rules/basic-elements/
+  - title: "Falco docs: Overriding rules"
+    url: https://falco.org/docs/concepts/rules/overriding/
+
+scenario: |
+  Falco runs on `controlplane` (unit `falco-modern-bpf`, alerts in its journal). Larkspur keeps its own rules in
+  `/etc/falco/falco_rules.local.yaml`; `/etc/falco/falco_rules.yaml` holds the stock rules and must not change.
+
+  In namespace `shop`, the Deployment `storefront` runs, and the team often opens shells in it. In namespace
+  `backup`, the Deployment `nightly` copies `/etc/shadow` into its archive every few seconds (a test of the
+  backup tooling), and so does the Deployment `snoop` in `shop`, which nobody can explain. From the workstation,
+  `ssh controlplane` and use `sudo`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: backup }
+
+setup: |
+  until kubectl -n shop get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl -n shop create deployment storefront --image=busybox:1.37 -- sleep 1d
+  kubectl -n shop create deployment snoop --image=busybox:1.37 -- sh -c 'while true; do cat /etc/shadow >/dev/null; sleep 3; done'
+  kubectl -n backup create deployment nightly --image=busybox:1.37 -- sh -c 'while true; do cat /etc/shadow >/dev/null; sleep 3; done'
+  kubectl -n shop rollout status deployment --timeout=180s
+  kubectl -n backup rollout status deployment --timeout=180s
+  ssh controlplane 'printf "# Larkspur local rules\n" > /etc/falco/falco_rules.local.yaml
+    sha256sum /etc/falco/falco_rules.yaml > /var/lib/lfct-falco-rules.sum
+    systemctl start falco'
+
+tasks:
+  - id: shell-rule
+    title: A rule for shells in shop
+    weight: 50
+    goal: |
+      In `/etc/falco/falco_rules.local.yaml`, define:
+
+      - a list `larkspur_shells` with `sh`, `bash`, `ash` and `dash`;
+      - a macro `in_shop_namespace` that is true for events in namespace `shop`;
+      - a rule `Shell in a shop container`, priority `WARNING`, that fires when one of those shells starts in a
+        container in `shop` and uses the list and the macro. Its output starts with `Shell in shop container` and
+        includes `pod=%k8s.pod.name` and `ns=%k8s.ns.name`.
+
+      A shell started in any other namespace must not set it off.
+    hints:
+      - "A list is `- list: larkspur_shells` with `items: [...]`; a macro is `- macro: in_shop_namespace` with `condition: (k8s.ns.name = \"shop\")`."
+      - "The stock macro `spawned_process` matches process starts, and `container` matches events in containers. `proc.name in (larkspur_shells)` uses the list."
+      - "`sudo falco -V /etc/falco/falco_rules.yaml -V /etc/falco/falco_rules.local.yaml`, then `sudo systemctl restart falco` and try `kubectl -n shop exec deploy/storefront -- sh -c true`."
+    checks:
+      - id: shell-alert
+        description: A shell in shop/storefront raises "Shell in shop container", a shell in backup does not
+        wait: 120s
+        script: |
+          f=/etc/falco/falco_rules.local.yaml
+          ssh controlplane "grep -q '^- list: larkspur_shells' $f && grep -q '^- macro: in_shop_namespace' $f && grep -q '^- rule: Shell in a shop container' $f" || { echo "the list, the macro or the rule is missing from $f"; exit 1; }
+          ssh controlplane 'systemctl is-active --quiet falco-modern-bpf' || { echo "Falco is not running"; exit 1; }
+          start=$(date +%s)
+          kubectl -n shop exec deploy/storefront -- sh -c true
+          kubectl -n backup exec deploy/nightly -- sh -c true
+          sleep 3
+          log=$(ssh controlplane "journalctl -u falco-modern-bpf --no-pager --since @$((start - 1)) | grep 'Shell in shop container' || true")
+          echo "$log" | grep 'Shell in shop container' | grep -q 'ns=shop' || { echo "no 'Shell in shop container' alert with ns=shop for a shell in storefront"; exit 1; }
+          if echo "$log" | grep 'Shell in shop container' | grep -q 'ns=backup'; then echo "a shell in backup raised the shop rule"; exit 1; fi
+          ssh controlplane "grep -A8 '^- rule: Shell in a shop container' $f" | grep -qiE '^\s*priority:\s*WARNING' || { echo "the rule's priority is not WARNING"; exit 1; }
+
+  - id: backup-quiet
+    title: Quiet the backup, not the snoop
+    weight: 50
+    goal: |
+      Stop the stock rule `Read sensitive file untrusted` from firing for namespace `backup`, with an override in
+      `/etc/falco/falco_rules.local.yaml`. It must keep firing for `shop/snoop`, and `/etc/falco/falco_rules.yaml`
+      stays as it is.
+    hints:
+      - "A rule with the same name in a later file can change a stock rule; `override:` says how (`append` or `replace`) for each key."
+      - "Append to the condition: `condition: and not k8s.ns.name = \"backup\"` with `override: {condition: append}`."
+      - "Falco reloads when a rules file changes; `sudo systemctl restart falco` is quicker to trust. Then `journalctl -u falco-modern-bpf --since '1 minute ago' | grep nightly` should stay empty."
+    checks:
+      - id: stock-untouched
+        guard: true
+        description: /etc/falco/falco_rules.yaml is unchanged
+        script: |
+          ssh controlplane 'sha256sum -c --quiet /var/lib/lfct-falco-rules.sum' || { echo "/etc/falco/falco_rules.yaml was changed"; exit 1; }
+      - id: backup-silenced
+        description: In the last 45 seconds Falco reported /etc/shadow reads in shop but none in backup
+        wait: 120s
+        script: |
+          ssh controlplane 'systemctl is-active --quiet falco-modern-bpf' || { echo "Falco is not running"; exit 1; }
+          log=$(ssh controlplane "journalctl -u falco-modern-bpf --no-pager --since '45 seconds ago' | grep -F /etc/shadow || true")
+          echo "$log" | grep -q 'snoop-' || { echo "no /etc/shadow alert for shop/snoop in the last 45 seconds"; exit 1; }
+          if echo "$log" | grep -q 'nightly-'; then echo "Falco still reports /etc/shadow reads by backup/nightly"; exit 1; fi
+          ssh controlplane "grep -q '^- rule: Read sensitive file untrusted' /etc/falco/falco_rules.local.yaml" || { echo "no override of Read sensitive file untrusted in the local file"; exit 1; }
+
+solution: |
+  ssh controlplane 'sudo tee -a /etc/falco/falco_rules.local.yaml >/dev/null' <<'RULES'
+  - list: larkspur_shells
+    items: [sh, bash, ash, dash]
+
+  - macro: in_shop_namespace
+    condition: (k8s.ns.name = "shop")
+
+  - rule: Shell in a shop container
+    desc: A shell started in a container of the shop namespace
+    condition: spawned_process and container and in_shop_namespace and proc.name in (larkspur_shells)
+    output: Shell in shop container | user=%user.name command=%proc.cmdline parent=%proc.pname pod=%k8s.pod.name ns=%k8s.ns.name
+    priority: WARNING
+
+  - rule: Read sensitive file untrusted
+    condition: and not k8s.ns.name = "backup"
+    override:
+      condition: append
+  RULES
+  ssh controlplane 'sudo falco -V /etc/falco/falco_rules.yaml -V /etc/falco/falco_rules.local.yaml && sudo systemctl restart falco'
+  sleep 60
+
+wrong:
+  - title: The rule without the namespace macro
+    fails: shell-alert
+    script: |
+      ssh controlplane 'sudo tee -a /etc/falco/falco_rules.local.yaml >/dev/null' <<'RULES'
+      - list: larkspur_shells
+        items: [sh, bash, ash, dash]
+      - macro: in_shop_namespace
+        condition: (k8s.ns.name = "shop")
+      - rule: Shell in a shop container
+        desc: Any shell in a container
+        condition: spawned_process and container and proc.name in (larkspur_shells)
+        output: Shell in shop container | command=%proc.cmdline pod=%k8s.pod.name ns=%k8s.ns.name
+        priority: WARNING
+      RULES
+      ssh controlplane 'sudo systemctl restart falco'
+  - title: The stock rule edited in place
+    fails: stock-untouched
+    script: |
+      ssh controlplane 'sudo sed -i "0,/^- rule: Read sensitive file untrusted/s//# edited\n&/" /etc/falco/falco_rules.yaml; sudo systemctl restart falco'
+  - title: The whole namespace check dropped (snoop silenced too)
+    fails: backup-silenced
+    script: |
+      ssh controlplane 'sudo tee -a /etc/falco/falco_rules.local.yaml >/dev/null' <<'RULES'
+      - rule: Read sensitive file untrusted
+        condition: and not container
+        override:
+          condition: append
+      RULES
+      ssh controlplane 'sudo systemctl restart falco'
