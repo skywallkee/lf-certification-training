@@ -1,0 +1,369 @@
+---
+id: cks-configure-api-server
+section: cluster-setup
+title: "Configure API Server"
+summary: "Change kube-apiserver flags on a kubeadm cluster without locking yourself out: back up the static Pod manifest, edit it, watch the kubelet restart the Pod, find the cause when it does not come back, and fix insecure flags."
+minutes: 16
+competencies:
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+  - cks/cluster-hardening/restrict-access-kubernetes-api
+docs:
+  - title: "Kubernetes docs: kube-apiserver reference"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
+  - title: "Kubernetes docs: Create static Pods"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/static-pod/
+  - title: "Kubernetes docs: Customizing components with the kubeadm API"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/control-plane-flags/
+  - title: "Kubernetes docs: Debugging Kubernetes nodes with crictl"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/
+diagrams:
+  edit-loop:
+    title: "What happens when you save the manifest"
+    caption: "The kubelet watches the manifests directory. A changed file means: stop the old container, start a new one with the new flags. kubectl is blind until the new one is ready."
+    nodes:
+      - { id: backup, label: "1. Back up", sub: "outside manifests/", icon: file, col: 0, row: 0 }
+      - { id: edit, label: "2. Edit and save", sub: "kube-apiserver.yaml", icon: config, col: 1, row: 0, tone: primary }
+      - { id: kubelet, label: "3. kubelet notices", sub: "recreates the Pod", icon: node, col: 2, row: 0 }
+      - { id: up, label: "4a. Running", sub: "kubectl answers again", icon: control-plane, col: 2, row: 1, tone: success }
+      - { id: down, label: "4b. Not running", sub: "crictl ps -a, crictl logs", icon: container, col: 1, row: 1, tone: warning }
+      - { id: restore, label: "5. Fix or restore", sub: "copy the backup back", icon: file, col: 0, row: 1 }
+    edges:
+      - { from: backup, to: edit }
+      - { from: edit, to: kubelet }
+      - { from: kubelet, to: up }
+      - { from: kubelet, to: down }
+      - { from: down, to: restore }
+      - { from: restore, to: edit, dashed: true }
+  three-parts:
+    title: "A flag that names a file needs three parts"
+    caption: "The API server runs in a container. A path in a flag must exist inside it, so the file's directory needs a hostPath volume and a mount."
+    nodes:
+      - { id: flag, label: "Flag", sub: "--audit-policy-file=/etc/...", icon: config, col: 0, row: 0, tone: primary }
+      - { id: mount, label: "volumeMounts", sub: "path in the container", icon: container, col: 1, row: 0 }
+      - { id: volume, label: "volumes: hostPath", sub: "path on the node", icon: volume, col: 2, row: 0 }
+      - { id: file, label: "File on the node", sub: "must exist first", icon: file, col: 2, row: 1, tone: success }
+    edges:
+      - { from: flag, to: mount }
+      - { from: mount, to: volume }
+      - { from: volume, to: file }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Editing the door while standing in it"
+      narration: >-
+        Changing an API server flag is the most common task in this exam, and the easiest one to get badly wrong. A typo
+        does not give you an error message. It gives you a cluster that no longer answers. This lesson is about making
+        such changes safely, and about finding your way back.
+      visual:
+        kind: title
+        heading: "Configure API Server"
+        subheading: "Change flags without lockout"
+    - id: loop
+      title: "The edit loop"
+      narration: >-
+        First copy the manifest to a place outside the manifests directory. Then edit and save it. The kubelet notices
+        the change and recreates the Pod. Either the API server comes back and kubectl answers again. Or it does not, and
+        then the container runtime tells you why. Fix the line, or copy the backup back.
+      visual:
+        kind: diagram
+        diagram: edit-loop
+        steps:
+          - [backup]
+          - [edit, backup-edit]
+          - [kubelet, edit-kubelet]
+          - [up, kubelet-up]
+          - [down, kubelet-down]
+          - [restore, down-restore, restore-edit]
+    - id: change
+      title: "Make a change"
+      narration: >-
+        Back up the manifest into the home directory. Add the profiling flag with sed, or with an editor. Then watch the
+        container list until a new API server container is running.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml ~/kube-apiserver.yaml.bak"
+            out: ""
+          - cmd: "sudo sed -i '/- kube-apiserver$/a\\    - --profiling=false' /etc/kubernetes/manifests/kube-apiserver.yaml"
+            out: ""
+          - cmd: "watch -n 2 'sudo crictl ps --name kube-apiserver'"
+            out: "CONTAINER      IMAGE          CREATED          STATE    NAME            ATTEMPT  POD\n3f1c2a9d7b6e4  a1b2c3d4e5f6a  12 seconds ago   Running  kube-apiserver  0        kube-apiserver-controlplane"
+    - id: broken
+      title: "When it does not come back"
+      narration: >-
+        If kubectl only says connection refused, stop using kubectl. List all containers, including the exited ones. Read
+        the log of the last API server container. The final lines name the bad flag or the missing file.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get nodes"
+            out: "The connection to the server 172.18.0.2:6443 was refused - did you specify the right host or port?"
+          - cmd: "sudo crictl ps -a --name kube-apiserver"
+            out: "CONTAINER      IMAGE          CREATED         STATE   NAME            ATTEMPT  POD\n9c8b7a6d5e4f3  a1b2c3d4e5f6a  20 seconds ago  Exited  kube-apiserver  3        kube-apiserver-controlplane"
+          - cmd: "sudo crictl logs 9c8b7a6d5e4f3 2>&1 | tail -n 2"
+            out: "Error: unknown flag: --profilling"
+    - id: parts
+      title: "Flags that name files"
+      narration: >-
+        Some flags point to a file, such as an audit policy or an encryption configuration. The API server runs in a
+        container, so that path must exist inside the container. That takes a volume mount, a host path volume, and the
+        file itself on the node. Miss one of them, and the API server fails to start.
+      visual:
+        kind: diagram
+        diagram: three-parts
+        steps:
+          - [flag]
+          - [flag]
+          - [mount, volume, file, flag-mount, mount-volume, volume-file]
+          - [mount, volume, file]
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Back up the manifest outside the manifests directory. Change one thing at a time. Wait for the new container
+        before you go on. When the API is down, use crictl and the Pod logs on the node. And verify the result on the
+        running process, not in the file.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Backup goes outside /etc/kubernetes/manifests"
+          - "One change, then wait for Running"
+          - "API down: crictl ps -a, crictl logs"
+          - "File flags need mount + volume + file"
+          - "Verify with ps or kube-bench"
+---
+
+## Why this needs its own lesson
+
+Almost every control-plane task in the CKS exam ends the same way: "edit `/etc/kubernetes/manifests/kube-apiserver.yaml`".
+Add an audit policy, enable an admission plugin, turn off profiling, set a TLS version, point at an encryption
+configuration. The edit itself is one line. The risk is everything around it: the API server is the thing `kubectl`
+talks to, so when your edit breaks it, your usual tools go silent and the clock keeps running. Candidates lose more
+points to a dead API server than to any hard topic.
+
+This lesson gives you a routine for changing flags and a routine for recovering. Both come back in nearly every lesson
+that follows.
+
+<KeyIdea>
+The API server on a kubeadm cluster is a **static Pod**: the kubelet runs whatever is in
+`/etc/kubernetes/manifests/kube-apiserver.yaml` and restarts it whenever the file changes. There is no "apply" and no
+validation. **Back up first, change one thing, wait for it to come back, and know how to read the container's logs
+without kubectl.**
+</KeyIdea>
+
+## What happens when you save the file
+
+<Diagram id="edit-loop" />
+
+1. The **kubelet** watches `/etc/kubernetes/manifests`. When the file's content changes it stops the running
+   `kube-apiserver` container and starts a new one from the new manifest. Nothing else is involved: not the scheduler,
+   not the API (which is the thing being restarted).
+2. For 20 to 60 seconds **kubectl fails** with `connection refused`. That is normal.
+3. If the new container starts and passes its probes, `kubectl` works again and the **mirror Pod**
+   `kube-apiserver-controlplane` in `kube-system` shows the new flags.
+4. If the manifest is **not valid YAML** or not a valid Pod, the kubelet cannot create a Pod at all: no container
+   appears, and the reason is in the kubelet's journal.
+5. If the Pod is created but the **API server exits** (unknown flag, missing file, bad value), the kubelet restarts it
+   with growing back-off, and the reason is in the container's log.
+
+| Symptom | Where to look | Typical cause |
+|---------|--------------|---------------|
+| No `kube-apiserver` container at all in `crictl ps -a` | `sudo journalctl -u kubelet --since -5min \| grep -i apiserver` | YAML syntax or indentation, tabs, a duplicate key |
+| Container `Exited`, attempt count rising | `sudo crictl logs <id>` or `/var/log/pods/kube-system_kube-apiserver-*/kube-apiserver/*.log` | `unknown flag`, invalid value, a file that does not exist in the container |
+| Container `Running`, kubectl still refused after a minute | Same log | Cannot reach etcd, wrong certificate paths, wrong `--etcd-servers` |
+| kubectl works, flag has no effect | `ps -ef \| grep kube-apiserver` | You edited a copy, or the flag appears twice and the last one wins |
+
+<Callout kind="warning" title="Never keep the backup inside the manifests directory">
+The kubelet treats **every** file in `/etc/kubernetes/manifests` as a static Pod manifest, whatever its name.
+`kube-apiserver.yaml.bak` or `kube-apiserver.yaml.orig` there means two API server Pods fighting over port 6443. Put
+backups in your home directory or `/tmp`. Editors can leave swap or backup files too; `ls -la /etc/kubernetes/manifests`
+after editing should show only the four `.yaml` files.
+</Callout>
+
+## How to add a flag that names a file
+
+<Diagram id="three-parts" />
+
+The API server runs in a container that sees only what the manifest mounts: by default `/etc/kubernetes/pki`, the CA
+certificate directories and little else. A flag such as `--audit-policy-file=/etc/kubernetes/audit/policy.yaml` needs
+three matching parts in the manifest, plus the file itself:
+
+```yaml
+spec:
+  containers:
+  - command:
+    - kube-apiserver
+    - --audit-policy-file=/etc/kubernetes/audit/policy.yaml     # 1. the flag
+    volumeMounts:
+    - name: audit                                               # 2. the mount (path inside the container)
+      mountPath: /etc/kubernetes/audit
+      readOnly: true
+  volumes:
+  - name: audit                                                 # 3. the volume (path on the node)
+    hostPath:
+      path: /etc/kubernetes/audit
+      type: DirectoryOrCreate
+```
+
+Files under `/etc/kubernetes/pki` need no new mount, which is why exam tasks often place certificates there. A log
+file the API server **writes** (an audit log) needs a mount without `readOnly`. Lessons 30 and 31 use this pattern for
+real.
+
+<DeepDive title="Making the change survive a kubeadm upgrade">
+`kubeadm upgrade apply` regenerates the static Pod manifests from the cluster's stored configuration, the
+`ClusterConfiguration` in the `kubeadm-config` ConfigMap. Flags you added by hand to the manifest are **lost** at the
+next upgrade unless they are also recorded there:
+
+```yaml
+# kubectl -n kube-system edit configmap kubeadm-config   (inside data.ClusterConfiguration)
+apiServer:
+  extraArgs:
+  - name: profiling
+    value: "false"
+  extraVolumes:
+  - name: audit
+    hostPath: /etc/kubernetes/audit
+    mountPath: /etc/kubernetes/audit
+    readOnly: true
+    pathType: DirectoryOrCreate
+```
+
+`sudo kubeadm init phase control-plane apiserver --config <file>` can regenerate just the API server manifest from a
+configuration file. In the exam, edit the manifest directly: it is faster and it is what the tasks check. On a cluster
+you operate, record the change in the kubeadm configuration as well, and compare the manifest after every upgrade.
+</DeepDive>
+
+## Using it
+
+<Example title="The safe edit routine: turn off profiling">
+```bash
+ssh controlplane
+sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml ~/kube-apiserver.yaml.bak   # 1. backup, outside manifests/
+
+sudo vim /etc/kubernetes/manifests/kube-apiserver.yaml                            # 2. one change
+#     - kube-apiserver
+#     - --profiling=false          <- same indentation as the other flags, spaces only
+
+watch -n 2 'sudo crictl ps --name kube-apiserver'                                 # 3. wait for a new Running container
+# CONTAINER      IMAGE          CREATED          STATE    NAME            ATTEMPT  POD
+# 3f1c2a9d7b6e4  a1b2c3d4e5f6a  12 seconds ago   Running  kube-apiserver  0        kube-apiserver-controlplane
+
+kubectl get nodes                                                                 # 4. the API answers
+ps -ef | grep -o '[k]ube-apiserver.*' | tr ' ' '\n' | grep profiling              # 5. the running process has the flag
+# --profiling=false
+```
+
+Step 5 matters. `grep` on the file shows what you typed; `ps` shows what is running. kube-bench (lesson 12) checks the
+running process too: `sudo kube-bench run --targets master --check 1.2.15`.
+</Example>
+
+<Example title="Recover from a broken manifest">
+Suppose you typed `--profilling=false`. `kubectl` now answers
+`The connection to the server 172.18.0.2:6443 was refused`. Work on the node with the container runtime:
+
+```bash
+sudo crictl ps -a --name kube-apiserver
+# CONTAINER      IMAGE          CREATED         STATE   NAME            ATTEMPT  POD
+# 9c8b7a6d5e4f3  a1b2c3d4e5f6a  20 seconds ago  Exited  kube-apiserver  3        kube-apiserver-controlplane
+
+sudo crictl logs 9c8b7a6d5e4f3 2>&1 | tail -n 3
+# Error: unknown flag: --profilling
+
+# no container at all? then the manifest itself is unreadable:
+sudo journalctl -u kubelet --since -3min --no-pager | grep -iE 'apiserver|manifest' | tail -n 3
+# ... "Could not process manifest file" err="/etc/kubernetes/manifests/kube-apiserver.yaml: couldn't parse as pod(yaml: line 17: did not find expected '-' indicator), please check config file"
+```
+
+Fix the line and save, or go back to the last good state and start again:
+
+```bash
+sudo cp ~/kube-apiserver.yaml.bak /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+If the kubelet seems to wait too long in back-off after a fix, moving the manifest out of the directory, waiting a few
+seconds and moving it back forces a fresh start: `sudo mv /etc/kubernetes/manifests/kube-apiserver.yaml /tmp/ && sleep 10 && sudo mv /tmp/kube-apiserver.yaml /etc/kubernetes/manifests/`.
+</Example>
+
+<Example title="Fix a set of insecure flags">
+An audit of Larkspur's cluster finds this in the manifest:
+
+```yaml
+    - --authorization-mode=AlwaysAllow
+    - --token-auth-file=/etc/kubernetes/pki/tokens.csv
+    - --enable-admission-plugins=AlwaysAdmit
+    - --kubernetes-service-node-port=31000
+```
+
+| Finding | Why it is bad | Fix |
+|---------|---------------|-----|
+| `--authorization-mode=AlwaysAllow` | Every authenticated caller may do everything (CIS 1.2.6) | `--authorization-mode=Node,RBAC` |
+| `--token-auth-file=...` | Static tokens that never expire, in a plain file (CIS 1.2.2, lessons 26 and 27) | Delete the line |
+| `--enable-admission-plugins=AlwaysAdmit` | `AlwaysAdmit` must not be enabled (1.2.10), and `NodeRestriction` is missing (1.2.14) | `--enable-admission-plugins=NodeRestriction` |
+| `--kubernetes-service-node-port=31000` | Publishes the API on port 31000 of every node | Delete the line, then repair the Service (below) |
+| No `--profiling=false` | Profiling endpoints are served (1.2.15) | Add `--profiling=false` |
+
+After saving and waiting for the API server:
+
+```bash
+ps -ef | grep -o '[k]ube-apiserver.*' | tr ' ' '\n' | grep -E 'authorization-mode|admission|token-auth|profiling|node-port'
+# --authorization-mode=Node,RBAC
+# --enable-admission-plugins=NodeRestriction
+# --profiling=false
+
+# removing the flag does not change the existing Service; delete it and the API server recreates it as ClusterIP
+kubectl get svc kubernetes
+# kubernetes   NodePort    10.96.0.1   <none>   443:31000/TCP
+kubectl delete svc kubernetes
+kubectl get svc kubernetes
+# kubernetes   ClusterIP   10.96.0.1   <none>   443/TCP
+```
+</Example>
+
+## Tricks
+
+<Trick title="Check the YAML before the kubelet does">
+You cannot dry-run a static Pod through an API that is about to restart, but you can check the copy you are editing
+while the API is still up: `kubectl apply --dry-run=server -f /tmp/kube-apiserver.yaml -n kube-system` catches
+indentation and field errors. It does not validate flags; only starting the binary does that.
+</Trick>
+
+<Trick title="Read the newest log file directly">
+When container IDs change every few seconds, skip `crictl logs`:
+`sudo tail -n 5 "$(ls -t /var/log/pods/kube-system_kube-apiserver-*/kube-apiserver/*.log | head -n 1)"` always shows the
+most recent attempt. `/var/log/containers/kube-apiserver-*` holds symlinks to the same files.
+</Trick>
+
+<Trick title="One flag per save">
+When a task asks for four changes, make them one at a time and wait for `Running` in between when you are unsure of any
+of them. Four changes in one save are faster only if all four are right; when one is wrong, the log names just the
+first error it hits.
+</Trick>
+
+## Common mistakes
+
+- **No backup**, or a backup inside `/etc/kubernetes/manifests`.
+- **Running `kubectl` in a loop while the API server is down** instead of switching to `crictl` and the log files.
+- **Tabs or wrong indentation** in the `command:` list. Copy the leading spaces of a neighbouring flag.
+- **A flag that names a file without the volume and the mount**, or a mount whose directory does not exist on the node.
+- **Adding a flag that already exists** further down. The last occurrence wins, so your change may do nothing, or the
+  old value may override yours.
+- **Verifying in the file, not on the process.** A manifest the kubelet could not parse leaves the old container
+  running with the old flags.
+- **Editing the mirror Pod** with `kubectl edit pod kube-apiserver-controlplane`. Changes there are ignored; the file
+  on the node is the source.
+- **Forgetting the other control plane nodes.** In an HA cluster each node has its own manifest.
+
+## Recap
+
+- The API server is a **static Pod**; saving `/etc/kubernetes/manifests/kube-apiserver.yaml` restarts it with no
+  validation.
+- **Back up outside the manifests directory**, change **one thing**, **wait** for a new `Running` container.
+- When the API is down: **`crictl ps -a`**, **`crictl logs`**, `/var/log/pods/...`, and the **kubelet journal** when no
+  container appears.
+- Flags that name files need the **flag, a volumeMount, a hostPath volume and the file**.
+- **Verify on the running process** (`ps`, kube-bench) and record lasting changes in the kubeadm configuration.
+
+Next, **Transport Security for API Server** applies this routine to the serving certificate, TLS versions and cipher
+suites.

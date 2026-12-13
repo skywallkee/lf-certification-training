@@ -1,0 +1,388 @@
+---
+id: cks-integrating-systemd-with-etcd
+section: cluster-setup
+title: "Integrating Systemd with etcd"
+summary: "Turn the practice etcd into a systemd service: a dedicated etcd user, file ownership that matches, a unit file with the TLS flags, sandboxing options, and the systemctl and journalctl commands to run and audit it."
+minutes: 15
+competencies:
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+docs:
+  - title: "etcd docs: Configuration flags"
+    url: https://etcd.io/docs/v3.6/op-guide/configuration/
+  - title: "etcd docs: Transport security model"
+    url: https://etcd.io/docs/v3.6/op-guide/security/
+  - title: "Kubernetes docs: Operating etcd clusters for Kubernetes"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/
+  - title: "Kubernetes docs: Set up a High Availability etcd Cluster with kubeadm"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/setup-ha-etcd-with-kubeadm/
+diagrams:
+  unit:
+    title: "What the unit file ties together"
+    caption: "systemd starts etcd as the etcd user with the flags from the unit. The user can read its own key and write its own data directory, and nothing else."
+    nodes:
+      - { id: systemd, label: "systemd", sub: "PID 1, runs as root", icon: process, col: 0, row: 1 }
+      - { id: unit, label: "etcd-lab.service", sub: "/etc/systemd/system", icon: config, col: 0, row: 0, tone: primary }
+      - { id: etcd, label: "etcd process", sub: "User=etcd", icon: database, col: 1, row: 1, tone: success }
+      - { id: pki, label: "server.crt, server.key", sub: "/etc/etcd-lab/pki", icon: secret, col: 2, row: 0 }
+      - { id: data, label: "/var/lib/etcd-lab", sub: "700 etcd:etcd", icon: volume, col: 2, row: 1 }
+      - { id: journal, label: "journald", sub: "journalctl -u etcd-lab", icon: file, col: 1, row: 2 }
+      - { id: cakey, label: "ca.key", sub: "root only, not for etcd", icon: secret, col: 2, row: 2, tone: warning }
+    edges:
+      - { from: unit, to: systemd }
+      - { from: systemd, to: etcd, label: "starts" }
+      - { from: etcd, to: pki, label: "reads" }
+      - { from: etcd, to: data, label: "writes" }
+      - { from: etcd, to: journal, label: "logs" }
+  two-ways:
+    title: "Two ways etcd is run"
+    caption: "The flags are the same in both. What changes is where you read them, who restarts the process and where its logs go."
+    groups:
+      - { id: g-pod, label: "kubeadm: static Pod", nodes: [manifest, kubelet, crictl] }
+      - { id: g-unit, label: "External etcd: systemd", nodes: [unitfile, systemd, journal] }
+    nodes:
+      - { id: manifest, label: "etcd.yaml", sub: "/etc/kubernetes/manifests", icon: file, col: 0, row: 0 }
+      - { id: kubelet, label: "kubelet restarts it", sub: "on any file change", icon: node, col: 0, row: 1 }
+      - { id: crictl, label: "crictl logs", sub: "/var/log/pods", icon: container, col: 0, row: 2 }
+      - { id: unitfile, label: "etcd.service", sub: "systemctl cat etcd", icon: config, col: 1, row: 0 }
+      - { id: systemd, label: "systemd restarts it", sub: "Restart=on-failure", icon: process, col: 1, row: 1 }
+      - { id: journal, label: "journalctl -u etcd", sub: "the journal", icon: file, col: 1, row: 2 }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "From command line to service"
+      narration: >-
+        So far the practice etcd runs from a shell, as root, and it dies when the shell ends. A real etcd outside
+        Kubernetes runs as a systemd service. In this lesson you write that service, and you make it run as its own
+        unprivileged user.
+      visual:
+        kind: title
+        heading: "Integrating Systemd with etcd"
+        subheading: "A service, not a shell command"
+    - id: unit
+      title: "The pieces"
+      narration: >-
+        A unit file tells systemd how to start etcd and with which flags. The process runs as a dedicated etcd user. That
+        user may read the server certificate and key, and write the data directory. The logs go to the journal. And the
+        key of the certificate authority stays out of its reach.
+      visual:
+        kind: diagram
+        diagram: unit
+        steps:
+          - [unit, systemd, unit-systemd]
+          - [etcd, systemd-etcd]
+          - [pki, data, etcd-pki, etcd-data]
+          - [journal, etcd-journal]
+          - [cakey]
+    - id: user
+      title: "User and ownership"
+      narration: >-
+        Create a system user that cannot log in. Give it the data directory. Let its group enter the certificate
+        directory, and hand it the server key. The authority's key remains with root.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "useradd --system --no-create-home --shell /usr/sbin/nologin etcd"
+            out: ""
+          - cmd: "chown -R etcd:etcd /var/lib/etcd-lab && chmod 700 /var/lib/etcd-lab"
+            out: ""
+          - cmd: "chown root:etcd /etc/etcd-lab/pki && chmod 750 /etc/etcd-lab/pki && chown etcd:etcd /etc/etcd-lab/pki/server.key"
+            out: ""
+          - cmd: "ls -l /etc/etcd-lab/pki/ca.key /etc/etcd-lab/pki/server.key"
+            out: "-rw------- 1 root root 3272 Dec 13 13:32 /etc/etcd-lab/pki/ca.key\n-rw------- 1 etcd etcd 1704 Dec 13 13:33 /etc/etcd-lab/pki/server.key"
+    - id: start
+      title: "Enable and start"
+      narration: >-
+        Write the unit file and reload systemd so that it sees it. Enable the service and start it in one command. Then
+        check that it is active and running as the etcd user.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "systemctl daemon-reload"
+            out: ""
+          - cmd: "systemctl enable --now etcd-lab"
+            out: "Created symlink /etc/systemd/system/multi-user.target.wants/etcd-lab.service → /etc/systemd/system/etcd-lab.service."
+          - cmd: "systemctl is-active etcd-lab; ps -o user=,cmd= -C etcd | grep 'name=lab' | cut -c1-40"
+            out: "active\netcd     /usr/local/bin/etcd --name=lab --"
+    - id: two-ways
+      title: "Static Pod or service"
+      narration: >-
+        You will meet etcd in two forms. On a kubeadm control plane it is a static Pod, and its flags are in a manifest.
+        On dedicated etcd machines it is a systemd service, and its flags are in a unit file or an environment file.
+        The security review is the same in both, and only the places to look are different.
+      visual:
+        kind: diagram
+        diagram: two-ways
+        steps:
+          - [manifest, unitfile]
+          - [manifest, kubelet, crictl]
+          - [unitfile, systemd, journal]
+          - [manifest, unitfile, crictl, journal]
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Run etcd as its own user, never as root. Let that user own the data directory and read only its own key. Put the
+        flags in a unit file, and let systemd restart the service. Read the flags with systemctl cat and the logs with
+        journalctl. And reload systemd after every change to the unit.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "User=etcd, data directory 700 etcd:etcd"
+          - "ca.key is not readable by the service"
+          - "systemctl daemon-reload, enable --now"
+          - "systemctl cat and journalctl -u to audit"
+          - "Same flags as the static Pod"
+---
+
+## Why a systemd service
+
+A process started from a shell is not a service: it runs as whoever started it (root, in the last lessons), it stops
+when the node reboots, nothing restarts it when it crashes, and its log is a file in `/tmp`. Outside kubeadm's stacked
+setup, etcd almost always runs under **systemd**: on dedicated etcd nodes ("external etcd"), in clusters built "the hard
+way", and in many distributions.
+
+For security work this matters in two ways. You must be able to **audit** such an etcd, which means knowing where its
+flags and its user are defined. And running it as a service is the moment to fix what the shell version got wrong:
+the CIS benchmark wants the data directory owned by a dedicated `etcd` user (1.1.12), which only makes sense when etcd
+actually runs as that user.
+
+<KeyIdea>
+A systemd unit turns the etcd command line into a managed service. The flags are the same ones you already know. The new
+security decisions are **which user** runs it, **which files** that user can read and write, and **what else** the
+process is prevented from doing.
+</KeyIdea>
+
+## What the unit ties together
+
+<Diagram id="unit" />
+
+| Piece | Where | Rule |
+|-------|-------|------|
+| Unit file | `/etc/systemd/system/etcd-lab.service` | Mode 644, owned by root. It contains no secrets, only paths |
+| Service user | `etcd` (system account, no shell, no home) | etcd needs no root privilege: its ports are above 1024 |
+| Data directory | `/var/lib/etcd-lab` | `700 etcd:etcd` (CIS 1.1.11 and 1.1.12) |
+| Server certificate and key | `/etc/etcd-lab/pki/server.{crt,key}` | Key readable by `etcd` only |
+| CA certificate | `/etc/etcd-lab/pki/ca.crt` | Readable by `etcd` |
+| CA **key** | `/etc/etcd-lab/pki/ca.key` | Root only. A running etcd never needs it; better still, keep it on another machine |
+| Logs | The journal | `journalctl -u etcd-lab` |
+
+The last two rows are the point of the exercise. If the etcd process is ever compromised, it holds its own server key
+and the data. It must not also hold the key that can mint new client certificates.
+
+## How the unit file works
+
+```ini
+# /etc/systemd/system/etcd-lab.service
+[Unit]
+Description=Practice etcd member (lab)
+Documentation=https://etcd.io/docs/
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+User=etcd
+Group=etcd
+ExecStart=/usr/local/bin/etcd \
+  --name=lab \
+  --data-dir=/var/lib/etcd-lab \
+  --listen-client-urls=https://127.0.0.1:12379 \
+  --advertise-client-urls=https://127.0.0.1:12379 \
+  --listen-peer-urls=http://127.0.0.1:12380 \
+  --cert-file=/etc/etcd-lab/pki/server.crt \
+  --key-file=/etc/etcd-lab/pki/server.key \
+  --client-cert-auth=true \
+  --trusted-ca-file=/etc/etcd-lab/pki/ca.crt
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+# sandboxing
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/etcd-lab
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+| Directive | Meaning |
+|-----------|---------|
+| `Type=notify` | etcd tells systemd when it is ready, so `systemctl start` returns only once the member serves |
+| `User=`, `Group=` | The process runs as `etcd`, not root |
+| `ExecStart=` | The absolute path of the binary and its flags. Use the path `command -v etcd` prints on your node |
+| `Restart=on-failure` | systemd restarts etcd if it crashes |
+| `NoNewPrivileges=true` | The process and its children can never gain privileges, for example through setuid binaries |
+| `ProtectSystem=strict` + `ReadWritePaths=` | The whole file system is read-only for this service except its data directory |
+| `ProtectHome=true`, `PrivateTmp=true` | Home directories are invisible; `/tmp` is private to the service |
+| `WantedBy=multi-user.target` | What `systemctl enable` hooks the service into, so it starts at boot |
+
+<DeepDive title="Flags, environment files and drop-ins: where configuration can hide">
+When you audit an etcd service that someone else installed, the flags may not be in `ExecStart` at all:
+
+- **`EnvironmentFile=/etc/default/etcd`** (or `/etc/etcd/etcd.conf`): every flag has an `ETCD_*` variable, for example
+  `ETCD_CLIENT_CERT_AUTH=true`. Packages often ship a bare `ExecStart=/usr/bin/etcd` and put everything there.
+- **`--config-file`**: one YAML file with keys such as `client-transport-security: {cert-file, key-file, client-cert-auth, trusted-ca-file}`.
+- **Drop-ins**: files in `/etc/systemd/system/etcd.service.d/*.conf` override parts of the unit.
+
+`systemctl cat etcd` prints the unit **with** its drop-ins, `systemctl show etcd -p User,EnvironmentFiles,ExecStart`
+prints the effective values, and `tr '\0' '\n' < /proc/$(pgrep -x etcd)/environ | grep ETCD_` shows the environment of
+the running process. The running process is the final authority.
+</DeepDive>
+
+<Callout kind="warning" title="daemon-reload, then restart">
+systemd reads unit files only at boot and on `systemctl daemon-reload`. After editing a unit, run
+`systemctl daemon-reload` **and** `systemctl restart etcd-lab`: the first loads the new definition, the second applies
+it to the process. A changed flag that was never restarted in is a classic "kube-bench still fails" cause. Changing an
+`EnvironmentFile` needs only the restart.
+</Callout>
+
+## Using it
+
+<Example title="Create the user and fix ownership">
+```bash
+ssh controlplane
+sudo -i
+pkill -f 'etcd --name lab'                          # stop the shell-started member
+
+useradd --system --no-create-home --shell /usr/sbin/nologin etcd
+
+chown -R etcd:etcd /var/lib/etcd-lab                # the data it wrote as root so far
+chmod 700 /var/lib/etcd-lab
+
+chown root:etcd /etc/etcd-lab/pki                   # the etcd group may read the directory, not write
+chmod 750 /etc/etcd-lab/pki
+chown etcd:etcd /etc/etcd-lab/pki/server.key        # still mode 600
+ls -l /etc/etcd-lab/pki
+# -rw-r--r-- 1 root root ... ca.crt
+# -rw------- 1 root root ... ca.key                 <- root only
+# -rw-r--r-- 1 root root ... server.crt
+# -rw------- 1 etcd etcd ... server.key             <- the service's own key
+# -rw------- 1 root root ... client.key             <- for you as a client, not for the service
+```
+</Example>
+
+<Example title="Install, start and check the service">
+Save the unit file shown above as `/etc/systemd/system/etcd-lab.service` (check the binary path with
+`command -v etcd`), then:
+
+```bash
+systemctl daemon-reload
+systemctl enable --now etcd-lab
+systemctl status etcd-lab --no-pager | head -n 6
+# ● etcd-lab.service - Practice etcd member (lab)
+#      Loaded: loaded (/etc/systemd/system/etcd-lab.service; enabled; preset: enabled)
+#      Active: active (running) since ...
+#    Main PID: 4242 (etcd)
+
+ps -o user=,pid=,cmd= -C etcd | grep 'name=lab'
+# etcd  4242 /usr/local/bin/etcd --name=lab --data-dir=/var/lib/etcd-lab ...
+
+cd /etc/etcd-lab/pki
+etcdctl --endpoints https://127.0.0.1:12379 --cacert ca.crt --cert client.crt --key client.key endpoint health
+# https://127.0.0.1:12379 is healthy: successfully committed proposal: took = 7.5ms
+```
+
+If it does not start, the reason is in the journal:
+
+```bash
+journalctl -u etcd-lab --no-pager -n 20
+# ... "msg":"listener failed","error":"open /etc/etcd-lab/pki/server.key: permission denied"     <- key owner
+# ... "msg":"failed to list data directory","error":"open /var/lib/etcd-lab: permission denied"   <- data directory owner
+```
+</Example>
+
+<Example title="Audit an etcd that runs under systemd">
+The review from lesson 14, with systemd's places to look:
+
+```bash
+systemctl cat etcd-lab                                   # unit plus drop-ins: flags, User=, EnvironmentFile=
+systemctl show etcd-lab -p User -p Group -p EnvironmentFiles -p NoNewPrivileges
+# User=etcd
+# Group=etcd
+# NoNewPrivileges=yes
+
+ps -o user= -C etcd                                      # who really runs it
+stat -c '%a %U:%G %n' /var/lib/etcd-lab /etc/etcd-lab/pki/*.key /etc/systemd/system/etcd-lab.service
+# 700 etcd:etcd /var/lib/etcd-lab
+# 600 root:root /etc/etcd-lab/pki/ca.key
+# 600 root:root /etc/etcd-lab/pki/client.key
+# 600 etcd:etcd /etc/etcd-lab/pki/server.key
+# 644 root:root /etc/systemd/system/etcd-lab.service
+
+ss -ltnp | grep etcd                                     # what it listens on
+systemd-analyze security etcd-lab --no-pager | tail -n 1 # systemd's own exposure score for the unit
+```
+
+Check the same things as for the static Pod: `https://` URLs, certificate and key flags, `client-cert-auth`, the trusted
+CA, no `auto-tls`, listen addresses, and the peer equivalents on a multi-member cluster.
+</Example>
+
+<Example title="Clean up the practice member">
+The practice etcd has done its job. Remove it so that it does not confuse later work on the node:
+
+```bash
+systemctl disable --now etcd-lab
+rm /etc/systemd/system/etcd-lab.service && systemctl daemon-reload
+rm -rf /var/lib/etcd-lab /etc/etcd-lab /tmp/etcd-lab.log
+userdel etcd
+```
+
+The cluster's own etcd in `/etc/kubernetes/manifests/etcd.yaml` was never touched.
+</Example>
+
+## Static Pod or systemd
+
+<Diagram id="two-ways" />
+
+| Question | kubeadm static Pod | systemd service |
+|----------|-------------------|-----------------|
+| Where are the flags? | `/etc/kubernetes/manifests/etcd.yaml` | `systemctl cat etcd`, plus any `EnvironmentFile` or `--config-file` |
+| How do I apply a change? | Save the manifest; the kubelet recreates the Pod | `systemctl daemon-reload && systemctl restart etcd` |
+| Where are the logs? | `crictl logs <id>` or `/var/log/pods/kube-system_etcd-*` | `journalctl -u etcd` |
+| Which user runs it? | root inside the container (kubeadm default), so 1.1.12 fails | Whatever `User=` says |
+| Where does kube-bench look? | The process, by name, and the manifest | The process; file checks may need paths adjusted |
+
+In the exam, find out which form you face before editing anything: `ls /etc/kubernetes/manifests/` and
+`systemctl status etcd` take two seconds.
+
+## Tricks
+
+<Trick title="Override without editing the unit">
+`systemctl edit etcd-lab` opens a drop-in (`/etc/systemd/system/etcd-lab.service.d/override.conf`) and reloads systemd
+when you save. To replace `ExecStart` in a drop-in, clear it first with an empty `ExecStart=` line and then add the new
+one. Packaged units in `/usr/lib/systemd/system` should be changed this way, because package updates overwrite them.
+</Trick>
+
+<Trick title="See only this start's log">
+`journalctl -u etcd-lab -b --no-pager -o cat | tail -n 30` prints the bare JSON lines of the current boot, and
+`journalctl -u etcd-lab -f` follows them live while you restart the service in another terminal.
+</Trick>
+
+## Common mistakes
+
+- **Running etcd as root** because that is how it was tested from the shell.
+- **Forgetting `chown`** after the data directory or key was created by root: the service fails with
+  `permission denied`.
+- **Making keys group- or world-readable** to "fix" a permission error instead of changing the owner.
+- **Leaving `ca.key` readable by the service user**, or on the etcd node at all.
+- **Editing the unit without `daemon-reload`**, or reloading without restarting.
+- **Reading only `ExecStart`** during an audit and missing flags set through an environment file or a drop-in.
+
+## Recap
+
+- A **unit file** in `/etc/systemd/system` runs etcd as a service; `systemctl daemon-reload`, then
+  `systemctl enable --now`.
+- Run it as a dedicated **`etcd` user** that owns the **700 data directory** and reads only its own key; the **CA key
+  stays with root**.
+- **Sandboxing directives** (`NoNewPrivileges`, `ProtectSystem=strict`, `ReadWritePaths`) limit what a compromised etcd
+  can do.
+- Audit with **`systemctl cat`**, **`systemctl show`**, `ps` and **`journalctl -u`**; flags may also live in an
+  environment file, a config file or a drop-in.
+- The flags are the same as in kubeadm's static Pod. Only the places to look differ.
+
+That completes etcd. Next, **API Server Security Guidelines** turns to the component in front of it.
