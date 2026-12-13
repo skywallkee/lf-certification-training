@@ -1,0 +1,273 @@
+id: cks-ingress-ssl-redirect-no-plain-http
+title: "No plain HTTP at the till"
+summary: "The shop has HTTPS but still serves its pages over HTTP, because someone switched the redirect off, and the payment site has no tls section at all. Make HTTP redirect to HTTPS for every site of the controller, except the one health page an old monitor polls."
+lessons: [cks-ingress-annotations-ssl-redirect]
+competencies:
+  - cks/cluster-setup/properly-set-up-ingress-objects
+type: fix
+level: 2
+minutes: 20
+images:
+  - nginx:1.29-alpine
+  - registry.k8s.io/ingress-nginx/controller:v1.15.1
+  - registry.k8s.io/ingress-nginx/kube-webhook-certgen:v1.6.9
+docs:
+  - title: "NGINX Ingress controller: annotations (server-side HTTPS enforcement through redirect)"
+    url: https://kubernetes.github.io/ingress-nginx/user-guide/nginx-configuration/annotations/#server-side-https-enforcement-through-redirect
+  - title: "NGINX Ingress controller: ConfigMap"
+    url: https://kubernetes.github.io/ingress-nginx/user-guide/nginx-configuration/configmap/
+  - title: "Kubernetes docs: Ingress"
+    url: https://kubernetes.io/docs/concepts/services-networking/ingress/
+
+scenario: |
+  The NGINX Ingress controller (class `nginx`, namespace `ingress-nginx`) publishes three Larkspur sites: the shop
+  `shop.larkspur.example` (Ingress `web` in `shop`, with TLS), the payment pages `pay.larkspur.example` (Ingress
+  `pay` in `payments`, no `tls` section: HTTPS falls back to the controller's default certificate) and
+  `status.larkspur.example` (Ingress `status` in `ops`). An auditor typed card numbers into the shop over plain
+  HTTP, and it worked. The controller listens on node port `30880` for HTTP and `30443` for HTTPS on the host
+  `k8s`; test with `curl -sI --resolve shop.larkspur.example:30880:$(getent hosts k8s | awk '{print $1}') http://shop.larkspur.example:30880/`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: ops }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: web, namespace: shop }
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: web }
+    template:
+      metadata:
+        labels: { app: web }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: web, namespace: shop }
+  spec:
+    selector: { app: web }
+    ports: [{ port: 80 }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: pay, namespace: payments }
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: pay }
+    template:
+      metadata:
+        labels: { app: pay }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: pay
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: pay, namespace: payments }
+  spec:
+    selector: { app: pay }
+    ports: [{ port: 80 }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: status, namespace: ops }
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: status }
+    template:
+      metadata:
+        labels: { app: status }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: status
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: status, namespace: ops }
+  spec:
+    selector: { app: status }
+    ports: [{ port: 80 }]
+
+setup: |
+  d=$(mktemp -d)
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$d/tls.key" -out "$d/tls.crt" -days 365 \
+    -subj "/CN=shop.larkspur.example" -addext "subjectAltName=DNS:shop.larkspur.example" 2>/dev/null
+  kubectl -n shop create secret tls shop-tls --cert="$d/tls.crt" --key="$d/tls.key"
+  rm -rf "$d"
+  kubectl apply -f /opt/ingress-nginx/ingress-nginx-v1.15.1.yaml >/dev/null
+  kubectl -n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=300s
+  # The admission webhook lags behind the Deployment, so retry until it accepts Ingresses.
+  for _ in $(seq 1 40); do
+    kubectl apply -f - <<'YAML' && break
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata:
+    name: web
+    namespace: shop
+    annotations:
+      nginx.ingress.kubernetes.io/ssl-redirect: "false"
+  spec:
+    ingressClassName: nginx
+    tls:
+      - hosts: [shop.larkspur.example]
+        secretName: shop-tls
+    rules:
+      - host: shop.larkspur.example
+        http:
+          paths:
+            - { path: /, pathType: Prefix, backend: { service: { name: web, port: { number: 80 } } } }
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata: { name: pay, namespace: payments }
+  spec:
+    ingressClassName: nginx
+    rules:
+      - host: pay.larkspur.example
+        http:
+          paths:
+            - { path: /, pathType: Prefix, backend: { service: { name: pay, port: { number: 80 } } } }
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata: { name: status, namespace: ops }
+  spec:
+    ingressClassName: nginx
+    rules:
+      - host: status.larkspur.example
+        http:
+          paths:
+            - { path: /, pathType: Prefix, backend: { service: { name: status, port: { number: 80 } } } }
+  YAML
+    sleep 3
+  done
+  kubectl -n shop rollout status deployment web --timeout=150s
+  kubectl -n payments rollout status deployment pay --timeout=150s
+  kubectl -n ops rollout status deployment status --timeout=150s
+
+tasks:
+  - id: shop
+    title: The shop redirects
+    weight: 35
+    goal: |
+      Plain HTTP requests to `shop.larkspur.example` must be answered with a permanent redirect (308) to
+      `https://shop.larkspur.example`, and HTTPS must keep serving the shop.
+    hints:
+      - "`curl -sI` on port 30880 shows the status line and any `Location` header. Which annotation on the Ingress `web` explains a 200?"
+      - "With a `tls` section, ingress-nginx redirects by default. `nginx.ingress.kubernetes.io/ssl-redirect: \"false\"` turns that off for this Ingress."
+      - "`kubectl -n shop annotate ingress web nginx.ingress.kubernetes.io/ssl-redirect-` removes the annotation (or set it to `\"true\"`)."
+    checks:
+      - id: shop-redirects
+        description: HTTP to shop.larkspur.example answers 308 with an https Location, and HTTPS answers 200
+        wait: 60s
+        script: |
+          ip=$(getent hosts k8s | awk '{print $1; exit}')
+          out=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --resolve "shop.larkspur.example:30880:$ip" http://shop.larkspur.example:30880/cart)
+          case "$out" in 308\ https://shop.larkspur.example*) ;; *) echo "HTTP to the shop answered: $out"; exit 1 ;; esac
+          code=$(curl -sk -o /dev/null -w '%{http_code}' --resolve "shop.larkspur.example:30443:$ip" https://shop.larkspur.example:30443/)
+          [ "$code" = 200 ] || { echo "HTTPS to the shop answered $code"; exit 1; }
+
+  - id: everywhere
+    title: Every site redirects, but the monitor's page
+    weight: 65
+    goal: |
+      Make the redirect to HTTPS the controller's rule for every Ingress of the class `nginx`, those without a
+      `tls` section included, so that `pay.larkspur.example` and any site published later redirect too. Set it once
+      in the controller's configuration, not Ingress by Ingress. The one exception is `status.larkspur.example`:
+      an old load-balancer monitor polls it over plain HTTP and must keep getting 200.
+    hints:
+      - "The controller reads global defaults from the ConfigMap `ingress-nginx-controller` in `ingress-nginx` and reloads when it changes. Ingress annotations override those defaults."
+      - "The global `ssl-redirect` only acts on Ingresses with TLS. For Ingresses without a `tls` section the key is `force-ssl-redirect: \"true\"`."
+      - "Exempt the monitor's site on its own Ingress: `nginx.ingress.kubernetes.io/force-ssl-redirect: \"false\"` on `ops/status`."
+    checks:
+      - id: pay-redirects
+        description: HTTP to pay.larkspur.example answers 308 with an https Location
+        wait: 60s
+        script: |
+          ip=$(getent hosts k8s | awk '{print $1; exit}')
+          out=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --resolve "pay.larkspur.example:30880:$ip" http://pay.larkspur.example:30880/checkout)
+          case "$out" in 308\ https://pay.larkspur.example*) ;; *) echo "HTTP to pay answered: $out"; exit 1 ;; esac
+      - id: new-site-redirects
+        description: A new Ingress without tls and without annotations redirects HTTP too
+        wait: 90s
+        script: |
+          ip=$(getent hosts k8s | awk '{print $1; exit}')
+          h=probe-$RANDOM.larkspur.example
+          trap 'kubectl -n shop delete ingress lab-probe --ignore-not-found --wait=false >/dev/null 2>&1' EXIT
+          kubectl -n shop create ingress lab-probe --class=nginx --rule="$h/*=web:80" >/dev/null
+          for _ in $(seq 1 15); do
+            out=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --resolve "$h:30880:$ip" "http://$h:30880/")
+            case "$out" in 308\ https://$h*) exit 0 ;; esac
+            sleep 2
+          done
+          echo "HTTP to a new site without tls answered: $out"
+          exit 1
+      - id: per-ingress-not-used
+        description: The redirect for pay comes from the controller, not from an annotation or tls on its Ingress
+        script: |
+          ann=$(kubectl -n payments get ingress pay -o jsonpath='{.metadata.annotations}')
+          case "$ann" in *ssl-redirect*) echo "the Ingress pay sets the redirect itself: $ann"; exit 1 ;; esac
+          [ -z "$(kubectl -n payments get ingress pay -o jsonpath='{.spec.tls}')" ] || { echo "the Ingress pay got a tls section"; exit 1; }
+      - id: status-plain
+        description: HTTP to status.larkspur.example still answers 200
+        wait: 60s
+        script: |
+          ip=$(getent hosts k8s | awk '{print $1; exit}')
+          code=$(curl -s -o /dev/null -w '%{http_code}' --resolve "status.larkspur.example:30880:$ip" http://status.larkspur.example:30880/)
+          [ "$code" = 200 ] || { echo "HTTP to status answered $code; the monitor needs 200"; exit 1; }
+
+solutions:
+  - title: Annotation removed, force-ssl-redirect in the ConfigMap, status exempted
+    script: |
+      kubectl -n shop annotate ingress web nginx.ingress.kubernetes.io/ssl-redirect-
+      kubectl -n ops annotate ingress status nginx.ingress.kubernetes.io/force-ssl-redirect=false
+      kubectl -n ingress-nginx patch configmap ingress-nginx-controller --type=merge -p '{"data":{"force-ssl-redirect":"true"}}'
+  - title: Annotation set to true, ConfigMap edited with apply
+    script: |
+      kubectl -n shop annotate ingress web nginx.ingress.kubernetes.io/ssl-redirect=true --overwrite
+      kubectl -n ops annotate ingress status nginx.ingress.kubernetes.io/force-ssl-redirect="false"
+      kubectl -n ingress-nginx get configmap ingress-nginx-controller -o yaml > /tmp/cm.yaml
+      if grep -q '^data:' /tmp/cm.yaml; then
+        sed -i 's/^data:.*/data:\n  force-ssl-redirect: "true"/' /tmp/cm.yaml
+      else
+        printf 'data:\n  force-ssl-redirect: "true"\n' >> /tmp/cm.yaml
+      fi
+      kubectl apply -f /tmp/cm.yaml
+
+wrong:
+  - title: force-ssl-redirect on the pay Ingress only
+    fails: new-site-redirects
+    script: |
+      kubectl -n shop annotate ingress web nginx.ingress.kubernetes.io/ssl-redirect-
+      kubectl -n payments annotate ingress pay nginx.ingress.kubernetes.io/force-ssl-redirect=true
+  - title: Global ssl-redirect instead of force-ssl-redirect
+    fails: pay-redirects
+    script: |
+      kubectl -n shop annotate ingress web nginx.ingress.kubernetes.io/ssl-redirect-
+      kubectl -n ingress-nginx patch configmap ingress-nginx-controller --type=merge -p '{"data":{"ssl-redirect":"true"}}'
+  - title: Global force-ssl-redirect, the monitor forgotten
+    fails: status-plain
+    script: |
+      kubectl -n shop annotate ingress web nginx.ingress.kubernetes.io/ssl-redirect-
+      kubectl -n ingress-nginx patch configmap ingress-nginx-controller --type=merge -p '{"data":{"force-ssl-redirect":"true"}}'
