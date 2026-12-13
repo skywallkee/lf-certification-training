@@ -1,0 +1,334 @@
+---
+id: cks-admission-controller-alwayspullimages
+section: microservice-vulnerabilities
+title: "Admission Controller - AlwaysPullImages"
+summary: "AlwaysPullImages rewrites every new Pod to imagePullPolicy Always, so a cached private image cannot be used without registry credentials. Enable it on a kubeadm API server, verify the mutation, and understand what it costs and what it does not cover."
+minutes: 14
+competencies:
+  - cks/minimize-microservice-vulnerabilities/appropriate-pod-security-standards
+docs:
+  - title: "Kubernetes docs: Admission Control in Kubernetes (AlwaysPullImages)"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/#alwayspullimages
+  - title: "Kubernetes docs: Images"
+    url: https://kubernetes.io/docs/concepts/containers/images/
+diagrams:
+  rewrite:
+    title: "What the plugin does to a Pod"
+    caption: "The mutating phase overwrites the pull policy of every container. The validating phase rejects a Pod in which any policy is still something else."
+    nodes:
+      - { id: req, label: "New Pod", sub: "imagePullPolicy: IfNotPresent", icon: pod, col: 0, row: 0 }
+      - { id: mutate, label: "AlwaysPullImages (mutate)", sub: "sets every container to Always", icon: process, col: 1, row: 0, tone: primary }
+      - { id: validate, label: "AlwaysPullImages (validate)", sub: "all containers Always?", icon: policy, col: 2, row: 0, tone: primary }
+      - { id: stored, label: "Stored Pod", sub: "imagePullPolicy: Always", icon: database, col: 2, row: 1, tone: success }
+      - { id: kubelet, label: "kubelet on the node", sub: "pulls with the Pod's credentials", icon: node, col: 1, row: 1 }
+    edges:
+      - { from: req, to: mutate }
+      - { from: mutate, to: validate }
+      - { from: validate, to: stored }
+      - { from: stored, to: kubelet }
+  tenants:
+    title: "With the plugin, the registry decides"
+    caption: "Both Pods must pull. The registry accepts the one with valid credentials and refuses the other, even though the image is on the node."
+    nodes:
+      - { id: pay, label: "payments Pod", sub: "has the pull Secret", icon: pod, col: 0, row: 0, tone: success }
+      - { id: rep, label: "reports Pod", sub: "no Secret", icon: pod, col: 0, row: 1, tone: warning }
+      - { id: reg, label: "Private registry", sub: "checks credentials every start", icon: database, col: 1, row: 0, tone: primary }
+      - { id: ok, label: "Running", sub: "cached layers reused", icon: container, col: 2, row: 0, tone: success }
+      - { id: fail, label: "ImagePullBackOff", sub: "401, image stays unusable", icon: policy, col: 2, row: 1, tone: warning }
+    edges:
+      - { from: pay, to: reg }
+      - { from: rep, to: reg }
+      - { from: reg, to: ok }
+      - { from: reg, to: fail, dashed: true }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Make every Pod ask the registry"
+      narration: >-
+        The last lesson showed the gap. A private image in a node's cache could be started by a Pod that has no
+        credentials for it. The Always Pull Images admission controller closes that gap for the whole cluster. It
+        does one thing, and it does it to every new Pod.
+      visual:
+        kind: title
+        heading: "Admission Controller - AlwaysPullImages"
+        subheading: "Force a registry check on every container start"
+    - id: rewrite
+      title: "Mutate, then validate"
+      narration: >-
+        A new Pod arrives with some pull policy. In the mutating phase, the plugin overwrites the policy of every
+        container with Always. In the validating phase, it checks that nothing changed that back. The Pod is stored
+        with Always. And the kubelet then pulls with the credentials of that Pod.
+      visual:
+        kind: diagram
+        diagram: rewrite
+        steps:
+          - [req]
+          - [mutate, req-mutate]
+          - [validate, mutate-validate]
+          - [stored, validate-stored]
+          - [kubelet, stored-kubelet]
+    - id: tenants
+      title: "The registry decides"
+      narration: >-
+        Now take two tenants on one node. Both Pods must go to the registry. The payments Pod has a valid pull
+        Secret, so it runs, and cached layers are reused. The reports Pod has none. The registry refuses it, and the
+        Pod stays in image pull back off.
+      visual:
+        kind: diagram
+        diagram: tenants
+        steps:
+          - [pay, rep]
+          - [reg, pay-reg, rep-reg]
+          - [ok, reg-ok]
+          - [fail, reg-fail]
+    - id: demo
+      title: "Enable and verify"
+      narration: >-
+        Add the plugin to the enable flag in the A P I server manifest. Then test with a server side dry run. You ask
+        for If Not Present, and the server answers Always.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "sudo grep enable-admission-plugins /etc/kubernetes/manifests/kube-apiserver.yaml"
+            out: "    - --enable-admission-plugins=NodeRestriction,AlwaysPullImages"
+          - cmd: "kubectl run t --image=nginx:1.29 --image-pull-policy=IfNotPresent --dry-run=server -o jsonpath='{.spec.containers[0].imagePullPolicy}{\"\\n\"}'"
+            out: "Always"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Always Pull Images is off by default. You enable it with the admission plugins flag. It rewrites new Pods,
+        not existing ones. It makes the registry a dependency for every container start. And it does not help against
+        images that are public, or against a Pod that has stolen credentials.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "Off by default; CIS check 1.2.11"
+          - "--enable-admission-plugins=NodeRestriction,AlwaysPullImages"
+          - "Rewrites new Pods only; existing Pods keep their policy"
+          - "Registry must be reachable for every container start"
+          - "Controls access to cached images, nothing more"
+---
+
+## Why this plugin exists
+
+The previous lesson ended with a gap: a node's image store is shared by all Pods on the node, and a container
+started with `IfNotPresent` or `Never` does not contact the registry. In a cluster with several tenants, a user who
+knows the name of another team's private image, and can get a Pod onto a node that has it, could run that image
+without any credentials.
+
+You could ask every team to write `imagePullPolicy: Always`. But a security control that depends on every author
+remembering a field is not a control, and the user you worry about is exactly the one who would not write it.
+`AlwaysPullImages` moves the decision from the Pod author to the cluster.
+
+It is also one of the few admission plugins that the CIS benchmark asks you to add (check **1.2.11**), and "enable
+this admission controller" is a typical exam task that uses the manifest edit routine from
+[Overview of Admission Controllers](/certs/cks/lessons/cks-overview-of-admission-controllers).
+
+<KeyIdea>
+`AlwaysPullImages` is a built-in admission plugin, **off by default**. It **overwrites `imagePullPolicy` to
+`Always`** on every container of every **new Pod**, whatever the manifest says, and rejects Pods where that is not
+so. As a result, every container start needs **valid registry credentials**, and a cached image gives no access by
+itself.
+</KeyIdea>
+
+## What the plugin does
+
+<Diagram id="rewrite" />
+
+- It is both **mutating and validating**. The mutating part sets `imagePullPolicy: Always` on all `containers`,
+  `initContainers` and `ephemeralContainers`, and `pullPolicy: Always` on `image` volumes. The validating part runs
+  after all other mutating plugins and webhooks, and **rejects** the Pod if any of them changed a policy back.
+- It acts on **Pods only**. A Deployment's Pod template is stored as written; the Pods that the ReplicaSet creates
+  from it are rewritten on their way in. So `kubectl get deployment -o yaml` may still show `IfNotPresent` while
+  every Pod shows `Always`.
+- It never **rejects** a Pod because of the policy the author wrote. `Never` and `IfNotPresent` are silently
+  replaced. Nobody needs to change manifests.
+- It has **no configuration**: no exemptions for namespaces, images or users.
+
+<Diagram id="tenants" />
+
+What changes on the node: for every container start the runtime contacts the registry with the credentials that
+belong to **that Pod** (its `imagePullSecrets`, those of its ServiceAccount, or the node's credential provider). If
+the registry accepts them, the layers already on the node are reused and the container starts almost as fast as
+before. If it refuses, the container does not start, although the image is on the disk.
+
+### What it costs, and what it does not cover
+
+| Effect | Detail |
+|---|---|
+| The registry becomes a runtime dependency | A container that restarts while the registry is unreachable goes to `ImagePullBackOff`, even though the image is cached. This includes crash restarts and rescheduling during an outage |
+| Air-gapped and pre-loaded nodes break | Pods that relied on `Never` or on side-loaded images cannot start unless a reachable registry or mirror serves the image |
+| Registry rate limits | Every start is a request. Anonymous pulls from public registries with rate limits can run into them faster |
+| Tags are re-resolved on every start | A moved tag takes effect at the next container start. That is good for revocation, but two replicas can run different content. Digests avoid this |
+| Not retroactive | Existing Pods keep their stored policy until they are recreated |
+| Static Pods are not governed | The kubelet runs them from manifest files; admission only sees the mirror Pod |
+| Public images are unaffected | Anyone can pull them anyway. The plugin protects **private** images only |
+
+<Callout kind="note" title="How this relates to the kubelet's own check">
+Since v1.35 the kubelet verifies by default that a Pod presents credentials that have pulled a present image before
+(`imagePullCredentialsVerificationPolicy`, previous lesson). That closes much of the same gap on the node. The
+admission plugin differs in three ways: it asks the **registry** every time, so revoked credentials stop working at
+the next start; it also covers images that were pre-loaded onto nodes; and it does not depend on each node's
+kubelet version and configuration. Benchmarks still require it, and the two can be used together.
+</Callout>
+
+## How to enable it
+
+On a kubeadm cluster this is one flag in the API server's static Pod manifest. Use the routine from the earlier
+lessons: back up outside the manifests directory, make one change, watch the container come back, verify.
+
+```bash
+# on controlplane
+sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml ~/kube-apiserver.yaml.bak
+sudo vim /etc/kubernetes/manifests/kube-apiserver.yaml
+#     - --enable-admission-plugins=NodeRestriction,AlwaysPullImages
+watch sudo crictl ps --name kube-apiserver          # wait for a new container, state Running
+ps -ef | grep -o 'enable-admission-plugins=[^ ]*'
+# enable-admission-plugins=NodeRestriction,AlwaysPullImages
+```
+
+Rules for the flag, as in the previous lesson: **one** flag with a comma-separated list, no spaces, **append** to
+what is there (dropping `NodeRestriction` would fail another check), exact spelling `AlwaysPullImages`.
+
+<DeepDive title="Keeping the change through upgrades">
+`kubeadm upgrade` regenerates the manifest from the `kubeadm-config` ConfigMap, as you saw in the upgrade lessons.
+A flag that exists only in the manifest is lost at the next upgrade. To make it permanent, add it to the
+ClusterConfiguration as well:
+
+```yaml
+apiServer:
+  extraArgs:
+    - name: enable-admission-plugins
+      value: NodeRestriction,AlwaysPullImages
+```
+
+Edit it with `kubectl -n kube-system edit configmap kubeadm-config`. In an exam task that only asks to enable the
+plugin, editing the manifest is what is checked.
+</DeepDive>
+
+## Using it
+
+<Example title="Check whether the plugin is on">
+```bash
+# on controlplane
+sudo grep -- '--enable-admission-plugins' /etc/kubernetes/manifests/kube-apiserver.yaml
+#     - --enable-admission-plugins=NodeRestriction
+
+sudo kube-bench run --targets master --check 1.2.11
+# [WARN] 1.2.11 Ensure that the admission control plugin AlwaysPullImages is set (Manual)
+```
+
+`AlwaysPullImages` is not among the default-enabled plugins, so if the flag does not list it, it is off.
+</Example>
+
+<Example title="Verify the mutation">
+```bash
+# on the workstation: ask for IfNotPresent, see what the server would store
+kubectl run t --image=nginx:1.29 --image-pull-policy=IfNotPresent --dry-run=server \
+  -o jsonpath='{.spec.containers[0].imagePullPolicy}{"\n"}'
+# Always
+
+# a real Pod, including an init container
+cat <<'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pull-test
+  namespace: shop
+spec:
+  initContainers:
+    - name: init
+      image: busybox:1.37
+      imagePullPolicy: Never
+      command: ["true"]
+  containers:
+    - name: app
+      image: nginx:1.29
+      imagePullPolicy: IfNotPresent
+EOF
+kubectl -n shop get pod pull-test \
+  -o jsonpath='{range .spec.initContainers[*]}{.name}={.imagePullPolicy}{"\n"}{end}{range .spec.containers[*]}{.name}={.imagePullPolicy}{"\n"}{end}'
+# init=Always
+# app=Always
+kubectl -n shop describe pod pull-test | grep -E 'Pulling|Pulled'
+#   Normal  Pulling  ...  Pulling image "busybox:1.37"
+#   Normal  Pulled   ...  Successfully pulled image "busybox:1.37" in 412ms ...
+```
+
+The events now say `Pulling` and `Successfully pulled` instead of `already present on machine`. The short pull
+time shows that only the registry was asked; the layers were already there.
+</Example>
+
+<Example title="Existing workloads keep their policy until recreated">
+```bash
+# on the workstation: Pods created before the change
+kubectl -n shop get pods -o custom-columns='POD:.metadata.name,POLICY:.spec.containers[*].imagePullPolicy'
+# POD                   POLICY
+# web-7c9d8b6f5-2xkqp   IfNotPresent
+# pull-test             Always
+
+kubectl -n shop rollout restart deployment web
+kubectl -n shop rollout status deployment web
+kubectl -n shop get pods -l app=web -o custom-columns='POD:.metadata.name,POLICY:.spec.containers[*].imagePullPolicy'
+# web-5d6f7c8b9-hx7vm   Always
+
+kubectl -n shop get deployment web -o jsonpath='{.spec.template.spec.containers[0].imagePullPolicy}{"\n"}'
+# IfNotPresent          the template is not a Pod, so it is stored as written
+```
+</Example>
+
+<Example title="What a tenant without credentials sees">
+```bash
+# on the workstation: a private image that is cached on node01, used without a pull Secret
+kubectl -n reports run peek --image=registry.larkspur.example/payments/ledger:2.4 \
+  --overrides='{"spec":{"nodeName":"node01"}}'
+kubectl -n reports get pod peek
+# peek   0/1   ImagePullBackOff
+kubectl -n reports describe pod peek | grep Failed | head -1
+#   Warning  Failed  ...  Failed to pull image "registry.larkspur.example/payments/ledger:2.4": ...
+#            failed to authorize: ... 401 Unauthorized
+```
+
+Without the plugin, and with the kubelet check switched off, this Pod would have started from the cache.
+</Example>
+
+## Tricks
+
+<Trick title="Test without creating anything">
+`kubectl run … --image-pull-policy=Never --dry-run=server -o jsonpath=…` proves in one line whether the plugin is
+active: the server either returns what you sent or `Always`. Use it right after the API server restarts.
+</Trick>
+
+<Trick title="Look at Pods, not at templates">
+To confirm the effect on a Deployment, read the **Pod** (`kubectl get pod -o yaml`), not the Deployment. The
+template keeps the author's value, and a check that reads the template will mislead you.
+</Trick>
+
+## Common mistakes
+
+- **Replacing the plugin list.** `--enable-admission-plugins=AlwaysPullImages` removes `NodeRestriction`. Append.
+- **Adding a second `--enable-admission-plugins` line.** Keep a single list on one line: it is what benchmark
+  checks and graders read, and nobody has to guess how two lines combine.
+- **Misspelling the name** (`AlwaysPullImage`, `alwayspullimages`). The API server refuses to start with an unknown
+  plugin; find the reason with `sudo crictl logs` on the exited container.
+- **Expecting running Pods to change.** Admission is not retroactive. Recreate the Pods (`rollout restart`) if the
+  task asks for existing workloads to be covered.
+- **Enabling it where nodes cannot reach a registry.** Pods that worked from pre-loaded images stop starting.
+  Check how images get onto the nodes first.
+- **Confusing it with image trust.** The plugin does not check **which** image runs or where it comes from. Allowed
+  registries and signatures are separate controls (`ImagePolicyWebhook` in lesson 80, and section 6).
+
+## Recap
+
+- `AlwaysPullImages` forces `imagePullPolicy: Always` on **every container of every new Pod**, so the **registry
+  checks credentials at every container start**.
+- It is **off by default**; enable it with `--enable-admission-plugins=NodeRestriction,AlwaysPullImages` in the
+  `kube-apiserver` manifest (CIS **1.2.11**).
+- It mutates **Pods**, not templates, and is **not retroactive**.
+- Cost: the registry must be reachable for every start; side-loaded images and `Never` stop working.
+- It protects access to **private cached images** only; it does not decide which images are allowed.
+
+Next, **Overview of Pod Security Standards**: the three profiles that define what a Pod may ask for.
