@@ -1,0 +1,142 @@
+id: cks-capabilities-one-and-not-one-more
+title: "One capability and not one more"
+summary: "Root in a container still carries a default set of capabilities, and two workloads were given extra ones. Drop everything, add back the single capability the asset sync needs, and run the web tier with none at all."
+lessons: [cks-set-capabilities-for-containers, cks-linux-capabilities]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/appropriate-pod-security-standards
+type: fix
+level: 2
+minutes: 20
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Configure a Security Context (set capabilities for a container)"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/#set-capabilities-for-a-container
+  - title: "Kubernetes docs: Pod Security Standards (restricted, capabilities)"
+    url: https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted
+
+scenario: |
+  In Larkspur Outfitters' namespace `shop`, the Deployment `asset-sync` starts as root, hands the folder
+  `/srv/assets` to the web server's user (101) with `chown`, and then waits for work; the Deployment `web` serves
+  the shop with busybox `httpd` on port 8080. Both still run as root for now. When `asset-sync` failed once, someone
+  added `SYS_ADMIN` and `NET_ADMIN` to it "just in case", and `web` got `NET_RAW`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: asset-sync, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: asset-sync } }
+    template:
+      metadata: { labels: { app: asset-sync } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: sync
+            image: busybox:1.37
+            command: [sh, -c, "mkdir -p /srv/assets && touch /srv/assets/logo.png && chown -R 101:101 /srv/assets && echo synced && exec sleep 1d"]
+            securityContext:
+              capabilities: { add: [SYS_ADMIN, NET_ADMIN] }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: web, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: web } }
+    template:
+      metadata: { labels: { app: web } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: busybox:1.37
+            command: [sh, -c, "mkdir -p /tmp/www && echo shop > /tmp/www/index.html && exec httpd -f -p 8080 -h /tmp/www"]
+            securityContext:
+              capabilities: { add: [NET_RAW] }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: web, namespace: shop }
+  spec: { selector: { app: web }, ports: [{ port: 8080 }] }
+
+setup: |
+  kubectl -n shop wait --for=condition=Available deployment --all --timeout=150s
+
+tasks:
+  - id: sync
+    title: asset-sync with CHOWN only
+    weight: 55
+    goal: |
+      Run `asset-sync` with exactly one capability, the one its `chown` needs, and no other. It must still start
+      and hand `/srv/assets` to user 101.
+    hints:
+      - "The effective set of a process is in `/proc/1/status` as the hex mask `CapEff`; on a machine with `capsh`, `capsh --decode=<mask>` names the bits. Containerd's default set alone has 14 capabilities."
+      - "`capabilities.add` only adds to the default set. To end with one, `drop: [ALL]` and `add` the one you need."
+      - "`capabilities: {drop: [ALL], add: [CHOWN]}`. CHOWN is bit 0, so `CapEff` must read `0000000000000001`."
+    checks:
+      - id: sync-one-cap
+        description: asset-sync runs with CapEff and CapBnd exactly CHOWN
+        wait: 90s
+        script: |
+          kubectl -n shop rollout status deploy/asset-sync --timeout=10s >/dev/null
+          st=$(kubectl -n shop exec deploy/asset-sync -- cat /proc/1/status)
+          eff=$(echo "$st" | awk '/^CapEff:/{print $2}'); bnd=$(echo "$st" | awk '/^CapBnd:/{print $2}')
+          [ "$eff" = 0000000000000001 ] && [ "$bnd" = 0000000000000001 ] || { echo "asset-sync runs with CapEff $eff, CapBnd $bnd"; exit 1; }
+      - id: sync-works
+        description: asset-sync started and /srv/assets belongs to 101
+        wait: 60s
+        script: |
+          kubectl -n shop rollout status deploy/asset-sync --timeout=10s >/dev/null || { echo "asset-sync's new Pods do not start"; exit 1; }
+          kubectl -n shop logs deploy/asset-sync | grep -qx synced || { echo "asset-sync did not finish its chown"; exit 1; }
+          [ "$(kubectl -n shop exec deploy/asset-sync -- stat -c %u /srv/assets/logo.png)" = 101 ]
+
+  - id: web
+    title: web with no capabilities
+    weight: 45
+    goal: |
+      Run `web` with no capabilities at all, and keep it serving on port 8080.
+    hints:
+      - "Ports below 1024 are not the question here: this container runtime already lets Pods bind any port without `NET_BIND_SERVICE`, and 8080 never needed it."
+      - "Remove the `add` and drop everything."
+      - "`capabilities: {drop: [ALL]}`; `CapEff` must read all zeros."
+    checks:
+      - id: web-no-caps
+        description: web runs with an empty CapEff and CapBnd
+        wait: 90s
+        script: |
+          kubectl -n shop rollout status deploy/web --timeout=10s >/dev/null
+          st=$(kubectl -n shop exec deploy/web -- cat /proc/1/status)
+          eff=$(echo "$st" | awk '/^CapEff:/{print $2}'); bnd=$(echo "$st" | awk '/^CapBnd:/{print $2}')
+          [ "$eff" = 0000000000000000 ] && [ "$bnd" = 0000000000000000 ] || { echo "web runs with CapEff $eff, CapBnd $bnd"; exit 1; }
+      - id: web-serves
+        description: web still serves on 8080
+        wait: 60s
+        script: |
+          kubectl -n shop exec deploy/asset-sync -- wget -q -T 3 -O- http://web:8080/ | grep -qx shop
+
+solutions:
+  - title: drop ALL in both, add CHOWN back in one
+    script: |
+      kubectl -n shop patch deploy asset-sync --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/securityContext/capabilities","value":{"drop":["ALL"],"add":["CHOWN"]}}]'
+      kubectl -n shop patch deploy web --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/securityContext/capabilities","value":{"drop":["ALL"]}}]'
+      kubectl -n shop rollout status deploy/asset-sync --timeout=120s
+      kubectl -n shop rollout status deploy/web --timeout=120s
+
+wrong:
+  - title: The extra capabilities removed, the default set kept
+    fails: sync-one-cap
+    script: |
+      kubectl -n shop patch deploy asset-sync --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/securityContext/capabilities","value":{"add":["CHOWN"]}}]'
+  - title: Everything dropped in asset-sync, CHOWN too
+    fails: sync-works
+    script: |
+      kubectl -n shop patch deploy asset-sync --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/securityContext/capabilities","value":{"drop":["ALL"]}}]'
+  - title: NET_RAW dropped, the rest of the default set kept
+    fails: web-no-caps
+    script: |
+      kubectl -n shop patch deploy web --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/securityContext/capabilities","value":{"drop":["NET_RAW"]}}]'

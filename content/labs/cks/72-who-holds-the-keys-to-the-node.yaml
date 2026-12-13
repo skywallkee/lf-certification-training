@@ -1,0 +1,198 @@
+id: cks-privileged-pods-keys-to-the-node
+title: "Who holds the keys to the node"
+summary: "A privileged container is root on the node. Find every workload in the cluster that runs one, init containers included, record them, and take the privilege and the host namespaces away without stopping the workloads."
+lessons: [cks-privileged-pods]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/appropriate-pod-security-standards
+type: investigate
+level: 2
+minutes: 20
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Configure a Security Context (privileged)"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/
+  - title: "Kubernetes docs: Pod Security Standards (baseline)"
+    url: https://kubernetes.io/docs/concepts/security/pod-security-standards/#baseline
+
+scenario: |
+  An audit of Larkspur Outfitters' cluster asks a simple question: which workloads could take over a node? The
+  namespaces `shop`, `payments`, `reports` and `ops` each run a few Deployments, all busybox. Nobody remembers
+  why some of them were given extra rights; none of them needs any.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: reports }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: ops }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: image-resizer, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: image-resizer } }
+    template:
+      metadata: { labels: { app: image-resizer } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        hostPID: true
+        containers:
+          - { name: resizer, image: "busybox:1.37", command: [sleep, 1d], securityContext: { privileged: true } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: storefront, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: storefront } }
+    template:
+      metadata: { labels: { app: storefront } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - { name: web, image: "busybox:1.37", command: [sleep, 1d], securityContext: { privileged: false } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: ledger, namespace: payments }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: ledger } }
+    template:
+      metadata: { labels: { app: ledger } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - { name: ledger, image: "busybox:1.37", command: [sleep, 1d], securityContext: { allowPrivilegeEscalation: true } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: pdf-render, namespace: reports }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: pdf-render } }
+    template:
+      metadata: { labels: { app: pdf-render } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        initContainers:
+          - { name: fonts, image: "busybox:1.37", command: [sh, -c, "echo fonts ready"], securityContext: { privileged: true } }
+        containers:
+          - { name: render, image: "busybox:1.37", command: [sleep, 1d] }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: log-shipper, namespace: ops }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: log-shipper } }
+    template:
+      metadata: { labels: { app: log-shipper } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: shipper
+            image: busybox:1.37
+            command: [sleep, 1d]
+            securityContext: { capabilities: { add: [SYS_ADMIN] } }
+
+setup: |
+  for ns in shop payments reports ops; do kubectl -n "$ns" wait --for=condition=Available deployment --all --timeout=150s; done
+
+tasks:
+  - id: find
+    title: Name them
+    weight: 40
+    goal: |
+      Write the Deployments whose Pods run at least one privileged container (init containers count) to
+      `/home/candidate/privileged.txt` on the workstation, one `namespace/name` per line, sorted.
+    hints:
+      - "`privileged: true` sits in a container's `securityContext`, and Pods have `containers` and `initContainers`."
+      - "jq can walk both lists: `kubectl get deploy -A -o json | jq -r '.items[] | select([.spec.template.spec.containers[], .spec.template.spec.initContainers[]?] | any(.securityContext.privileged == true)) | ...'`."
+      - "A capability such as SYS_ADMIN or `allowPrivilegeEscalation: true` is dangerous too, but it is not `privileged`."
+    checks:
+      - id: list-right
+        description: privileged.txt names exactly the Deployments with a privileged container
+        runIn: workstation
+        script: |
+          f=/home/candidate/privileged.txt
+          [ -f "$f" ] || { echo "$f does not exist"; exit 1; }
+          got=$(grep -v '^[[:space:]]*$' "$f" | tr -d ' \r' | tr '\n' ' ')
+          [ "$got" = "reports/pdf-render shop/image-resizer " ] || { echo "the file lists: $got"; exit 1; }
+
+  - id: fix
+    title: Take the keys back
+    weight: 60
+    goal: |
+      Change those Deployments so that no container or init container runs privileged and no Pod shares the
+      node's process, network or IPC namespace. Their Pods must still run. Leave the other Deployments as they
+      are; they are another team's ticket.
+    hints:
+      - "`hostPID`, `hostNetwork` and `hostIPC` are Pod-level fields; `privileged` is per container."
+      - "Set `privileged: false` (or remove the securityContext entry) in the container that has it, init containers included, and remove `hostPID: true`."
+      - "`kubectl -n reports edit deploy pdf-render` and `kubectl -n shop edit deploy image-resizer`, then `kubectl rollout status`."
+    checks:
+      - id: no-privileged
+        description: No Deployment in the cluster runs a privileged container or host namespaces, apart from kube-system
+        wait: 60s
+        script: |
+          bad=$(kubectl get deploy -A -o json | jq -r '.items[] | select(.metadata.namespace != "kube-system")
+            | select(([.spec.template.spec.containers[], .spec.template.spec.initContainers[]?] | any(.securityContext.privileged == true))
+              or .spec.template.spec.hostPID == true or .spec.template.spec.hostNetwork == true or .spec.template.spec.hostIPC == true)
+            | "\(.metadata.namespace)/\(.metadata.name)"')
+          [ -z "$bad" ] || { echo "still privileged or on host namespaces: $bad"; exit 1; }
+          live=$(kubectl get pods -A -o json | jq -r '.items[] | select(.metadata.namespace != "kube-system" and .status.phase == "Running")
+            | select(([.spec.containers[], .spec.initContainers[]?] | any(.securityContext.privileged == true)) or .spec.hostPID == true)
+            | "\(.metadata.namespace)/\(.metadata.name)"')
+          [ -z "$live" ] || { echo "running Pods are still privileged: $live"; exit 1; }
+      - id: still-running
+        description: image-resizer and pdf-render run
+        wait: 60s
+        script: |
+          kubectl -n shop rollout status deploy/image-resizer --timeout=10s >/dev/null && kubectl -n reports rollout status deploy/pdf-render --timeout=10s >/dev/null
+          [ "$(kubectl -n shop get deploy image-resizer -o jsonpath='{.status.availableReplicas}')" = 1 ]
+          [ "$(kubectl -n reports get deploy pdf-render -o jsonpath='{.status.availableReplicas}')" = 1 ]
+      - id: others-untouched
+        guard: true
+        description: ledger and log-shipper are unchanged
+        failMessage: ledger or log-shipper changed. They are another team's ticket.
+        script: |
+          [ "$(kubectl -n payments get deploy ledger -o jsonpath='{.spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation}')" = true ]
+          [ "$(kubectl -n ops get deploy log-shipper -o jsonpath='{.spec.template.spec.containers[0].securityContext.capabilities.add[0]}')" = SYS_ADMIN ]
+
+solutions:
+  - title: jq for the list, JSON patches for the fix
+    script: |
+      kubectl get deploy -A -o json | jq -r '.items[] | select([.spec.template.spec.containers[], .spec.template.spec.initContainers[]?] | any(.securityContext.privileged == true)) | "\(.metadata.namespace)/\(.metadata.name)"' | sort > /home/candidate/privileged.txt
+      kubectl -n shop patch deploy image-resizer --type=json -p '[{"op":"remove","path":"/spec/template/spec/hostPID"},{"op":"replace","path":"/spec/template/spec/containers/0/securityContext/privileged","value":false}]'
+      kubectl -n reports patch deploy pdf-render --type=json -p '[{"op":"remove","path":"/spec/template/spec/initContainers/0/securityContext"}]'
+      kubectl -n shop rollout status deploy/image-resizer --timeout=120s
+      kubectl -n reports rollout status deploy/pdf-render --timeout=120s
+
+wrong:
+  - title: The init container overlooked
+    fails: list-right
+    script: |
+      kubectl get deploy -A -o json | jq -r '.items[] | select(any(.spec.template.spec.containers[]; .securityContext.privileged == true)) | "\(.metadata.namespace)/\(.metadata.name)"' | sort > /home/candidate/privileged.txt
+  - title: privileged removed, hostPID kept
+    fails: no-privileged
+    script: |
+      kubectl -n shop patch deploy image-resizer --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/securityContext/privileged","value":false}]'
+      kubectl -n reports patch deploy pdf-render --type=json -p '[{"op":"remove","path":"/spec/template/spec/initContainers/0/securityContext"}]'
+  - title: Every risky setting removed, the other team's too
+    fails: others-untouched
+    script: |
+      kubectl -n shop patch deploy image-resizer --type=json -p '[{"op":"remove","path":"/spec/template/spec/hostPID"},{"op":"replace","path":"/spec/template/spec/containers/0/securityContext/privileged","value":false}]'
+      kubectl -n reports patch deploy pdf-render --type=json -p '[{"op":"remove","path":"/spec/template/spec/initContainers/0/securityContext"}]'
+      kubectl -n ops patch deploy log-shipper --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/securityContext"}]'
