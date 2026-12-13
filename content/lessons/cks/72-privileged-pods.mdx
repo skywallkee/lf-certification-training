@@ -1,0 +1,325 @@
+---
+id: cks-privileged-pods
+section: microservice-vulnerabilities
+title: "Privileged Pods"
+summary: "A privileged container, or a Pod that shares the host's namespaces or filesystem, is root on the node in all but name. See what each setting gives away, how an escape works, how to find such Pods across the cluster and how to replace them with the minimum."
+minutes: 15
+competencies:
+  - cks/minimize-microservice-vulnerabilities/appropriate-pod-security-standards
+docs:
+  - title: "Kubernetes docs: Pod Security Standards (baseline)"
+    url: https://kubernetes.io/docs/concepts/security/pod-security-standards/#baseline
+  - title: "Kubernetes docs: Configure a Security Context for a Pod or Container"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/
+  - title: "Kubernetes docs: Linux kernel security constraints for Pods and containers"
+    url: https://kubernetes.io/docs/concepts/security/linux-kernel-security-constraints/
+diagrams:
+  fence:
+    title: "What privileged removes"
+    caption: "A normal container is held by several layers. privileged: true takes most of them away at once."
+    nodes:
+      - { id: normal, label: "Normal container", sub: "14 capabilities, filtered", icon: container, col: 0, row: 0, tone: success }
+      - { id: caps, label: "All capabilities", sub: "CapEff 000001ffffffffff", icon: policy, col: 1, row: 0, tone: warning }
+      - { id: devices, label: "All host devices", sub: "/dev/sda, /dev/mem, ...", icon: database, col: 2, row: 0, tone: warning }
+      - { id: filters, label: "No seccomp, no AppArmor", sub: "unconfined", icon: policy, col: 2, row: 1, tone: warning }
+      - { id: node, label: "Root on the node", sub: "mount the host disk", icon: node, col: 1, row: 1, tone: primary }
+    edges:
+      - { from: normal, to: caps }
+      - { from: caps, to: devices }
+      - { from: devices, to: filters }
+      - { from: filters, to: node }
+  doors:
+    title: "Five settings that open the node"
+    caption: "privileged is the widest door but not the only one. Each of the others gives a specific part of the host to the Pod."
+    nodes:
+      - { id: pod, label: "Pod spec", sub: "who may create it?", icon: pod, col: 0, row: 1, tone: primary }
+      - { id: priv, label: "privileged: true", sub: "everything", icon: policy, col: 1, row: 0, tone: warning }
+      - { id: hostns, label: "hostPID, hostNetwork, hostIPC", sub: "host processes and network", icon: process, col: 1, row: 1, tone: warning }
+      - { id: hostpath, label: "hostPath volume", sub: "host files, runtime socket", icon: volume, col: 1, row: 2, tone: warning }
+      - { id: node, label: "Node", sub: "kubelet credentials, all Pods", icon: node, col: 2, row: 1 }
+    edges:
+      - { from: pod, to: priv }
+      - { from: pod, to: hostns }
+      - { from: pod, to: hostpath }
+      - { from: priv, to: node }
+      - { from: hostns, to: node }
+      - { from: hostpath, to: node }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "One line too many"
+      narration: >-
+        Privileged true is a single line in a manifest. It turns a container from an isolated process into root on the
+        node. Many clusters have such Pods without anyone remembering why. Finding them and removing the need for them
+        is a standard hardening task.
+      visual:
+        kind: title
+        heading: "Privileged Pods"
+        subheading: "What they give away, how to find and fix them"
+    - id: fence
+      title: "What privileged removes"
+      narration: >-
+        A normal container has fourteen capabilities and filters around it. Privileged grants all capabilities. It
+        exposes all host devices. It disables seccomp and AppArmor. What remains is root on the node, able to mount
+        the host disk.
+      visual:
+        kind: diagram
+        diagram: fence
+        steps:
+          - [normal]
+          - [caps, normal-caps]
+          - [devices, caps-devices]
+          - [filters, devices-filters]
+          - [node, filters-node]
+    - id: doors
+      title: "The other doors"
+      narration: >-
+        Everything starts from a Pod spec that someone was allowed to create. Privileged opens everything. The host
+        namespaces show host processes and the host network. A host path volume reaches host files and the runtime
+        socket. Each of them leads to the node.
+      visual:
+        kind: diagram
+        diagram: doors
+        steps:
+          - [pod]
+          - [priv, pod-priv]
+          - [hostns, pod-hostns]
+          - [hostpath, pod-hostpath]
+          - [node, priv-node, hostns-node, hostpath-node]
+    - id: find
+      title: "Find them"
+      narration: >-
+        One query lists every container in the cluster that is privileged. Expect a few system components. Everything
+        else needs a reason.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl get pods -A -o json | jq -r '.items[] | select(any(.spec.containers[]; .securityContext.privileged == true)) | \"\\(.metadata.namespace)/\\(.metadata.name)\"'"
+            out: "kube-system/kube-proxy-5x9zq\nshop/debug-tools"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Privileged means all capabilities, all devices and no filters. Host namespaces and host path volumes are
+        doors of their own. Search the whole cluster, including init containers. Replace privileged with the one
+        capability or mount that is needed. And keep such Pods out with Pod Security Admission.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "privileged = all caps + devices + no seccomp/AppArmor"
+          - "hostPID, hostNetwork, hostIPC, hostPath: also node access"
+          - "Search containers and initContainers with jq"
+          - "Replace with one capability or a narrow mount"
+          - "Prevent with Pod Security Admission (baseline)"
+---
+
+## Why privileged Pods are a finding
+
+A privileged container is not "a container with a bit more access". It is a root process of the node that happens
+to have its own filesystem view. Whoever controls it controls the node: the kubelet's credentials, every Secret
+mounted into every Pod on that node, the container runtime. With the node, in a small cluster, comes the cluster.
+That is why the **baseline** Pod Security Standard, the minimum for ordinary workloads, forbids `privileged`, host
+namespaces and `hostPath` volumes, and why "find and fix the privileged Pod" is a recurring task.
+
+Privileged Pods usually exist for one of three reasons: a system component that needs it (CNI agents, kube-proxy,
+storage drivers), a debugging shortcut that was never removed, or an application whose author added
+`privileged: true` because one operation failed without it.
+
+<KeyIdea>
+**`privileged: true`** gives a container **all capabilities, access to all host devices, and no seccomp or AppArmor
+confinement**. `hostPID`, `hostNetwork`, `hostIPC` and `hostPath` volumes each open a part of the node as well. Find
+them all, keep them for the system components that require them, and replace the rest with the **single capability
+or narrow mount** actually needed.
+</KeyIdea>
+
+## What each setting gives away
+
+<Diagram id="fence" />
+
+| Setting | Where | What the container gets | What an attacker does with it |
+|---------|-------|-------------------------|-------------------------------|
+| `privileged: true` | container `securityContext` | All 41 capabilities; every device in `/dev`; seccomp and AppArmor unconfined; writable `/sys`, unmasked `/proc` | Mount the node's root disk, load a kernel module, read any process's memory |
+| `hostPID: true` | Pod `spec` | The node's process list; `/proc/<pid>/root` and `/proc/<pid>/environ` of host processes | Read environment variables and files of other containers; with `SYS_PTRACE` or privileged, enter host namespaces (`nsenter -t 1 -a`) |
+| `hostNetwork: true` | Pod `spec` | The node's network interfaces and localhost | Reach node-local services (kubelet healthz, etcd on 127.0.0.1, cloud metadata); sniff node traffic with `NET_RAW`; bypass NetworkPolicies |
+| `hostIPC: true` | Pod `spec` | Host shared memory and semaphores | Read data other processes share |
+| `hostPath` volume | Pod `spec.volumes` | A directory or socket of the node | `/` gives the whole disk; `/var/run/containerd/containerd.sock` controls every container; `/etc/kubernetes` holds keys; `/var/lib/kubelet/pods` holds all Pods' Secrets |
+| `hostPort` | container `ports` | A port on the node's IP | Exposure that skips Services and often policy |
+| `capabilities.add: ["SYS_ADMIN"]` (and peers) | container `securityContext` | Near-privileged (lesson 70) | Mount tricks, cgroup escapes |
+| `procMount: Unmasked` | container `securityContext` | Kernel interfaces in `/proc` that are normally hidden | Information for and steps of an escape |
+
+<Diagram id="doors" />
+
+## How an escape works, and how to find the Pods
+
+With `privileged: true` the shortest route to the node needs no exploit, only standard tools:
+
+```bash
+# inside a privileged container
+grep CapEff /proc/1/status
+# CapEff: 000001ffffffffff
+ls /dev | grep -E '^(sd|vd|nvme)' | head -3
+# vda
+# vda1
+mkdir /host && mount /dev/vda1 /host && ls /host/etc/kubernetes
+# admin.conf  kubelet.conf  manifests  pki
+```
+
+The node's root filesystem is now readable and writable from the container: kubeconfigs, the PKI on a control plane
+node, `/etc/shadow`, static Pod manifests (write one and the kubelet runs it). With `hostPID: true` in addition,
+`nsenter --target 1 --mount --uts --ipc --net --pid -- bash` simply is a root shell on the node.
+
+Because the settings live in different places of the Pod spec, a search has to look at all of them, and at
+**init containers and ephemeral containers** too.
+
+<DeepDive title="Who legitimately needs this, and what to use instead">
+| Component | Typical need | Acceptable? |
+|-----------|--------------|-------------|
+| CNI agent (Cilium, Calico), kube-proxy | Program the node's network and eBPF: privileged or `NET_ADMIN`/`SYS_ADMIN`/`BPF`, `hostNetwork` | Yes, in `kube-system`, from a trusted source |
+| CSI node plugins | Mount volumes on the node: privileged, `hostPath` | Yes, same conditions |
+| Security agents (Falco) | Observe system calls: privileged or specific capabilities with the modern eBPF probe | Yes; prefer the least-privileged mode the tool offers |
+| Monitoring agents (node exporter) | Read host metrics: `hostPID`, `hostNetwork`, read-only `hostPath` of `/proc` and `/sys` | Usually without `privileged` |
+| Applications | "It needs port 80", "it needs to change a sysctl", "it needs ping" | **No**: `NET_BIND_SERVICE` or a higher port; `securityContext.sysctls` or an init step by the platform; `NET_RAW` at most |
+| Debug Pods | A shell on the node | Temporary: `kubectl debug node/...` when needed, deleted afterwards |
+
+Replacements for common application excuses:
+
+- **Low port**: listen on 8080 and let the Service map 80 to it; or add only `NET_BIND_SERVICE` (with containerd
+  2.x not even that is needed, lesson 73).
+- **A kernel parameter**: namespaced safe sysctls via `spec.securityContext.sysctls`; node-wide ones belong to node
+  configuration, not to an application Pod.
+- **A host file**: a ConfigMap, Secret or a narrow, `readOnly` `hostPath` to the single file, not `/`.
+- **Building images**: rootless builders instead of mounting the runtime socket (section 6).
+
+Prevention is admission control: Pod Security Admission with `enforce: baseline` rejects all rows of the first
+table for a namespace (lessons 77 to 79).
+</DeepDive>
+
+## Using it
+
+<Example title="Find privileged containers and host access across the cluster">
+```bash
+# privileged containers, init containers included
+kubectl get pods -A -o json | jq -r '.items[]
+  | .metadata.namespace as $ns | .metadata.name as $pod
+  | (.spec.containers + (.spec.initContainers // []) + (.spec.ephemeralContainers // []))[]
+  | select(.securityContext.privileged == true)
+  | "\($ns)/\($pod)  container=\(.name)"'
+# kube-system/cilium-7xk2p  container=mount-bpf-fs
+# kube-system/kube-proxy-5x9zq  container=kube-proxy
+# shop/debug-tools  container=shell
+# reports/exporter-6b7c9d-fq2xw  container=init-sysctl
+
+# host namespaces and hostPath volumes
+kubectl get pods -A -o json | jq -r '.items[]
+  | select(.spec.hostPID or .spec.hostNetwork or .spec.hostIPC or any(.spec.volumes[]?; .hostPath))
+  | "\(.metadata.namespace)/\(.metadata.name)  hostPID=\(.spec.hostPID // false) hostNetwork=\(.spec.hostNetwork // false) hostPath=\([.spec.volumes[]? | .hostPath.path | select(.)] | join(","))"' \
+  | grep -v '^kube-system/'
+# shop/debug-tools  hostPID=true hostNetwork=false hostPath=/
+# monitoring/node-exporter-x8k2j  hostPID=true hostNetwork=true hostPath=/proc,/sys
+```
+
+`kube-system` entries are expected (verify their source once; the Cilium agent itself runs with a list of
+capabilities, only one of its init containers is privileged). `shop/debug-tools` with `privileged`, `hostPID` and
+`hostPath: /` is a node root shell left behind; `reports/exporter` hides its privilege in an init container.
+</Example>
+
+<Example title="Without jq (on a node, or as a quick check)">
+```bash
+kubectl get pods -A -o custom-columns='NS:.metadata.namespace,POD:.metadata.name,PRIV:.spec.containers[*].securityContext.privileged,HOSTPID:.spec.hostPID,HOSTNET:.spec.hostNetwork' | grep -E 'true|NS'
+# NS            POD                  PRIV     HOSTPID   HOSTNET
+# kube-system   cilium-7xk2p         <none>   <none>    true
+# kube-system   kube-proxy-5x9zq     true     <none>    true
+# shop          debug-tools          true     true      <none>
+
+kubectl get pods -A -o yaml | grep -n -B2 'privileged: true' | head
+```
+
+Custom columns show regular containers only; for init containers add a column
+`.spec.initContainers[*].securityContext.privileged`.
+</Example>
+
+<Example title="Fix: remove a leftover debug Pod">
+```bash
+kubectl -n shop get pod debug-tools -o jsonpath='{.metadata.ownerReferences}{"\n"}{.metadata.creationTimestamp}{"\n"}'
+#                                              no owner: a bare Pod
+# 2026-11-02T10:14:03Z
+kubectl -n shop delete pod debug-tools
+# pod "debug-tools" deleted
+```
+
+No controller will recreate a bare Pod. If it had an owner (`kubectl get pod ... -o jsonpath='{.metadata.ownerReferences[0].kind}'`),
+fix or delete the owner instead: deleting a Deployment's Pod only produces a new privileged Pod.
+</Example>
+
+<Example title="Fix: replace privileged with what the workload needs">
+"Deployment `web` in `shop` runs privileged. It only needs to bind port 80. Remove the privileged setting without
+breaking it."
+
+```bash
+kubectl -n shop get deploy web -o jsonpath='{.spec.template.spec.containers[0].securityContext}{"\n"}'
+# {"privileged":true}
+kubectl -n shop edit deploy web
+```
+
+```yaml
+        securityContext:
+          privileged: false
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+            add: ["NET_BIND_SERVICE"]
+```
+
+```bash
+kubectl -n shop rollout status deploy/web
+kubectl -n shop exec deploy/web -- grep -E 'CapEff|CapBnd' /proc/1/status
+# CapEff: 0000000000000400
+# CapBnd: 0000000000000400
+kubectl -n shop exec deploy/web -- sh -c 'ls /dev | grep -c -E "^(sd|vd|nvme)"'
+# 0                                              no host disks visible any more
+kubectl -n shop get deploy web
+# NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+# web    2/2     2            2           8d
+```
+
+`privileged: false` (or deleting the line) and `allowPrivilegeEscalation: false` can now be combined; the API
+rejects `allowPrivilegeEscalation: false` together with `privileged: true`. If the application then fails, its log
+names the missing permission; add that single capability, not `privileged` again (lesson 73).
+</Example>
+
+## Tricks
+
+<Trick title="grep the whole spec for the dangerous words">
+`kubectl get pod <pod> -o yaml | grep -n -E 'privileged|hostPID|hostNetwork|hostIPC|hostPath|hostPort|SYS_ADMIN|procMount'`
+on a single Pod, or with `-A` on all Pods, is the fastest first look. Any hit outside `kube-system` deserves a
+closer read.
+</Trick>
+
+<Trick title="Check the owner before deleting">
+`kubectl get pod <pod> -o jsonpath='{.metadata.ownerReferences[*].kind}/{.metadata.ownerReferences[*].name}{"\n"}'`
+tells you where the Pod spec really lives: a DaemonSet, a ReplicaSet (then the Deployment above it), a Job, or
+nothing. Fix it there.
+</Trick>
+
+## Common mistakes
+
+- **Looking only at `containers`**, not at `initContainers` and ephemeral containers.
+- **Looking only for `privileged`**, not for host namespaces, `hostPath` and added capabilities.
+- **Deleting a privileged Pod that a controller owns.**
+- **Removing `privileged` from a CNI or CSI DaemonSet** and breaking networking or storage for the node.
+- **Replacing `privileged` with `SYS_ADMIN`**: nearly the same exposure.
+- **Mounting the container runtime socket** as a "smaller" alternative: it gives control over every container on
+  the node.
+- **Leaving the namespace open** for the next privileged Pod: add Pod Security Admission.
+
+## Recap
+
+- **`privileged: true`** = all capabilities + host devices + no seccomp/AppArmor: root on the node.
+- **`hostPID`, `hostNetwork`, `hostIPC`, `hostPath`, `hostPort`** are separate doors to the host.
+- **Search** all containers of all Pods (`jq`, custom columns, `grep`); expect system components, question the rest.
+- **Fix** at the owning object: delete leftovers, replace `privileged` with one capability or a narrow mount.
+- **Prevent** with Pod Security Admission at `baseline` or `restricted`.
+
+Next, **Set Capabilities for Containers**: drop everything, add back exactly what is needed.

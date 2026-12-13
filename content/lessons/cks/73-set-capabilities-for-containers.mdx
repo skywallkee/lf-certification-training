@@ -1,0 +1,384 @@
+---
+id: cks-set-capabilities-for-containers
+section: microservice-vulnerabilities
+title: "Set Capabilities for Containers"
+summary: "Use securityContext.capabilities to drop every capability and add back only what a container needs, such as NET_BIND_SERVICE. Learn the syntax, how add and drop combine, the catch with non-root users, and how to prove the result from /proc."
+minutes: 14
+competencies:
+  - cks/minimize-microservice-vulnerabilities/appropriate-pod-security-standards
+docs:
+  - title: "Kubernetes docs: Configure a Security Context (set capabilities for a container)"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/#set-capabilities-for-a-container
+  - title: "Kubernetes docs: Pod Security Standards (restricted)"
+    url: https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted
+  - title: "Kubernetes docs: Using sysctls in a Kubernetes Cluster"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/sysctl-cluster/
+diagrams:
+  math:
+    title: "How drop and add combine"
+    caption: "Start from the runtime's default set, remove what drop lists, then add what add lists. With drop ALL the starting set is irrelevant."
+    nodes:
+      - { id: default, label: "Runtime default", sub: "14 capabilities", icon: container, col: 0, row: 0 }
+      - { id: drop, label: "drop: [ALL]", sub: "nothing left", icon: policy, col: 1, row: 0, tone: primary }
+      - { id: add, label: "add: [NET_BIND_SERVICE]", sub: "one capability back", icon: policy, col: 2, row: 0, tone: primary }
+      - { id: result, label: "Bounding set", sub: "0000000000000400", icon: process, col: 2, row: 1, tone: success }
+    edges:
+      - { from: default, to: drop }
+      - { from: drop, to: add }
+      - { from: add, to: result }
+  nonroot:
+    title: "An added capability and a non-root user"
+    caption: "add puts the capability into the bounding set. Root gets it effective at once. A non-root process does not, unless the program file carries it."
+    nodes:
+      - { id: add, label: "add: [NET_BIND_SERVICE]", sub: "in the bounding set", icon: policy, col: 0, row: 0, tone: primary }
+      - { id: root, label: "Process as root", sub: "effective: can bind port 80", icon: process, col: 1, row: 0, tone: success }
+      - { id: user, label: "Process as UID 1000", sub: "effective set is empty", icon: process, col: 1, row: 1, tone: warning }
+      - { id: fix, label: "High port or sysctl", sub: "no capability needed", icon: config, col: 2, row: 1, tone: success }
+    edges:
+      - { from: add, to: root }
+      - { from: add, to: user, dashed: true }
+      - { from: user, to: fix }
+video:
+  voice: af_heart
+  speed: 1
+  scenes:
+    - id: intro
+      title: "Least privilege for a process"
+      narration: >-
+        Lesson seventy listed the fourteen capabilities a container gets without asking. Most applications need none
+        of them. The capabilities field lets you remove them all, and give back single ones on purpose.
+      visual:
+        kind: title
+        heading: "Set Capabilities for Containers"
+        subheading: "Drop ALL, add back only what is needed"
+    - id: math
+      title: "Drop, then add"
+      narration: >-
+        The runtime starts with its default set. Drop all removes everything. Add puts single capabilities back. The
+        result is the bounding set of the container, here exactly one bit.
+      visual:
+        kind: diagram
+        diagram: math
+        steps:
+          - [default]
+          - [drop, default-drop]
+          - [add, drop-add]
+          - [result, add-result]
+    - id: nonroot
+      title: "The non-root catch"
+      narration: >-
+        An added capability lands in the bounding set. A root process holds it at once. A non root process does not,
+        because its effective set is empty. For a non root web server, a high port or the port sysctl is the answer.
+      visual:
+        kind: diagram
+        diagram: nonroot
+        steps:
+          - [add]
+          - [root, add-root]
+          - [user, add-user]
+          - [fix, user-fix]
+    - id: demo
+      title: "Prove it"
+      narration: >-
+        Read the capability lines of the main process. One bit set, value four hundred in hex, is net bind service
+        and nothing else.
+      visual:
+        kind: terminal
+        lines:
+          - cmd: "kubectl -n shop exec web -- grep -E 'CapPrm|CapEff|CapBnd' /proc/1/status"
+            out: "CapPrm:\t0000000000000400\nCapEff:\t0000000000000400\nCapBnd:\t0000000000000400"
+    - id: recap
+      title: "Recap"
+      narration: >-
+        Capabilities are set per container. Write the names without the cap prefix. Drop all first, then add what the
+        application proves it needs. Remember that non root processes do not receive added capabilities. And check the
+        masks in the status file.
+      visual:
+        kind: points
+        heading: "Remember"
+        items:
+          - "securityContext.capabilities on the container"
+          - "Names without CAP_: NET_BIND_SERVICE"
+          - "drop: [ALL], then add the minimum"
+          - "Non-root: added capabilities are not effective"
+          - "Verify: CapEff / CapBnd in /proc/1/status"
+---
+
+## Why set capabilities explicitly
+
+The default capability set is a compromise made by container runtimes so that almost any image works. For your
+workload it is fourteen privileges nobody asked for. `NET_RAW` lets a compromised container forge packets on the
+Pod network; `SETUID` and `SETGID` keep setuid tricks alive; `DAC_OVERRIDE` voids file permissions; `MKNOD`,
+`SYS_CHROOT`, `SETFCAP` are stepping stones in published container escapes. The **restricted** Pod Security Standard
+therefore demands `drop: ["ALL"]` and permits adding back a single capability, `NET_BIND_SERVICE`. The plan's lab
+idea for this lesson is exactly that pattern: *drop ALL, add back only NET_BIND_SERVICE*.
+
+<KeyIdea>
+Capabilities are set **per container** in `securityContext.capabilities` with two lists: **`drop`** and **`add`**,
+names **without the `CAP_` prefix**. The hardened pattern is **`drop: ["ALL"]`** plus an `add` list that is empty or
+holds only what the application demonstrably needs. Verify with the masks in `/proc/1/status`.
+</KeyIdea>
+
+## What the field looks like
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: shop
+spec:
+  containers:
+  - name: web
+    image: nginx:1.29
+    ports:
+    - containerPort: 80
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+        add: ["NET_BIND_SERVICE", "CHOWN", "SETGID", "SETUID"]
+```
+
+| Detail | Rule |
+|--------|------|
+| Level | Container only (also `initContainers`, ephemeral containers). There is no Pod-level `capabilities` |
+| Names | Upper case, no prefix: `NET_ADMIN`, `SYS_TIME`. `ALL` is valid in `drop` (and in `add`, which is `privileged` in disguise) |
+| Order | Not significant in YAML. The runtime computes: default set, minus `drop`, plus `add` |
+| Change | The field is immutable on a running Pod. Edit the Deployment template, or delete and recreate a bare Pod |
+| With `privileged: true` | Meaningless: privileged grants everything |
+
+<Diagram id="math" />
+
+| Manifest | Resulting bounding set | Mask |
+|----------|------------------------|------|
+| nothing | 14 defaults | `00000000a80425fb` |
+| `drop: ["NET_RAW"]` | defaults without `NET_RAW` | `00000000a80405fb` |
+| `drop: ["ALL"]` | empty | `0000000000000000` |
+| `drop: ["ALL"]`, `add: ["NET_BIND_SERVICE"]` | one | `0000000000000400` |
+| `add: ["NET_ADMIN"]` | defaults plus `NET_ADMIN` | `00000000a80435fb` |
+| `add: ["SYS_TIME"]` | defaults plus `SYS_TIME` | `00000000aa0425fb` |
+
+## How added capabilities reach the process
+
+<Diagram id="nonroot" />
+
+`add` and `drop` define the container's **bounding** set (and, for the initial process, the permitted and
+inheritable sets the runtime passes). Whether the process can **use** a capability depends on its user
+(lesson 70):
+
+- **Root (UID 0)**: effective set = bounding set. `add: ["NET_BIND_SERVICE"]` works immediately.
+- **Non-root**: the effective set is empty. An added capability is **not** available to the process, unless the
+  program file carries a matching file capability (`setcap cap_net_bind_service=+ep /usr/sbin/nginx` in the image
+  build) and `allowPrivilegeEscalation` is not `false`. Kubernetes has no field for ambient capabilities.
+
+So "non-root user" and "added capability" do not combine the way one hopes. For the most common case, a non-root
+process that must listen on port 80 or 443, the answer is not a capability but the **unprivileged port boundary**,
+the sysctl `net.ipv4.ip_unprivileged_port_start`. Ports below it need `NET_BIND_SERVICE`; the kernel default is
+1024.
+
+| Situation | Can a non-root process bind port 80? |
+|-----------|--------------------------------------|
+| containerd 2.x, Pod network (the lab, most current clusters) | **Yes.** The runtime sets the boundary to `0` in each Pod's network namespace; no capability involved |
+| containerd 1.x, CRI-O without that option, or any `hostNetwork` Pod | No: `bind: Permission denied` |
+| Any runtime, with `securityContext.sysctls: [{name: net.ipv4.ip_unprivileged_port_start, value: "0"}]` | **Yes.** A "safe" namespaced sysctl, allowed by the Pod Security Standards; explicit and portable |
+| Application moved to a high port | Yes: listen on 8080, Service `port: 80`, `targetPort: 8080`. The cleanest, no dependency on the runtime |
+| File capability in the image (`setcap`) | Only if privilege escalation is allowed: conflicts with `allowPrivilegeEscalation: false` |
+
+For **root** containers (still common: stock nginx, many databases during start-up) the capability list is the main
+tool. Stock nginx, for example, starts as root, binds port 80, then switches its workers to user `nginx`: it needs
+`CHOWN`, `SETGID`, `SETUID`, plus `NET_BIND_SERVICE` where the port boundary is still 1024, and nothing else of the
+default fourteen.
+
+<DeepDive title="Finding the minimum, and what not to add">
+**Method.** Start with `drop: ["ALL"]` and no `add`. Run the workload and read the logs:
+
+| Log line | Missing capability |
+|----------|--------------------|
+| `bind() to 0.0.0.0:80 failed (13: Permission denied)` | `NET_BIND_SERVICE` (only where the port boundary is 1024) |
+| `chown("/var/cache/nginx/client_temp", 101) failed (1: Operation not permitted)` | `CHOWN` |
+| `setgid(101) failed (1: Operation not permitted)` / `setuid` | `SETGID` / `SETUID` |
+| `socket: Operation not permitted` from a packet tool (`tcpdump`, `arping`) | `NET_RAW` |
+| `kill: Operation not permitted` across users | `KILL` |
+| Cannot read a file owned by another user as root | `DAC_OVERRIDE` (better: fix ownership) |
+
+Add one capability per failure and repeat. Three or four iterations give a list you can defend.
+
+**Think twice** before adding anything outside the default set: `NET_ADMIN` (network sidecars and service mesh init
+containers use it legitimately, applications do not), `SYS_PTRACE` (debuggers), `SYS_TIME`, `SYS_RESOURCE`,
+`IPC_LOCK` (some databases and vaults, to lock memory). **Do not add** `SYS_ADMIN`, `SYS_MODULE`,
+`DAC_READ_SEARCH`, `BPF` to application containers; a workload that needs them is a node component and belongs in
+a controlled namespace.
+
+Pod Security Standards as a checklist: **baseline** allows adding only capabilities from the default set;
+**restricted** requires `drop: ["ALL"]` and allows adding only `NET_BIND_SERVICE`.
+</DeepDive>
+
+## Using it
+
+<Example title="Drop ALL, add only NET_BIND_SERVICE">
+```bash
+cat <<'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bind-demo
+  namespace: shop
+spec:
+  containers:
+  - name: web
+    image: busybox:1.37
+    command: ["httpd", "-f", "-p", "80", "-h", "/tmp"]
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+        add: ["NET_BIND_SERVICE"]
+EOF
+
+kubectl -n shop get pod bind-demo
+# NAME        READY   STATUS    RESTARTS   AGE
+# bind-demo   1/1     Running   0          9s
+kubectl -n shop exec bind-demo -- grep -E 'CapPrm|CapEff|CapBnd' /proc/1/status
+# CapPrm: 0000000000000400
+# CapEff: 0000000000000400
+# CapBnd: 0000000000000400
+kubectl -n shop exec bind-demo -- sh -c 'chown 1000 /tmp; date -s 12:00'
+# chown: /tmp: Operation not permitted
+# date: can't set date: Operation not permitted
+```
+
+The server runs on port 80 as root with exactly one capability. `chown`, possible in a default container, is now
+refused like everything else. This is the form a task "drop all capabilities and add only `NET_BIND_SERVICE`"
+expects.
+</Example>
+
+<Example title="Find a missing capability from the failure">
+```bash
+kubectl -n shop run cap-none --image=busybox:1.37 \
+  --overrides='{"spec":{"containers":[{"name":"cap-none","image":"busybox:1.37","command":["sh","-c","chown 1000 /tmp && sleep 3600"],"securityContext":{"capabilities":{"drop":["ALL"]}}}]}}'
+kubectl -n shop get pod cap-none
+# NAME       READY   STATUS             RESTARTS      AGE
+# cap-none   0/1     CrashLoopBackOff   2 (14s ago)   31s
+kubectl -n shop logs cap-none
+# chown: /tmp: Operation not permitted
+
+kubectl -n shop delete pod cap-none
+kubectl -n shop run cap-chown --image=busybox:1.37 \
+  --overrides='{"spec":{"containers":[{"name":"cap-chown","image":"busybox:1.37","command":["sh","-c","chown 1000 /tmp && sleep 3600"],"securityContext":{"capabilities":{"drop":["ALL"],"add":["CHOWN"]}}}]}}'
+kubectl -n shop get pod cap-chown
+# NAME        READY   STATUS    RESTARTS   AGE
+# cap-chown   1/1     Running   0          6s
+kubectl -n shop exec cap-chown -- grep CapEff /proc/1/status
+# CapEff: 0000000000000001
+```
+
+`Operation not permitted` from `chown` names the capability. One failure, one capability added, and the mask shows
+bit 0 only.
+</Example>
+
+<Example title="Non-root and port 80: decided by the port boundary, not by a capability">
+```bash
+cat <<'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bind-user
+  namespace: shop
+spec:
+  securityContext:
+    runAsUser: 1000
+    runAsNonRoot: true
+    seccompProfile: { type: RuntimeDefault }
+    sysctls:                                         # explicit: works on every runtime
+    - name: net.ipv4.ip_unprivileged_port_start
+      value: "0"
+  containers:
+  - name: web
+    image: busybox:1.37
+    command: ["httpd", "-f", "-p", "80", "-h", "/tmp"]
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+EOF
+kubectl -n shop exec bind-user -- sh -c 'id -u; grep CapEff /proc/1/status; cat /proc/sys/net/ipv4/ip_unprivileged_port_start; netstat -ltn | grep :80'
+# 1000
+# CapEff: 0000000000000000
+# 0
+# tcp        0      0 :::80                   :::*                    LISTEN
+```
+
+UID 1000, zero capabilities, listening on port 80, and the Pod passes the restricted profile. On the lab's
+containerd 2.x the `sysctls` block could be left out, because the runtime sets the same value by itself; written
+down, the manifest also works on runtimes that keep the boundary at 1024. With the boundary at 1024, the same
+non-root Pod fails with `httpd: bind: Permission denied`, and adding `NET_BIND_SERVICE` does **not** fix it for a
+non-root user.
+</Example>
+
+<Example title="A typical task on a Deployment">
+"Deployment `web` in `shop` (nginx) must run with the minimum capabilities. It currently has none configured."
+
+```bash
+kubectl -n shop edit deploy web
+```
+
+```yaml
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+            add: ["NET_BIND_SERVICE", "CHOWN", "SETGID", "SETUID"]
+```
+
+```bash
+kubectl -n shop rollout status deploy/web
+kubectl -n shop exec deploy/web -- grep -E 'CapEff|CapBnd' /proc/1/status
+# CapEff: 00000000000004c1
+# CapBnd: 00000000000004c1
+m=0x4c1; for i in $(seq 0 40); do [ $(( m >> i & 1 )) -eq 1 ] && printf '%s ' $i; done; echo
+# 0 6 7 10                                       CHOWN, SETGID, SETUID, NET_BIND_SERVICE
+kubectl -n shop get deploy web -o jsonpath='{.spec.template.spec.containers[0].securityContext.capabilities}{"\n"}'
+# {"add":["NET_BIND_SERVICE","CHOWN","SETGID","SETUID"],"drop":["ALL"]}
+```
+
+If the task instead says "drop `NET_RAW` and `SYS_CHROOT`" or "add `SYS_TIME`", do exactly that and nothing more;
+graders compare the lists.
+</Example>
+
+## Tricks
+
+<Trick title="Masks worth memorising">
+`0000000000000000` none. `0000000000000400` only `NET_BIND_SERVICE` (bit 10). `00000000a80425fb` runtime default.
+`00000000a80405fb` default without `NET_RAW`. `000001ffffffffff` everything. With these five you can read most
+`/proc/1/status` outputs without decoding.
+</Trick>
+
+<Trick title="Syntax from kubectl explain">
+`kubectl explain pod.spec.containers.securityContext.capabilities` shows the two fields, `add` and `drop`, each a
+list of strings. Flow style `drop: ["ALL"]` and block style (`drop:` followed by `- ALL`) are equivalent; quotes
+around names are optional. Remember: no `CAP_` prefix.
+</Trick>
+
+## Common mistakes
+
+- **`capabilities` under the Pod-level `securityContext`**: unknown field.
+- **`CAP_NET_BIND_SERVICE` or lower case** in the manifest.
+- **`add` without `drop: ["ALL"]`**: the other thirteen defaults stay.
+- **Expecting an added capability to work for a non-root user.**
+- **Adding `SYS_ADMIN` or `ALL`** to silence an error.
+- **Trying to patch a running Pod**: capabilities are immutable; change the controller's template.
+- **Verifying only the YAML**, not `CapEff`/`CapBnd` of a new Pod.
+- **Forgetting init containers**, which have their own lists.
+
+## Recap
+
+- `securityContext.capabilities.{drop,add}` on each **container**; names without `CAP_`.
+- Result = default set − `drop` + `add`; with **`drop: ["ALL"]`** only the `add` list remains.
+- Root uses added capabilities directly; **non-root processes do not**. Low ports for non-root depend on
+  `net.ipv4.ip_unprivileged_port_start` (0 inside Pods on containerd 2.x), or use a high port.
+- Find the minimum from the application's error messages; avoid `SYS_ADMIN` and its relatives.
+- Prove with **`CapEff`/`CapBnd`** in `/proc/1/status`.
+
+Next, **Overview of Admission Controllers**: the API server plugins that can enforce rules like these for every
+Pod.
