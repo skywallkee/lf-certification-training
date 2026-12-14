@@ -29,7 +29,8 @@ scenario: |
   server on `node01`) and `invoices` (a web server on `node02`) through their Services. Today both answer. They must
   still answer when you are done.
 
-  The nodes were hardened years ago with a hand-written host firewall baseline. Keep the baseline, except where it
+  The nodes were hardened years ago with a hand-written host firewall baseline in iptables (some rules in the
+  `filter` table, some in the `raw` table, which runs before Cilium's own rules). Keep the baseline, except where it
   stands in the way of this change.
 
 seed: |
@@ -89,7 +90,7 @@ setup: |
   timeout 120 sh -c 'until kubectl -n orders exec teller -- wget -q -T 3 -O /dev/null http://stock/ && kubectl -n orders exec teller -- wget -q -T 3 -O /dev/null http://invoices/; do sleep 3; done'
   ssh node02 'iptables -A INPUT -p tcp --dport 23 -m comment --comment "larkspur-baseline: no telnet" -j DROP
     iptables -A INPUT -p tcp --dport 21 -m comment --comment "larkspur-baseline: no ftp" -j DROP
-    iptables -I INPUT 1 -p udp --dport 51820:51899 -m comment --comment "larkspur-baseline: no vpn" -j DROP'
+    iptables -t raw -A PREROUTING -p udp --dport 51820:51899 -m comment --comment "larkspur-baseline: no vpn" -j DROP'
 
 tasks:
   - id: enable
@@ -129,8 +130,8 @@ tasks:
       only that; the other rules of the node's firewall baseline stay. Do not turn the encryption off to get there.
     hints:
       - "Which Service fails tells you which node is cut off. WireGuard in Cilium uses UDP port 51871 between the nodes."
-      - "Look at that node's host firewall: `ssh node02 sudo iptables -S INPUT`. Rules with a `larkspur-baseline` comment were added by hand."
-      - "Delete the one rule that drops the UDP range around 51871, for example `ssh node02 'sudo iptables -D INPUT -p udp --dport 51820:51899 -m comment --comment \"larkspur-baseline: no vpn\" -j DROP'`, and leave the telnet and ftp rules."
+      - "Look at that node's host firewall in every table: `ssh node02 sudo iptables-save | grep larkspur-baseline`. Cilium accepts its own WireGuard port in `filter`, so a rule there would not block it; the `raw` table runs first."
+      - "Delete the one rule that drops the UDP range around 51871, for example `ssh node02 'sudo iptables -t raw -D PREROUTING -p udp --dport 51820:51899 -m comment --comment \"larkspur-baseline: no vpn\" -j DROP'`, and leave the telnet and ftp rules."
     checks:
       - id: cross-node
         description: teller on controlplane reaches stock on node01 and invoices on node02
@@ -142,17 +143,15 @@ tasks:
       - id: baseline-kept
         description: node02 still drops telnet and ftp and no longer drops the WireGuard port
         script: |
-          r=$(ssh node02 iptables -S INPUT)
+          r=$(ssh node02 'iptables -S INPUT; iptables -t raw -S PREROUTING')
           echo "$r" | grep -q 'larkspur-baseline: no telnet' || { echo "the telnet rule of node02's baseline is gone"; exit 1; }
           echo "$r" | grep -q 'larkspur-baseline: no ftp' || { echo "the ftp rule of node02's baseline is gone"; exit 1; }
           if echo "$r" | grep -q 'larkspur-baseline: no vpn'; then echo "node02 still has the rule that drops UDP 51820-51899"; exit 1; fi
       - id: still-wireguard
-        guard: true
         description: Every agent still runs WireGuard
-        failMessage: WireGuard is no longer on in every agent.
         script: |
           for p in $(kubectl -n kube-system get pods -l k8s-app=cilium -o name); do
-            kubectl -n kube-system exec "$p" -c cilium-agent -- cilium-dbg encrypt status | grep -q 'Encryption: Wireguard'
+            kubectl -n kube-system exec "$p" -c cilium-agent -- cilium-dbg encrypt status | grep -q 'Encryption: Wireguard' || { echo "$p does not run WireGuard"; exit 1; }
           done
 
   - id: record
@@ -184,8 +183,8 @@ solutions:
       for p in $(kubectl -n kube-system get pods -l k8s-app=cilium -o name); do
         kubectl -n kube-system exec "$p" -c cilium-agent -- cilium-dbg encrypt status | grep -E 'Encryption|peers'
       done
-      ssh node02 sudo iptables -S INPUT
-      ssh node02 'sudo iptables -D INPUT -p udp --dport 51820:51899 -m comment --comment "larkspur-baseline: no vpn" -j DROP'
+      ssh node02 'sudo iptables-save | grep larkspur-baseline'
+      ssh node02 'sudo iptables -t raw -D PREROUTING -p udp --dport 51820:51899 -m comment --comment "larkspur-baseline: no vpn" -j DROP'
       p=$(kubectl -n kube-system get pods -l k8s-app=cilium --field-selector spec.nodeName=node02 -o name)
       kubectl -n kube-system exec "$p" -c cilium-agent -- cilium-dbg encrypt status | sed -n 's/.*Public key: *//p' > ~/node02-wg-key.txt
       cat ~/node02-wg-key.txt
