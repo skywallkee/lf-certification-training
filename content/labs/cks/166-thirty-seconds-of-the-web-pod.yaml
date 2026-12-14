@@ -1,6 +1,6 @@
 id: cks-sysdig-thirty-seconds-web
 title: "Thirty seconds of the web Pod"
-summary: "The incident lead wants a record of what the shop's web container does: thirty seconds of its system calls in a fixed line format, a capture file for later, and the /etc file it keeps opening. Use Sysdig's modern eBPF probe on the node, filtered to that one container."
+summary: "The incident lead wants a record of what the shop's web container does: thirty seconds of its system calls in a fixed line format, a capture file for later, and the data file it keeps opening. Use Sysdig's modern eBPF probe on the node, filtered to that one container."
 lessons: [cks-introduction-to-sysdig]
 competencies:
   - cks/monitoring-logging-runtime-security/perform-behavioral-analytics-detect-malicious
@@ -30,11 +30,11 @@ seed: |
   metadata: { name: shop }
 
 setup: |
-  # web opens one /etc file, picked at random, every second; the pick stays here.
-  pick=$(shuf -n1 -e /etc/passwd /etc/group /etc/shadow)
+  # web opens one file under /srv/data, picked at random, every second; the pick stays here.
+  pick=$(shuf -n1 -e /srv/data/prices.csv /srv/data/stock.csv /srv/data/orders.csv)
   mkdir -p /var/lab && echo "$pick" > /var/lab/webfile
   until kubectl -n shop get serviceaccount default >/dev/null 2>&1; do sleep 1; done
-  kubectl -n shop run web --image=busybox:1.37 -- sh -c "while true; do cat $pick >/dev/null; sleep 1; done"
+  kubectl -n shop run web --image=busybox:1.37 -- sh -c "mkdir -p /srv/data && for f in prices stock orders; do echo \$f > /srv/data/\$f.csv; done; while true; do cat $pick >/dev/null; sleep 1; done"
   kubectl -n shop run api --image=busybox:1.37 -- sh -c 'while true; do ls /etc >/dev/null; sleep 1; done'
   kubectl -n shop wait --for=condition=Ready pod/web pod/api --timeout=180s
   ssh controlplane 'mkdir -p /opt/answers && chown candidate: /opt/answers'
@@ -61,8 +61,9 @@ tasks:
           ssh controlplane "cat $f" > /tmp/web-events.log
           bad=$(awk -F, 'NF != 3' /tmp/web-events.log | head -3)
           [ -z "$bad" ] || { echo "lines not in the format time,user,process: $bad"; exit 1; }
-          cut -d, -f3 /tmp/web-events.log | grep -qx cat || { echo "no events of cat, which web runs every second"; exit 1; }
-          if cut -d, -f3 /tmp/web-events.log | grep -qxE 'ls|kubelet|containerd|kube-apiserver|etcd'; then echo "events of other containers or the host are in the file"; exit 1; fi
+          # awk reads the whole file (grep -q would stop early and break the pipe under pipefail).
+          awk -F, '$3 == "cat" {f = 1} END {exit !f}' /tmp/web-events.log || { echo "no events of cat, which web runs every second"; exit 1; }
+          if awk -F, '$3 ~ /^(ls|kubelet|containerd|kube-apiserver|etcd)$/ {f = 1} END {exit !f}' /tmp/web-events.log; then echo "events of other containers or the host are in the file"; exit 1; fi
 
   - id: capture
     title: A capture for later
@@ -81,18 +82,19 @@ tasks:
           f=/opt/answers/web.scap
           ssh controlplane "test -s $f" || { echo "$f is missing or empty"; exit 1; }
           [ "$(ssh controlplane "sysdig -r $f proc.name=cat 2>/dev/null | wc -l")" -gt 0 ] || { echo "the capture holds no events of web's cat"; exit 1; }
-          [ "$(ssh controlplane "sysdig -r $f container.name=api 2>/dev/null | wc -l")" -eq 0 ] || { echo "the capture holds events of the api container"; exit 1; }
+          # api runs ls every second; web never does.
+          [ "$(ssh controlplane "sysdig -r $f proc.name=ls 2>/dev/null | wc -l")" -eq 0 ] || { echo "the capture holds events of the api container"; exit 1; }
 
   - id: file
     title: The file web keeps opening
     weight: 30
     goal: |
-      Find which file under `/etc` the `web` container opens over and over, and write its path (for example
-      `/etc/hosts`) to `/opt/answers/web-file.txt`.
+      Find which file under `/srv/data` the `web` container opens over and over, and write its path (for example
+      `/srv/data/example.csv`) to `/opt/answers/web-file.txt`.
     hints:
       - "Read your capture back with a filter on open events: `evt.type in (open, openat, openat2)`."
       - "`-p '%fd.name'` prints only the path; `sort | uniq -c` counts."
-      - "`sudo sysdig -r /opt/answers/web.scap -p '%fd.name' \"evt.type in (open, openat, openat2) and fd.name startswith /etc\" | sort | uniq -c`"
+      - "`sudo sysdig -r /opt/answers/web.scap -p '%fd.name' \"evt.type in (open, openat, openat2) and fd.name startswith /srv/data\" | sort | uniq -c`"
     checks:
       - id: file-named
         description: web-file.txt names the file web opens
@@ -104,8 +106,8 @@ tasks:
 solution: |
   ssh controlplane "sudo sysdig --modern-bpf -M 30 -p '%evt.time,%user.name,%proc.name' container.name=web > /opt/answers/web-events.log"
   ssh controlplane 'sudo sysdig --modern-bpf -M 20 -w /opt/answers/web.scap container.name=web'
-  ssh controlplane "sudo sysdig -r /opt/answers/web.scap -p '%fd.name' 'evt.type in (open, openat, openat2) and fd.name startswith /etc and proc.name=cat'" \
-    | grep '^/etc/' | sort | uniq -c | sort -rn | awk 'NR==1 {print $2}' | ssh controlplane 'cat > /opt/answers/web-file.txt'
+  ssh controlplane "sudo sysdig -r /opt/answers/web.scap -p '%fd.name' 'evt.type in (open, openat, openat2) and fd.name startswith /srv/data and proc.name=cat'" \
+    | grep '^/srv/data/' | sort | uniq -c | sort -rn | awk 'NR==1 {print $2}' | ssh controlplane 'cat > /opt/answers/web-file.txt'
 
 wrong:
   - title: The whole node instead of one container
