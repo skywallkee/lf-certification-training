@@ -1,0 +1,136 @@
+id: cks-node-users-the-accounts-nobody-remembers
+title: "The accounts nobody remembers"
+summary: "node01 carries a former admin's account, an FTP account with sudo, a deploy user that may run anything as root, and an sshd that accepts root passwords. Apply least privilege to the node's identities and logins without locking out the automation that needs them."
+lessons: [cks-least-privilege-users-sudo-and-ssh-on-nodes]
+competencies:
+  - cks/system-hardening/least-privilege-identity-access-management
+type: fix
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Securing a Cluster"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/securing-a-cluster/
+
+scenario: |
+  An access review of `node01` (reach it with `ssh node01`, then `sudo`) listed these findings:
+
+  - `toor`: account of an administrator who left two years ago, member of `sudo`.
+  - `ftpuser`: owns the old FTP files, which must be kept, but the account has a login shell and is in `sudo`.
+  - `deploy`: the release pipeline logs in with it only to run `systemctl restart kubelet`, yet its sudo rule
+    allows every command as root.
+  - sshd accepts passwords, and root may log in with one.
+
+  Larkspur's break-glass automation logs in as `root` with an SSH key, and `candidate` must keep its access.
+
+setup: |
+  ssh node01 'set -e
+    useradd -m -s /bin/bash -G sudo toor && echo "toor:Larkspur2024!" | chpasswd
+    useradd -m -s /bin/bash -G sudo ftpuser && echo "ftpuser:ftp" | chpasswd
+    mkdir -p /srv/ftp/catalog && echo "spring catalog" > /srv/ftp/catalog/2025.txt && chown -R ftpuser: /srv/ftp
+    useradd -m -s /bin/bash deploy
+    echo "deploy ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/deploy && chmod 0440 /etc/sudoers.d/deploy
+    printf "PermitRootLogin yes\nPasswordAuthentication yes\n" > /etc/ssh/sshd_config.d/00-legacy.conf
+    sshd -t && systemctl reload ssh'
+
+tasks:
+  - id: accounts
+    title: Accounts cut to size
+    weight: 35
+    goal: |
+      Delete `toor` with its home directory. Keep `ftpuser` and its files, but take it out of `sudo` and make sure it
+      cannot log in: give it a shell that refuses logins.
+    hints:
+      - "`getent group sudo` lists the members; `grep -vE '(nologin|false)$' /etc/passwd` lists accounts that can log in."
+      - "`userdel -r` removes the home directory as well; `gpasswd -d <user> <group>` removes one group membership."
+      - "`sudo userdel -r toor`, `sudo gpasswd -d ftpuser sudo`, `sudo usermod -s /usr/sbin/nologin ftpuser` (and `-L` to lock its password if you like)."
+    checks:
+      - id: toor-gone
+        description: toor and its home directory are gone
+        script: |
+          ssh node01 getent passwd toor >/dev/null && { echo "the account toor still exists"; exit 1; }
+          ssh node01 test -e /home/toor && { echo "/home/toor still exists"; exit 1; }
+          true
+      - id: ftpuser-tamed
+        description: ftpuser still owns its files, is not in sudo and has a nologin shell
+        script: |
+          ssh node01 getent passwd ftpuser >/dev/null || { echo "ftpuser was deleted; its files must keep their owner"; exit 1; }
+          [ "$(ssh node01 stat -c %U /srv/ftp/catalog/2025.txt)" = ftpuser ] || { echo "/srv/ftp/catalog/2025.txt is no longer owned by ftpuser"; exit 1; }
+          ssh node01 id -nG ftpuser | tr ' ' '\n' | grep -qx sudo && { echo "ftpuser is still in the group sudo"; exit 1; }
+          sh=$(ssh node01 getent passwd ftpuser | cut -d: -f7)
+          case "$sh" in */nologin|*/false) ;; *) echo "ftpuser's shell is $sh"; exit 1 ;; esac
+
+  - id: sudo
+    title: One command for deploy
+    weight: 35
+    goal: |
+      Change the sudo rule of `deploy` so that it may run exactly `systemctl restart kubelet` as root, without a
+      password, and nothing else (no other `systemctl` action, no shell).
+    hints:
+      - "`sudo -l -U deploy` shows what the user may run. The rule lives in `/etc/sudoers.d/deploy`."
+      - "A command in a sudoers rule can include its arguments; with arguments listed, only that exact command line is allowed. Use the full path (`command -v systemctl`)."
+      - "`echo 'deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart kubelet' | sudo tee /etc/sudoers.d/deploy`, then `sudo visudo -cf /etc/sudoers.d/deploy` and `sudo -l -U deploy`."
+    checks:
+      - id: deploy-narrow
+        description: deploy may run systemctl restart kubelet as root, but not systemctl stop kubelet or a shell
+        script: |
+          ssh node01 visudo -c >/dev/null || { echo "the sudoers configuration is invalid"; exit 1; }
+          ssh node01 sudo -n -l -U deploy /usr/bin/systemctl restart kubelet >/dev/null || { echo "deploy may not run /usr/bin/systemctl restart kubelet"; exit 1; }
+          for c in "/usr/bin/systemctl stop kubelet" "/usr/bin/systemctl restart ssh" /bin/sh /bin/bash "/usr/bin/cat /etc/shadow"; do
+            ssh node01 sudo -n -l -U deploy $c >/dev/null 2>&1 && { echo "deploy may still run: $c"; exit 1; }
+          done
+          ssh node01 sudo -n -l -U deploy | grep -q 'NOPASSWD' || { echo "deploy's rule asks for a password, the pipeline has none"; exit 1; }
+
+  - id: sshd
+    title: Keys only
+    weight: 30
+    goal: |
+      Make sshd on `node01` refuse password logins for everyone, and allow `root` to log in with a key only. The
+      effective configuration (`sshd -T`) counts, and sshd must run with it.
+    hints:
+      - "`sudo sshd -T | grep -iE '^(permitrootlogin|passwordauthentication)'` prints the effective values. For each keyword, the first value sshd reads wins."
+      - "The main `sshd_config` includes `/etc/ssh/sshd_config.d/*.conf` at the top, in name order: a drop-in beats the main file, and `00-...` beats `lfct.conf`."
+      - "Set `PermitRootLogin prohibit-password` and `PasswordAuthentication no` in `/etc/ssh/sshd_config.d/00-legacy.conf` (or delete it and write your own `00-` file), `sudo sshd -t`, `sudo systemctl reload ssh`."
+    checks:
+      - id: sshd-keys-only
+        description: sshd -T shows passwordauthentication no and permitrootlogin without-password, and sshd runs
+        script: |
+          t=$(ssh node01 sshd -T 2>&1) || { echo "sshd -T fails: $(echo "$t" | head -3)"; exit 1; }
+          echo "$t" | grep -qx 'passwordauthentication no' || { echo "effective: $(echo "$t" | grep ^passwordauthentication)"; exit 1; }
+          echo "$t" | grep -Eqx 'permitrootlogin (without-password|prohibit-password)' || { echo "effective: $(echo "$t" | grep ^permitrootlogin)"; exit 1; }
+          ssh node01 systemctl is-active -q ssh || { echo "ssh.service is not running"; exit 1; }
+      - id: candidate-ok
+        guard: true
+        description: candidate still has its account and sudo on node01
+        failMessage: candidate lost its account or its sudo rights on node01.
+        script: |
+          ssh node01 getent passwd candidate >/dev/null
+          ssh node01 sudo -n -l -U candidate /bin/true >/dev/null
+
+solutions:
+  - title: userdel, gpasswd, sudoers and a drop-in
+    script: |
+      ssh node01 'sudo userdel -r toor'
+      ssh node01 'sudo gpasswd -d ftpuser sudo && sudo usermod -L -s /usr/sbin/nologin ftpuser'
+      ssh node01 "echo 'deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart kubelet' | sudo tee /etc/sudoers.d/deploy && sudo chmod 0440 /etc/sudoers.d/deploy && sudo visudo -cf /etc/sudoers.d/deploy"
+      ssh node01 "printf 'PermitRootLogin prohibit-password\nPasswordAuthentication no\n' | sudo tee /etc/ssh/sshd_config.d/00-legacy.conf && sudo sshd -t && sudo systemctl reload ssh"
+      ssh node01 "sudo sshd -T | grep -iE '^(permitrootlogin|passwordauthentication)'"
+
+wrong:
+  - title: ftpuser deleted instead of tamed
+    fails: ftpuser-tamed
+    script: |
+      ssh node01 'sudo userdel -r toor; sudo userdel ftpuser'
+  - title: deploy limited to systemctl as a whole
+    fails: deploy-narrow
+    script: |
+      ssh node01 "echo 'deploy ALL=(root) NOPASSWD: /usr/bin/systemctl' | sudo tee /etc/sudoers.d/deploy"
+  - title: The hardening written into the main sshd_config, below the include
+    fails: sshd-keys-only
+    script: |
+      ssh node01 "printf 'PermitRootLogin prohibit-password\nPasswordAuthentication no\n' | sudo tee -a /etc/ssh/sshd_config && sudo systemctl reload ssh"

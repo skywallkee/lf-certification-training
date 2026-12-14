@@ -1,0 +1,174 @@
+id: cks-cosign-signed-or-not-at-all
+title: "Signed, or not at all"
+summary: "Two builds of the storefront sit in the lab registry, and only one passed the release review. Sign the reviewed build with cosign offline, deploy it by digest, and make Kyverno refuse every image from the registry that does not carry a signature from Larkspur's key."
+lessons: [cks-signing-and-verifying-images-with-cosign, cks-kyverno]
+competencies:
+  - cks/supply-chain-security/supply-chain-sbom-ci-cd
+  - cks/supply-chain-security/secure-supply-chain-permitted-registries
+type: build
+level: 3
+minutes: 30
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+    version: latest
+images:
+  - registry:3.1.4
+  - busybox:1.37
+  - ghcr.io/kyverno/kyverno:v1.20.0
+  - ghcr.io/kyverno/kyvernopre:v1.20.0
+  - ghcr.io/kyverno/background-controller:v1.20.0
+  - ghcr.io/kyverno/cleanup-controller:v1.20.0
+  - ghcr.io/kyverno/reports-controller:v1.20.0
+docs:
+  - title: "Kyverno docs: ImageValidatingPolicy"
+    url: https://kyverno.io/docs/policy-types/image-validating-policy/
+  - title: "Kubernetes docs: Images (image names and digests)"
+    url: https://kubernetes.io/docs/concepts/containers/images/#image-names
+
+scenario: |
+  Larkspur Outfitters' lab registry `registry:5000` (plain HTTP) holds two builds of the storefront:
+  `registry:5000/larkspur/storefront:v2` passed the release review; `registry:5000/larkspur/storefront:v2-hotfix`
+  was pushed by hand and never reviewed. From now on, only signed images from the registry may run.
+
+  `cosign` (v3) and `crane` are on the workstation. The lab is offline, so there is no transparency log or Fulcio:
+  sign with a key pair, without uploading to a log. Kyverno 1.20 is installed in the cluster (namespace `kyverno`).
+  The storefront image starts with `sleep 1d` as its command.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+
+setup: |
+  ssh controlplane 'ctr -n k8s.io images tag --force docker.io/library/busybox:1.37 registry:5000/larkspur/storefront:v2 >/dev/null
+    ctr -n k8s.io images push --plain-http registry:5000/larkspur/storefront:v2 >/dev/null'
+  # The hotfix is a different image (own config, own digest).
+  crane mutate --insecure --label org.larkspur.build=hotfix -t registry:5000/larkspur/storefront:v2-hotfix registry:5000/larkspur/storefront:v2 >/dev/null
+  [ "$(crane digest --insecure registry:5000/larkspur/storefront:v2)" != "$(crane digest --insecure registry:5000/larkspur/storefront:v2-hotfix)" ]
+  crane ls --insecure registry:5000/larkspur/storefront
+  kubectl apply --server-side -f /opt/policy-engines/kyverno-v1.20.0.yaml >/dev/null
+  # Setup may take 180 s at most; the solution waits for the rest on a cold node.
+  kubectl -n kyverno wait --for=condition=Available deployment --all --timeout=120s || true
+
+tasks:
+  - id: sign
+    title: The reviewed build signed
+    weight: 35
+    goal: |
+      Create a cosign key pair with an empty password in `/home/candidate/cosign/` (`cosign.key`, `cosign.pub`) and
+      sign `registry:5000/larkspur/storefront:v2` with it, by digest. Do not sign `v2-hotfix`.
+    hints:
+      - "`cd ~/cosign && COSIGN_PASSWORD= cosign generate-key-pair`. Sign the digest, not the tag: `crane digest --insecure registry:5000/larkspur/storefront:v2`."
+      - "Offline signing needs `--use-signing-config=false --tlog-upload=false`; the registry needs `--allow-http-registry`. Kyverno looks for the classic `sha256-<digest>.sig` tag, so add `--new-bundle-format=false`."
+      - "`COSIGN_PASSWORD= cosign sign --yes --key cosign.key --use-signing-config=false --tlog-upload=false --new-bundle-format=false --allow-http-registry registry:5000/larkspur/storefront@<digest>`, then `cosign verify --key cosign.pub --insecure-ignore-tlog=true --allow-http-registry registry:5000/larkspur/storefront:v2`."
+    checks:
+      - id: v2-signed
+        runIn: workstation
+        description: cosign.pub verifies a signature on storefront:v2 but not on v2-hotfix
+        script: |
+          k=/home/candidate/cosign/cosign.pub
+          [ -f "$k" ] && [ -f /home/candidate/cosign/cosign.key ] || { echo "the key pair is not in /home/candidate/cosign/"; exit 1; }
+          cosign verify --key "$k" --insecure-ignore-tlog=true --allow-http-registry registry:5000/larkspur/storefront:v2 >/dev/null 2>&1 || { echo "cosign.pub does not verify a signature on storefront:v2"; exit 1; }
+          if cosign verify --key "$k" --insecure-ignore-tlog=true --allow-http-registry registry:5000/larkspur/storefront:v2-hotfix >/dev/null 2>&1; then echo "v2-hotfix carries a valid signature too"; exit 1; fi
+          true
+
+  - id: deploy
+    title: Deployed by digest
+    weight: 25
+    goal: |
+      Run the signed build in `shop` as the Deployment `storefront` (1 replica, command `sleep 1d`), referenced by
+      its digest.
+    hints:
+      - "A tag can be moved to another image later; a digest cannot."
+      - "`registry:5000/larkspur/storefront@sha256:...`"
+      - "`kubectl -n shop create deployment storefront --image=registry:5000/larkspur/storefront@$(crane digest --insecure registry:5000/larkspur/storefront:v2) -- sleep 1d`"
+    checks:
+      - id: by-digest
+        description: storefront runs registry:5000/larkspur/storefront by the digest of v2
+        wait: 60s
+        script: |
+          d=$(crane digest --insecure registry:5000/larkspur/storefront:v2)
+          img=$(kubectl -n shop get deploy storefront -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)
+          echo "$img" | grep -Eq "^registry:5000/larkspur/storefront(:[A-Za-z0-9._-]+)?@$d\$" || { echo "storefront's image is '${img:-none}', not the digest of v2"; exit 1; }
+          kubectl -n shop rollout status deploy/storefront --timeout=10s >/dev/null || { echo "storefront's Pod does not start"; exit 1; }
+
+  - id: enforce
+    title: Kyverno admits signed images only
+    weight: 40
+    goal: |
+      Create a Kyverno ImageValidatingPolicy `signed-images` that denies Pods with any image from `registry:5000/`
+      that is not signed with your key. Store nothing secret in the cluster: the public key is enough.
+    hints:
+      - "`matchImageReferences: [{glob: \"registry:5000/*\"}]`, an attestor of type `cosign` with `key.data` set to the content of `cosign.pub`, and `ctlog.insecureIgnoreTlog: true` (no transparency log offline)."
+      - "The registry is plain HTTP: `credentials.allowInsecureRegistry: true`. The validation: `images.containers.map(image, verifyImageSignatures(image, [attestors.cosign])).all(e, e > 0)`."
+      - "Apply with a retry loop, then test with `kubectl -n shop run t --image=registry:5000/larkspur/storefront:v2-hotfix --dry-run=server -- sleep 1` (refused) and the same with `:v2` (admitted)."
+    checks:
+      - id: unsigned-refused
+        description: A Pod with v2-hotfix is refused, one with the signed v2 is admitted
+        wait: 120s
+        script: |
+          kubectl get imagevalidatingpolicies.policies.kyverno.io signed-images >/dev/null 2>&1 || { echo "no ImageValidatingPolicy signed-images"; exit 1; }
+          kubectl -n shop run lab-signed --image=registry:5000/larkspur/storefront:v2 --dry-run=server -o name -- sleep 1 >/dev/null 2>&1 || { echo "the signed storefront:v2 is refused"; exit 1; }
+          if kubectl -n shop run lab-hotfix --image=registry:5000/larkspur/storefront:v2-hotfix --dry-run=server -o name -- sleep 1 >/dev/null 2>&1; then echo "the unsigned v2-hotfix is admitted"; exit 1; fi
+          true
+      - id: no-private-key
+        description: No Secret or ConfigMap in the cluster holds the private key
+        script: |
+          if kubectl get secrets,configmaps -A -o json | grep -q 'ENCRYPTED SIGSTORE PRIVATE KEY\|ENCRYPTED COSIGN PRIVATE KEY'; then echo "the private key is stored in the cluster"; exit 1; fi
+          kubectl get imagevalidatingpolicies.policies.kyverno.io signed-images >/dev/null 2>&1 || { echo "no ImageValidatingPolicy signed-images yet"; exit 1; }
+
+solutions:
+  - title: cosign offline, deploy by digest, ImageValidatingPolicy
+    script: |
+      kubectl -n kyverno wait --for=condition=Available deployment --all --timeout=240s
+      mkdir -p ~/cosign && cd ~/cosign
+      COSIGN_PASSWORD= cosign generate-key-pair >/dev/null
+      d=$(crane digest --insecure registry:5000/larkspur/storefront:v2)
+      COSIGN_PASSWORD= cosign sign --yes --key cosign.key --use-signing-config=false --tlog-upload=false --new-bundle-format=false --allow-http-registry "registry:5000/larkspur/storefront@$d"
+      cosign verify --key cosign.pub --insecure-ignore-tlog=true --allow-http-registry registry:5000/larkspur/storefront:v2 >/dev/null
+      kubectl -n shop create deployment storefront --image="registry:5000/larkspur/storefront@$d" -- sleep 1d
+      kubectl -n shop rollout status deployment storefront --timeout=120s
+      key=$(sed 's/^/            /' cosign.pub)
+      cat > signed-images.yaml <<YAML
+      apiVersion: policies.kyverno.io/v1
+      kind: ImageValidatingPolicy
+      metadata: { name: signed-images }
+      spec:
+        validationActions: [Deny]
+        matchConstraints:
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: [v1]
+              operations: [CREATE, UPDATE]
+              resources: [pods]
+        matchImageReferences:
+          - glob: "registry:5000/*"
+        credentials:
+          allowInsecureRegistry: true
+        attestors:
+          - name: cosign
+            cosign:
+              key:
+                data: |
+      $key
+              ctlog:
+                insecureIgnoreTlog: true
+        validations:
+          - expression: "images.containers.map(image, verifyImageSignatures(image, [attestors.cosign])).all(e, e > 0)"
+            message: "Images from registry:5000 must be signed with Larkspur's key."
+      YAML
+      for _ in $(seq 1 30); do kubectl apply -f signed-images.yaml && break; sleep 3; done
+
+wrong:
+  - title: The tag signed while it pointed at the hotfix
+    fails: v2-signed
+    script: |
+      mkdir -p ~/cosign && cd ~/cosign
+      COSIGN_PASSWORD= cosign generate-key-pair >/dev/null
+      COSIGN_PASSWORD= cosign sign --yes --key cosign.key --use-signing-config=false --tlog-upload=false --new-bundle-format=false --allow-http-registry "registry:5000/larkspur/storefront@$(crane digest --insecure registry:5000/larkspur/storefront:v2-hotfix)"
+  - title: Deployed by tag
+    fails: by-digest
+    script: |
+      kubectl -n shop create deployment storefront --image=registry:5000/larkspur/storefront:v2 -- sleep 1d

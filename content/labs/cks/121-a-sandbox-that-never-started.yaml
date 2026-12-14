@@ -1,0 +1,182 @@
+id: cks-gvisor-a-sandbox-that-never-started
+title: "A sandbox that never started"
+summary: "The PDF renderer was moved into a gVisor sandbox last week and has not started since. Find why the RuntimeClass points nowhere, fix it the only way an immutable handler allows, move the image resizer into the same sandbox and prove both run on gVisor's kernel."
+lessons: [cks-gvisor-and-runtimeclass, cks-overview-of-container-sandboxes]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/implement-isolation-techniques-multi-tenancy
+  - cks/system-hardening/appropriately-kernel-hardening-tools-such
+type: fix
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Runtime Class"
+    url: https://kubernetes.io/docs/concepts/containers/runtime-class/
+
+scenario: |
+  Larkspur Outfitters runs code that parses files from customers in a gVisor sandbox. Last week someone created the
+  RuntimeClass `sandboxed` and moved the Deployment `pdf-render` (namespace `reports`) to it; its Pods have not
+  started since. The nodes' containerd offers gVisor through the runtime handler `runsc`
+  (`ssh node01 sudo crictl info` lists the handlers).
+
+  Next in line is the Deployment `image-resizer` in `shop` (a web server on port 8080 behind the Service
+  `image-resizer`, used by the Pod `client`).
+
+seed: |
+  apiVersion: node.k8s.io/v1
+  kind: RuntimeClass
+  metadata: { name: sandboxed }
+  handler: gvisor
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: reports }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: pdf-render, namespace: reports }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: pdf-render } }
+    template:
+      metadata: { labels: { app: pdf-render } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        runtimeClassName: sandboxed
+        containers: [{ name: render, image: "busybox:1.37", command: [sleep, 1d] }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: image-resizer, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: image-resizer } }
+    template:
+      metadata: { labels: { app: image-resizer } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - { name: resizer, image: "busybox:1.37", command: [sh, -c, "mkdir -p /www && echo resizer > /www/index.html && exec httpd -f -p 8080 -h /www"] }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: image-resizer, namespace: shop }
+  spec: { selector: { app: image-resizer }, ports: [{ port: 8080 }] }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: client, namespace: shop }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: client, image: "busybox:1.37", command: [sleep, 1d] }]
+
+setup: |
+  kubectl -n shop rollout status deployment image-resizer --timeout=150s
+  kubectl -n shop wait --for=condition=Ready pod/client --timeout=150s
+
+tasks:
+  - id: render
+    title: The renderer in its sandbox
+    weight: 45
+    goal: |
+      Make `pdf-render` start, still through the RuntimeClass named `sandboxed`, and running on gVisor.
+    hints:
+      - "`kubectl -n reports describe pod -l app=pdf-render` shows the event of the failed sandbox; compare the RuntimeClass's `handler` with the handlers containerd knows."
+      - "A RuntimeClass's `handler` cannot be changed after creation: delete and re-create it with the same name. Kubelet retries the stuck Pod by itself (or delete the Pod)."
+      - "`kubectl delete runtimeclass sandboxed`, apply it again with `handler: runsc`, then `kubectl -n reports exec deploy/pdf-render -- dmesg` shows gVisor's boot messages."
+    checks:
+      - id: render-sandboxed
+        description: RuntimeClass sandboxed uses runsc, and pdf-render runs on gVisor through it
+        wait: 90s
+        script: |
+          [ "$(kubectl get runtimeclass sandboxed -o jsonpath='{.handler}' 2>/dev/null)" = runsc ] || { echo "RuntimeClass sandboxed does not use the handler runsc"; exit 1; }
+          [ "$(kubectl -n reports get deploy pdf-render -o jsonpath='{.spec.template.spec.runtimeClassName}')" = sandboxed ] || { echo "pdf-render no longer uses the RuntimeClass sandboxed"; exit 1; }
+          kubectl -n reports rollout status deploy/pdf-render --timeout=10s >/dev/null || { echo "pdf-render's Pod is not ready"; exit 1; }
+          kubectl -n reports exec deploy/pdf-render -- dmesg 2>/dev/null | grep -qi gvisor || { echo "pdf-render does not run on gVisor"; exit 1; }
+
+  - id: resizer
+    title: The resizer joins it
+    weight: 40
+    goal: |
+      Run `image-resizer` in the same sandbox through the RuntimeClass `sandboxed`. `client` must still reach it at
+      `http://image-resizer:8080/`.
+    hints:
+      - "Pods name the RuntimeClass, not the handler."
+      - "`spec.template.spec.runtimeClassName` in the Deployment."
+      - "`kubectl -n shop patch deployment image-resizer --type merge -p '{\"spec\":{\"template\":{\"spec\":{\"runtimeClassName\":\"sandboxed\"}}}}'`"
+    checks:
+      - id: resizer-sandboxed
+        description: image-resizer runs on gVisor through sandboxed and still answers the client
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deploy image-resizer -o jsonpath='{.spec.template.spec.runtimeClassName}')" = sandboxed ] || { echo "image-resizer does not use the RuntimeClass sandboxed"; exit 1; }
+          kubectl -n shop rollout status deploy/image-resizer --timeout=10s >/dev/null || { echo "image-resizer's new Pod does not start"; exit 1; }
+          kubectl -n shop exec deploy/image-resizer -- dmesg 2>/dev/null | grep -qi gvisor || { echo "image-resizer does not run on gVisor"; exit 1; }
+          kubectl -n shop exec client -- wget -q -T 3 -O- http://image-resizer:8080/ | grep -q resizer || { echo "client cannot reach image-resizer"; exit 1; }
+
+  - id: record
+    title: What the sandbox shows
+    weight: 15
+    goal: |
+      Write the kernel release that a process inside the sandbox sees (`uname -r` in `pdf-render`) to
+      `/home/candidate/sandbox-kernel.txt` on the workstation.
+    hints:
+      - "gVisor answers system calls itself, so the version is gVisor's, not the node's (compare with `ssh node01 uname -r`)."
+      - "`kubectl -n reports exec deploy/pdf-render -- uname -r`"
+      - "`kubectl -n reports exec deploy/pdf-render -- uname -r > ~/sandbox-kernel.txt`"
+    checks:
+      - id: kernel-recorded
+        runIn: workstation
+        description: The file holds the kernel release seen inside the sandbox
+        script: |
+          f=/home/candidate/sandbox-kernel.txt
+          [ -f "$f" ] || { echo "$f does not exist"; exit 1; }
+          want=$(kubectl -n reports exec deploy/pdf-render -- uname -r 2>/dev/null) || { echo "pdf-render does not run yet"; exit 1; }
+          [ "$want" != "$(ssh node01 uname -r)" ] || { echo "pdf-render is not sandboxed yet"; exit 1; }
+          [ "$(tr -d ' \r\n\t' < "$f")" = "$want" ] || { echo "the file does not hold the release seen inside the sandbox"; exit 1; }
+
+solutions:
+  - title: Re-create the RuntimeClass, then move the resizer
+    script: |
+      kubectl get runtimeclass sandboxed -o yaml
+      ssh node01 sudo crictl info | grep -A2 '"runsc"'
+      kubectl delete runtimeclass sandboxed
+      kubectl apply -f - <<'YAML'
+      apiVersion: node.k8s.io/v1
+      kind: RuntimeClass
+      metadata: { name: sandboxed }
+      handler: runsc
+      YAML
+      kubectl -n reports delete pod -l app=pdf-render --wait=false
+      kubectl -n reports rollout status deployment pdf-render --timeout=180s
+      kubectl -n shop patch deployment image-resizer --type merge -p '{"spec":{"template":{"spec":{"runtimeClassName":"sandboxed"}}}}'
+      kubectl -n shop rollout status deployment image-resizer --timeout=180s
+      kubectl -n reports exec deploy/pdf-render -- uname -r > ~/sandbox-kernel.txt
+
+wrong:
+  - title: A new RuntimeClass gvisor, the renderer still on sandboxed
+    fails: render-sandboxed
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: node.k8s.io/v1
+      kind: RuntimeClass
+      metadata: { name: gvisor }
+      handler: runsc
+      YAML
+  - title: The resizer pointed at the handler name
+    fails: resizer-sandboxed
+    script: |
+      kubectl -n shop patch deployment image-resizer --type merge -p '{"spec":{"template":{"spec":{"runtimeClassName":"runsc"}}}}'
+  - title: The node's kernel release recorded
+    fails: kernel-recorded
+    script: |
+      ssh node01 uname -r > ~/sandbox-kernel.txt

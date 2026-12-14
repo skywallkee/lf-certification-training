@@ -1,0 +1,219 @@
+id: cks-istio-injection-sidecars-where-they-belong
+title: "Sidecars where they belong"
+summary: "Istio runs, but no workload is in the mesh yet. Bring the payments namespace in, including a Deployment that a leftover label keeps out, keep its nightly export Job outside, and add a single API from the shop namespace without labelling the whole namespace."
+lessons: [cks-istio-automatic-sidecar-proxy-injection, cks-installing-istio]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/implement-pod-pod-encryption-cilium
+type: build
+level: 2
+minutes: 25
+clusters:
+  - name: k8s
+    type: k3s
+    workers: 1
+images: [docker.io/istio/pilot:1.32.1, docker.io/istio/proxyv2:1.32.1, busybox:1.37]
+docs:
+  - title: "Istio docs: Installing the sidecar"
+    url: https://istio.io/latest/docs/setup/additional-setup/sidecar-injection/
+  - title: "Istio docs: Verifying injection with istioctl check-inject"
+    url: https://istio.io/latest/docs/ops/diagnostic-tools/check-inject/
+
+scenario: |
+  Istio's control plane (minimal profile) runs in Larkspur Outfitters' cluster. Now the workloads must join:
+
+  - Namespace `payments` goes into the mesh as a whole: Deployments `ledger` and `statements`, and every Pod
+    created there later. Someone tested Istio here months ago, so look closely at what the Pods carry.
+  - The CronJob `nightly-export` in `payments` must stay outside: with a sidecar its Jobs would need special care.
+  - Namespace `shop` stays outside the mesh, except the Deployment `api`. `web` in `shop` stays as it is.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: ledger, namespace: payments }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: ledger } }
+    template:
+      metadata: { labels: { app: ledger } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - { name: ledger, image: "busybox:1.37", command: [sh, -c, "mkdir -p /www && echo ok > /www/healthz && exec httpd -f -p 8080 -h /www"], ports: [{ containerPort: 8080 }] }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: statements, namespace: payments }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: statements } }
+    template:
+      metadata:
+        labels: { app: statements, sidecar.istio.io/inject: "false" }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: statements, image: "busybox:1.37", command: [sleep, 1d] }]
+  ---
+  apiVersion: batch/v1
+  kind: CronJob
+  metadata: { name: nightly-export, namespace: payments }
+  spec:
+    schedule: "0 3 * * *"
+    jobTemplate:
+      spec:
+        backoffLimit: 0
+        template:
+          metadata: { labels: { app: nightly-export } }
+          spec:
+            restartPolicy: Never
+            containers: [{ name: export, image: "busybox:1.37", command: [sh, -c, "echo exported; sleep 2"] }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: api, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: api } }
+    template:
+      metadata: { labels: { app: api } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: api, image: "busybox:1.37", command: [sleep, 1d] }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: web, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: web } }
+    template:
+      metadata: { labels: { app: web } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: web, image: "busybox:1.37", command: [sleep, 1d] }]
+
+setup: |
+  until kubectl -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  istioctl install --set profile=minimal -y
+  kubectl -n istio-system rollout status deployment istiod --timeout=240s
+  for d in payments/ledger payments/statements shop/api shop/web; do
+    kubectl -n "${d%/*}" rollout status deployment "${d#*/}" --timeout=150s
+  done
+
+tasks:
+  - id: payments
+    title: payments in the mesh
+    weight: 50
+    goal: |
+      Put the namespace `payments` into the mesh so that every new Pod there gets the sidecar automatically, and make
+      the running Pods of `ledger` and `statements` carry `istio-proxy` and be fully ready.
+    hints:
+      - "The namespace label `istio-injection=enabled` turns injection on. It acts when a Pod is created: running Pods must be replaced."
+      - "If one Deployment still has no sidecar after a restart, check its Pod template labels: `sidecar.istio.io/inject: \"false\"` wins over the namespace label."
+      - "`kubectl label namespace payments istio-injection=enabled`, remove the leftover label with `kubectl -n payments patch deploy statements --type json -p '[{\"op\":\"remove\",\"path\":\"/spec/template/metadata/labels/sidecar.istio.io~1inject\"}]'`, then `kubectl -n payments rollout restart deploy ledger statements`."
+    checks:
+      - id: payments-labelled
+        description: Namespace payments has injection enabled
+        script: |
+          [ "$(kubectl get namespace payments -o jsonpath='{.metadata.labels.istio-injection}')" = enabled ] \
+            || kubectl get namespace payments -o jsonpath='{.metadata.labels.istio\.io/rev}' | grep -q . \
+            || { echo "namespace payments is not enabled for injection"; exit 1; }
+      - id: payments-sidecars
+        description: The Pods of ledger and statements run istio-proxy and are ready
+        wait: 90s
+        script: |
+          for d in ledger statements; do
+            kubectl -n payments rollout status deploy/$d --timeout=10s >/dev/null || { echo "$d's new Pods do not get ready"; exit 1; }
+            for p in $(kubectl -n payments get pods -l app=$d --field-selector=status.phase=Running -o name); do
+              kubectl -n payments get "$p" -o jsonpath='{.spec.containers[*].name} {.spec.initContainers[*].name}' | grep -qw istio-proxy \
+                || { echo "$p has no istio-proxy sidecar"; exit 1; }
+            done
+          done
+
+  - id: export
+    title: The export stays outside
+    weight: 25
+    goal: |
+      Jobs created from the CronJob `nightly-export` must run without a sidecar, even though their namespace is in
+      the mesh, and still complete. Change only the CronJob for this.
+    hints:
+      - "Test right away with `kubectl -n payments create job --from=cronjob/nightly-export test-1` and look at the Pod's containers."
+      - "The exception is the label `sidecar.istio.io/inject: \"false\"` in the Pod template, which for a CronJob is `spec.jobTemplate.spec.template.metadata.labels`."
+      - "`kubectl -n payments patch cronjob nightly-export --type merge -p '{\"spec\":{\"jobTemplate\":{\"spec\":{\"template\":{\"metadata\":{\"labels\":{\"sidecar.istio.io/inject\":\"false\"}}}}}}}'`"
+    checks:
+      - id: export-without-sidecar
+        description: A Job from nightly-export runs without istio-proxy and completes
+        wait: 60s
+        script: |
+          [ "$(kubectl get namespace payments -o jsonpath='{.metadata.labels.istio-injection}')" = enabled ] \
+            || { echo "payments is not in the mesh yet, so a Job without a sidecar proves nothing"; exit 1; }
+          j=lab-check-$(date +%s)
+          kubectl -n payments create job --from=cronjob/nightly-export "$j" >/dev/null
+          trap 'kubectl -n payments delete job "$j" --wait=false >/dev/null 2>&1' EXIT
+          kubectl -n payments wait --for=condition=complete job/"$j" --timeout=60s >/dev/null || { echo "the Job from nightly-export did not complete"; exit 1; }
+          n=$(kubectl -n payments get pods -l job-name="$j" -o jsonpath='{.items[0].spec.containers[*].name} {.items[0].spec.initContainers[*].name}')
+          if echo "$n" | grep -qw istio-proxy; then echo "the Job's Pod got an istio-proxy sidecar"; exit 1; fi
+
+  - id: shop
+    title: Only the shop's API joins
+    weight: 25
+    goal: |
+      The running Pod of `shop/api` must carry `istio-proxy`. Namespace `shop` must not be enabled for injection,
+      and the Pods of `shop/web` must not have a sidecar.
+    hints:
+      - "A Pod can opt in by itself in a namespace without the label."
+      - "The opt-in is the Pod label `sidecar.istio.io/inject: \"true\"`, set in the Deployment's Pod template (not an annotation, not the Deployment's own labels)."
+      - "`kubectl -n shop patch deployment api --type merge -p '{\"spec\":{\"template\":{\"metadata\":{\"labels\":{\"sidecar.istio.io/inject\":\"true\"}}}}}'`"
+    checks:
+      - id: api-in-mesh
+        description: shop/api runs istio-proxy, shop/web does not, and shop has no injection label
+        wait: 60s
+        script: |
+          l=$(kubectl get namespace shop -o jsonpath='{.metadata.labels.istio-injection}{.metadata.labels.istio\.io/rev}')
+          [ -z "$l" ] || [ "$l" = disabled ] || { echo "namespace shop is labelled for injection"; exit 1; }
+          kubectl -n shop rollout status deploy/api --timeout=10s >/dev/null || { echo "api's new Pod does not get ready"; exit 1; }
+          for p in $(kubectl -n shop get pods -l app=api --field-selector=status.phase=Running -o name); do
+            kubectl -n shop get "$p" -o jsonpath='{.spec.containers[*].name} {.spec.initContainers[*].name}' | grep -qw istio-proxy || { echo "$p has no sidecar"; exit 1; }
+          done
+          for p in $(kubectl -n shop get pods -l app=web -o name); do
+            if kubectl -n shop get "$p" -o jsonpath='{.spec.containers[*].name} {.spec.initContainers[*].name}' | grep -qw istio-proxy; then echo "$p has a sidecar"; exit 1; fi
+          done
+
+solutions:
+  - title: Namespace label, Pod template labels, restarts
+    script: |
+      kubectl label namespace payments istio-injection=enabled
+      kubectl -n payments patch deploy statements --type json -p '[{"op":"remove","path":"/spec/template/metadata/labels/sidecar.istio.io~1inject"}]'
+      kubectl -n payments rollout restart deploy ledger statements
+      kubectl -n payments patch cronjob nightly-export --type merge -p '{"spec":{"jobTemplate":{"spec":{"template":{"metadata":{"labels":{"sidecar.istio.io/inject":"false"}}}}}}}'
+      kubectl -n shop patch deployment api --type merge -p '{"spec":{"template":{"metadata":{"labels":{"sidecar.istio.io/inject":"true"}}}}}'
+      kubectl -n payments rollout status deploy ledger --timeout=180s
+      kubectl -n payments rollout status deploy statements --timeout=180s
+      kubectl -n shop rollout status deploy api --timeout=180s
+      kubectl -n payments get pods
+
+wrong:
+  - title: Namespace labelled and restarted, the leftover opt-out kept
+    fails: payments-sidecars
+    script: |
+      kubectl label namespace payments istio-injection=enabled
+      kubectl -n payments rollout restart deploy ledger statements
+      kubectl -n payments rollout status deploy ledger --timeout=180s
+  - title: The opt-out written as an annotation on the CronJob itself
+    fails: export-without-sidecar
+    script: |
+      kubectl label namespace payments istio-injection=enabled
+      kubectl -n payments annotate cronjob nightly-export sidecar.istio.io/inject=false
+  - title: The whole shop namespace labelled
+    fails: api-in-mesh
+    script: |
+      kubectl label namespace shop istio-injection=enabled
+      kubectl -n shop rollout restart deploy api web
+      kubectl -n shop rollout status deploy api --timeout=180s

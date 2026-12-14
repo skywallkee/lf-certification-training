@@ -1,0 +1,155 @@
+id: cks-imagepolicywebhook-second-opinion
+title: "A second opinion on every image"
+summary: "Larkspur's image policy service refuses untagged and latest images, but the API server never asks it. Wire the ImagePolicyWebhook admission plugin to it with an AdmissionConfiguration, and make the API server refuse Pods when the service cannot answer."
+lessons: [cks-admission-controller-imagepolicywebhook, cks-overview-of-admission-controllers]
+competencies:
+  - cks/supply-chain-security/secure-supply-chain-permitted-registries
+  - cks/minimize-microservice-vulnerabilities/appropriate-pod-security-standards
+type: build
+level: 3
+minutes: 30
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [busybox:1.37, nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Admission Control in Kubernetes (ImagePolicyWebhook)"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/#imagepolicywebhook
+  - title: "Kubernetes docs: kube-apiserver"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
+
+scenario: |
+  Larkspur Outfitters runs an image policy service on `controlplane` at `https://localhost:8443/image_policy`. It
+  answers ImageReview requests and refuses images without a tag or with the tag `latest` (its rules are in
+  `/etc/kubernetes/image-policy/rules`). A colleague prepared the files for the API server in
+  `/etc/kubernetes/image-policy` (an admission configuration, a kubeconfig for the webhook and its CA
+  `webhook.crt`) and then went on holiday. Reach the node with `ssh controlplane`; `sudo` works there.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+
+setup: |
+  ssh controlplane 'systemctl start lfct-image-policy && cd /etc/kubernetes/image-policy && cat > rules' <<'RULES'
+  # Images with no tag or the tag latest are refused; every other image is allowed.
+  deny ^[^:@]*$
+  deny :latest$
+  RULES
+  ssh controlplane 'cat > /etc/kubernetes/image-policy/admission-config.yaml' <<'YAML'
+  apiVersion: apiserver.config.k8s.io/v1
+  kind: AdmissionConfiguration
+  plugins:
+    - name: ImagePolicyWebhook
+      configuration:
+        imagePolicy:
+          kubeConfigFile: /etc/kubernetes/image-policy/kubeconfig.yaml
+          allowTTL: 50
+          denyTTL: 50
+          retryBackoff: 500
+          defaultAllow: true
+  YAML
+  ssh controlplane 'cat > /etc/kubernetes/image-policy/kubeconfig.yaml' <<'YAML'
+  apiVersion: v1
+  kind: Config
+  clusters:
+    - name: image-checker
+      cluster:
+        certificate-authority: /etc/kubernetes/image-policy/webhook.crt
+        server: https://localhost:8443/image_policy
+  users:
+    - name: api-server
+      user:
+        client-certificate: /etc/kubernetes/pki/apiserver-kubelet-client.crt
+        client-key: /etc/kubernetes/pki/apiserver-kubelet-client.key
+  contexts:
+    - name: image-checker
+      context: { cluster: image-checker, user: api-server }
+  current-context: image-checker
+  YAML
+
+tasks:
+  - id: wired
+    title: The API server asks the service
+    weight: 60
+    goal: |
+      Enable the `ImagePolicyWebhook` admission plugin on the API server, configured by
+      `/etc/kubernetes/image-policy/admission-config.yaml`, so that Pods with untagged or `latest` images are
+      refused and Pods with other tags are admitted. `NodeRestriction` stays enabled.
+    hints:
+      - "Two flags: the plugin in `--enable-admission-plugins`, and `--admission-control-config-file` pointing at the admission configuration."
+      - "The API server runs in a container: the folder `/etc/kubernetes/image-policy` must be mounted into it (a `hostPath` volume plus a `volumeMount`), or it exits at start. `crictl ps -a` and `crictl logs` show why."
+      - "The admission configuration names the webhook's kubeconfig, which names the CA and the client certificate: all paths must exist inside the container. Test with `kubectl run x --image=nginx --dry-run=server`."
+    checks:
+      - id: latest-refused
+        description: Untagged and latest images are refused, a pinned tag is admitted
+        wait: 120s
+        script: |
+          kubectl get --raw /readyz >/dev/null
+          for img in nginx:latest nginx busybox:latest; do
+            if kubectl -n shop run lab-img --image="$img" --dry-run=server -o name >/dev/null 2>&1; then echo "a Pod with $img was admitted"; exit 1; fi
+          done
+          kubectl -n shop run lab-img --image=nginx:1.29-alpine --dry-run=server -o name >/dev/null || { echo "a Pod with nginx:1.29-alpine was refused"; exit 1; }
+      - id: noderestriction-kept
+        description: NodeRestriction is still enabled
+        script: |
+          ssh controlplane "ps -ef | grep -o '[k]ube-apiserver .*'" | tr ' ' '\n' | grep '^--enable-admission-plugins=' | tr '=,' '\n\n' | grep -qx NodeRestriction
+
+  - id: closed
+    title: No answer means no
+    weight: 40
+    goal: |
+      When the image policy service is down, the API server must refuse new Pods instead of admitting them.
+    hints:
+      - "The admission configuration decides what happens when the backend cannot be reached."
+      - "`defaultAllow: false`. The API server reads the file only at start: restart it (move its manifest out of the folder and back) after the change."
+      - "Test: `sudo systemctl stop lfct-image-policy` on controlplane, try a Pod with a tag you have not used before, then start the service again."
+    checks:
+      - id: fails-closed
+        description: With the service stopped, a Pod with a fresh tag is refused
+        wait: 90s
+        script: |
+          kubectl get --raw /readyz >/dev/null
+          ssh controlplane systemctl stop lfct-image-policy
+          trap 'ssh controlplane systemctl start lfct-image-policy' EXIT
+          if kubectl -n shop run lab-closed --image="nginx:1.29-closed-$RANDOM" --dry-run=server -o name >/dev/null 2>&1; then
+            echo "a Pod was admitted while the service was down"; exit 1
+          fi
+      - id: still-admits
+        guard: true
+        description: With the service up, pinned images are still admitted
+        failMessage: Pods with a pinned tag are refused while the image policy service is running.
+        wait: 60s
+        script: |
+          ssh controlplane systemctl start lfct-image-policy
+          kubectl -n shop run lab-ok --image="busybox:1.37" --dry-run=server -o name >/dev/null
+
+solutions:
+  - title: defaultAllow false, then the two flags and the mount
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      sed -i 's/defaultAllow: true/defaultAllow: false/' /etc/kubernetes/image-policy/admission-config.yaml
+      f=/etc/kubernetes/manifests/kube-apiserver.yaml
+      cp $f /root/kube-apiserver.yaml.bak
+      sed -e 's#--enable-admission-plugins=NodeRestriction#&,ImagePolicyWebhook\n    - --admission-control-config-file=/etc/kubernetes/image-policy/admission-config.yaml#' \
+          -e 's#^    volumeMounts:#&\n    - { mountPath: /etc/kubernetes/image-policy, name: image-policy, readOnly: true }#' \
+          -e 's#^  volumes:#&\n  - { hostPath: { path: /etc/kubernetes/image-policy, type: Directory }, name: image-policy }#' \
+          /root/kube-apiserver.yaml.bak > $f
+      SH
+      sleep 10
+      timeout 150 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+
+wrong:
+  - title: Wired, defaultAllow left true
+    fails: fails-closed
+    script: |
+      ssh controlplane 'sudo sed -i -e "s#--enable-admission-plugins=NodeRestriction#&,ImagePolicyWebhook\n    - --admission-control-config-file=/etc/kubernetes/image-policy/admission-config.yaml#" -e "s#^    volumeMounts:#&\n    - { mountPath: /etc/kubernetes/image-policy, name: image-policy, readOnly: true }#" -e "s#^  volumes:#&\n  - { hostPath: { path: /etc/kubernetes/image-policy, type: Directory }, name: image-policy }#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+      sleep 10
+      timeout 150 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+  - title: The configuration changed, the plugin never enabled
+    fails: latest-refused
+    script: |
+      ssh controlplane 'sudo sed -i "s/defaultAllow: true/defaultAllow: false/" /etc/kubernetes/image-policy/admission-config.yaml'

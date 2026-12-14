@@ -1,0 +1,157 @@
+id: cks-dockerfile-a-token-in-the-layers
+title: "A token in the layers"
+summary: "The storefront's Dockerfile pulls an unpinned base, bakes an API token into the image, uses ADD and runs as root. Fix the Dockerfile, build and push the image to the lab registry with Docker on the node, and run it in the cluster with the token from a Secret."
+lessons: [cks-dockerfile-security-best-practices, cks-securing-the-docker-daemon]
+competencies:
+  - cks/supply-chain-security/minimize-base-image-footprint
+  - cks/supply-chain-security/perform-static-analysis-user-workloads
+type: fix
+level: 3
+minutes: 30
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [busybox:1.37, registry:3.1.4]
+docs:
+  - title: "Kubernetes docs: Images"
+    url: https://kubernetes.io/docs/concepts/containers/images/
+  - title: "Kubernetes docs: Secrets (as environment variables)"
+    url: https://kubernetes.io/docs/concepts/configuration/secret/#using-secrets-as-environment-variables
+
+scenario: |
+  Larkspur Outfitters builds its storefront image on `node01` with Docker (`ssh node01`, then `sudo docker ...`;
+  start it with `sudo systemctl start docker`). The build context is `/home/candidate/storefront` on `node01`. The
+  nodes are offline: `busybox:1.37` is already in Docker's image store, and the lab registry `registry:5000`
+  (plain HTTP) is where the cluster pulls in-house images from.
+
+  A review of the Dockerfile found four problems: the base image is not pinned, the API token is baked into the
+  image, `ADD` is used for a local file, and the server runs as root. The token belongs in the Secret
+  `storefront-token` (key `token`) in `shop`, which already exists.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+
+setup: |
+  kubectl -n shop create secret generic storefront-token --from-literal=token=lk_live_7f3a9c2e1b5d
+  ssh node01 'set -e
+    systemctl start docker
+    ctr -n k8s.io images export /tmp/busybox.tar docker.io/library/busybox:1.37
+    docker load -q -i /tmp/busybox.tar && rm -f /tmp/busybox.tar
+    mkdir -p /home/candidate/storefront'
+  ssh node01 'cat > /home/candidate/storefront/index.html' <<'HTML'
+  <h1>Larkspur Outfitters</h1>
+  HTML
+  ssh node01 'cat > /home/candidate/storefront/Dockerfile' <<'DOCKERFILE'
+  FROM busybox:latest
+  ENV API_TOKEN=lk_live_7f3a9c2e1b5d
+  ADD index.html /www/index.html
+  EXPOSE 8080
+  CMD ["httpd", "-f", "-p", "8080", "-h", "/www"]
+  DOCKERFILE
+  ssh node01 'chown -R candidate: /home/candidate/storefront'
+
+tasks:
+  - id: dockerfile
+    title: A Dockerfile that passes review
+    weight: 30
+    goal: |
+      Fix `/home/candidate/storefront/Dockerfile` on `node01`: base image `busybox:1.37` (pinned), no token anywhere
+      in it, `COPY` instead of `ADD`, and the server running as the numeric user `10001`.
+    hints:
+      - "`ENV` and `ARG` values end up in the image configuration and history; a secret there is readable by anyone who can pull the image."
+      - "`USER 10001` before `CMD`. busybox httpd on port 8080 needs no root."
+      - "FROM busybox:1.37 / COPY index.html /www/index.html / USER 10001 / EXPOSE 8080 / CMD [...]: and nothing about the token."
+    checks:
+      - id: dockerfile-fixed
+        description: The Dockerfile is pinned, has no token, uses COPY and sets a non-root USER
+        script: |
+          f=$(ssh node01 cat /home/candidate/storefront/Dockerfile) || { echo "the Dockerfile is missing"; exit 1; }
+          echo "$f" | grep -Eiq '^FROM[[:space:]]+(docker\.io/(library/)?)?busybox(:1\.37|@sha256:[0-9a-f]{64}|:1\.37@sha256:[0-9a-f]{64})([[:space:]]|$)' || { echo "FROM is not busybox:1.37 (or a busybox digest)"; exit 1; }
+          if echo "$f" | grep -q 'lk_live_'; then echo "the Dockerfile still holds the token"; exit 1; fi
+          if echo "$f" | grep -Eiq '^ADD[[:space:]]'; then echo "the Dockerfile still uses ADD"; exit 1; fi
+          u=$(echo "$f" | grep -Ei '^USER[[:space:]]' | tail -1 | awk '{print $2}')
+          [ "$u" = 10001 ] || [ "$u" = 10001:10001 ] || { echo "the last USER is '${u:-none}', not 10001"; exit 1; }
+
+  - id: image
+    title: Built and pushed
+    weight: 30
+    goal: |
+      Build the image as `registry:5000/larkspur/storefront:2.0` and push it to the lab registry.
+    hints:
+      - "`sudo docker build -t registry:5000/larkspur/storefront:2.0 /home/candidate/storefront` on node01."
+      - "Docker on the node already trusts `registry:5000` over plain HTTP."
+      - "`sudo docker push registry:5000/larkspur/storefront:2.0`, then from the workstation `crane config --insecure registry:5000/larkspur/storefront:2.0 | jq .config.User`."
+    checks:
+      - id: pushed-clean
+        description: The pushed image runs as 10001 and its configuration and history hold no token
+        script: |
+          c=$(crane config --insecure registry:5000/larkspur/storefront:2.0 2>/dev/null) || { echo "registry:5000/larkspur/storefront:2.0 is not in the registry"; exit 1; }
+          u=$(echo "$c" | jq -r '.config.User // ""')
+          [ "$u" = 10001 ] || [ "$u" = 10001:10001 ] || { echo "the image runs as '${u:-root}'"; exit 1; }
+          if echo "$c" | grep -q 'lk_live_'; then echo "the image configuration or history still holds the token"; exit 1; fi
+
+  - id: run
+    title: Running with the token from the Secret
+    weight: 40
+    goal: |
+      Run the image in `shop` as the Deployment `storefront` (1 replica). Give it the token as the environment
+      variable `API_TOKEN` from the Secret `storefront-token`. It must serve the page on port 8080.
+    hints:
+      - "`kubectl -n shop create deployment storefront --image=registry:5000/larkspur/storefront:2.0 --port=8080`."
+      - "`kubectl -n shop set env deployment/storefront --from=secret/storefront-token --prefix=API_` gives `API_TOKEN`; a `valueFrom.secretKeyRef` written by hand works as well."
+      - "Check with `kubectl -n shop exec deploy/storefront -- id -u` (10001) and `-- wget -qO- http://127.0.0.1:8080/`."
+    checks:
+      - id: storefront-runs
+        description: storefront runs the new image as 10001 with API_TOKEN from the Secret and serves on 8080
+        wait: 60s
+        script: |
+          [ "$(kubectl -n shop get deploy storefront -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)" = registry:5000/larkspur/storefront:2.0 ] || { echo "storefront does not run registry:5000/larkspur/storefront:2.0"; exit 1; }
+          kubectl -n shop get deploy storefront -o json | jq -e '
+            [.spec.template.spec.containers[0] | (.env // [])[] | select(.name == "API_TOKEN") | .valueFrom.secretKeyRef | select(.name == "storefront-token" and .key == "token")] | length == 1' >/dev/null \
+            || kubectl -n shop get deploy storefront -o json | jq -e '[.spec.template.spec.containers[0].envFrom[]? | select(.secretRef.name == "storefront-token" and .prefix == "API_")] | length == 1' >/dev/null \
+            || { echo "API_TOKEN does not come from the Secret storefront-token"; exit 1; }
+          kubectl -n shop rollout status deploy/storefront --timeout=10s >/dev/null || { echo "storefront's Pod does not start"; exit 1; }
+          [ "$(kubectl -n shop exec deploy/storefront -- id -u)" = 10001 ] || { echo "storefront does not run as 10001"; exit 1; }
+          [ "$(kubectl -n shop exec deploy/storefront -- printenv API_TOKEN)" = lk_live_7f3a9c2e1b5d ] || { echo "API_TOKEN is not set from the Secret"; exit 1; }
+          kubectl -n shop exec deploy/storefront -- wget -q -T 3 -O- http://127.0.0.1:8080/ | grep -q Larkspur || { echo "storefront does not serve the page on 8080"; exit 1; }
+
+solutions:
+  - title: Fix, build, push, deploy
+    script: |
+      ssh node01 'cat > /home/candidate/storefront/Dockerfile' <<'DOCKERFILE'
+      FROM busybox:1.37
+      COPY index.html /www/index.html
+      USER 10001
+      EXPOSE 8080
+      CMD ["httpd", "-f", "-p", "8080", "-h", "/www"]
+      DOCKERFILE
+      ssh node01 'sudo docker build -q -t registry:5000/larkspur/storefront:2.0 /home/candidate/storefront && sudo docker push -q registry:5000/larkspur/storefront:2.0'
+      crane config --insecure registry:5000/larkspur/storefront:2.0 | jq .config.User
+      kubectl -n shop create deployment storefront --image=registry:5000/larkspur/storefront:2.0 --port=8080
+      kubectl -n shop set env deployment/storefront --from=secret/storefront-token --prefix=API_
+      kubectl -n shop rollout status deployment storefront --timeout=120s
+
+wrong:
+  - title: The token moved from ENV to a build ARG
+    fails: pushed-clean
+    script: |
+      ssh node01 'cat > /home/candidate/storefront/Dockerfile' <<'DOCKERFILE'
+      FROM busybox:1.37
+      ARG API_TOKEN
+      COPY index.html /www/index.html
+      RUN echo "built with $API_TOKEN" > /www/build.txt
+      USER 10001
+      CMD ["httpd", "-f", "-p", "8080", "-h", "/www"]
+      DOCKERFILE
+      ssh node01 'sudo docker build -q --build-arg API_TOKEN=lk_live_7f3a9c2e1b5d -t registry:5000/larkspur/storefront:2.0 /home/candidate/storefront && sudo docker push -q registry:5000/larkspur/storefront:2.0'
+  - title: Image fixed, token typed into the Deployment as plain text
+    fails: storefront-runs
+    script: |
+      ssh node01 'printf "FROM busybox:1.37\nCOPY index.html /www/index.html\nUSER 10001\nCMD [\"httpd\", \"-f\", \"-p\", \"8080\", \"-h\", \"/www\"]\n" > /home/candidate/storefront/Dockerfile'
+      ssh node01 'sudo docker build -q -t registry:5000/larkspur/storefront:2.0 /home/candidate/storefront && sudo docker push -q registry:5000/larkspur/storefront:2.0'
+      kubectl -n shop create deployment storefront --image=registry:5000/larkspur/storefront:2.0 --port=8080
+      kubectl -n shop set env deployment/storefront API_TOKEN=lk_live_7f3a9c2e1b5d

@@ -1,0 +1,152 @@
+id: cks-falco-dev-mem-who-opened
+title: "Who opened /dev/mem?"
+summary: "One of three privileged ops tools reads the node's raw memory, which no Larkspur workload should ever do. Write a Falco rule for raw memory devices, use its alerts to find the culprit, and stop it without touching the other two."
+lessons: [cks-falco-rule-for-dev-mem-access]
+competencies:
+  - cks/monitoring-logging-runtime-security/detect-threats-physical-infrastructure-apps
+  - cks/monitoring-logging-runtime-security/perform-behavioral-analytics-detect-malicious
+type: build
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+    version: latest
+images: [busybox:1.37]
+docs:
+  - title: "Falco docs: Rules basic elements"
+    url: https://falco.org/docs/concepts/rules/basic-elements/
+  - title: "Falco docs: Supported fields (fd.name)"
+    url: https://falco.org/docs/reference/rules/supported-fields/
+
+scenario: |
+  Falco runs on `controlplane` (unit `falco-modern-bpf`, alerts in its journal; local rules in
+  `/etc/falco/falco_rules.local.yaml`). Namespace `ops` holds three privileged Deployments: `disk-probe`,
+  `net-probe` and `mem-probe`. Names can lie: one of them opens `/dev/mem` every few seconds, and the stock rules
+  do not report it. From the workstation, `ssh controlplane` and use `sudo`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: ops }
+
+setup: |
+  # One Deployment, picked at random, opens /dev/mem; the pick stays here.
+  pick=$(shuf -n1 -e disk-probe net-probe mem-probe)
+  mkdir -p /var/lab && echo "$pick" > /var/lab/devmem
+  until kubectl -n ops get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  for d in disk-probe net-probe mem-probe; do
+    if [ "$d" = "$pick" ]; then cmd='while true; do dd if=/dev/mem of=/dev/null bs=1 count=1 2>/dev/null; sleep 3; done'
+    else cmd='while true; do ls /dev >/dev/null; sleep 3; done'; fi
+    kubectl -n ops create deployment "$d" --image=busybox:1.37 --dry-run=client -o json -- sh -c "$cmd" \
+      | jq '.spec.template.spec.containers[0].securityContext = {privileged: true}' | kubectl apply -f -
+  done
+  kubectl -n ops rollout status deployment --timeout=180s
+  ssh controlplane 'printf "# Larkspur local rules\n" > /etc/falco/falco_rules.local.yaml
+    systemctl start falco
+    mkdir -p /opt/answers && chown candidate: /opt/answers'
+
+tasks:
+  - id: rule
+    title: A rule for raw memory devices
+    weight: 40
+    goal: |
+      In `/etc/falco/falco_rules.local.yaml`, add a list `raw_memory_devices` with `/dev/mem`, `/dev/kmem` and
+      `/dev/port`, and a rule `Raw memory device opened in container`, priority `CRITICAL`, that fires when a
+      process in a container opens one of them. Its output starts with `Raw memory device opened in container`
+      and includes `file=%fd.name` and `pod=%k8s.pod.name`.
+    hints:
+      - "Opening a file is an `open`, `openat` or `openat2` event; `fd.name in (raw_memory_devices)` compares the path with the list."
+      - "`condition: evt.type in (open, openat, openat2) and fd.name in (raw_memory_devices) and container`"
+      - "Validate with `sudo falco -V /etc/falco/falco_rules.yaml -V /etc/falco/falco_rules.local.yaml`, then `sudo systemctl restart falco`."
+    checks:
+      - id: devmem-alert
+        description: Falco raises "Raw memory device opened in container" with file=/dev/mem
+        wait: 120s
+        script: |
+          ssh controlplane 'systemctl is-active --quiet falco-modern-bpf' || { echo "Falco is not running"; exit 1; }
+          ssh controlplane "grep -A8 '^- rule: Raw memory device opened in container' /etc/falco/falco_rules.local.yaml" | grep -qiE '^\s*priority:\s*CRITICAL' || { echo "no rule 'Raw memory device opened in container' with priority CRITICAL"; exit 1; }
+          ssh controlplane "grep -q '^- list: raw_memory_devices' /etc/falco/falco_rules.local.yaml" || { echo "no list raw_memory_devices"; exit 1; }
+          ssh controlplane "journalctl -u falco-modern-bpf --no-pager --since '2 minutes ago' | grep 'Raw memory device opened in container' | grep -q 'file=/dev/mem'" || { echo "no recent alert with file=/dev/mem"; exit 1; }
+
+  - id: culprit
+    title: Name the culprit
+    weight: 30
+    goal: |
+      Write the name of the Deployment that opens `/dev/mem` (for example `disk-probe`) to
+      `/opt/answers/devmem.txt` on `controlplane`.
+    hints:
+      - "Your rule's alerts carry `pod=...`."
+      - "A Pod name is the Deployment name, a ReplicaSet hash and a random suffix."
+      - "`sudo journalctl -u falco-modern-bpf --no-pager | grep 'Raw memory device' | grep -o 'pod=[^ ]*' | sort -u`"
+    checks:
+      - id: culprit-named
+        description: /opt/answers/devmem.txt names the Deployment that opens /dev/mem
+        script: |
+          got=$(ssh controlplane 'cat /opt/answers/devmem.txt 2>/dev/null' | tr -d '[:space:]')
+          [ -n "$got" ] || { echo "/opt/answers/devmem.txt is missing or empty"; exit 1; }
+          [ "$got" = "$(cat /var/lab/devmem)" ] || { echo "'$got' is not the Deployment that opens /dev/mem"; exit 1; }
+
+  - id: stop
+    title: Stop it, and only it
+    weight: 30
+    goal: |
+      Scale the culprit's Deployment to 0 replicas. The other two keep running.
+    hints:
+      - "Keep the Deployment for the investigation: scale it, do not delete it."
+      - "Only the culprit."
+      - "`kubectl -n ops scale deployment <name> --replicas=0`"
+    checks:
+      - id: culprit-stopped
+        description: The culprit is scaled to 0 and the other two still have 1 ready replica
+        script: |
+          pick=$(cat /var/lab/devmem)
+          for d in disk-probe net-probe mem-probe; do
+            r=$(kubectl -n ops get deployment "$d" -o jsonpath='{.spec.replicas}' 2>/dev/null || echo missing)
+            if [ "$d" = "$pick" ]; then
+              [ "$r" = 0 ] || { echo "the culprit is not scaled to 0 (replicas: $r)"; exit 1; }
+            else
+              [ "$r" = 1 ] && [ "$(kubectl -n ops get deployment "$d" -o jsonpath='{.status.readyReplicas}')" = 1 ] || { echo "$d should still run 1 replica"; exit 1; }
+            fi
+          done
+
+solution: |
+  ssh controlplane 'sudo tee -a /etc/falco/falco_rules.local.yaml >/dev/null' <<'RULES'
+  - list: raw_memory_devices
+    items: [/dev/mem, /dev/kmem, /dev/port]
+
+  - rule: Raw memory device opened in container
+    desc: A process in a container opened a raw memory device
+    condition: evt.type in (open, openat, openat2) and fd.name in (raw_memory_devices) and container
+    output: Raw memory device opened in container | file=%fd.name user=%user.name command=%proc.cmdline pod=%k8s.pod.name ns=%k8s.ns.name image=%container.image.repository
+    priority: CRITICAL
+  RULES
+  ssh controlplane 'sudo falco -V /etc/falco/falco_rules.yaml -V /etc/falco/falco_rules.local.yaml && sudo systemctl restart falco'
+  for _ in $(seq 1 30); do
+    pod=$(ssh controlplane 'sudo journalctl -u falco-modern-bpf --no-pager --since "3 minutes ago"' | grep 'Raw memory device' | grep -o 'pod=[^ ]*' | tail -1 | cut -d= -f2)
+    [ -n "$pod" ] && break
+    sleep 4
+  done
+  d=$(echo "$pod" | sed -E 's/-[a-z0-9]+-[a-z0-9]+$//')
+  echo "$d" | ssh controlplane 'cat > /opt/answers/devmem.txt'
+  kubectl -n ops scale deployment "$d" --replicas=0
+
+wrong:
+  - title: Trusting the names
+    fails: culprit-stopped
+    script: |
+      kubectl -n ops scale deployment disk-probe net-probe mem-probe --replicas=0
+  - title: A rule that watches /dev/kmem only
+    fails: devmem-alert
+    script: |
+      ssh controlplane 'sudo tee -a /etc/falco/falco_rules.local.yaml >/dev/null' <<'RULES'
+      - list: raw_memory_devices
+        items: [/dev/kmem]
+      - rule: Raw memory device opened in container
+        desc: kmem only
+        condition: evt.type in (open, openat, openat2) and fd.name in (raw_memory_devices) and container
+        output: Raw memory device opened in container | file=%fd.name pod=%k8s.pod.name
+        priority: CRITICAL
+      RULES
+      ssh controlplane 'sudo systemctl restart falco'

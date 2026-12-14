@@ -1,0 +1,176 @@
+id: cks-psa-modes-standards-for-two-namespaces
+title: "Standards for two namespaces"
+summary: "Put Pod Security Admission to work: payments enforces the restricted standard and its ledger is brought up to it, while shop enforces baseline and warns and audits against restricted until its team catches up."
+lessons: [cks-modes-pod-security-admission, cks-overview-of-pod-security-standards, cks-points-to-note-psa-and-pss]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/appropriate-pod-security-standards
+type: build
+level: 3
+minutes: 25
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Enforce Pod Security Standards with Namespace Labels"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/enforce-standards-namespace-labels/
+  - title: "Kubernetes docs: Pod Security Standards"
+    url: https://kubernetes.io/docs/concepts/security/pod-security-standards/
+
+scenario: |
+  Larkspur Outfitters adopts the Pod Security Standards. The payments team wants the strictest level now; its
+  only workload is the Deployment `ledger` (busybox `httpd` on port 8080, which needs no privileges at all). The
+  shop team cannot meet `restricted` yet, but nothing in `shop` needs more than `baseline`, and the team wants to
+  see warnings for what still falls short. Use the standards of the cluster's own version.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: ledger, namespace: payments }
+  spec:
+    replicas: 2
+    selector: { matchLabels: { app: ledger } }
+    template:
+      metadata: { labels: { app: ledger } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: ledger
+            image: busybox:1.37
+            command: [sh, -c, "mkdir -p /tmp/w && echo ledger > /tmp/w/index.html && exec httpd -f -p 8080 -h /tmp/w"]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: storefront, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: storefront } }
+    template:
+      metadata: { labels: { app: storefront } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: web, image: "busybox:1.37", command: [sleep, 1d] }]
+
+setup: |
+  for ns in payments shop; do kubectl -n "$ns" wait --for=condition=Available deployment --all --timeout=150s; done
+
+tasks:
+  - id: payments
+    title: payments enforces restricted
+    weight: 60
+    goal: |
+      The namespace `payments` must enforce the `restricted` standard, and the ledger must run under it: two
+      available Pods, created after the label was set, that the standard admits.
+    hints:
+      - "Labels `pod-security.kubernetes.io/<mode>=<level>` on the namespace; the modes are enforce, warn and audit. Running Pods are not evicted when you add `enforce`, but their ReplicaSet can no longer create new ones (watch the `FailedCreate` events)."
+      - "`kubectl label --dry-run=server --overwrite ns payments pod-security.kubernetes.io/enforce=restricted` lists what the current Pods violate, before you apply the label."
+      - "restricted wants `runAsNonRoot: true` (with a non-zero `runAsUser`), `allowPrivilegeEscalation: false`, `capabilities: {drop: [ALL]}` and `seccompProfile: {type: RuntimeDefault}`. Patch the Deployment, then label the namespace."
+    checks:
+      - id: payments-enforces
+        description: payments enforces restricted, and a root Pod is refused there
+        script: |
+          [ "$(kubectl get ns payments -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')" = restricted ] || { echo "payments does not enforce restricted"; exit 1; }
+          v=$(kubectl get ns payments -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce-version}')
+          [ -z "$v" ] || [ "$v" = latest ] || [ "$v" = "v$(kubectl version -o json | jq -r '.serverVersion.minor' | sed 's/^/1./')" ] || { echo "payments pins an old version of the standard: $v"; exit 1; }
+          if kubectl -n payments run lab-root --image=busybox:1.37 --dry-run=server -o name >/dev/null 2>&1; then echo "payments admits a plain root Pod"; exit 1; fi
+      - id: ledger-compliant
+        description: The ledger runs two available Pods that restricted admits
+        wait: 120s
+        script: |
+          kubectl -n payments rollout status deploy/ledger --timeout=10s >/dev/null || { echo "the ledger's rollout has not finished"; exit 1; }
+          [ "$(kubectl -n payments get deploy ledger -o jsonpath='{.status.availableReplicas}')" = 2 ] || { echo "the ledger does not have two available Pods"; exit 1; }
+          # PSA checks running Pods only when the enforce policy changes, so ask with another (equivalent) version.
+          cur=$(kubectl get ns payments -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce-version}')
+          v=v1.36; [ "$cur" = v1.36 ] && v=v1.35
+          w=$(kubectl label --dry-run=server --overwrite ns payments pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=$v 2>&1 >/dev/null)
+          [ -z "$w" ] || { echo "running Pods violate restricted: $w"; exit 1; }
+          kubectl -n payments exec deploy/ledger -- wget -q -T 3 -O- http://localhost:8080/ | grep -qx ledger || { echo "the ledger does not serve"; exit 1; }
+
+  - id: shop
+    title: shop enforces baseline, warns and audits restricted
+    weight: 40
+    goal: |
+      The namespace `shop` must enforce `baseline` and both warn about and audit against `restricted`. The
+      storefront keeps running as it is.
+    hints:
+      - "Three labels on one namespace, one per mode. `kubectl label ns shop a=b c=d e=f`."
+      - "`baseline` refuses hostPath volumes, host namespaces and privileged containers, but admits a plain root Pod; `warn` makes kubectl print the restricted violations."
+      - "`pod-security.kubernetes.io/enforce=baseline`, `pod-security.kubernetes.io/warn=restricted`, `pod-security.kubernetes.io/audit=restricted`."
+    checks:
+      - id: shop-labels
+        description: shop enforces baseline and warns and audits restricted
+        script: |
+          l=$(kubectl get ns shop -o json | jq -c '.metadata.labels | {e: .["pod-security.kubernetes.io/enforce"], w: .["pod-security.kubernetes.io/warn"], a: .["pod-security.kubernetes.io/audit"]}')
+          [ "$l" = '{"e":"baseline","w":"restricted","a":"restricted"}' ] || { echo "shop's labels: $l"; exit 1; }
+      - id: shop-behaviour
+        description: shop refuses a hostPath Pod, admits a root Pod with a warning
+        script: |
+          if kubectl -n shop apply --dry-run=server -f - >/dev/null 2>&1 <<'YAML'
+          apiVersion: v1
+          kind: Pod
+          metadata: { name: lab-hostpath }
+          spec:
+            containers: [{ name: c, image: "busybox:1.37", volumeMounts: [{ name: h, mountPath: /host }] }]
+            volumes: [{ name: h, hostPath: { path: / } }]
+          YAML
+          then echo "shop admits a hostPath Pod"; exit 1; fi
+          out=$(kubectl -n shop run lab-root --image=busybox:1.37 --dry-run=server -o name 2>&1) || { echo "shop refuses a plain root Pod: $out"; exit 1; }
+          echo "$out" | grep -qi 'warning' || { echo "shop admitted a root Pod without a warning"; exit 1; }
+      - id: storefront-runs
+        guard: true
+        description: The storefront still runs
+        failMessage: The storefront in shop no longer runs.
+        script: |
+          [ "$(kubectl -n shop get deploy storefront -o jsonpath='{.status.availableReplicas}')" = 1 ]
+
+solutions:
+  - title: Fix the ledger, then label both namespaces
+    script: |
+      kubectl -n payments patch deploy ledger --type=strategic -p '
+      spec:
+        template:
+          spec:
+            securityContext: { runAsNonRoot: true, runAsUser: 10001, seccompProfile: { type: RuntimeDefault } }
+            containers:
+              - name: ledger
+                securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+      '
+      kubectl -n payments rollout status deploy/ledger --timeout=120s
+      kubectl label ns payments pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=latest
+      kubectl label ns shop pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted
+  - title: Label first, then fix the ledger and let the ReplicaSet recover
+    script: |
+      kubectl label ns payments pod-security.kubernetes.io/enforce=restricted
+      kubectl -n payments patch deploy ledger --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/securityContext","value":{"runAsNonRoot":true,"runAsUser":2000,"runAsGroup":2000,"seccompProfile":{"type":"RuntimeDefault"}}},
+        {"op":"add","path":"/spec/template/spec/containers/0/securityContext","value":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]'
+      kubectl -n payments rollout status deploy/ledger --timeout=120s
+      kubectl label ns shop pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted
+
+wrong:
+  - title: The label set, the old Pods left running
+    fails: ledger-compliant
+    script: |
+      kubectl label ns payments pod-security.kubernetes.io/enforce=restricted
+  - title: The ledger fixed without the seccomp profile
+    fails: ledger-compliant
+    script: |
+      kubectl label ns payments pod-security.kubernetes.io/enforce=restricted
+      kubectl -n payments patch deploy ledger --type=strategic -p '
+      spec:
+        template:
+          spec:
+            securityContext: { runAsNonRoot: true, runAsUser: 10001 }
+            containers:
+              - name: ledger
+                securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+      '
+  - title: shop set to warn baseline instead of enforcing it
+    fails: shop-labels
+    script: |
+      kubectl label ns shop pod-security.kubernetes.io/warn=baseline pod-security.kubernetes.io/audit=restricted

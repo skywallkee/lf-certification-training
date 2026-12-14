@@ -1,0 +1,323 @@
+id: cks-multi-tenancy-a-fenced-plot-for-the-ml-team
+title: "A fenced plot for the ML team"
+summary: "The ML team runs untrusted notebook code on the shared cluster with admin rights in its namespace. Fence the tenant in on every layer: Pod Security, rights without the fences themselves, quota with defaults, default-deny networking, and a gVisor sandbox for the notebook."
+lessons: [cks-multi-tenancy-and-isolation-patterns, cks-gvisor-and-runtimeclass, cks-modes-pod-security-admission]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/implement-isolation-techniques-multi-tenancy
+  - cks/minimize-microservice-vulnerabilities/appropriate-pod-security-standards
+  - cks/cluster-setup/network-security-policies-restrict-cluster
+type: fix
+level: 3
+minutes: 35
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+    cni: cilium
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Multi-tenancy"
+    url: https://kubernetes.io/docs/concepts/security/multi-tenancy/
+  - title: "Kubernetes docs: Runtime Class"
+    url: https://kubernetes.io/docs/concepts/containers/runtime-class/
+  - title: "Kubernetes docs: Resource Quotas"
+    url: https://kubernetes.io/docs/concepts/policy/resource-quotas/
+
+scenario: |
+  Larkspur Outfitters gave its machine-learning team (group `ml-dev`, for example the user `dana`) the namespace
+  `ml` on the shared cluster. The team runs notebooks with code downloaded from the internet in the Deployment
+  `notebook` (a web server on port 8080, Service `notebook`). Next door, `payments` runs the `ledger` (Service
+  `ledger`, port 8080) and a `client` Pod.
+
+  To get the team started quickly, someone bound the ClusterRole `admin` to `ml-dev` in `ml` (RoleBinding
+  `ml-team`). The node `node01` offers the gVisor runtime through the containerd handler `runsc`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: ml }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata: { name: ml-team, namespace: ml }
+  roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: admin }
+  subjects: [{ apiGroup: rbac.authorization.k8s.io, kind: Group, name: ml-dev }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: notebook, namespace: ml }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: notebook } }
+    template:
+      metadata: { labels: { app: notebook } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        securityContext: { runAsNonRoot: true, runAsUser: 1000, seccompProfile: { type: RuntimeDefault } }
+        containers:
+          - name: notebook
+            image: busybox:1.37
+            command: [sh, -c, "mkdir -p /tmp/www && echo notebook > /tmp/www/index.html && exec httpd -f -p 8080 -h /tmp/www"]
+            ports: [{ containerPort: 8080 }]
+            resources: { requests: { cpu: 100m, memory: 64Mi }, limits: { cpu: 500m, memory: 256Mi } }
+            securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: notebook, namespace: ml }
+  spec: { selector: { app: notebook }, ports: [{ port: 8080 }] }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: ledger, namespace: payments }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: ledger } }
+    template:
+      metadata: { labels: { app: ledger } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - { name: ledger, image: "busybox:1.37", command: [sh, -c, "mkdir -p /www && echo ok > /www/index.html && exec httpd -f -p 8080 -h /www"] }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: ledger, namespace: payments }
+  spec: { selector: { app: ledger }, ports: [{ port: 8080 }] }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: client, namespace: payments }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: client, image: "busybox:1.37", command: [sleep, 1d] }]
+
+setup: |
+  kubectl -n ml rollout status deployment notebook --timeout=150s
+  kubectl -n payments rollout status deployment ledger --timeout=150s
+  kubectl -n payments wait --for=condition=Ready pod/client --timeout=150s
+  timeout 120 sh -c 'until kubectl -n ml exec deploy/notebook -- wget -q -T 3 -O /dev/null http://ledger.payments:8080/; do sleep 3; done'
+
+tasks:
+  - id: rights
+    title: Workload rights, not fence rights
+    weight: 25
+    goal: |
+      Enforce the Pod Security Standard `restricted` in `ml`. Replace the `admin` binding: `ml-dev` must still create
+      and manage Deployments, Pods (including logs and exec), Services, ConfigMaps and Jobs in `ml`, but must not
+      create, change or delete NetworkPolicies, ResourceQuotas, LimitRanges, Roles or RoleBindings there.
+    hints:
+      - "`kubectl auth can-i --list -n ml --as=dana --as-group=ml-dev` shows what the group can do today. `admin` (and `edit`) include NetworkPolicies; `admin` also includes Roles and RoleBindings."
+      - "Write a Role with the workload resources only (core `pods`, `pods/log`, `pods/exec`, `services`, `configmaps`; `apps` `deployments`, `replicasets`; `batch` `jobs`, `cronjobs`) and bind it to the group."
+      - "Delete RoleBinding `ml-team`, create the Role and a RoleBinding to `Group ml-dev`, label the namespace with `pod-security.kubernetes.io/enforce=restricted`, then test with `kubectl auth can-i create networkpolicies -n ml --as=dana --as-group=ml-dev` (no)."
+    checks:
+      - id: psa-restricted
+        description: Namespace ml enforces the restricted Pod Security Standard
+        script: |
+          [ "$(kubectl get namespace ml -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')" = restricted ] \
+            || { echo "namespace ml does not enforce restricted"; exit 1; }
+      - id: can-work
+        description: ml-dev can manage workloads in ml
+        script: |
+          c() { kubectl auth can-i "$@" -n ml --as=dana --as-group=ml-dev >/dev/null || { echo "ml-dev cannot: $*"; exit 1; }; }
+          c create deployments.apps; c patch deployments.apps; c delete pods; c create pods; c get pods --subresource=log
+          c create pods --subresource=exec; c create services; c create configmaps; c create jobs.batch
+      - id: cannot-fence
+        description: ml-dev cannot touch NetworkPolicies, quotas, limits, Roles or RoleBindings in ml
+        script: |
+          n() { if kubectl auth can-i "$@" -n ml --as=dana --as-group=ml-dev >/dev/null; then echo "ml-dev can still: $*"; exit 1; fi; }
+          for v in create delete patch; do
+            n "$v" networkpolicies.networking.k8s.io; n "$v" resourcequotas; n "$v" limitranges
+            n "$v" rolebindings.rbac.authorization.k8s.io; n "$v" roles.rbac.authorization.k8s.io
+          done
+
+  - id: quota
+    title: A quota with defaults
+    weight: 25
+    goal: |
+      Cap the namespace with a ResourceQuota: at most `10` Pods, `4` CPUs and `8Gi` of memory requested, `8` CPUs
+      and `16Gi` of memory as limits. A Pod that the team submits without any `resources` must still be accepted,
+      with defaults of `100m` CPU / `128Mi` memory requested and `500m` / `256Mi` as limits.
+    hints:
+      - "Once a quota counts `requests.cpu` or `limits.memory`, Pods that do not state them are rejected. A LimitRange fills them in."
+      - "LimitRange `type: Container` with `defaultRequest` (requests) and `default` (limits)."
+      - "Test as the tenant, with a Pod that meets `restricted`: `kubectl -n ml run t --image=busybox:1.37 --dry-run=server -o yaml --as=dana --as-group=ml-dev --overrides=...` and look at its `resources`."
+    checks:
+      - id: quota-set
+        description: A ResourceQuota in ml has the requested hard limits
+        script: |
+          kubectl -n ml get resourcequota -o json | jq -e '
+            [.items[].spec.hard] | add // {} |
+            (.pods == "10") and ((.["requests.cpu"] == "4") or (.["requests.cpu"] == "4000m"))
+            and (.["requests.memory"] == "8Gi") and ((.["limits.cpu"] == "8") or (.["limits.cpu"] == "8000m"))
+            and (.["limits.memory"] == "16Gi")' >/dev/null || { echo "no ResourceQuota in ml with pods 10, requests 4 CPU / 8Gi, limits 8 CPU / 16Gi"; kubectl -n ml get resourcequota -o yaml | grep -A8 'hard:' | head -20; exit 1; }
+      - id: defaults
+        description: A tenant Pod without resources is accepted and gets the default requests and limits
+        script: |
+          out=$(kubectl -n ml create --dry-run=server -o json --as=dana --as-group=ml-dev -f - 2>&1 <<'YAML'
+          apiVersion: v1
+          kind: Pod
+          metadata: { name: lab-defaults-probe }
+          spec:
+            securityContext: { runAsNonRoot: true, runAsUser: 1000, seccompProfile: { type: RuntimeDefault } }
+            containers:
+              - name: c
+                image: busybox:1.37
+                command: [sleep, "1"]
+                securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+          YAML
+          ) || { echo "a Pod without resources is rejected: $out"; exit 1; }
+          echo "$out" | jq -e '.spec.containers[0].resources as $r
+            | ($r.requests.cpu == "100m") and ($r.requests.memory == "128Mi") and ($r.limits.cpu == "500m") and ($r.limits.memory == "256Mi")' >/dev/null \
+            || { echo "the Pod does not get 100m/128Mi requests and 500m/256Mi limits: $(echo "$out" | jq -c '.spec.containers[0].resources')"; exit 1; }
+
+  - id: network
+    title: Default deny around the tenant
+    weight: 25
+    goal: |
+      Nothing may enter or leave the Pods of `ml` except DNS queries to the cluster DNS in `kube-system`. The notebook
+      must no longer reach the `ledger`, and `payments/client` must no longer reach the notebook.
+    hints:
+      - "One NetworkPolicy with `podSelector: {}` and both `policyTypes`, Ingress and Egress, denies everything it does not allow."
+      - "Allow egress to Pods with `k8s-app: kube-dns` in the namespace labelled `kubernetes.io/metadata.name: kube-system`, on port 53 for UDP and TCP."
+      - "Test: `kubectl -n ml exec deploy/notebook -- nslookup kubernetes.default` works; `-- wget -T 3 -O- http://ledger.payments:8080/` times out."
+    checks:
+      - id: fenced
+        description: notebook cannot reach the ledger, client cannot reach the notebook, DNS still resolves
+        wait: 60s
+        script: |
+          kubectl -n ml rollout status deploy/notebook --timeout=10s >/dev/null || { echo "notebook's new Pod does not start"; exit 1; }
+          kubectl -n ml exec deploy/notebook -- nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1 || { echo "DNS lookups from ml fail"; exit 1; }
+          if kubectl -n ml exec deploy/notebook -- wget -q -T 3 -O /dev/null http://ledger.payments:8080/ 2>/dev/null; then echo "notebook still reaches the ledger"; exit 1; fi
+          if kubectl -n payments exec client -- wget -q -T 3 -O /dev/null http://notebook.ml:8080/ 2>/dev/null; then echo "payments/client still reaches the notebook"; exit 1; fi
+      - id: ledger-up
+        guard: true
+        description: The ledger still answers inside payments
+        failMessage: payments/client cannot reach the ledger any more.
+        script: |
+          kubectl -n payments exec client -- wget -q -T 3 -O /dev/null http://ledger:8080/
+
+  - id: sandbox
+    title: The notebook in a sandbox
+    weight: 25
+    goal: |
+      Make gVisor available to Pods through a RuntimeClass named `gvisor`, and run the `notebook` Deployment in it.
+      The notebook must keep running and serving on port 8080 inside its namespace.
+    hints:
+      - "A RuntimeClass maps a name to the containerd handler: `handler: runsc`."
+      - "Set `spec.template.spec.runtimeClassName: gvisor` in the Deployment."
+      - "Proof: `kubectl -n ml exec deploy/notebook -- uname -r` prints gVisor's `4.4.0`, not the node's kernel; `dmesg` shows gVisor's boot messages."
+    checks:
+      - id: runtimeclass
+        description: RuntimeClass gvisor uses the handler runsc and notebook runs in it
+        wait: 60s
+        script: |
+          [ "$(kubectl get runtimeclass gvisor -o jsonpath='{.handler}' 2>/dev/null)" = runsc ] || { echo "no RuntimeClass gvisor with handler runsc"; exit 1; }
+          [ "$(kubectl -n ml get deploy notebook -o jsonpath='{.spec.template.spec.runtimeClassName}')" = gvisor ] || { echo "notebook does not use the RuntimeClass gvisor"; exit 1; }
+          kubectl -n ml rollout status deploy/notebook --timeout=10s >/dev/null || { echo "notebook's new Pod does not start"; exit 1; }
+          read -r pod node <<EOF2
+          $(kubectl -n ml get pods -l app=notebook -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp == null and .spec.runtimeClassName == "gvisor" and .status.phase == "Running")][0] | "\(.metadata.name) \(.spec.nodeName)"')
+          EOF2
+          [ -n "$pod" ] && [ "$pod" != null ] || { echo "no running notebook Pod with the RuntimeClass gvisor"; exit 1; }
+          h=$(ssh "$node" "crictl pods --namespace ml --name $pod --state ready -o json" 2>/dev/null | grep -c '"runtimeHandler": *"runsc"' || true)
+          [ "${h:-0}" -ge 1 ] || { echo "the notebook does not run in the gVisor sandbox (its Pod sandbox on $node does not use the runsc handler)"; exit 1; }
+          kubectl -n ml exec "$pod" -- wget -q -T 3 -O- http://127.0.0.1:8080/ | grep -q notebook || { echo "the notebook does not serve on 8080"; exit 1; }
+
+solutions:
+  - title: All four fences
+    script: |
+      kubectl label namespace ml pod-security.kubernetes.io/enforce=restricted
+      kubectl -n ml delete rolebinding ml-team
+      kubectl apply -f - <<'YAML'
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata: { name: ml-developer, namespace: ml }
+      rules:
+        - apiGroups: [""]
+          resources: [pods, pods/log, pods/exec, services, configmaps]
+          verbs: [get, list, watch, create, update, patch, delete]
+        - apiGroups: [apps]
+          resources: [deployments, replicasets]
+          verbs: [get, list, watch, create, update, patch, delete]
+        - apiGroups: [batch]
+          resources: [jobs, cronjobs]
+          verbs: [get, list, watch, create, update, patch, delete]
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata: { name: ml-developer, namespace: ml }
+      roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: ml-developer }
+      subjects: [{ apiGroup: rbac.authorization.k8s.io, kind: Group, name: ml-dev }]
+      ---
+      apiVersion: v1
+      kind: ResourceQuota
+      metadata: { name: ml-quota, namespace: ml }
+      spec:
+        hard: { pods: "10", requests.cpu: "4", requests.memory: 8Gi, limits.cpu: "8", limits.memory: 16Gi }
+      ---
+      apiVersion: v1
+      kind: LimitRange
+      metadata: { name: ml-defaults, namespace: ml }
+      spec:
+        limits:
+          - type: Container
+            defaultRequest: { cpu: 100m, memory: 128Mi }
+            default: { cpu: 500m, memory: 256Mi }
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: default-deny-except-dns, namespace: ml }
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress, Egress]
+        egress:
+          - to:
+              - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+                podSelector: { matchLabels: { k8s-app: kube-dns } }
+            ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+      ---
+      apiVersion: node.k8s.io/v1
+      kind: RuntimeClass
+      metadata: { name: gvisor }
+      handler: runsc
+      YAML
+      kubectl -n ml patch deployment notebook --type merge -p '{"spec":{"template":{"spec":{"runtimeClassName":"gvisor"}}}}'
+      kubectl -n ml rollout status deployment notebook --timeout=180s
+      kubectl -n ml exec deploy/notebook -- uname -r
+
+wrong:
+  - title: admin swapped for the built-in edit role
+    fails: cannot-fence
+    script: |
+      kubectl label namespace ml pod-security.kubernetes.io/enforce=restricted
+      kubectl -n ml delete rolebinding ml-team
+      kubectl -n ml create rolebinding ml-team-edit --clusterrole=edit --group=ml-dev
+  - title: A quota without defaults
+    fails: defaults
+    script: |
+      kubectl -n ml create quota ml-quota --hard=pods=10,requests.cpu=4,requests.memory=8Gi,limits.cpu=8,limits.memory=16Gi
+  - title: Default deny without the DNS exception
+    fails: fenced
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: default-deny, namespace: ml }
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress, Egress]
+      YAML
+  - title: The RuntimeClass exists, the notebook does not use it
+    fails: runtimeclass
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: node.k8s.io/v1
+      kind: RuntimeClass
+      metadata: { name: gvisor }
+      handler: runsc
+      YAML

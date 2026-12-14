@@ -1,0 +1,148 @@
+id: cks-admission-controllers-gatekeepers-sent-home
+title: "The gatekeepers someone sent home"
+summary: "While chasing a deployment error, someone switched off two default admission plugins and switched on one that creates namespaces by accident. Put the API server's admission chain back: Pod Security and LimitRanger on, NamespaceAutoProvision off, NodeRestriction kept."
+lessons: [cks-overview-of-admission-controllers]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/appropriate-pod-security-standards
+  - cks/cluster-hardening/restrict-access-kubernetes-api
+type: fix
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Admission Control in Kubernetes"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/
+  - title: "Kubernetes docs: kube-apiserver"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
+
+scenario: |
+  A deployment at Larkspur Outfitters failed last week with an admission error, and the on-call engineer
+  "fixed" it on `controlplane` by changing the API server's admission flags. Since then the namespace `payments`,
+  labelled to enforce the `restricted` Pod Security Standard, accepts privileged Pods; its LimitRange no longer
+  gives containers default limits; and a typo in a namespace name creates a new namespace instead of failing.
+  Reach the node with `ssh controlplane`; `sudo` works there.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+    labels: { pod-security.kubernetes.io/enforce: restricted }
+  ---
+  apiVersion: v1
+  kind: LimitRange
+  metadata: { name: defaults, namespace: payments }
+  spec:
+    limits:
+      - type: Container
+        default: { cpu: 200m, memory: 128Mi }
+        defaultRequest: { cpu: 50m, memory: 64Mi }
+
+setup: |
+  ssh controlplane 'sed -i "s#--enable-admission-plugins=NodeRestriction#--enable-admission-plugins=NodeRestriction,NamespaceAutoProvision\n    - --disable-admission-plugins=PodSecurity,LimitRanger#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  sleep 5
+  timeout 150 sh -c 'until ssh controlplane "ps -ef | grep -q [N]amespaceAutoProvision" && kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+
+tasks:
+  - id: defaults
+    title: The default plugins work again
+    weight: 60
+    goal: |
+      Privileged Pods must again be refused in `payments`, and containers created there without limits must
+      get the LimitRange's defaults. Do not switch anything off that kubeadm switches on.
+    hints:
+      - "`ps -ef | grep kube-apiserver` on controlplane, or the manifest, shows `--enable-admission-plugins` and `--disable-admission-plugins`. Most plugins are on by default and only a disable flag turns them off."
+      - "PodSecurity and LimitRanger are default plugins: removing them from the disable list is enough."
+      - "Delete the line `--disable-admission-plugins=PodSecurity,LimitRanger` from `/etc/kubernetes/manifests/kube-apiserver.yaml` and wait for the API server to restart."
+    checks:
+      - id: pss-enforced
+        description: A privileged Pod is refused in payments
+        wait: 120s
+        script: |
+          kubectl get --raw /readyz >/dev/null
+          if kubectl -n payments run lab-priv --image=busybox:1.37 --privileged --dry-run=server -o name >/dev/null 2>&1; then
+            echo "payments admits a privileged Pod"; exit 1
+          fi
+      - id: limits-defaulted
+        description: A container without limits in payments gets the LimitRange defaults
+        wait: 120s
+        script: |
+          kubectl get --raw /readyz >/dev/null
+          out=$(kubectl -n payments apply --dry-run=server -o jsonpath='{.spec.containers[0].resources.limits.memory}' -f - <<'YAML'
+          apiVersion: v1
+          kind: Pod
+          metadata: { name: lab-limits }
+          spec:
+            securityContext: { runAsNonRoot: true, runAsUser: 1000, seccompProfile: { type: RuntimeDefault } }
+            containers:
+              - name: c
+                image: busybox:1.37
+                command: [sleep, "60"]
+                securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+          YAML
+          )
+          [ "$out" = 128Mi ] || { echo "the container got memory limit '$out'"; exit 1; }
+
+  - id: autoprovision
+    title: No namespaces by accident
+    weight: 40
+    goal: |
+      Creating an object in a namespace that does not exist must fail again, instead of creating the namespace.
+      `NodeRestriction` stays enabled.
+    hints:
+      - "`NamespaceAutoProvision` creates a missing namespace when an object is created in it. The plugin you want instead, `NamespaceExists`, is part of the default `NamespaceLifecycle`."
+      - "Remove `NamespaceAutoProvision` from `--enable-admission-plugins` and keep `NodeRestriction` there."
+      - "The flag must end as `--enable-admission-plugins=NodeRestriction`."
+    checks:
+      - id: no-autoprovision
+        description: The API server runs without NamespaceAutoProvision and with NodeRestriction
+        wait: 120s
+        script: |
+          kubectl get --raw /readyz >/dev/null
+          flags=$(ssh controlplane "ps -ef | grep -o '[k]ube-apiserver .*'" | tr ' ' '\n')
+          echo "$flags" | grep '^--enable-admission-plugins=' | grep -q NamespaceAutoProvision && { echo "NamespaceAutoProvision is still enabled"; exit 1; }
+          echo "$flags" | grep '^--enable-admission-plugins=' | tr '=,' '\n\n' | grep -qx NodeRestriction || { echo "NodeRestriction is no longer enabled"; exit 1; }
+          if echo "$flags" | grep '^--disable-admission-plugins=' | tr '=,' '\n\n' | grep -qxE 'NamespaceLifecycle|NodeRestriction|ServiceAccount|PodSecurity|LimitRanger'; then
+            echo "a default plugin is disabled: $(echo "$flags" | grep '^--disable-admission-plugins=')"; exit 1
+          fi
+      - id: missing-namespace-fails
+        description: Creating a ConfigMap in a missing namespace fails and creates nothing
+        wait: 60s
+        script: |
+          ns=lab-typo-$$
+          if kubectl -n "$ns" create configmap probe --from-literal=a=b >/dev/null 2>&1; then
+            kubectl delete namespace "$ns" --wait=false >/dev/null 2>&1
+            echo "the namespace $ns was created on the fly"; exit 1
+          fi
+          ! kubectl get namespace "$ns" >/dev/null 2>&1
+
+solutions:
+  - title: Back to kubeadm's admission flags
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      f=/etc/kubernetes/manifests/kube-apiserver.yaml
+      cp $f /root/kube-apiserver.yaml.bak
+      sed -e '/--disable-admission-plugins=/d' -e 's#--enable-admission-plugins=NodeRestriction,NamespaceAutoProvision#--enable-admission-plugins=NodeRestriction#' /root/kube-apiserver.yaml.bak > $f
+      SH
+      sleep 10
+      timeout 150 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+
+wrong:
+  - title: NamespaceAutoProvision removed, the disable flag left
+    fails: pss-enforced
+    script: |
+      ssh controlplane 'sudo sed -i "s#--enable-admission-plugins=NodeRestriction,NamespaceAutoProvision#--enable-admission-plugins=NodeRestriction#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  - title: PodSecurity enabled explicitly, LimitRanger still disabled
+    fails: limits-defaulted
+    script: |
+      ssh controlplane 'sudo sed -i -e "s#--disable-admission-plugins=PodSecurity,LimitRanger#--disable-admission-plugins=LimitRanger#" -e "s#--enable-admission-plugins=NodeRestriction,NamespaceAutoProvision#--enable-admission-plugins=NodeRestriction,PodSecurity#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  - title: The whole enable flag deleted
+    fails: no-autoprovision
+    script: |
+      ssh controlplane 'sudo sed -i -e "/--disable-admission-plugins=/d" -e "/--enable-admission-plugins=/d" /etc/kubernetes/manifests/kube-apiserver.yaml'

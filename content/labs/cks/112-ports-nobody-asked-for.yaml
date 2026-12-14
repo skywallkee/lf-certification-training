@@ -1,0 +1,154 @@
+id: cks-node-network-ports-nobody-asked-for
+title: "Ports nobody asked for"
+summary: "node01 answers on a forgotten debug port and on telnet. Find which process owns each listening port, remove both for good, then put a host firewall in front of the node that denies incoming traffic by default and still lets ssh and the cluster's own nodes in."
+lessons: [cks-restricting-network-access-on-nodes]
+competencies:
+  - cks/system-hardening/minimize-external-access-network
+type: fix
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [busybox:1.37, nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Ports and Protocols"
+    url: https://kubernetes.io/docs/reference/networking/ports-and-protocols/
+
+scenario: |
+  A port scan of Larkspur Outfitters' `node01` (work on it with `ssh node01` and `sudo`) found two surprises next to
+  the expected Kubernetes ports: something on TCP 8000 that a developer left behind after debugging, and telnet on
+  TCP 23. The security team also wants a host firewall on the node: `ufw` is installed and not active.
+
+  The node must keep working as a Kubernetes worker: the control plane reaches its kubelet, and Pods on other nodes
+  reach Pods on it. The nodes of the cluster share one network (look at `eth0`).
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: web, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: web } }
+    template:
+      metadata: { labels: { app: web } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        nodeSelector: { kubernetes.io/hostname: node01 }
+        containers: [{ name: web, image: "nginx:1.29-alpine" }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: web, namespace: shop }
+  spec: { selector: { app: web }, ports: [{ port: 80 }] }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: client, namespace: shop }
+  spec:
+    terminationGracePeriodSeconds: 1
+    nodeSelector: { kubernetes.io/hostname: controlplane }
+    tolerations: [{ key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule }]
+    containers: [{ name: client, image: "busybox:1.37", command: [sleep, 1d] }]
+
+setup: |
+  ssh node01 'set -e
+    printf "[Unit]\nDescription=Debug file share (temporary)\n[Service]\nExecStart=/usr/bin/nc -lk 8000\nRestart=always\n[Install]\nWantedBy=multi-user.target\n" > /etc/systemd/system/debug-share.service
+    systemctl daemon-reload && systemctl enable --now debug-share.service
+    grep -q "^telnet" /etc/inetd.conf 2>/dev/null || echo "telnet stream tcp nowait root /usr/sbin/telnetd telnetd" >> /etc/inetd.conf
+    systemctl enable inetutils-inetd && systemctl restart inetutils-inetd
+    sleep 2; ss -tln | grep -q ":8000 " && ss -tln | grep -q ":23 "'
+  kubectl -n shop rollout status deployment web --timeout=150s
+  kubectl -n shop wait --for=condition=Ready pod/client --timeout=150s
+  timeout 120 sh -c 'until kubectl -n shop exec client -- wget -q -T 3 -O /dev/null http://web/; do sleep 3; done'
+
+tasks:
+  - id: ports
+    title: The debug port and telnet gone
+    weight: 50
+    goal: |
+      Find what listens on TCP 8000 and TCP 23 on `node01` and remove it for good: the debug service must be
+      stopped, disabled and its unit file deleted; telnet must be stopped and its packages (`inetutils-telnetd`,
+      `inetutils-inetd`) purged.
+    hints:
+      - "`sudo ss -tlnp` shows the process of each port. `systemctl status <PID>` names the unit a process belongs to."
+      - "Port 23 is held by the super-server `inetd`, which starts `telnetd` per connection."
+      - "`sudo systemctl disable --now debug-share.service && sudo rm /etc/systemd/system/debug-share.service && sudo systemctl daemon-reload`; `sudo systemctl disable --now inetutils-inetd && sudo apt-get purge -y inetutils-telnetd inetutils-inetd`."
+    checks:
+      - id: ports-closed
+        description: Nothing listens on TCP 8000 or 23 on node01
+        script: |
+          l=$(ssh node01 ss -tlnH | awk '{print $4}' | grep -E ':(8000|23)$' || true)
+          [ -z "$l" ] || { echo "node01 still listens on: $(echo $l)"; exit 1; }
+      - id: removed
+        description: The debug unit file is gone and the telnet packages are purged
+        script: |
+          ssh node01 test -e /etc/systemd/system/debug-share.service && { echo "/etc/systemd/system/debug-share.service still exists"; exit 1; }
+          ssh node01 systemctl is-active -q debug-share.service && { echo "debug-share.service still runs"; exit 1; }
+          for p in inetutils-telnetd inetutils-inetd; do
+            s=$(ssh node01 "dpkg-query -W -f='\${Status}' $p 2>/dev/null" || true)
+            [ -z "$s" ] || [ "$s" = "unknown ok not-installed" ] || { echo "$p is still on node01 ($s)"; exit 1; }
+          done
+
+  - id: firewall
+    title: Deny by default, cluster and ssh allowed
+    weight: 50
+    goal: |
+      Activate `ufw` on `node01` with incoming traffic denied by default and outgoing traffic allowed. Allow TCP 22
+      from anywhere and all traffic from the nodes' network (the subnet of `eth0`). The node must stay Ready, its
+      Pods reachable from other nodes and its kubelet reachable from the control plane.
+    hints:
+      - "`ip -4 addr show eth0` on the node shows its address with the prefix length, for example `172.18.0.3/16`, so the network is `172.18.0.0/16`."
+      - "Add the allow rules before you enable ufw, or the default deny can cut your own session. `sudo ufw status verbose` shows the defaults and the rules."
+      - "`sudo ufw default deny incoming && sudo ufw default allow outgoing && sudo ufw allow 22/tcp && sudo ufw allow from <subnet> && sudo ufw --force enable`."
+    checks:
+      - id: ufw-policy
+        description: ufw is active, denies incoming by default, allows 22/tcp and the nodes' subnet
+        script: |
+          v=$(ssh node01 ufw status verbose)
+          echo "$v" | grep -q '^Status: active' || { echo "ufw is not active on node01"; exit 1; }
+          echo "$v" | grep -Eq '^Default: (deny|reject) \(incoming\)' || { echo "ufw does not deny incoming traffic by default: $(echo "$v" | grep ^Default)"; exit 1; }
+          echo "$v" | grep -Eq '^(22/tcp|22) +ALLOW IN +Anywhere *$' || { echo "no rule allows TCP 22 from anywhere"; exit 1; }
+          ip2n() { local IFS=.; set -- $1; echo $(( ($1<<24) + ($2<<16) + ($3<<8) + $4 )); }
+          inside() { local net=${2%/*} len=${2#*/}; local m=$(( len == 0 ? 0 : (0xffffffff << (32 - len)) & 0xffffffff )); [ $(( $(ip2n "$1") & m )) -eq $(( $(ip2n "$net") & m )) ]; }
+          cp=$(ssh controlplane ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)
+          ok=no
+          for c in $(echo "$v" | awk '$1 == "Anywhere" && $2 == "ALLOW" && $3 == "IN" && $4 ~ /^[0-9.]+\/[0-9]+$/ {print $4}'); do
+            inside "$cp" "$c" && ok=yes
+          done
+          [ $ok = yes ] || { echo "no rule allows all traffic from the nodes' network (controlplane is $cp)"; exit 1; }
+      - id: worker-ok
+        guard: true
+        description: node01 is Ready, its Pod answers from controlplane and its kubelet serves logs
+        failMessage: node01 stopped working as a worker (Ready, Pod traffic or kubelet access).
+        wait: 60s
+        script: |
+          [ "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+          kubectl -n shop exec client -- wget -q -T 3 -O /dev/null http://web/
+          kubectl -n shop logs deploy/web --tail=1 >/dev/null
+
+solutions:
+  - title: ss, systemctl, apt and ufw
+    script: |
+      ssh node01 'sudo ss -tlnp | grep -E ":(8000|23) "'
+      ssh node01 'sudo systemctl disable --now debug-share.service && sudo rm /etc/systemd/system/debug-share.service && sudo systemctl daemon-reload'
+      ssh node01 'sudo systemctl disable --now inetutils-inetd && sudo apt-get purge -y inetutils-telnetd inetutils-inetd'
+      net=$(ssh node01 ip -4 -o addr show eth0 | awk '{print $4}')
+      ssh node01 "sudo ufw default deny incoming && sudo ufw default allow outgoing && sudo ufw allow 22/tcp && sudo ufw allow from $net && sudo ufw --force enable"
+      ssh node01 'sudo ufw status verbose'
+
+wrong:
+  - title: The debug service stopped, but still enabled and on disk
+    fails: removed
+    script: |
+      ssh node01 'sudo systemctl stop debug-share.service && sudo systemctl disable --now inetutils-inetd && sudo apt-get purge -y inetutils-telnetd inetutils-inetd'
+  - title: ufw enabled with only ssh allowed
+    fails: ufw-policy
+    script: |
+      ssh node01 'sudo ufw default deny incoming && sudo ufw allow 22/tcp && sudo ufw --force enable'

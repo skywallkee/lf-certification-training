@@ -1,0 +1,190 @@
+id: cks-security-context-nobody-here-is-root
+title: "Nobody here is root"
+summary: "The ledger runs as root and could gain more privileges through setuid binaries. Give it a non-root identity at Pod level, block privilege escalation, keep its data volume writable, and find the Pod that overrides the rule at container level."
+lessons: [cks-security-context, cks-linux-capabilities]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/appropriate-pod-security-standards
+type: fix
+level: 2
+minutes: 20
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Configure a Security Context for a Pod or Container"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/
+
+scenario: |
+  Larkspur Outfitters' namespace `payments` runs the Deployment `ledger` (busybox `httpd` on port 8080, with an
+  `emptyDir` volume at `/data` where it writes its journal) and two helper Deployments, `fx-rates` and
+  `statement-mailer`. Every container there runs as root today. The payments team agreed on a rule: no root,
+  user and group `10001`, no privilege escalation.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: ledger, namespace: payments }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: ledger } }
+    template:
+      metadata: { labels: { app: ledger } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: ledger
+            image: busybox:1.37
+            command: [sh, -c, "mkdir -p /tmp/www && echo ledger > /tmp/www/index.html && exec httpd -f -p 8080 -h /tmp/www"]
+            volumeMounts: [{ name: data, mountPath: /data }]
+        volumes: [{ name: data, emptyDir: {} }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: ledger, namespace: payments }
+  spec: { selector: { app: ledger }, ports: [{ port: 8080 }] }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: fx-rates, namespace: payments }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: fx-rates } }
+    template:
+      metadata: { labels: { app: fx-rates } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        securityContext: { runAsUser: 10001, runAsGroup: 10001, runAsNonRoot: true }
+        containers:
+          - { name: fx, image: "busybox:1.37", command: [sleep, 1d], securityContext: { allowPrivilegeEscalation: false } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: statement-mailer, namespace: payments }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: statement-mailer } }
+    template:
+      metadata: { labels: { app: statement-mailer } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        securityContext: { runAsUser: 10001, runAsGroup: 10001 }
+        containers:
+          - name: mailer
+            image: busybox:1.37
+            command: [sleep, 1d]
+            securityContext: { runAsUser: 0, allowPrivilegeEscalation: false }
+
+setup: |
+  kubectl -n payments wait --for=condition=Available deployment --all --timeout=150s
+
+tasks:
+  - id: ledger
+    title: The ledger as user 10001
+    weight: 60
+    goal: |
+      Run every container of the ledger's Pods as user `10001` and group `10001`, refused to start if it would
+      run as root, and unable to gain privileges (no setuid). Set the identity once, for the whole Pod. The
+      ledger must still serve on port 8080, and its data volume at `/data` must belong to group `10001` so that the
+      journal stays readable for the team's backup job, which runs with that group.
+    hints:
+      - "Pod-level `securityContext` holds `runAsUser`, `runAsGroup`, `runAsNonRoot` and `fsGroup`; `allowPrivilegeEscalation` only exists at container level."
+      - "An `emptyDir` belongs to root unless `fsGroup` gives the Pod's group access to it."
+      - "Check with `kubectl -n payments exec deploy/ledger -- id`, `grep NoNewPrivs /proc/1/status` (1 means escalation is blocked) and `stat -c %g /data`."
+    checks:
+      - id: ledger-identity
+        description: The ledger runs as 10001:10001 with runAsNonRoot at Pod level
+        wait: 90s
+        script: |
+          kubectl -n payments rollout status deploy/ledger --timeout=10s >/dev/null
+          sc=$(kubectl -n payments get deploy ledger -o jsonpath='{.spec.template.spec.securityContext}')
+          echo "$sc" | jq -e '.runAsUser == 10001 and .runAsGroup == 10001 and .runAsNonRoot == true' >/dev/null || { echo "the Pod-level securityContext is: $sc"; exit 1; }
+          [ "$(kubectl -n payments exec deploy/ledger -- id -u)" = 10001 ] && [ "$(kubectl -n payments exec deploy/ledger -- id -g)" = 10001 ] \
+            || { echo "the ledger runs as $(kubectl -n payments exec deploy/ledger -- id)"; exit 1; }
+      - id: ledger-no-escalation
+        description: The ledger cannot gain privileges
+        wait: 60s
+        script: |
+          kubectl -n payments exec deploy/ledger -- grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/1/status || { echo "NoNewPrivs is not set in the ledger"; exit 1; }
+      - id: ledger-works
+        description: The ledger serves on 8080, and /data belongs to group 10001 and is writable
+        wait: 60s
+        script: |
+          [ "$(kubectl -n payments exec deploy/ledger -- stat -c %g /data)" = 10001 ] || { echo "/data belongs to group $(kubectl -n payments exec deploy/ledger -- stat -c %g /data)"; exit 1; }
+          kubectl -n payments exec deploy/ledger -- touch /data/journal-check || { echo "the ledger cannot write to /data"; exit 1; }
+          kubectl -n payments exec deploy/fx-rates -- wget -q -T 3 -O- http://ledger:8080/ | grep -qx ledger || { echo "the ledger does not serve on 8080"; exit 1; }
+
+  - id: override
+    title: The container that overrides the rule
+    weight: 40
+    goal: |
+      One of the other two Deployments sets the team's identity at Pod level, yet its container still runs as
+      root. Make it follow the rule as well: user `10001`, refused if root, no privilege escalation.
+    hints:
+      - "Container-level settings win over Pod-level ones. `kubectl -n payments exec deploy/<name> -- id` shows who each one really is."
+      - "`runAsNonRoot: true` at Pod level would have refused to start the container, which is why the rule asks for it."
+      - "In `statement-mailer`, remove the container's `runAsUser: 0` and add `runAsNonRoot: true` to the Pod's securityContext."
+    checks:
+      - id: mailer-non-root
+        description: statement-mailer runs as 10001, with runAsNonRoot and no escalation
+        wait: 90s
+        script: |
+          kubectl -n payments rollout status deploy/statement-mailer --timeout=10s >/dev/null
+          [ "$(kubectl -n payments exec deploy/statement-mailer -- id -u)" = 10001 ] || { echo "statement-mailer runs as $(kubectl -n payments exec deploy/statement-mailer -- id)"; exit 1; }
+          kubectl -n payments exec deploy/statement-mailer -- grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/1/status || { echo "statement-mailer can gain privileges"; exit 1; }
+          spec=$(kubectl -n payments get deploy statement-mailer -o json)
+          echo "$spec" | jq -e '(.spec.template.spec.securityContext.runAsNonRoot == true) or all(.spec.template.spec.containers[]; .securityContext.runAsNonRoot == true)' >/dev/null \
+            || { echo "statement-mailer does not set runAsNonRoot"; exit 1; }
+      - id: fx-untouched
+        guard: true
+        description: fx-rates still runs as 10001
+        failMessage: fx-rates no longer runs as user 10001. It already followed the rule.
+        script: |
+          [ "$(kubectl -n payments exec deploy/fx-rates -- id -u)" = 10001 ]
+
+solutions:
+  - title: Strategic merge patches
+    script: |
+      kubectl -n payments patch deployment ledger --type=strategic -p '
+      spec:
+        template:
+          spec:
+            securityContext: { runAsUser: 10001, runAsGroup: 10001, runAsNonRoot: true, fsGroup: 10001 }
+            containers:
+              - name: ledger
+                securityContext: { allowPrivilegeEscalation: false }
+      '
+      kubectl -n payments patch deployment statement-mailer --type=json -p '[
+        {"op":"remove","path":"/spec/template/spec/containers/0/securityContext/runAsUser"},
+        {"op":"add","path":"/spec/template/spec/securityContext/runAsNonRoot","value":true}]'
+      kubectl -n payments rollout status deployment ledger --timeout=120s
+      kubectl -n payments rollout status deployment statement-mailer --timeout=120s
+
+wrong:
+  - title: The identity set, no fsGroup for the data volume
+    fails: ledger-works
+    script: |
+      kubectl -n payments patch deployment ledger --type=strategic -p '
+      spec:
+        template:
+          spec:
+            securityContext: { runAsUser: 10001, runAsGroup: 10001, runAsNonRoot: true }
+            containers:
+              - name: ledger
+                securityContext: { allowPrivilegeEscalation: false }
+      '
+  - title: Non-root, but escalation still allowed
+    fails: ledger-no-escalation
+    script: |
+      kubectl -n payments patch deployment ledger --type=strategic -p '
+      spec:
+        template:
+          spec:
+            securityContext: { runAsUser: 10001, runAsGroup: 10001, runAsNonRoot: true, fsGroup: 10001 }
+      '
+  - title: runAsNonRoot added to the mailer, the container's runAsUser 0 kept
+    fails: mailer-non-root
+    script: |
+      kubectl -n payments patch deployment statement-mailer --type=json -p '[
+        {"op":"add","path":"/spec/template/spec/securityContext/runAsNonRoot","value":true}]'

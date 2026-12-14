@@ -1,0 +1,214 @@
+id: cks-cilium-deny-a-no-that-beats-every-yes
+title: "A no that beats every yes"
+summary: "The payments team's own policy admits every Pod of the cluster, and the security team may not edit it. Use Cilium deny rules, which win over any allow, to keep the sandbox namespace out of payments and to close the vault's admin port to everyone."
+lessons: [cks-cilium-deny-policies]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/implement-pod-pod-encryption-cilium
+  - cks/cluster-setup/network-security-policies-restrict-cluster
+type: build
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+    cni: cilium
+images: [busybox:1.37]
+docs:
+  - title: "Cilium docs: Layer 3 Examples (deny policies)"
+    url: https://docs.cilium.io/en/stable/security/policy/language/#deny-policies
+
+scenario: |
+  Larkspur Outfitters' cluster runs Cilium. The payments team owns the CiliumNetworkPolicy `allow-internal` in
+  `payments`, which lets every Pod of the cluster in; the security team may add policies there but not change that
+  one. In `payments`, the Pod `vault` (label `app=vault`) serves its API on TCP 8200 and an admin interface on TCP
+  8201 (busybox `httpd` on both), and the Pod `ledger` (`app=ledger`) serves on 8080. The namespace `sandbox` holds
+  untrusted experiments (Pod `tester`); `shop/web` is a legitimate caller.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: sandbox }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: vault, namespace: payments, labels: { app: vault } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - { name: vault, image: "busybox:1.37", command: [sh, -c, "mkdir -p /tmp/a /tmp/b && echo api > /tmp/a/index.html && echo admin > /tmp/b/index.html && httpd -p 8201 -h /tmp/b && exec httpd -f -p 8200 -h /tmp/a"] }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: vault, namespace: payments }
+  spec: { selector: { app: vault }, ports: [{ name: api, port: 8200 }, { name: admin, port: 8201 }] }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: ledger, namespace: payments, labels: { app: ledger } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: ledger, image: "busybox:1.37", command: [sh, -c, "mkdir -p /tmp/w && echo ledger > /tmp/w/index.html && exec httpd -f -p 8080 -h /tmp/w"] }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: ledger, namespace: payments }
+  spec: { selector: { app: ledger }, ports: [{ port: 8080 }] }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: tester, namespace: sandbox, labels: { app: tester } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: tester, image: "busybox:1.37", command: [sleep, 1d] }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: web, namespace: shop, labels: { app: web } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: web, image: "busybox:1.37", command: [sleep, 1d] }]
+  ---
+  apiVersion: cilium.io/v2
+  kind: CiliumNetworkPolicy
+  metadata: { name: allow-internal, namespace: payments }
+  spec:
+    endpointSelector: {}
+    ingress:
+      - fromEntities: [cluster]
+
+setup: |
+  for ns in payments sandbox shop; do kubectl -n "$ns" wait --for=condition=Ready pod --all --timeout=150s; done
+
+tasks:
+  - id: sandbox
+    title: The sandbox stays out
+    weight: 55
+    goal: |
+      With a CiliumNetworkPolicy `deny-sandbox` in `payments`, refuse every connection from Pods of `sandbox` to
+      any Pod of `payments`, while `shop/web` keeps reaching the vault API and the ledger.
+    hints:
+      - "Allows add up: a second allow policy cannot take anything away from `allow-internal`. `ingressDeny` rules are checked first and win."
+      - "`ingressDeny: [{fromEndpoints: [{matchLabels: {k8s:io.kubernetes.pod.namespace: sandbox}}]}]` with `endpointSelector: {}`."
+      - "Test from `sandbox/tester` and `shop/web` with `wget -q -T 3 -O- http://ledger.payments:8080/`."
+    checks:
+      - id: sandbox-refused
+        description: sandbox/tester reaches neither the vault nor the ledger
+        wait: 60s
+        script: |
+          r() { kubectl -n sandbox exec tester -- wget -q -T 3 -O /dev/null "$1" || kubectl -n sandbox exec tester -- wget -q -T 3 -O /dev/null "$1"; }
+          for u in http://vault.payments:8200/ http://ledger.payments:8080/; do
+            if r "$u"; then echo "sandbox/tester reaches $u"; exit 1; fi
+          done
+      - id: shop-allowed
+        description: shop/web reaches the vault API and the ledger
+        wait: 60s
+        script: |
+          kubectl -n shop exec web -- wget -q -T 3 -O- http://vault.payments:8200/ | grep -qx api || { echo "shop/web cannot reach the vault API"; exit 1; }
+          kubectl -n shop exec web -- wget -q -T 3 -O- http://ledger.payments:8080/ | grep -qx ledger || { echo "shop/web cannot reach the ledger"; exit 1; }
+      - id: allow-internal-kept
+        guard: true
+        description: allow-internal is unchanged
+        failMessage: allow-internal was changed or deleted. It belongs to the payments team.
+        script: |
+          kubectl -n payments get ciliumnetworkpolicy allow-internal -o json | jq -e '(.spec.endpointSelector | length) == 0 and .spec.ingress == [{"fromEntities":["cluster"]}]' >/dev/null
+
+  - id: admin
+    title: The admin port closed to all
+    weight: 45
+    goal: |
+      With a CiliumNetworkPolicy `deny-vault-admin` in `payments`, refuse every connection to the vault's port 8201,
+      from any Pod; port 8200 stays open to the callers that `allow-internal` admits (outside the sandbox).
+    hints:
+      - "A deny rule can be limited to ports too: `ingressDeny: [{fromEntities: [all], toPorts: [...]}]`."
+      - "Select the vault with `endpointSelector: {matchLabels: {app: vault}}`; ports are strings."
+      - "`toPorts: [{ports: [{port: \"8201\", protocol: TCP}]}]`."
+    checks:
+      - id: admin-closed
+        description: Nobody reaches the vault's port 8201
+        wait: 60s
+        script: |
+          r() { kubectl -n shop exec web -- wget -q -T 3 -O /dev/null http://vault.payments:8201/ || kubectl -n shop exec web -- wget -q -T 3 -O /dev/null http://vault.payments:8201/; }
+          if r; then echo "shop/web reaches the vault's admin port"; exit 1; fi
+          if kubectl -n payments exec ledger -- wget -q -T 3 -O /dev/null http://vault:8201/; then echo "the ledger reaches the vault's admin port"; exit 1; fi
+      - id: api-open
+        description: shop/web and the ledger still reach port 8200
+        wait: 60s
+        script: |
+          kubectl -n shop exec web -- wget -q -T 3 -O- http://vault.payments:8200/ | grep -qx api || { echo "shop/web cannot reach the vault API"; exit 1; }
+          kubectl -n payments exec ledger -- wget -q -T 3 -O- http://vault:8200/ | grep -qx api || { echo "the ledger cannot reach the vault API"; exit 1; }
+
+solutions:
+  - title: Two deny policies
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: deny-sandbox, namespace: payments }
+      spec:
+        endpointSelector: {}
+        ingressDeny:
+          - fromEndpoints:
+              - matchLabels: { k8s:io.kubernetes.pod.namespace: sandbox }
+      ---
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: deny-vault-admin, namespace: payments }
+      spec:
+        endpointSelector: { matchLabels: { app: vault } }
+        ingressDeny:
+          - fromEntities: [all]
+            toPorts:
+              - ports: [{ port: "8201", protocol: TCP }]
+      YAML
+
+wrong:
+  - title: An allow policy for shop instead of a deny for the sandbox
+    fails: sandbox-refused
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: deny-sandbox, namespace: payments }
+      spec:
+        endpointSelector: {}
+        ingress:
+          - fromEndpoints:
+              - matchLabels: { k8s:io.kubernetes.pod.namespace: shop }
+      YAML
+  - title: The admin port denied from other namespaces only
+    fails: admin-closed
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: deny-vault-admin, namespace: payments }
+      spec:
+        endpointSelector: { matchLabels: { app: vault } }
+        ingressDeny:
+          - fromEndpoints:
+              - matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [payments] }]
+            toPorts:
+              - ports: [{ port: "8201", protocol: TCP }]
+      YAML
+  - title: The whole vault denied
+    fails: api-open
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: deny-vault-admin, namespace: payments }
+      spec:
+        endpointSelector: { matchLabels: { app: vault } }
+        ingressDeny:
+          - fromEntities: [all]
+      YAML

@@ -1,0 +1,120 @@
+id: cks-sysdig-thirty-seconds-web
+title: "Thirty seconds of the web Pod"
+summary: "The incident lead wants a record of what the shop's web container does: thirty seconds of its system calls in a fixed line format, a capture file for later, and the data file it keeps opening. Use Sysdig's modern eBPF probe on the node, filtered to that one container."
+lessons: [cks-introduction-to-sysdig]
+competencies:
+  - cks/monitoring-logging-runtime-security/perform-behavioral-analytics-detect-malicious
+  - cks/monitoring-logging-runtime-security/investigate-identify-phases-attack-bad
+type: build
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+    vm: true
+images: [busybox:1.37]
+docs:
+  - title: "Falco docs: Supported fields (shared with Sysdig)"
+    url: https://falco.org/docs/reference/rules/supported-fields/
+
+scenario: |
+  In namespace `shop`, the Pods `web` and `api` run on `controlplane` (container names `web` and `api`). Sysdig
+  is installed on `controlplane`; it needs root and the modern eBPF probe: `sudo sysdig --modern-bpf ...`
+  (`sysdig -l` lists the fields, `sysdig --help` the options). The results go to `/opt/answers/` on
+  `controlplane`, which you can write to. From the workstation, `ssh controlplane`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+
+setup: |
+  # web opens one file under /srv/data, picked at random, every second; the pick stays here.
+  pick=$(shuf -n1 -e /srv/data/prices.csv /srv/data/stock.csv /srv/data/orders.csv)
+  mkdir -p /var/lab && echo "$pick" > /var/lab/webfile
+  until kubectl -n shop get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl -n shop run web --image=busybox:1.37 -- sh -c "mkdir -p /srv/data && for f in prices stock orders; do echo \$f > /srv/data/\$f.csv; done; while true; do cat $pick >/dev/null; sleep 1; done"
+  kubectl -n shop run api --image=busybox:1.37 -- sh -c 'while true; do ls /etc >/dev/null; sleep 1; done'
+  kubectl -n shop wait --for=condition=Ready pod/web pod/api --timeout=180s
+  ssh controlplane 'mkdir -p /opt/answers && chown candidate: /opt/answers'
+
+tasks:
+  - id: events
+    title: Thirty seconds in a fixed format
+    weight: 40
+    goal: |
+      Record 30 seconds of the `web` container's events, and only that container's, to
+      `/opt/answers/web-events.log`, one event per line in the format `time,user,process`
+      (`%evt.time,%user.name,%proc.name`).
+    hints:
+      - "`-M 30` stops Sysdig after 30 seconds; `-p` sets the line format; the filter goes last, quoted."
+      - "`container.name=web` selects the container; `sysdig -l | grep container.` lists the container fields."
+      - "`sudo sysdig --modern-bpf -M 30 -p '%evt.time,%user.name,%proc.name' container.name=web > /opt/answers/web-events.log`"
+    checks:
+      - id: events-format
+        description: web-events.log has time,user,process lines from web only
+        script: |
+          f=/opt/answers/web-events.log
+          n=$(ssh controlplane "grep -c . $f 2>/dev/null" || echo 0)
+          [ "$n" -ge 20 ] || { echo "$f has $n lines; 30 seconds of web give many more"; exit 1; }
+          ssh controlplane "cat $f" > /tmp/web-events.log
+          bad=$(awk -F, 'NF != 3' /tmp/web-events.log | head -3)
+          [ -z "$bad" ] || { echo "lines not in the format time,user,process: $bad"; exit 1; }
+          # awk reads the whole file (grep -q would stop early and break the pipe under pipefail).
+          awk -F, '$3 == "cat" {f = 1} END {exit !f}' /tmp/web-events.log || { echo "no events of cat, which web runs every second"; exit 1; }
+          if awk -F, '$3 ~ /^(ls|kubelet|containerd|kube-apiserver|etcd)$/ {f = 1} END {exit !f}' /tmp/web-events.log; then echo "events of other containers or the host are in the file"; exit 1; fi
+
+  - id: capture
+    title: A capture for later
+    weight: 30
+    goal: |
+      Write 20 seconds of the `web` container's events, and only that container's, to the capture file
+      `/opt/answers/web.scap`.
+    hints:
+      - "`-w` writes a capture file instead of printing lines."
+      - "Keep the container filter, or the capture holds the whole node."
+      - "`sudo sysdig --modern-bpf -M 20 -w /opt/answers/web.scap container.name=web`, then read it back with `sudo sysdig -r /opt/answers/web.scap | head`."
+    checks:
+      - id: scap-web-only
+        description: web.scap holds web's events and none of api's
+        script: |
+          f=/opt/answers/web.scap
+          ssh controlplane "test -s $f" || { echo "$f is missing or empty"; exit 1; }
+          [ "$(ssh controlplane "sysdig -r $f proc.name=cat 2>/dev/null | wc -l")" -gt 0 ] || { echo "the capture holds no events of web's cat"; exit 1; }
+          # api runs ls every second; web never does.
+          [ "$(ssh controlplane "sysdig -r $f proc.name=ls 2>/dev/null | wc -l")" -eq 0 ] || { echo "the capture holds events of the api container"; exit 1; }
+
+  - id: file
+    title: The file web keeps opening
+    weight: 30
+    goal: |
+      Find which file under `/srv/data` the `web` container opens over and over, and write its path (for example
+      `/srv/data/example.csv`) to `/opt/answers/web-file.txt`.
+    hints:
+      - "Read your capture back with a filter on open events: `evt.type in (open, openat, openat2)`."
+      - "`-p '%fd.name'` prints only the path; `sort | uniq -c` counts."
+      - "`sudo sysdig -r /opt/answers/web.scap -p '%fd.name' \"evt.type in (open, openat, openat2) and fd.name startswith /srv/data\" | sort | uniq -c`"
+    checks:
+      - id: file-named
+        description: web-file.txt names the file web opens
+        script: |
+          got=$(ssh controlplane 'cat /opt/answers/web-file.txt 2>/dev/null' | tr -d '[:space:]')
+          [ -n "$got" ] || { echo "/opt/answers/web-file.txt is missing or empty"; exit 1; }
+          [ "$got" = "$(cat /var/lab/webfile)" ] || { echo "web does not keep opening $got"; exit 1; }
+
+solution: |
+  ssh controlplane "sudo sysdig --modern-bpf -M 30 -p '%evt.time,%user.name,%proc.name' container.name=web > /opt/answers/web-events.log"
+  ssh controlplane 'sudo sysdig --modern-bpf -M 20 -w /opt/answers/web.scap container.name=web'
+  ssh controlplane "sudo sysdig -r /opt/answers/web.scap -p '%fd.name' 'evt.type in (open, openat, openat2) and fd.name startswith /srv/data and proc.name=cat'" \
+    | grep '^/srv/data/' | sort | uniq -c | sort -rn | awk 'NR==1 {print $2}' | ssh controlplane 'cat > /opt/answers/web-file.txt'
+
+wrong:
+  - title: The whole node instead of one container
+    fails: events-format
+    script: |
+      ssh controlplane "sudo sysdig --modern-bpf -M 30 -p '%evt.time,%user.name,%proc.name' > /opt/answers/web-events.log"
+  - title: A capture of both Pods
+    fails: scap-web-only
+    script: |
+      ssh controlplane 'sudo sysdig --modern-bpf -M 20 -w /opt/answers/web.scap "container.name in (web, api)"'

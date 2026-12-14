@@ -1,0 +1,186 @@
+id: cks-kubesec-kubelinter-a-score-worth-shipping
+title: "A score worth shipping"
+summary: "The ledger's manifest fails Larkspur's two static analysis gates: Kubesec reports critical findings and KubeLinter finds eight errors. Raise the Kubesec score past the bar with no critical finding, make KubeLinter pass, and ship the result."
+lessons: [cks-static-analysis-with-kubesec-and-kubelinter, cks-overview-of-static-analysis]
+competencies:
+  - cks/supply-chain-security/perform-static-analysis-user-workloads
+type: fix
+level: 2
+minutes: 25
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Configure a Security Context for a Pod or Container"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/
+
+scenario: |
+  Larkspur Outfitters' pipeline runs two static analysis gates on every manifest before it may be applied:
+
+  - Kubesec: the Deployment must score at least `10` and have no critical finding.
+  - KubeLinter with its default checks: no lint error, for the files that are shipped together.
+
+  The ledger team's manifest `~/manifests/ledger.yaml` fails both. Fix it (you may add objects to the same file),
+  pass both gates and apply it to the namespace `payments`. `kubesec` and `kube-linter` are on the workstation and
+  work offline. The ledger serves on port 8080 and writes only to `/tmp`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+
+workstationSetup: |
+  mkdir -p ~/manifests
+  cat > ~/manifests/ledger.yaml <<'EOF'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: ledger }
+    template:
+      metadata:
+        labels: { app: ledger }
+      spec:
+        hostPID: true
+        containers:
+          - name: ledger
+            image: busybox:latest
+            command: [sh, -c, "mkdir -p /tmp/www && echo ledger > /tmp/www/index.html && exec httpd -f -p 8080 -h /tmp/www"]
+            securityContext:
+              privileged: true
+  EOF
+
+tasks:
+  - id: kubesec
+    title: Kubesec score of 10 or more
+    weight: 40
+    goal: |
+      Change `~/manifests/ledger.yaml` so that `kubesec scan` gives the Deployment `ledger` a score of at least `10`
+      with no critical finding.
+    hints:
+      - "`kubesec scan ~/manifests/ledger.yaml | jq '.[] | {object, score, critical: [.scoring.critical[]?.id], advise: [.scoring.advise[]?.id]}'`"
+      - "The critical findings (privileged, hostPID) subtract many points. Each advice line (runAsNonRoot, runAsUser, readOnlyRootFilesystem, drop ALL, requests, limits, a service account...) adds a few."
+      - "Remove `hostPID` and `privileged`; add a Pod `securityContext` with a non-root user, group and RuntimeDefault seccomp, a container `securityContext` with `readOnlyRootFilesystem`, `allowPrivilegeEscalation: false` and `capabilities.drop: [ALL]`, resources, an `emptyDir` at `/tmp` and a ServiceAccount."
+    checks:
+      - id: kubesec-score
+        runIn: workstation
+        description: Kubesec gives the ledger Deployment 10 or more points and no critical finding
+        script: |
+          f=/home/candidate/manifests/ledger.yaml
+          [ -f "$f" ] || { echo "$f is missing"; exit 1; }
+          r=$( { kubesec scan "$f" 2>/dev/null || true; } | jq -c '[.[] | select(.object | startswith("Deployment/ledger"))][0] | {score, critical: ([.scoring.critical[]?.id])}')
+          [ -n "$r" ] && [ "$r" != null ] || { echo "kubesec found no Deployment ledger in $f"; exit 1; }
+          echo "$r" | jq -e '.critical | length == 0' >/dev/null || { echo "kubesec still has critical findings: $(echo "$r" | jq -c .critical)"; exit 1; }
+          echo "$r" | jq -e '.score >= 10' >/dev/null || { echo "kubesec scores the ledger $(echo "$r" | jq .score), the bar is 10"; exit 1; }
+
+  - id: kubelinter
+    title: KubeLinter passes and the ledger ships
+    weight: 60
+    goal: |
+      Make `kube-linter lint ~/manifests/ledger.yaml` (default checks) report no error, then apply the file. The
+      ledger must run in `payments` and serve on port 8080.
+    hints:
+      - "Read the `check:` name of each error; `kube-linter checks list` explains them. A pinned tag fixes `latest-tag`."
+      - "If you name a ServiceAccount, KubeLinter wants it in the files you lint: put it into the same file after `---`."
+      - "Lint, apply, then `kubectl -n payments rollout status deploy/ledger` and `kubectl -n payments exec deploy/ledger -- wget -qO- http://127.0.0.1:8080/`."
+    checks:
+      - id: lint-clean
+        runIn: workstation
+        description: kube-linter finds no error in ~/manifests/ledger.yaml
+        script: |
+          f=/home/candidate/manifests/ledger.yaml
+          grep -q 'name: ledger' "$f" || { echo "$f no longer describes the ledger"; exit 1; }
+          out=$(kube-linter lint "$f" 2>&1) || { echo "kube-linter still reports errors:"; echo "$out" | grep -o '(check: [a-z0-9-]*' | sort -u | head -8; exit 1; }
+      - id: shipped
+        runIn: workstation
+        description: The ledger from the file runs in payments and serves on 8080
+        wait: 60s
+        script: |
+          kubectl -n payments rollout status deploy/ledger --timeout=10s >/dev/null || { echo "the ledger does not run in payments"; exit 1; }
+          [ "$(kubectl -n payments get deploy ledger -o jsonpath='{.spec.template.spec.hostPID}')" != true ] || { echo "the Deployment in the cluster still uses hostPID"; exit 1; }
+          kubectl -n payments get deploy ledger -o json | jq -e '[.spec.template.spec.containers[].securityContext.privileged // false] | any | not' >/dev/null || { echo "the Deployment in the cluster is still privileged"; exit 1; }
+          kubectl -n payments exec deploy/ledger -- wget -q -T 3 -O- http://127.0.0.1:8080/ | grep -q ledger || { echo "the ledger does not serve on 8080"; exit 1; }
+
+solutions:
+  - title: Hardened Deployment plus its ServiceAccount
+    script: |
+      cat > ~/manifests/ledger.yaml <<'EOF'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: ledger
+        namespace: payments
+      spec:
+        replicas: 1
+        selector:
+          matchLabels: { app: ledger }
+        template:
+          metadata:
+            labels: { app: ledger }
+          spec:
+            serviceAccountName: ledger
+            automountServiceAccountToken: false
+            securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: { type: RuntimeDefault } }
+            containers:
+              - name: ledger
+                image: busybox:1.37
+                command: [sh, -c, "mkdir -p /tmp/www && echo ledger > /tmp/www/index.html && exec httpd -f -p 8080 -h /tmp/www"]
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  readOnlyRootFilesystem: true
+                  capabilities: { drop: [ALL] }
+                resources: { requests: { cpu: 50m, memory: 32Mi }, limits: { cpu: 200m, memory: 64Mi } }
+                volumeMounts: [{ name: tmp, mountPath: /tmp }]
+            volumes: [{ name: tmp, emptyDir: {} }]
+      ---
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: ledger
+        namespace: payments
+      automountServiceAccountToken: false
+      EOF
+      kubesec scan ~/manifests/ledger.yaml | jq '.[] | {object, score}'
+      kube-linter lint ~/manifests/ledger.yaml
+      kubectl apply -f ~/manifests/ledger.yaml
+      kubectl -n payments rollout status deployment ledger --timeout=120s
+
+wrong:
+  - title: Only the two critical settings removed
+    fails: kubesec-score
+    script: |
+      sed -i -e '/hostPID: true/d' -e '/securityContext:/d' -e '/privileged: true/d' ~/manifests/ledger.yaml
+  - title: Kubesec satisfied, the ServiceAccount left out of the file
+    fails: lint-clean
+    script: |
+      cat > ~/manifests/ledger.yaml <<'EOF'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: ledger
+        namespace: payments
+      spec:
+        replicas: 1
+        selector:
+          matchLabels: { app: ledger }
+        template:
+          metadata:
+            labels: { app: ledger }
+          spec:
+            serviceAccountName: ledger
+            automountServiceAccountToken: false
+            securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: { type: RuntimeDefault } }
+            containers:
+              - name: ledger
+                image: busybox:1.37
+                command: [sh, -c, "mkdir -p /tmp/www && echo ledger > /tmp/www/index.html && exec httpd -f -p 8080 -h /tmp/www"]
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  readOnlyRootFilesystem: true
+                  capabilities: { drop: [ALL] }
+                resources: { requests: { cpu: 50m, memory: 32Mi }, limits: { cpu: 200m, memory: 64Mi } }
+                volumeMounts: [{ name: tmp, mountPath: /tmp }]
+            volumes: [{ name: tmp, emptyDir: {} }]
+      EOF

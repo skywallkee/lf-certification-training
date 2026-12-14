@@ -1,0 +1,208 @@
+id: cks-cilium-l3-who-may-call-the-api
+title: "Who may call the API"
+summary: "Write Cilium layer 3 policies for the shop API: callers chosen by label, one of them from another namespace, and one outside address chosen by CIDR. Learn where Cilium's selectors look by default, and why an empty rule is not an allow-all."
+lessons: [cks-cilium-network-policies-layer-3-rules, cks-structure-of-cilium-network-policies]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/implement-pod-pod-encryption-cilium
+  - cks/cluster-setup/network-security-policies-restrict-cluster
+type: build
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+    cni: cilium
+images: [busybox:1.37]
+docs:
+  - title: "Cilium docs: Layer 3 Examples"
+    url: https://docs.cilium.io/en/stable/security/policy/layer3/
+  - title: "Cilium docs: Policy Language (rule basics)"
+    url: https://docs.cilium.io/en/stable/security/policy/language/
+
+scenario: |
+  Larkspur Outfitters' cluster runs Cilium. In `shop`, the Pod `api` (label `app=api`, busybox `httpd` on port 8080)
+  is called by the Pod `web` (`app=web`) of the same namespace and by the Pod `exporter` (`app=exporter`) of the
+  namespace `reports`; nobody else should reach it. The API itself calls only the partner gateway at
+  `169.254.169.10` and resolves names through the cluster DNS. Every Pod is busybox; test with `wget -T 3`.
+  Write CiliumNetworkPolicies (`cilium.io/v2`) for this.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: reports }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: api, namespace: shop, labels: { app: api } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: api, image: "busybox:1.37", command: [sh, -c, "mkdir -p /tmp/w && echo api > /tmp/w/index.html && exec httpd -f -p 8080 -h /tmp/w"] }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: api, namespace: shop }
+  spec: { selector: { app: api }, ports: [{ port: 8080 }] }
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: web, namespace: shop, labels: { app: web } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: web, image: "busybox:1.37", command: [sleep, 1d] }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: cart, namespace: shop, labels: { app: cart } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: cart, image: "busybox:1.37", command: [sleep, 1d] }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: exporter, namespace: reports, labels: { app: exporter } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: exporter, image: "busybox:1.37", command: [sh, -c, "mkdir -p /tmp/w && echo exporter > /tmp/w/index.html && exec httpd -f -p 8080 -h /tmp/w"] }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: { name: web, namespace: reports, labels: { app: web } }
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers: [{ name: web, image: "busybox:1.37", command: [sleep, 1d] }]
+
+setup: |
+  for node in controlplane node01; do ssh "$node" systemctl start lfct-metadata; done
+  kubectl -n shop wait --for=condition=Ready pod --all --timeout=150s
+  kubectl -n reports wait --for=condition=Ready pod --all --timeout=150s
+
+tasks:
+  - id: ingress
+    title: Two callers by label
+    weight: 55
+    goal: |
+      With a CiliumNetworkPolicy `api-ingress` in `shop`, let only `web` of `shop` and `exporter` of `reports`
+      reach `api`. The other Pods (`shop/cart`, and `reports/web`, which shares a label with the real caller) must
+      be refused.
+    hints:
+      - "`endpointSelector` picks the Pods the policy protects; `ingress: [{fromEndpoints: [...]}]` names who may come in. A selector without a namespace label means the policy's own namespace."
+      - "Pods of another namespace are selected with the label `k8s:io.kubernetes.pod.namespace: reports` next to their own labels."
+      - "Two `fromEndpoints` entries: `{matchLabels: {app: web}}` and `{matchLabels: {app: exporter, k8s:io.kubernetes.pod.namespace: reports}}`."
+    checks:
+      - id: callers-allowed
+        description: shop/web and reports/exporter reach api
+        wait: 60s
+        script: |
+          kubectl -n shop exec web -- wget -q -T 3 -O- http://api.shop:8080/ | grep -qx api || { echo "shop/web cannot reach api"; exit 1; }
+          kubectl -n reports exec exporter -- wget -q -T 3 -O- http://api.shop:8080/ | grep -qx api || { echo "reports/exporter cannot reach api"; exit 1; }
+      - id: others-refused
+        description: shop/cart and reports/web cannot reach api
+        wait: 60s
+        script: |
+          r() { kubectl -n "$1" exec "$2" -- wget -q -T 3 -O /dev/null http://api.shop:8080/ || kubectl -n "$1" exec "$2" -- wget -q -T 3 -O /dev/null http://api.shop:8080/; }
+          if r shop cart; then echo "shop/cart reaches api"; exit 1; fi
+          if r reports web; then echo "reports/web reaches api"; exit 1; fi
+      - id: is-cnp
+        description: api-ingress is a CiliumNetworkPolicy in shop
+        script: |
+          kubectl -n shop get ciliumnetworkpolicy api-ingress -o name >/dev/null
+
+  - id: egress
+    title: Out to the partner only
+    weight: 45
+    goal: |
+      With a CiliumNetworkPolicy `api-egress` in `shop`, let `api` call out only to `169.254.169.10` and to the
+      cluster DNS (the `kube-dns` Pods in `kube-system`). Everything else it tries to reach, such as
+      `169.254.169.254` or the exporter's own web page on port 8080, must be dropped.
+    hints:
+      - "`egress: [{toCIDR: [169.254.169.10/32]}]` selects an outside address. `toCIDR` is for addresses outside the cluster; Pods are selected by labels."
+      - "DNS: `toEndpoints` with `k8s:io.kubernetes.pod.namespace: kube-system` and `k8s-app: kube-dns`, and `toPorts` with port `\"53\"` (a string) for UDP and TCP."
+      - "Test from api: `kubectl -n shop exec api -- wget -q -T 3 -O- http://169.254.169.10/latest/meta-data/hostname` works, `nslookup kubernetes.default.svc.cluster.local` works, `http://169.254.169.254/` times out."
+    checks:
+      - id: partner-and-dns
+        description: api reaches 169.254.169.10 and resolves names
+        wait: 60s
+        script: |
+          kubectl -n shop exec api -- wget -q -T 3 -O /dev/null http://169.254.169.10/latest/meta-data/hostname || { echo "api cannot reach 169.254.169.10"; exit 1; }
+          kubectl -n shop exec api -- nslookup kubernetes.default.svc.cluster.local >/dev/null || { echo "api cannot resolve names"; exit 1; }
+      - id: rest-dropped
+        description: api reaches neither 169.254.169.254 nor other Pods
+        wait: 60s
+        script: |
+          if kubectl -n shop exec api -- wget -q -T 3 -O /dev/null http://169.254.169.254/latest/meta-data/; then echo "api reaches 169.254.169.254"; exit 1; fi
+          ip=$(kubectl -n reports get pod exporter -o jsonpath='{.status.podIP}')
+          if kubectl -n shop exec api -- wget -q -T 3 -O /dev/null "http://$ip:8080/"; then echo "api reaches a Pod in reports"; exit 1; fi
+
+solutions:
+  - title: Two policies
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: api-ingress, namespace: shop }
+      spec:
+        endpointSelector: { matchLabels: { app: api } }
+        ingress:
+          - fromEndpoints:
+              - matchLabels: { app: web }
+              - matchLabels: { app: exporter, k8s:io.kubernetes.pod.namespace: reports }
+      ---
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: api-egress, namespace: shop }
+      spec:
+        endpointSelector: { matchLabels: { app: api } }
+        egress:
+          - toCIDR: [169.254.169.10/32]
+          - toEndpoints:
+              - matchLabels: { k8s:io.kubernetes.pod.namespace: kube-system, k8s-app: kube-dns }
+            toPorts:
+              - ports: [{ port: "53", protocol: UDP }, { port: "53", protocol: TCP }]
+      YAML
+
+wrong:
+  - title: The exporter selected by its label alone
+    fails: callers-allowed
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: api-ingress, namespace: shop }
+      spec:
+        endpointSelector: { matchLabels: { app: api } }
+        ingress:
+          - fromEndpoints:
+              - matchLabels: { app: web }
+              - matchLabels: { app: exporter }
+      YAML
+  - title: Callers selected by app=web in any namespace
+    fails: others-refused
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: api-ingress, namespace: shop }
+      spec:
+        endpointSelector: { matchLabels: { app: api } }
+        ingress:
+          - fromEndpoints:
+              - matchExpressions: [{ key: app, operator: In, values: [web, exporter] }, { key: k8s:io.kubernetes.pod.namespace, operator: In, values: [shop, reports] }]
+      YAML
+  - title: Egress to the partner without DNS
+    fails: partner-and-dns
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata: { name: api-egress, namespace: shop }
+      spec:
+        endpointSelector: { matchLabels: { app: api } }
+        egress:
+          - toCIDR: [169.254.169.10/32]
+      YAML

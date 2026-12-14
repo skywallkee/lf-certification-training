@@ -1,0 +1,113 @@
+id: cks-host-footprint-a-node-that-runs-too-much
+title: "A node that runs too much"
+summary: "A worker node still runs an FTP server and the RPC port mapper from its days as a file server. Shrink its footprint: stop and remove what Kubernetes does not need, close the ports for good (sockets included), and keep two rarely used network protocols from ever loading."
+lessons: [cks-minimizing-host-os-footprint]
+competencies:
+  - cks/system-hardening/minimize-host-os-footprint-reduce
+type: fix
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Securing a Cluster"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/securing-a-cluster/
+
+scenario: |
+  `node01` in Larkspur Outfitters' cluster was a file server before it joined Kubernetes, and it still looks like
+  one. A scan from the office network found FTP (port 21) and the RPC port mapper (port 111) open on it. The node
+  should run what a Kubernetes worker needs and nothing else. Work on the node with `ssh node01` and `sudo`.
+
+  The hardening guide also asks that the kernel never loads the `sctp` and `dccp` protocol modules, which no
+  workload here uses.
+
+setup: |
+  ssh node01 'systemctl enable --now vsftpd && systemctl enable --now rpcbind.socket rpcbind.service'
+  ssh node01 'ss -tln | grep -q ":21 " && ss -tln | grep -q ":111 "'
+
+tasks:
+  - id: services
+    title: FTP and the port mapper gone
+    weight: 60
+    goal: |
+      On `node01`, nothing may listen on ports 21 and 111 any more, now or after a reboot: stop and disable
+      `vsftpd` and `rpcbind` (including anything that would start them again on the next connection) and purge the
+      `vsftpd` package. The kubelet and `ssh` keep running.
+    hints:
+      - "`sudo ss -tulpn` on the node shows each listening port with its process. `systemctl list-units --type=socket` shows ports that systemd itself holds."
+      - "`rpcbind` has a `.socket` unit: stopping only the service leaves port 111 open, and the next connection starts it again."
+      - "`sudo systemctl disable --now vsftpd rpcbind.socket rpcbind.service`, `sudo apt-get purge -y vsftpd`, then `sudo ss -tulpn | grep -E ':(21|111) '` prints nothing."
+    checks:
+      - id: ports-closed
+        description: Nothing listens on ports 21 and 111 on node01
+        script: |
+          l=$(ssh node01 ss -tulnH)
+          if echo "$l" | awk '{print $5}' | grep -Eq ':(21|111)$'; then echo "node01 still listens on: $(echo "$l" | awk '{print $1, $5}' | grep -E ':(21|111)$' | tr '\n' ' ')"; exit 1; fi
+      - id: not-enabled
+        description: Neither rpcbind (service or socket) nor vsftpd starts at boot
+        script: |
+          for u in rpcbind.service rpcbind.socket vsftpd.service; do
+            s=$(ssh node01 systemctl is-enabled "$u" 2>/dev/null || true)
+            case "$s" in enabled|enabled-runtime|static|indirect|alias) echo "$u is still $s"; exit 1 ;; esac
+            ssh node01 systemctl is-active -q "$u" && { echo "$u is still active"; exit 1; }
+          done
+          true
+      - id: vsftpd-purged
+        description: The vsftpd package is purged from node01
+        script: |
+          s=$(ssh node01 "dpkg-query -W -f='\${Status}' vsftpd 2>/dev/null" || true)
+          [ -z "$s" ] || [ "$s" = "unknown ok not-installed" ] || { echo "vsftpd is still on node01 (dpkg status: $s)"; exit 1; }
+      - id: node-ok
+        guard: true
+        description: The kubelet and sshd still run and node01 is Ready
+        failMessage: node01 lost its kubelet, its ssh service or its Ready condition.
+        script: |
+          ssh node01 systemctl is-active -q kubelet
+          ssh node01 systemctl is-active -q ssh
+          [ "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+
+  - id: modules
+    title: Two protocols that never load
+    weight: 40
+    goal: |
+      Configure `node01` so that the kernel modules `sctp` and `dccp` cannot be loaded, not even with an explicit
+      `modprobe`. Put the configuration in a file under `/etc/modprobe.d/`.
+    hints:
+      - "A `blacklist` line only stops automatic loading by alias; a direct `modprobe sctp` still works."
+      - "`install <module> /bin/false` replaces the load with a command that fails. Keep the `blacklist` line as well if you like."
+      - "`printf 'blacklist sctp\\ninstall sctp /bin/false\\nblacklist dccp\\ninstall dccp /bin/false\\n' | sudo tee /etc/modprobe.d/cks-protocols.conf`, then `sudo modprobe -n -v sctp` prints `install /bin/false`."
+    checks:
+      - id: install-false
+        description: /etc/modprobe.d has install /bin/false (or /bin/true) for sctp and dccp
+        script: |
+          for m in sctp dccp; do
+            ssh node01 "cat /etc/modprobe.d/*.conf 2>/dev/null" | grep -Eq "^[[:space:]]*install[[:space:]]+$m[[:space:]]+(/usr)?/bin/(false|true)([[:space:]]|\$)" \
+              || { echo "no 'install $m /bin/false' line in /etc/modprobe.d/*.conf on node01"; exit 1; }
+          done
+
+solutions:
+  - title: systemctl, apt and modprobe.d
+    script: |
+      ssh node01 'sudo ss -tulpn | grep -E ":(21|111) "'
+      ssh node01 'sudo systemctl disable --now vsftpd rpcbind.socket rpcbind.service'
+      ssh node01 'sudo apt-get purge -y vsftpd'
+      ssh node01 "printf 'blacklist sctp\ninstall sctp /bin/false\nblacklist dccp\ninstall dccp /bin/false\n' | sudo tee /etc/modprobe.d/cks-protocols.conf"
+      ssh node01 'sudo ss -tulpn | grep -E ":(21|111) " || echo closed'
+
+wrong:
+  - title: rpcbind's service stopped, its socket left listening
+    fails: ports-closed
+    script: |
+      ssh node01 'sudo systemctl disable --now vsftpd && sudo apt-get purge -y vsftpd && sudo systemctl stop rpcbind.service'
+  - title: Only blacklist lines
+    fails: install-false
+    script: |
+      ssh node01 "printf 'blacklist sctp\nblacklist dccp\n' | sudo tee /etc/modprobe.d/cks-protocols.conf"
+  - title: vsftpd stopped and disabled, but still installed
+    fails: vsftpd-purged
+    script: |
+      ssh node01 'sudo systemctl disable --now vsftpd rpcbind.socket rpcbind.service'

@@ -1,0 +1,146 @@
+id: cks-installing-falco-would-not-start
+title: "The Falco that would not start"
+summary: "Falco is installed on node01, but the service keeps failing since a teammate added a rule. Get it running with their rule still loaded, make it start at boot, and use the rule's alerts to find the payments workload that keeps spawning shells."
+lessons: [cks-installing-falco, cks-overview-of-falco]
+competencies:
+  - cks/monitoring-logging-runtime-security/perform-behavioral-analytics-detect-malicious
+  - cks/monitoring-logging-runtime-security/detect-threats-physical-infrastructure-apps
+type: fix
+level: 2
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [busybox:1.37]
+docs:
+  - title: "Falco docs: Install on a host (DEB, RPM)"
+    url: https://falco.org/docs/setup/packages/
+  - title: "Falco docs: Rules basic elements"
+    url: https://falco.org/docs/concepts/rules/basic-elements/
+
+scenario: |
+  Larkspur Outfitters installed Falco on `node01` (systemd unit `falco-modern-bpf`, alias `falco`, modern eBPF
+  probe). Yesterday a teammate added a rule for the payments team to `/etc/falco/falco_rules.local.yaml`, and
+  since then the service fails to start. The stock rules in `/etc/falco/falco_rules.yaml` are not yours to edit.
+
+  Three payments Deployments run on `node01`: `ledger`, `fx-rates` and `statements`. One of them keeps starting
+  shells, which is exactly what the teammate's rule was written to catch. From the workstation, `ssh node01`
+  and use `sudo`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+
+setup: |
+  # The node image links falco.service by hand so `systemctl start falco` works while the unit is off; that link
+  # makes systemd call the unit enabled. Here the unit starts truly disabled: only `systemctl enable` adds the alias.
+  ssh node01 'rm -f /etc/systemd/system/falco.service && systemctl daemon-reload'
+  # The teammate's rule names a macro that does not exist (larkspur_shell, defined as larkspur_shells).
+  ssh node01 'cat > /etc/falco/falco_rules.local.yaml' <<'RULES'
+  # Payments team rules (added by the platform team)
+  - macro: larkspur_shells
+    condition: proc.name in (sh, bash, ash, dash)
+
+  - rule: Shell spawned in payments
+    desc: A shell started inside a payments container
+    condition: spawned_process and container and k8s.ns.name = "payments" and larkspur_shell
+    output: Shell spawned in payments | pod=%k8s.pod.name ns=%k8s.ns.name command=%proc.cmdline parent=%proc.pname
+    priority: WARNING
+    tags: [larkspur, payments]
+  RULES
+  ssh node01 'sha256sum /etc/falco/falco_rules.yaml > /var/lib/lfct-falco-rules.sum; systemctl start falco-modern-bpf || true'
+  # One of the three Deployments, picked at random, starts a shell every few seconds; the pick stays here.
+  pick=$(shuf -n1 -e ledger fx-rates statements)
+  mkdir -p /var/lab && echo "$pick" > /var/lab/shell-pod
+  until kubectl -n payments get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  for d in ledger fx-rates statements; do
+    if [ "$d" = "$pick" ]; then cmd='while true; do sh -c "date >/dev/null"; sleep 4; done'; else cmd='sleep 1d'; fi
+    kubectl -n payments create deployment "$d" --image=busybox:1.37 -- sh -c "$cmd"
+    kubectl -n payments patch deployment "$d" -p '{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"node01"}}}}}'
+  done
+  kubectl -n payments rollout status deployment --timeout=180s
+  ssh node01 'mkdir -p /opt/answers && chown candidate: /opt/answers'
+
+tasks:
+  - id: running
+    title: Falco runs with the team's rule
+    weight: 40
+    goal: |
+      Make Falco run on `node01` again. Fix the teammate's rule instead of deleting it: the rule `Shell spawned in
+      payments` must stay in `/etc/falco/falco_rules.local.yaml` and be loaded. Leave
+      `/etc/falco/falco_rules.yaml` as it is.
+    hints:
+      - "`systemctl status falco-modern-bpf` and `journalctl -u falco-modern-bpf --no-pager | tail -30` say why Falco stops: it names the rule and the part of its condition it cannot compile."
+      - "`sudo falco -V /etc/falco/falco_rules.yaml -V /etc/falco/falco_rules.local.yaml` validates the files without starting the service. A macro is used by its exact name."
+      - "Change `larkspur_shell` to `larkspur_shells` in the rule's condition, validate, then `sudo systemctl restart falco-modern-bpf`."
+    checks:
+      - id: falco-active
+        description: falco-modern-bpf is active on node01 and the local rules file validates
+        wait: 60s
+        script: |
+          ssh node01 'systemctl is-active --quiet falco-modern-bpf' || { echo "falco-modern-bpf is not active on node01"; exit 1; }
+          ssh node01 'falco -V /etc/falco/falco_rules.yaml -V /etc/falco/falco_rules.local.yaml >/dev/null 2>&1' || { echo "the rules files do not validate"; exit 1; }
+      - id: rule-kept
+        description: The rule Shell spawned in payments is still in the local file and the stock file is unchanged
+        script: |
+          ssh node01 'grep -q "^- rule: Shell spawned in payments" /etc/falco/falco_rules.local.yaml' || { echo "the rule Shell spawned in payments is gone from falco_rules.local.yaml"; exit 1; }
+          ssh node01 'sha256sum -c --quiet /var/lib/lfct-falco-rules.sum' || { echo "/etc/falco/falco_rules.yaml was changed"; exit 1; }
+          ssh node01 'systemctl is-active --quiet falco-modern-bpf' || { echo "Falco is not running yet"; exit 1; }
+
+  - id: boot
+    title: Falco starts at boot
+    weight: 20
+    goal: |
+      Make the Falco service start when `node01` boots.
+    hints:
+      - "Starting a unit and enabling it are two different things."
+      - "The unit to enable is `falco-modern-bpf`; its alias `falco` comes from its `[Install]` section."
+      - "`sudo systemctl enable falco-modern-bpf` and check with `systemctl is-enabled falco-modern-bpf`."
+    checks:
+      - id: falco-enabled
+        description: falco-modern-bpf is enabled on node01
+        script: |
+          [ "$(ssh node01 'systemctl is-enabled falco-modern-bpf 2>/dev/null' || true)" = enabled ] || { echo "falco-modern-bpf is not enabled"; exit 1; }
+          ssh node01 'test -L /etc/systemd/system/multi-user.target.wants/falco-modern-bpf.service' || { echo "falco-modern-bpf is not wanted by multi-user.target, so it does not start at boot"; exit 1; }
+
+  - id: culprit
+    title: The workload that spawns shells
+    weight: 40
+    goal: |
+      Use the alerts of `Shell spawned in payments` to find which Deployment starts shells. Write its name (only
+      the Deployment name, for example `ledger`) to `/opt/answers/shell-deployment.txt` on `node01`.
+    hints:
+      - "Once Falco runs, the rule fires every few seconds: `sudo journalctl -u falco-modern-bpf --no-pager --since '2 minutes ago' | grep 'Shell spawned in payments'`."
+      - "The alert names the Pod (`pod=...`). A Pod name is the Deployment name, a ReplicaSet hash and a random suffix."
+      - "`echo <deployment> > /opt/answers/shell-deployment.txt` on node01."
+    checks:
+      - id: culprit-named
+        description: /opt/answers/shell-deployment.txt on node01 names the Deployment that spawns shells
+        script: |
+          got=$(ssh node01 'cat /opt/answers/shell-deployment.txt 2>/dev/null' | tr -d '[:space:]')
+          [ -n "$got" ] || { echo "/opt/answers/shell-deployment.txt is missing or empty"; exit 1; }
+          [ "$got" = "$(cat /var/lab/shell-pod)" ] || { echo "'$got' is not the Deployment that starts shells"; exit 1; }
+
+solution: |
+  ssh node01 'sudo sed -i "s/and larkspur_shell\$/and larkspur_shells/" /etc/falco/falco_rules.local.yaml'
+  ssh node01 'sudo falco -V /etc/falco/falco_rules.yaml -V /etc/falco/falco_rules.local.yaml'
+  ssh node01 'sudo systemctl restart falco-modern-bpf && sudo systemctl enable falco-modern-bpf'
+  for _ in $(seq 1 30); do
+    pod=$(ssh node01 'sudo journalctl -u falco-modern-bpf --no-pager --since "3 minutes ago"' | grep 'Shell spawned in payments' | grep -o 'pod=[^ ]*' | tail -1 | cut -d= -f2)
+    [ -n "$pod" ] && break
+    sleep 4
+  done
+  echo "$pod" | sed -E 's/-[a-z0-9]+-[a-z0-9]+$//' | ssh node01 'cat > /opt/answers/shell-deployment.txt'
+
+wrong:
+  - title: The team's rule deleted to make Falco start
+    fails: rule-kept
+    script: |
+      ssh node01 'echo "# emptied" | sudo tee /etc/falco/falco_rules.local.yaml >/dev/null; sudo systemctl restart falco-modern-bpf'
+  - title: Started but not enabled
+    fails: falco-enabled
+    script: |
+      ssh node01 'sudo sed -i "s/and larkspur_shell\$/and larkspur_shells/" /etc/falco/falco_rules.local.yaml; sudo systemctl restart falco-modern-bpf'

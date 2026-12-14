@@ -1,0 +1,120 @@
+id: cks-docker-daemon-json-safer-defaults
+title: "A daemon with safer defaults"
+summary: "The build node's Docker daemon runs with every default left open: containers talk to each other freely, can gain privileges through setuid binaries, and die whenever dockerd restarts. Harden it through daemon.json without clashing with the flags its unit already sets."
+lessons: [cks-docker-daemon-configuration-file, cks-securing-the-docker-daemon]
+competencies:
+  - cks/system-hardening/minimize-host-os-footprint-reduce
+  - cks/supply-chain-security/supply-chain-sbom-ci-cd
+type: build
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Container Runtimes"
+    url: https://kubernetes.io/docs/setup/production-environment/container-runtimes/
+
+scenario: |
+  `node01` doubles as Larkspur Outfitters' image build machine and runs Docker Engine (`ssh node01`, `sudo`; the
+  daemon is running and holds `busybox:1.37`). Its unit file starts `dockerd` with a few flags of its own
+  (`systemctl cat docker`), and there is no `/etc/docker/daemon.json` yet.
+
+  The security team wants four defaults changed for every container Docker starts on the node:
+
+  - containers on the default bridge must not reach each other,
+  - no process in a container may gain privileges through setuid binaries,
+  - containers keep running while `dockerd` restarts (for daemon upgrades),
+  - container logs are rotated: `json-file` with at most 3 files of 10 MB.
+
+setup: |
+  ssh node01 'set -e
+    systemctl start docker
+    ctr -n k8s.io images export /tmp/busybox.tar docker.io/library/busybox:1.37
+    docker load -q -i /tmp/busybox.tar && rm -f /tmp/busybox.tar
+    rm -f /etc/docker/daemon.json'
+
+tasks:
+  - id: config
+    title: daemon.json written and in force
+    weight: 70
+    goal: |
+      Write `/etc/docker/daemon.json` on `node01` with these four settings, and restart Docker so that it runs with
+      them. Leave the options that the unit file passes as flags out of the file.
+    hints:
+      - "The keys are `icc`, `no-new-privileges`, `live-restore`, `log-driver` and `log-opts` (`max-size`, `max-file`, both strings)."
+      - "A key in daemon.json that is also given as a flag (for example `insecure-registries` or `bip`) stops dockerd from starting. `sudo dockerd --validate --config-file=/etc/docker/daemon.json` checks the file first."
+      - "`{\"icc\": false, \"no-new-privileges\": true, \"live-restore\": true, \"log-driver\": \"json-file\", \"log-opts\": {\"max-size\": \"10m\", \"max-file\": \"3\"}}`, then `sudo systemctl restart docker` and `sudo docker info --format '{{.SecurityOptions}} {{.LiveRestoreEnabled}}'`."
+    checks:
+      - id: daemon-running
+        description: Docker runs on node01 with live-restore, no-new-privileges and rotated json-file logs
+        script: |
+          ssh node01 systemctl is-active -q docker || { echo "docker is not running on node01"; exit 1; }
+          i=$(ssh node01 "docker info --format '{{json .}}'") || { echo "docker info fails on node01"; exit 1; }
+          echo "$i" | jq -e '.LiveRestoreEnabled == true' >/dev/null || { echo "live-restore is not enabled"; exit 1; }
+          echo "$i" | jq -e '[.SecurityOptions[]? | test("no-new-privileges")] | any' >/dev/null || { echo "no-new-privileges is not a daemon default"; exit 1; }
+          echo "$i" | jq -e '.LoggingDriver == "json-file"' >/dev/null || { echo "the logging driver is $(echo "$i" | jq -r .LoggingDriver)"; exit 1; }
+          o=$(ssh node01 cat /etc/docker/daemon.json) || { echo "/etc/docker/daemon.json is missing"; exit 1; }
+          echo "$o" | jq -e '."log-opts"."max-size" == "10m" and ."log-opts"."max-file" == "3"' >/dev/null || { echo "daemon.json does not set log-opts max-size 10m and max-file 3"; exit 1; }
+      - id: icc-off
+        description: The default bridge no longer allows traffic between containers
+        script: |
+          [ "$(ssh node01 "docker network inspect bridge --format '{{index .Options \"com.docker.network.bridge.enable_icc\"}}'")" = false ] \
+            || { echo "the default bridge still has enable_icc true"; exit 1; }
+
+  - id: prove
+    title: Proof in a container
+    weight: 30
+    goal: |
+      Show that the defaults reach the containers: a container started with plain `docker run` must have
+      `NoNewPrivs: 1`, and a container that runs while you restart Docker must still be running afterwards. Leave a
+      container named `keeper` (busybox, `sleep 1d`) running on `node01` that was started before your last restart
+      of Docker.
+    hints:
+      - "`sudo docker run --rm busybox:1.37 grep NoNewPrivs /proc/self/status`."
+      - "Start `keeper` with `sudo docker run -d --name keeper busybox:1.37 sleep 1d`, then `sudo systemctl restart docker`."
+      - "`sudo docker ps --filter name=keeper --format '{{.Status}}'` still shows it up, with the same start time as before the restart."
+    checks:
+      - id: no-new-privs
+        description: A plain docker run gets NoNewPrivs 1
+        script: |
+          v=$(ssh node01 'docker run --rm busybox:1.37 grep NoNewPrivs /proc/self/status' | awk '{print $2}')
+          [ "$v" = 1 ] || { echo "a plain container has NoNewPrivs: ${v:-?}"; exit 1; }
+      - id: keeper-survived
+        description: keeper started before Docker's last start and is still running
+        script: |
+          started=$(ssh node01 "docker inspect keeper --format '{{.State.Running}} {{.State.StartedAt}}'" 2>/dev/null) || { echo "there is no container keeper"; exit 1; }
+          [ "${started%% *}" = true ] || { echo "keeper is not running"; exit 1; }
+          k=$(date -d "${started#* }" +%s)
+          d=$(date -d "$(ssh node01 systemctl show docker -p ActiveEnterTimestamp --value)" +%s)
+          [ "$k" -lt "$d" ] || { echo "keeper was started after Docker's last restart, so it proves nothing"; exit 1; }
+
+solutions:
+  - title: daemon.json, validate, restart, prove
+    script: |
+      ssh node01 'sudo mkdir -p /etc/docker && sudo tee /etc/docker/daemon.json >/dev/null' <<'JSON'
+      {
+        "icc": false,
+        "no-new-privileges": true,
+        "live-restore": true,
+        "log-driver": "json-file",
+        "log-opts": { "max-size": "10m", "max-file": "3" }
+      }
+      JSON
+      ssh node01 'sudo dockerd --validate --config-file=/etc/docker/daemon.json && sudo systemctl restart docker'
+      ssh node01 'sudo docker run --rm busybox:1.37 grep NoNewPrivs /proc/self/status'
+      ssh node01 'sudo docker run -d --name keeper busybox:1.37 sleep 1d && sleep 2 && sudo systemctl restart docker && sudo docker ps --filter name=keeper'
+
+wrong:
+  - title: The registry setting copied into daemon.json as well
+    fails: daemon-running
+    script: |
+      ssh node01 "echo '{\"icc\": false, \"no-new-privileges\": true, \"live-restore\": true, \"insecure-registries\": [\"registry:5000\"]}' | { sudo mkdir -p /etc/docker; sudo tee /etc/docker/daemon.json; } && sudo systemctl restart docker || true"
+  - title: Settings in force, keeper started after the restart
+    fails: keeper-survived
+    script: |
+      ssh node01 'echo "{\"icc\": false, \"no-new-privileges\": true, \"live-restore\": true, \"log-driver\": \"json-file\", \"log-opts\": {\"max-size\": \"10m\", \"max-file\": \"3\"}}" | { sudo mkdir -p /etc/docker; sudo tee /etc/docker/daemon.json; } && sudo systemctl restart docker'
+      ssh node01 'sudo docker run -d --name keeper busybox:1.37 sleep 1d'

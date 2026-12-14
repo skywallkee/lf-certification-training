@@ -1,0 +1,111 @@
+id: cks-installing-istio-a-control-plane-for-the-mesh
+title: "A control plane for the mesh"
+summary: "Larkspur wants Istio for mutual TLS, but without gateways nobody asked for. Check the cluster, install the control plane with the minimal profile from the offline release, verify istiod, its webhooks and CRDs, and record which security APIs the install added."
+lessons: [cks-installing-istio, cks-introduction-to-istio]
+competencies:
+  - cks/minimize-microservice-vulnerabilities/implement-pod-pod-encryption-cilium
+type: build
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: k3s
+    workers: 1
+images: [docker.io/istio/pilot:1.32.1, docker.io/istio/proxyv2:1.32.1]
+docs:
+  - title: "Istio docs: Install with istioctl"
+    url: https://istio.io/latest/docs/setup/install/istioctl/
+  - title: "Istio docs: Installation configuration profiles"
+    url: https://istio.io/latest/docs/setup/additional-setup/config-profiles/
+
+scenario: |
+  Larkspur Outfitters' platform team decided on Istio to encrypt and authenticate traffic between services. The
+  workstation has `istioctl` 1.32.1 and the release files in `/opt/istio`; the cluster is offline, and the two
+  images Istio's control plane and sidecars need are already on its nodes.
+
+  The security review set one condition: the mesh's control plane only. No ingress or egress gateway goes into the
+  cluster until someone designs and reviews one.
+
+setup: |
+  until kubectl -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+
+tasks:
+  - id: install
+    title: istiod, and nothing else
+    weight: 70
+    goal: |
+      Install Istio 1.32.1 with the profile that contains only the control plane. `istiod` must be available in
+      `istio-system`, the sidecar injection and validation webhooks must exist, and no gateway may run anywhere in
+      the cluster.
+    hints:
+      - "`istioctl x precheck` first, then `istioctl profile list` and `istioctl profile dump minimal` show what each profile contains."
+      - "The `default` and `demo` profiles add an ingress gateway (and `demo` an egress gateway); `minimal` is istiod alone."
+      - "`istioctl install --set profile=minimal -y`, then `kubectl -n istio-system get deploy,pods`, `istioctl version` and `kubectl get mutatingwebhookconfigurations,validatingwebhookconfigurations | grep istio`."
+    checks:
+      - id: istiod-ready
+        description: istiod 1.32.1 is available in istio-system
+        wait: 60s
+        script: |
+          kubectl -n istio-system rollout status deployment istiod --timeout=10s >/dev/null 2>&1 || { echo "istio-system has no available istiod"; exit 1; }
+          kubectl -n istio-system get deployment istiod -o jsonpath='{.spec.template.spec.containers[0].image}' | grep -q ':1.32.1$' \
+            || { echo "istiod does not run version 1.32.1"; exit 1; }
+      - id: webhooks
+        description: The sidecar injector and the validation webhook are registered
+        script: |
+          kubectl get mutatingwebhookconfigurations -o name | grep -q istio-sidecar-injector || { echo "no istio-sidecar-injector webhook"; exit 1; }
+          kubectl get validatingwebhookconfigurations -o name | grep -q istio-validator || { echo "no Istio validation webhook"; exit 1; }
+      - id: no-gateways
+        description: Nothing but istiod runs in istio-system, and no gateway runs elsewhere
+        script: |
+          kubectl -n istio-system get deployment istiod >/dev/null 2>&1 || { echo "Istio is not installed yet"; exit 1; }
+          other=$(kubectl -n istio-system get deployments -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | grep -v '^istiod$' || true)
+          [ -z "$other" ] || { echo "istio-system also runs: $other"; exit 1; }
+          gw=$(kubectl get pods -A -l 'istio in (ingressgateway, egressgateway)' -o name)
+          [ -z "$gw" ] || { echo "gateway Pods run: $gw"; exit 1; }
+
+  - id: record
+    title: The security APIs on record
+    weight: 30
+    goal: |
+      The review board wants to know which security APIs the installation added. Write the full names of all
+      CustomResourceDefinitions of the API group `security.istio.io`, one per line, to
+      `/home/candidate/istio-security-crds.txt` on the workstation.
+    hints:
+      - "CRD names end with their group: `<plural>.security.istio.io`."
+      - "`kubectl get crd | grep security.istio.io` lists them; there are three."
+      - "`kubectl get crd -o name | grep 'security.istio.io$' | cut -d/ -f2 > ~/istio-security-crds.txt`"
+    checks:
+      - id: crds-recorded
+        runIn: workstation
+        description: The file lists exactly the security.istio.io CRDs
+        script: |
+          f=/home/candidate/istio-security-crds.txt
+          [ -f "$f" ] || { echo "$f does not exist"; exit 1; }
+          want=$(kubectl get crd -o name | cut -d/ -f2 | grep '\.security\.istio\.io$' | sort)
+          [ -n "$want" ] || { echo "the cluster has no security.istio.io CRDs yet"; exit 1; }
+          got=$(tr -d ' \r\t' < "$f" | sed 's#^.*/##' | grep -v '^$' | sort -u)
+          [ "$got" = "$want" ] || { echo "the file does not list exactly the security.istio.io CRDs"; exit 1; }
+
+solutions:
+  - title: istioctl with the minimal profile
+    script: |
+      istioctl x precheck
+      istioctl install --set profile=minimal -y
+      kubectl -n istio-system rollout status deployment istiod --timeout=180s
+      istioctl version
+      kubectl get crd -o name | grep 'security.istio.io$' | cut -d/ -f2 > ~/istio-security-crds.txt
+      cat ~/istio-security-crds.txt
+
+wrong:
+  - title: The default profile, with its ingress gateway
+    fails: no-gateways
+    script: |
+      istioctl install --set profile=default -y
+      kubectl -n istio-system rollout status deployment istiod --timeout=180s
+      kubectl get crd -o name | grep 'security.istio.io$' | cut -d/ -f2 > ~/istio-security-crds.txt
+  - title: Every Istio CRD written to the file
+    fails: crds-recorded
+    script: |
+      istioctl install --set profile=minimal -y
+      kubectl -n istio-system rollout status deployment istiod --timeout=180s
+      kubectl get crd -o name | grep 'istio.io$' | cut -d/ -f2 > ~/istio-security-crds.txt

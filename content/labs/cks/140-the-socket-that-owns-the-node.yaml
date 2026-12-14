@@ -1,0 +1,195 @@
+id: cks-docker-socket-the-socket-that-owns-the-node
+title: "The socket that owns the node"
+summary: "Whoever can talk to a container runtime's socket owns the node. Find every workload that mounts the Docker or containerd socket, take the sockets away without stopping the workloads, keep hostPath out of the namespace for good, and trim who may use the Docker socket on the node."
+lessons: [cks-protecting-docker-daemon-socket, cks-securing-the-docker-daemon]
+competencies:
+  - cks/system-hardening/least-privilege-identity-access-management
+  - cks/minimize-microservice-vulnerabilities/appropriate-pod-security-standards
+type: fix
+level: 2
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Volumes (hostPath)"
+    url: https://kubernetes.io/docs/concepts/storage/volumes/#hostpath
+  - title: "Kubernetes docs: Pod Security Standards (baseline)"
+    url: https://kubernetes.io/docs/concepts/security/pod-security-standards/#baseline
+
+scenario: |
+  Larkspur Outfitters' CI team "needed Docker in the cluster" and took a shortcut: some workloads in the namespace
+  `reports` mount a container runtime socket from the node. On `node01` (`ssh node01`, `sudo`), Docker runs and its
+  socket `/run/docker.sock` belongs to the group `docker`.
+
+  A runtime socket is root on the node for anyone who can open it: a container that has it can start a privileged
+  container with the node's filesystem mounted.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: reports }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: build-agent, namespace: reports }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: build-agent } }
+    template:
+      metadata: { labels: { app: build-agent } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: agent
+            image: busybox:1.37
+            command: [sleep, 1d]
+            volumeMounts:
+              - { name: workspace, mountPath: /workspace }
+              - { name: docker-sock, mountPath: /var/run/docker.sock }
+        volumes:
+          - { name: workspace, emptyDir: {} }
+          - { name: docker-sock, hostPath: { path: /run/docker.sock, type: Socket } }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: report-render, namespace: reports }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: report-render } }
+    template:
+      metadata: { labels: { app: report-render } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: render
+            image: busybox:1.37
+            command: [sleep, 1d]
+            volumeMounts: [{ name: out, mountPath: /out }]
+        volumes: [{ name: out, emptyDir: {} }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: image-janitor, namespace: reports }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: image-janitor } }
+    template:
+      metadata: { labels: { app: image-janitor } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: janitor
+            image: busybox:1.37
+            command: [sleep, 1d]
+            volumeMounts: [{ name: run, mountPath: /host-run/containerd }]
+        volumes:
+          - { name: run, hostPath: { path: /run/containerd } }
+
+setup: |
+  ssh node01 'set -e
+    systemctl start docker
+    id ci >/dev/null 2>&1 || useradd -m -s /bin/bash ci
+    usermod -aG docker ci
+    id deploy >/dev/null 2>&1 || useradd -m -s /bin/bash deploy
+    usermod -aG docker deploy'
+  for d in build-agent report-render image-janitor; do kubectl -n reports rollout status deployment $d --timeout=150s; done
+
+tasks:
+  - id: unmount
+    title: No socket in any Pod
+    weight: 45
+    goal: |
+      Remove every mount of a container runtime socket (or of a directory that contains one) from the workloads in
+      `reports`. Every Deployment must keep running, with its other volumes unchanged.
+    hints:
+      - "`kubectl -n reports get pods -o json | jq -r '.items[] | .metadata.name as $p | .spec.volumes[]? | select(.hostPath) | \"\\($p) \\(.hostPath.path)\"'` lists every hostPath volume."
+      - "Mounting `/run/containerd` gives the whole directory, socket included."
+      - "Remove the volume and its volumeMount from each Deployment (a JSON patch with `remove`, or `kubectl edit`), then wait for the rollouts."
+    checks:
+      - id: no-sockets
+        description: No Deployment template or running Pod in reports mounts a hostPath
+        wait: 60s
+        script: |
+          t=$(kubectl -n reports get deploy -o json | jq -r '.items[] | .metadata.name as $n | .spec.template.spec.volumes[]? | select(.hostPath) | "\($n): \(.hostPath.path)"')
+          [ -z "$t" ] || { echo "still mounted: $t"; exit 1; }
+          for d in build-agent report-render image-janitor; do
+            kubectl -n reports rollout status deploy/$d --timeout=10s >/dev/null || { echo "$d's Pods are not ready"; exit 1; }
+          done
+          p=$(kubectl -n reports get pods -o json | jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name as $n | .spec.volumes[]? | select(.hostPath) | $n')
+          [ -z "$p" ] || { echo "Pods still mount a hostPath: $p"; exit 1; }
+      - id: workspace-kept
+        description: build-agent still has its workspace volume
+        script: |
+          kubectl -n reports get deploy build-agent -o json | jq -e '.spec.template.spec.containers[0].volumeMounts[]? | select(.mountPath == "/workspace")' >/dev/null \
+            || { echo "build-agent lost its /workspace volume"; exit 1; }
+          kubectl -n reports get deploy build-agent -o json | jq -e '[.spec.template.spec.volumes[]? | select(.hostPath)] | length == 0' >/dev/null
+
+  - id: baseline
+    title: hostPath stays out
+    weight: 30
+    goal: |
+      Make the namespace `reports` reject any new Pod that mounts a hostPath, using Pod Security Admission with the
+      lowest level that forbids it.
+    hints:
+      - "The `baseline` level forbids hostPath volumes, host namespaces and privileged containers; `restricted` adds more."
+      - "Check first with `kubectl label --dry-run=server --overwrite ns reports pod-security.kubernetes.io/enforce=baseline`."
+      - "`kubectl label --overwrite ns reports pod-security.kubernetes.io/enforce=baseline`, then try a Pod with a hostPath volume: it must be rejected."
+    checks:
+      - id: hostpath-rejected
+        description: reports enforces baseline and rejects a Pod with a hostPath volume
+        script: |
+          [ "$(kubectl get ns reports -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')" = baseline ] || { echo "reports does not enforce baseline"; exit 1; }
+          if kubectl -n reports run lab-hostpath-probe --image=busybox:1.37 --dry-run=server --overrides='{"apiVersion":"v1","spec":{"volumes":[{"name":"s","hostPath":{"path":"/run/docker.sock"}}],"containers":[{"name":"c","image":"busybox:1.37","volumeMounts":[{"name":"s","mountPath":"/s"}]}]}}' >/dev/null 2>&1; then
+            echo "reports still admits a Pod with a hostPath volume"; exit 1
+          fi
+
+  - id: group
+    title: Only deploy keeps the socket
+    weight: 25
+    goal: |
+      On `node01`, only the user `deploy` may keep access to the Docker socket through the `docker` group: take `ci`
+      out of the group. Leave the socket's owner, group and mode as they are.
+    hints:
+      - "`getent group docker` lists the members; `ls -l /run/docker.sock` shows who may open it."
+      - "`gpasswd -d <user> <group>` removes one membership."
+      - "`ssh node01 sudo gpasswd -d ci docker`."
+    checks:
+      - id: docker-group
+        description: The docker group holds deploy but not ci, and the socket is still root:docker 0660
+        script: |
+          m=$(ssh node01 getent group docker | cut -d: -f4)
+          echo ",$m," | grep -q ',ci,' && { echo "ci is still in the docker group"; exit 1; }
+          echo ",$m," | grep -q ',deploy,' || { echo "deploy is no longer in the docker group"; exit 1; }
+          [ "$(ssh node01 "stat -c '%U:%G %a' /run/docker.sock")" = "root:docker 660" ] || { echo "the socket's owner or mode changed: $(ssh node01 "stat -c '%U:%G %a' /run/docker.sock")"; exit 1; }
+
+solutions:
+  - title: JSON patches, a namespace label, gpasswd
+    script: |
+      kubectl -n reports get pods -o json | jq -r '.items[] | .metadata.name as $p | .spec.volumes[]? | select(.hostPath) | "\($p) \(.hostPath.path)"'
+      kubectl -n reports patch deployment build-agent --type json -p '[
+        {"op":"remove","path":"/spec/template/spec/containers/0/volumeMounts/1"},
+        {"op":"remove","path":"/spec/template/spec/volumes/1"}]'
+      kubectl -n reports patch deployment image-janitor --type json -p '[
+        {"op":"remove","path":"/spec/template/spec/containers/0/volumeMounts"},
+        {"op":"remove","path":"/spec/template/spec/volumes"}]'
+      kubectl -n reports rollout status deployment build-agent --timeout=120s
+      kubectl -n reports rollout status deployment image-janitor --timeout=120s
+      kubectl label --dry-run=server --overwrite ns reports pod-security.kubernetes.io/enforce=baseline
+      kubectl label --overwrite ns reports pod-security.kubernetes.io/enforce=baseline
+      ssh node01 'sudo gpasswd -d ci docker'
+
+wrong:
+  - title: Only the Docker socket removed, the containerd directory left
+    fails: no-sockets
+    script: |
+      kubectl -n reports patch deployment build-agent --type json -p '[
+        {"op":"remove","path":"/spec/template/spec/containers/0/volumeMounts/1"},
+        {"op":"remove","path":"/spec/template/spec/volumes/1"}]'
+  - title: Socket made world-accessible instead of trimming the group
+    fails: docker-group
+    script: |
+      ssh node01 'sudo gpasswd -d ci docker; sudo chmod 666 /run/docker.sock'

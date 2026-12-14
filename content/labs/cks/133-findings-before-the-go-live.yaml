@@ -1,0 +1,212 @@
+id: cks-cluster-scanning-findings-before-the-go-live
+title: "Findings before the go-live"
+summary: "Scanners find what image scans miss: risky settings in live workloads and in manifests. Clear every Pod Security warning in the shop namespace and enforce restricted there, then make the new payments manifest pass a Trivy configuration scan before it goes live."
+lessons: [cks-scanning-k8s-clusters-for-security-best-practices, cks-overview-of-static-analysis]
+competencies:
+  - cks/supply-chain-security/perform-static-analysis-user-workloads
+  - cks/minimize-microservice-vulnerabilities/appropriate-pod-security-standards
+type: fix
+level: 2
+minutes: 25
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Pod Security Standards"
+    url: https://kubernetes.io/docs/concepts/security/pod-security-standards/
+  - title: "Kubernetes docs: Enforce Pod Security Standards with Namespace Labels"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/enforce-standards-namespace-labels/
+
+scenario: |
+  Larkspur Outfitters goes live with a payments service next week. Two reviews stand between it and the launch:
+
+  - The namespace `shop` must enforce the `restricted` Pod Security Standard. Its Deployments `web` (busybox
+    `httpd` on port 8080) and `worker` were written long before anyone checked them.
+  - The new manifest `~/manifests/payments-api.yaml` must pass Trivy's configuration scan with no HIGH or CRITICAL
+    finding, and then be applied. Trivy works offline here with its built-in checks.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: payments }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: web, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: web } }
+    template:
+      metadata: { labels: { app: web } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: busybox:1.37
+            command: [sh, -c, "mkdir -p /tmp/www && echo shop > /tmp/www/index.html && exec httpd -f -p 8080 -h /tmp/www"]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: worker, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: worker } }
+    template:
+      metadata: { labels: { app: worker } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: worker
+            image: busybox:1.37
+            command: [sleep, 1d]
+            securityContext: { privileged: true }
+
+setup: |
+  kubectl -n shop rollout status deployment web --timeout=150s
+  kubectl -n shop rollout status deployment worker --timeout=150s
+
+workstationSetup: |
+  mkdir -p ~/manifests
+  cat > ~/manifests/payments-api.yaml <<'EOF'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: payments-api
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: payments-api }
+    template:
+      metadata:
+        labels: { app: payments-api }
+      spec:
+        hostNetwork: true
+        containers:
+          - name: api
+            image: busybox:1.37
+            command: [sh, -c, "mkdir -p /tmp/www && echo payments > /tmp/www/index.html && exec httpd -f -p 8080 -h /tmp/www"]
+            ports: [{ containerPort: 8080 }]
+            securityContext:
+              privileged: true
+  EOF
+
+tasks:
+  - id: shop
+    title: shop enforces restricted
+    weight: 55
+    goal: |
+      Change `web` and `worker` so that they meet the `restricted` standard (run them as user `1000`), then label
+      `shop` to enforce `restricted`. Both Deployments must run, and `web` must still serve on port 8080.
+    hints:
+      - "`kubectl label --dry-run=server --overwrite ns shop pod-security.kubernetes.io/enforce=restricted` lists, per workload, what violates the standard, without changing anything."
+      - "restricted wants: no privileged, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `runAsNonRoot: true` and `seccompProfile.type: RuntimeDefault` (or Localhost)."
+      - "Patch both Deployments with a Pod `securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}` and a container `securityContext: {allowPrivilegeEscalation: false, privileged: false, capabilities: {drop: [ALL]}}`, wait for the rollouts, run the dry run again, then label for real."
+    checks:
+      - id: no-warnings
+        description: A dry run of enforce=restricted on shop reports no violation
+        wait: 90s
+        script: |
+          # PSA checks running Pods only when the enforce policy changes, so ask with another (equivalent) version.
+          cur=$(kubectl get ns shop -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce-version}')
+          v=v1.36; [ "$cur" = v1.36 ] && v=v1.35
+          out=$(kubectl label --dry-run=server --overwrite ns shop pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=$v 2>&1)
+          if echo "$out" | grep -qi 'warning'; then echo "Pods in shop still violate restricted:"; echo "$out" | grep -i warning | head -5; exit 1; fi
+      - id: enforced
+        description: shop enforces restricted, and web and worker run
+        script: |
+          [ "$(kubectl get ns shop -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')" = restricted ] || { echo "shop does not enforce restricted"; exit 1; }
+          for d in web worker; do kubectl -n shop rollout status deploy/$d --timeout=10s >/dev/null || { echo "$d's Pods are not ready"; exit 1; }; done
+          kubectl -n shop exec deploy/web -- wget -q -T 3 -O- http://127.0.0.1:8080/ | grep -q shop || { echo "web does not serve on 8080"; exit 1; }
+          [ "$(kubectl -n shop exec deploy/web -- id -u)" = 1000 ] || { echo "web does not run as user 1000"; exit 1; }
+
+  - id: payments
+    title: The payments manifest passes
+    weight: 45
+    goal: |
+      Fix `~/manifests/payments-api.yaml` until `trivy config --severity HIGH,CRITICAL --exit-code 1` passes on it,
+      then apply it. `payments-api` must run in `payments` and serve on port 8080.
+    hints:
+      - "`trivy config --severity HIGH,CRITICAL ~/manifests/payments-api.yaml` lists the findings with their IDs (KSV-...) and what to set."
+      - "Besides privileged and hostNetwork, Trivy wants a read-only root filesystem and a non-default security context (a non-root user and group). httpd here writes to `/tmp`: give it an `emptyDir` there."
+      - "Remove `hostNetwork` and `privileged`; add `securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}` to the Pod, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities: {drop: [ALL]}` to the container, and an `emptyDir` at `/tmp`."
+    checks:
+      - id: file-passes
+        runIn: workstation
+        description: trivy config finds no HIGH or CRITICAL issue in ~/manifests/payments-api.yaml
+        script: |
+          f=/home/candidate/manifests/payments-api.yaml
+          [ -f "$f" ] || { echo "$f is missing"; exit 1; }
+          grep -q 'name: payments-api' "$f" || { echo "$f no longer describes payments-api"; exit 1; }
+          trivy config -q --severity HIGH,CRITICAL --exit-code 1 "$f" >/dev/null 2>&1 || { echo "trivy config still reports HIGH or CRITICAL findings:"; trivy config -q --severity HIGH,CRITICAL "$f" 2>&1 | grep -E 'KSV-?[0-9]+' | head -5; exit 1; }
+      - id: live-passes
+        runIn: workstation
+        description: The payments-api Deployment in the cluster runs, serves on 8080 and passes the same scan
+        wait: 60s
+        script: |
+          kubectl -n payments rollout status deploy/payments-api --timeout=10s >/dev/null || { echo "payments-api does not run in payments"; exit 1; }
+          kubectl -n payments exec deploy/payments-api -- wget -q -T 3 -O- http://127.0.0.1:8080/ | grep -q payments || { echo "payments-api does not serve on 8080"; exit 1; }
+          d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+          kubectl -n payments get deploy payments-api -o yaml > "$d/live.yaml"
+          trivy config -q --severity HIGH,CRITICAL --exit-code 1 "$d/live.yaml" >/dev/null 2>&1 || { echo "the Deployment in the cluster still has HIGH or CRITICAL findings"; exit 1; }
+
+solutions:
+  - title: Patch shop, rewrite the manifest
+    script: |
+      for d in web worker; do
+        kubectl -n shop patch deployment $d --type strategic -p "
+      spec:
+        template:
+          spec:
+            securityContext: { runAsNonRoot: true, runAsUser: 1000, seccompProfile: { type: RuntimeDefault } }
+            containers:
+              - name: $d
+                securityContext: { allowPrivilegeEscalation: false, privileged: false, capabilities: { drop: [ALL] } }"
+      done
+      kubectl -n shop rollout status deployment web --timeout=120s
+      kubectl -n shop rollout status deployment worker --timeout=120s
+      kubectl label --dry-run=server --overwrite ns shop pod-security.kubernetes.io/enforce=restricted
+      kubectl label --overwrite ns shop pod-security.kubernetes.io/enforce=restricted
+      cat > ~/manifests/payments-api.yaml <<'EOF'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: payments-api
+        namespace: payments
+      spec:
+        replicas: 1
+        selector:
+          matchLabels: { app: payments-api }
+        template:
+          metadata:
+            labels: { app: payments-api }
+          spec:
+            securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: { type: RuntimeDefault } }
+            containers:
+              - name: api
+                image: busybox:1.37
+                command: [sh, -c, "mkdir -p /tmp/www && echo payments > /tmp/www/index.html && exec httpd -f -p 8080 -h /tmp/www"]
+                ports: [{ containerPort: 8080 }]
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  readOnlyRootFilesystem: true
+                  capabilities: { drop: [ALL] }
+                volumeMounts: [{ name: tmp, mountPath: /tmp }]
+            volumes: [{ name: tmp, emptyDir: {} }]
+      EOF
+      trivy config --severity HIGH,CRITICAL --exit-code 1 ~/manifests/payments-api.yaml
+      kubectl apply -f ~/manifests/payments-api.yaml
+      kubectl -n payments rollout status deployment payments-api --timeout=120s
+
+wrong:
+  - title: Labelled enforce=restricted with the old Pods still violating it
+    fails: no-warnings
+    script: |
+      kubectl label --overwrite ns shop pod-security.kubernetes.io/enforce=restricted
+  - title: privileged and hostNetwork removed, the root filesystem left writable
+    fails: file-passes
+    script: |
+      sed -i -e '/hostNetwork: true/d' -e '/securityContext:/d' -e '/privileged: true/d' ~/manifests/payments-api.yaml
+      kubectl apply -f ~/manifests/payments-api.yaml
