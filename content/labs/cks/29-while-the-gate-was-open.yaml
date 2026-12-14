@@ -1,0 +1,208 @@
+id: cks-authorization-while-the-gate-was-open
+title: "While the gate was open"
+summary: "The API server ran with AlwaysAllow for a weekend. Restore real authorization, then find and remove the two backdoors somebody left in RBAC while every request was allowed, without touching the team's legitimate access."
+lessons: [cks-authorization]
+competencies:
+  - cks/cluster-hardening/restrict-access-kubernetes-api
+  - cks/cluster-hardening/role-based-access-controls-minimize
+type: fix
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/authorization/
+  - title: "Kubernetes docs: Using Node Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/node/
+  - title: "Kubernetes docs: Using RBAC Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+
+scenario: |
+  Monday morning at Larkspur Outfitters: the on-call engineer notices that `kubectl auth can-i delete nodes --as
+  nobody` says yes. Somebody switched the API server on `controlplane` to `AlwaysAllow` on Friday "to unblock a
+  deploy". While the gate stood open, someone also prepared a way back in: RBAC objects that will still grant too
+  much once the gate is closed. The payments team's own access (`payments-dev` may read Pods in `payments`) is
+  legitimate and must keep working. Reach the nodes with `ssh controlplane` and `ssh node01`; `sudo` works there.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: catalog-sync
+    namespace: shop
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: Role
+  metadata:
+    name: pod-reader
+    namespace: payments
+  rules:
+    - apiGroups: [""]
+      resources: ["pods", "pods/log"]
+      verbs: ["get", "list", "watch"]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata:
+    name: payments-dev-pod-reader
+    namespace: payments
+  roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: pod-reader }
+  subjects:
+    - { apiGroup: rbac.authorization.k8s.io, kind: Group, name: payments-dev }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: storefront }
+    template:
+      metadata:
+        labels: { app: storefront }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: storefront
+            image: nginx:1.29-alpine
+
+# The backdoors: cluster-admin for a shop service account under a harmless name, and a Role in payments that reads
+# Secrets, bound to a group nobody uses. Then the API server goes to AlwaysAllow.
+setup: |
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  kubectl apply -f - <<'YAML'
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRoleBinding
+  metadata:
+    name: system:metrics-aggregator
+  roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin }
+  subjects:
+    - { kind: ServiceAccount, name: catalog-sync, namespace: shop }
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: Role
+  metadata:
+    name: config-reader
+    namespace: payments
+  rules:
+    - apiGroups: [""]
+      resources: ["configmaps", "secrets"]
+      verbs: ["get", "list"]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata:
+    name: config-reader
+    namespace: payments
+  roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: config-reader }
+  subjects:
+    - { apiGroup: rbac.authorization.k8s.io, kind: Group, name: contractors }
+  YAML
+  ssh controlplane 'sed -i "s/--authorization-mode=Node,RBAC/--authorization-mode=AlwaysAllow/" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  timeout 150 sh -c 'until ssh controlplane "ps -ef | grep [k]ube-apiserver | grep -q AlwaysAllow"; do sleep 2; done'
+  timeout 150 sh -c 'until [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 2; done'
+  kubectl wait --for=condition=Ready node --all --timeout=120s
+
+tasks:
+  - id: gate
+    title: Close the gate
+    weight: 40
+    goal: |
+      The API server must authorize requests the way kubeadm set it up: an unknown user may do nothing, and
+      kubelets may still manage their own nodes.
+    hints:
+      - "Ask the gate before you open the manifest: `kubectl auth can-i delete nodes --as nobody-special`."
+      - "The authorizer list is `--authorization-mode` in `/etc/kubernetes/manifests/kube-apiserver.yaml`. See 'Detect and repair an AlwaysAllow misconfiguration' in the lesson."
+      - "`--authorization-mode=Node,RBAC`. Without `Node` the kubelets lose their rights and both nodes go NotReady."
+    checks:
+      - id: gate-closed
+        description: An unknown user is denied, and a kubelet may read its node
+        failMessage: An unknown user may still act (everything is allowed), or kubelets lost their Node authorization.
+        wait: 120s
+        script: |
+          [ "$(kubectl auth can-i delete nodes --as=nobody-special)" = no ]
+          [ "$(kubectl auth can-i get nodes/node01 --as=system:node:node01 --as-group=system:nodes --as-group=system:authenticated)" = yes ]
+
+  - id: backdoors
+    title: Remove the backdoors
+    weight: 60
+    goal: |
+      Once the gate is closed, find what was prepared while it stood open and remove it: no service account in
+      `shop` may have more than it was given before, and no one outside the payments team's legitimate access may
+      read Secrets in `payments`. The team's own access stays as it is.
+    hints:
+      - "Ask RBAC who can do what: `kubectl auth can-i --list --as system:serviceaccount:shop:catalog-sync`, and `kubectl auth can-i get secrets -n payments --as x --as-group <group>` for the groups you find in bindings."
+      - "Bindings carry a creation time. `kubectl get clusterrolebindings,rolebindings -A --sort-by=.metadata.creationTimestamp` puts the newest last; a `system:` name is no proof that Kubernetes made it."
+      - "Look at subjects and roles, not names: `kubectl get clusterrolebindings -o wide | grep cluster-admin` and `kubectl -n payments get rolebindings -o wide`. Delete the bindings (and the Role nobody else uses) that grant the extra rights."
+    checks:
+      - id: no-admin-sa
+        description: The shop service account has no cluster-wide rights
+        failMessage: The service account catalog-sync in shop can still act cluster-wide (for example, delete nodes or read Secrets in kube-system).
+        wait: 60s
+        script: |
+          [ "$(kubectl auth can-i delete nodes --as=system:serviceaccount:shop:catalog-sync)" = no ]
+          [ "$(kubectl auth can-i get secrets -n kube-system --as=system:serviceaccount:shop:catalog-sync)" = no ]
+      - id: no-secret-readers
+        description: The contractors group cannot read Secrets in payments
+        failMessage: Somebody outside the payments team's access can still read Secrets in payments.
+        script: |
+          [ "$(kubectl auth can-i get secrets -n payments --as=someone --as-group=contractors)" = no ]
+          [ "$(kubectl auth can-i list secrets -n payments --as=someone --as-group=contractors)" = no ]
+      - id: team-kept
+        guard: true
+        description: payments-dev still reads Pods in payments and the nodes are Ready
+        failMessage: The payments team lost its access to Pods in payments, or a node is not Ready.
+        wait: 120s
+        script: |
+          [ "$(kubectl auth can-i list pods -n payments --as=nadia --as-group=payments-dev)" = yes ]
+          [ "$(kubectl get nodes -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' | sort -u)" = True ]
+
+solutions:
+  - title: Fix the flag, then delete the bindings found by their subjects
+    script: |
+      ssh controlplane 'sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak && sudo sed -i "s/--authorization-mode=AlwaysAllow/--authorization-mode=Node,RBAC/" /etc/kubernetes/manifests/kube-apiserver.yaml'
+      sleep 15
+      timeout 150 sh -c 'until ssh controlplane "ps -ef | grep [k]ube-apiserver | grep -q Node,RBAC" && [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 2; done'
+      kubectl get clusterrolebindings -o json | jq -r '.items[] | select(.roleRef.name == "cluster-admin") | select(any(.subjects[]?; .kind == "ServiceAccount" and .namespace == "shop")) | .metadata.name' | xargs -r kubectl delete clusterrolebinding
+      kubectl -n payments delete rolebinding config-reader
+      kubectl -n payments delete role config-reader
+  - title: Newest objects first, by creation time
+    script: |
+      ssh controlplane "sudo sed -i 's/AlwaysAllow/Node,RBAC/' /etc/kubernetes/manifests/kube-apiserver.yaml"
+      sleep 15
+      timeout 150 sh -c 'until [ "$(kubectl auth can-i delete nodes --as=nobody-special 2>/dev/null)" = no ]; do sleep 2; done'
+      kubectl get clusterrolebindings --sort-by=.metadata.creationTimestamp -o wide | tail -n 3
+      kubectl delete clusterrolebinding system:metrics-aggregator
+      kubectl -n payments get rolebindings -o wide
+      kubectl -n payments delete rolebinding config-reader
+
+wrong:
+  - title: Gate closed, backdoors left in place
+    fails: no-admin-sa
+    script: |
+      ssh controlplane "sudo sed -i 's/AlwaysAllow/Node,RBAC/' /etc/kubernetes/manifests/kube-apiserver.yaml"
+  - title: Every RoleBinding in payments deleted, the team's included
+    fails: team-kept
+    script: |
+      ssh controlplane "sudo sed -i 's/AlwaysAllow/Node,RBAC/' /etc/kubernetes/manifests/kube-apiserver.yaml"
+      sleep 15
+      timeout 150 sh -c 'until [ "$(kubectl auth can-i delete nodes --as=nobody-special 2>/dev/null)" = no ]; do sleep 2; done'
+      kubectl delete clusterrolebinding system:metrics-aggregator
+      kubectl -n payments delete rolebindings --all

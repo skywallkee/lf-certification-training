@@ -1,0 +1,241 @@
+id: cks-rbac-escalation-worth-more-than-they-look
+title: "Permissions worth more than they look"
+summary: "Four grants in the cluster each hide a way to cluster-admin: a wildcard that reads Secrets, impersonation, unrestricted bind and escalate, and nodes/proxy. Cut each one down to what its owner really needs, and prove it with kubectl auth can-i."
+lessons: [cks-rbac-privilege-escalation-traps]
+competencies:
+  - cks/cluster-hardening/role-based-access-controls-minimize
+type: fix
+level: 3
+minutes: 25
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Role Based Access Control Good Practices"
+    url: https://kubernetes.io/docs/concepts/security/rbac-good-practices/
+  - title: "Kubernetes docs: Using RBAC Authorization (privilege escalation prevention)"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/#privilege-escalation-prevention-and-bootstrapping
+
+scenario: |
+  An RBAC review at Larkspur Outfitters flagged four grants. The support team (group `support`) reads Pods and
+  logs everywhere; the CI runner (ServiceAccount `ci-runner` in `shop`) lists Pods in `shop`; the shop's team lead
+  (user `kim`) hands the Role `pod-reader` in `shop` to new colleagues; the monitoring system (group
+  `monitoring`) scrapes kubelet metrics through the API server. Each of them was granted more than that, in a
+  way that leads to full control of the cluster. Keep what each one needs and remove the rest.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata: { name: ci-runner, namespace: shop }
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRole
+  metadata: { name: support-read }
+  rules:
+    - { apiGroups: [""], resources: ["*"], verbs: [get, list, watch] }
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRoleBinding
+  metadata: { name: support-read }
+  roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: support-read }
+  subjects: [{ apiGroup: rbac.authorization.k8s.io, kind: Group, name: support }]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRole
+  metadata: { name: ci-runner }
+  rules:
+    - { apiGroups: [""], resources: [pods], verbs: [get, list, watch] }
+    - { apiGroups: [""], resources: [users, groups, serviceaccounts], verbs: [impersonate] }
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata: { name: ci-runner, namespace: shop }
+  roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ci-runner }
+  subjects: [{ kind: ServiceAccount, name: ci-runner, namespace: shop }]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRoleBinding
+  metadata: { name: ci-runner-impersonation }
+  roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ci-runner }
+  subjects: [{ kind: ServiceAccount, name: ci-runner, namespace: shop }]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: Role
+  metadata: { name: pod-reader, namespace: shop }
+  rules:
+    - { apiGroups: [""], resources: [pods, pods/log], verbs: [get, list, watch] }
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: Role
+  metadata: { name: team-lead, namespace: shop }
+  rules:
+    - { apiGroups: [rbac.authorization.k8s.io], resources: [rolebindings], verbs: [get, list, create, delete] }
+    - { apiGroups: [rbac.authorization.k8s.io], resources: [roles, clusterroles], verbs: [bind, escalate] }
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata: { name: team-lead, namespace: shop }
+  roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: team-lead }
+  subjects: [{ apiGroup: rbac.authorization.k8s.io, kind: User, name: kim }]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRole
+  metadata: { name: kubelet-scraper }
+  rules:
+    - { apiGroups: [""], resources: [nodes, nodes/metrics, nodes/proxy, nodes/stats], verbs: [get, list] }
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRoleBinding
+  metadata: { name: kubelet-scraper }
+  roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: kubelet-scraper }
+  subjects: [{ apiGroup: rbac.authorization.k8s.io, kind: Group, name: monitoring }]
+
+tasks:
+  - id: support
+    title: Support reads Pods, not Secrets
+    weight: 25
+    goal: |
+      The group `support` must keep reading Pods and Pod logs in every namespace, and lose every other read,
+      Secrets first of all.
+    hints:
+      - "`kubectl auth can-i --list --as x --as-group support` shows everything the group may do. What does `resources: [\"*\"]` cover in the core API group?"
+      - "Replace the wildcard with the resources that are needed: `pods` and the subresource `pods/log`."
+      - "Edit the ClusterRole `support-read` (`kubectl edit clusterrole support-read`) so its one rule lists `pods` and `pods/log`."
+    checks:
+      - id: support-scoped
+        description: support reads Pods and logs everywhere, and no Secrets, ConfigMaps or ServiceAccounts
+        script: |
+          a="--as=sam --as-group=support"
+          # shellcheck disable=SC2086
+          { [ "$(kubectl auth can-i list pods -A $a)" = yes ] && [ "$(kubectl auth can-i get pods --subresource=log -n shop $a)" = yes ]; } || { echo "support cannot read Pods or logs"; exit 1; }
+          for v in "get secrets -n kube-system" "list secrets -A" "get configmaps -n shop" "get serviceaccounts -n shop"; do
+            # shellcheck disable=SC2086
+            [ "$(kubectl auth can-i $v $a)" = no ] || { echo "support can: $v"; exit 1; }
+          done
+
+  - id: ci
+    title: The CI runner impersonates nobody
+    weight: 25
+    goal: |
+      `ci-runner` must keep listing Pods in `shop`, and must no longer be able to impersonate any user, group or
+      ServiceAccount, in any namespace.
+    hints:
+      - "With `impersonate` a caller can send `--as system:admin --as-group system:masters` and become them. Look for every binding that gives `ci-runner` the role: `kubectl get rolebindings,clusterrolebindings -A -o wide | grep ci-runner`."
+      - "A ClusterRole bound by a ClusterRoleBinding counts cluster-wide, even if the same role is also bound in one namespace."
+      - "Delete the rule with `impersonate` from the ClusterRole `ci-runner` (or delete the ClusterRoleBinding `ci-runner-impersonation` and the rule)."
+    checks:
+      - id: ci-no-impersonation
+        description: ci-runner lists Pods in shop and impersonates no one
+        script: |
+          s=--as=system:serviceaccount:shop:ci-runner
+          [ "$(kubectl auth can-i list pods -n shop $s)" = yes ] || { echo "ci-runner cannot list Pods in shop"; exit 1; }
+          for v in "impersonate users" "impersonate groups" "impersonate serviceaccounts -n shop" "impersonate serviceaccounts -n kube-system" "impersonate users -n shop"; do
+            # shellcheck disable=SC2086
+            [ "$(kubectl auth can-i $v $s)" = no ] || { echo "ci-runner can: $v"; exit 1; }
+          done
+
+  - id: lead
+    title: The team lead hands out pod-reader only
+    weight: 30
+    goal: |
+      `kim` must keep creating RoleBindings in `shop` that grant the Role `pod-reader`, and must no longer be able
+      to grant any other Role or ClusterRole (such as `admin`) or to change roles beyond her own rights.
+    hints:
+      - "`bind` lets a user create bindings to roles whose permissions she does not have herself; `escalate` lets her write such roles. Unrestricted, both lead to cluster-admin."
+      - "`resourceNames` narrows `bind` to the roles that may be handed out. The RBAC page's 'Restrictions on role binding creation or update' shows the rule."
+      - "Make the second rule of `team-lead`: `{apiGroups: [rbac.authorization.k8s.io], resources: [roles], resourceNames: [pod-reader], verbs: [bind]}`. Test with `kubectl -n shop create rolebinding x --clusterrole admin --user y --as kim --dry-run=server`."
+    checks:
+      - id: lead-binds-pod-reader
+        description: kim can bind pod-reader in shop
+        script: |
+          [ "$(kubectl auth can-i create rolebindings -n shop --as=kim)" = yes ] || { echo "kim cannot create RoleBindings in shop"; exit 1; }
+          kubectl -n shop create rolebinding lab-probe-reader --role=pod-reader --user=lab-newbie --as=kim --dry-run=server >/dev/null \
+            || { echo "kim cannot bind pod-reader"; exit 1; }
+      - id: lead-binds-nothing-else
+        description: kim cannot bind admin or escalate roles
+        script: |
+          for r in "--clusterrole=admin" "--clusterrole=cluster-admin" "--clusterrole=edit"; do
+            # shellcheck disable=SC2086
+            if kubectl -n shop create rolebinding lab-probe-other $r --user=lab-newbie --as=kim --dry-run=server >/dev/null 2>&1; then
+              echo "kim can create a RoleBinding with $r"; exit 1
+            fi
+          done
+          for v in "escalate roles -n shop" "escalate clusterroles" "bind clusterroles/admin -n shop"; do
+            # shellcheck disable=SC2086
+            [ "$(kubectl auth can-i $v --as=kim)" = no ] || { echo "kim can: $v"; exit 1; }
+          done
+
+  - id: monitoring
+    title: Monitoring scrapes, but cannot proxy
+    weight: 20
+    goal: |
+      The group `monitoring` must keep reading Nodes and their `nodes/metrics` and `nodes/stats`, and lose
+      `nodes/proxy`, which reaches every kubelet API (including running commands in containers).
+    hints:
+      - "`nodes/proxy` sends any request through the API server to a kubelet, and the kubelet API can `exec` into Pods."
+      - "Metrics scrapers need `nodes/metrics` (and `nodes/stats` for summaries), not the proxy."
+      - "Remove `nodes/proxy` from the ClusterRole `kubelet-scraper`."
+    checks:
+      - id: monitoring-no-proxy
+        description: monitoring reads nodes, nodes/metrics and nodes/stats, not nodes/proxy
+        script: |
+          m="--as=prom --as-group=monitoring"
+          for v in "list nodes" "get nodes --subresource=metrics" "get nodes --subresource=stats"; do
+            # shellcheck disable=SC2086
+            [ "$(kubectl auth can-i $v $m)" = yes ] || { echo "monitoring cannot: $v"; exit 1; }
+          done
+          for v in "get nodes --subresource=proxy" "create nodes --subresource=proxy"; do
+            # shellcheck disable=SC2086
+            [ "$(kubectl auth can-i $v $m)" = no ] || { echo "monitoring can: $v"; exit 1; }
+          done
+
+solutions:
+  - title: Narrow each role in place
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata: { name: support-read }
+      rules:
+        - { apiGroups: [""], resources: [pods, pods/log], verbs: [get, list, watch] }
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata: { name: ci-runner }
+      rules:
+        - { apiGroups: [""], resources: [pods], verbs: [get, list, watch] }
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata: { name: team-lead, namespace: shop }
+      rules:
+        - { apiGroups: [rbac.authorization.k8s.io], resources: [rolebindings], verbs: [get, list, create, delete] }
+        - { apiGroups: [rbac.authorization.k8s.io], resources: [roles], resourceNames: [pod-reader], verbs: [bind] }
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata: { name: kubelet-scraper }
+      rules:
+        - { apiGroups: [""], resources: [nodes, nodes/metrics, nodes/stats], verbs: [get, list] }
+      YAML
+      kubectl delete clusterrolebinding ci-runner-impersonation
+
+wrong:
+  - title: Secrets removed by a second rule that cannot take anything away
+    fails: support-scoped
+    script: |
+      kubectl patch clusterrole support-read --type=json -p '[{"op":"add","path":"/rules/-","value":{"apiGroups":[""],"resources":["pods"],"verbs":["get"]}}]'
+  - title: The impersonation ClusterRoleBinding deleted, the rule kept
+    fails: ci-no-impersonation
+    script: |
+      kubectl delete clusterrolebinding ci-runner-impersonation
+  - title: escalate removed, bind left unrestricted
+    fails: lead-binds-nothing-else
+    script: |
+      kubectl -n shop patch role team-lead --type=json -p '[{"op":"replace","path":"/rules/1/verbs","value":["bind"]}]'
+  - title: Monitoring's binding deleted altogether
+    fails: monitoring-no-proxy
+    script: |
+      kubectl delete clusterrolebinding kubelet-scraper

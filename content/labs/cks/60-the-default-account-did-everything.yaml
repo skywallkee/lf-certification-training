@@ -1,0 +1,234 @@
+id: cks-service-account-security-default-did-everything
+title: "The default account did everything"
+summary: "Every Pod in shop runs as the default ServiceAccount, which someone gave edit rights and a token that never expires. Give each workload its own account, take tokens away from Pods that never call the API, and retire the legacy token."
+lessons: [cks-service-account-security, cks-overview-of-service-accounts, cks-service-accounts-points-to-note]
+competencies:
+  - cks/cluster-hardening/exercise-caution-service-accounts-disable
+  - cks/cluster-hardening/role-based-access-controls-minimize
+type: fix
+level: 2
+minutes: 25
+images: [nginx:1.29-alpine, busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Configure Service Accounts for Pods"
+    url: https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/
+  - title: "Kubernetes docs: Service account good practices"
+    url: https://kubernetes.io/docs/concepts/security/service-accounts/
+  - title: "Kubernetes docs: Managing Service Accounts (legacy token Secrets)"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/
+
+scenario: |
+  In Larkspur Outfitters' namespace `shop`, the storefront (Deployment `storefront`, nginx, never calls the
+  Kubernetes API) and the report exporter (Deployment `exporter`, reads ConfigMaps in `shop` through the API) both
+  run as the ServiceAccount `default`. Last year someone bound `edit` to that account "to make the exporter work",
+  and a CI job still has a long-lived token Secret for it, `default-legacy-token`. The CI job has been retired.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: Secret
+  metadata:
+    name: default-legacy-token
+    namespace: shop
+    annotations: { kubernetes.io/service-account.name: default }
+  type: kubernetes.io/service-account-token
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata: { name: default-edit, namespace: shop }
+  roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: edit }
+  subjects: [{ kind: ServiceAccount, name: default, namespace: shop }]
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata: { name: report-schedule, namespace: shop }
+  data: { cron: "0 6 * * *" }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: storefront, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: storefront } }
+    template:
+      metadata: { labels: { app: storefront } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: web, image: "nginx:1.29-alpine" }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: exporter, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: exporter } }
+    template:
+      metadata: { labels: { app: exporter } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: exporter, image: "busybox:1.37", command: [sleep, 1d] }]
+
+setup: |
+  for _ in $(seq 1 60); do
+    t=$(kubectl -n shop get secret default-legacy-token -o jsonpath='{.data.token}' 2>/dev/null || true)
+    [ -n "$t" ] && break
+    sleep 1
+  done
+  mkdir -p /var/lab && echo "$t" | base64 -d > /var/lab/legacy-token
+  kubectl -n shop wait --for=condition=Available deployment --all --timeout=150s
+
+tasks:
+  - id: storefront
+    title: The storefront gets no token
+    weight: 35
+    goal: |
+      Run the storefront's Pods as a ServiceAccount of their own, `storefront`, and make sure they get no API
+      token at all, now and in Pods created later.
+    hints:
+      - "`kubectl -n shop exec deploy/storefront -- ls /var/run/secrets/kubernetes.io/serviceaccount` shows the token every Pod gets by default."
+      - "`automountServiceAccountToken: false` can be set on the ServiceAccount and on the Pod spec; the Pod's setting wins when both are set."
+      - "`kubectl -n shop create serviceaccount storefront`, then set `serviceAccountName: storefront` and `automountServiceAccountToken: false` in the Deployment's Pod template."
+    checks:
+      - id: storefront-own-account
+        description: storefront Pods run as the ServiceAccount storefront
+        wait: 90s
+        script: |
+          [ "$(kubectl -n shop get deploy storefront -o jsonpath='{.spec.template.spec.serviceAccountName}')" = storefront ]
+          kubectl -n shop rollout status deploy/storefront --timeout=10s >/dev/null
+          for sa in $(kubectl -n shop get pods -l app=storefront -o jsonpath='{.items[*].spec.serviceAccountName}'); do
+            [ "$sa" = storefront ] || { echo "a storefront Pod runs as $sa"; exit 1; }
+          done
+      - id: storefront-no-token
+        description: storefront Pods have no token mounted
+        wait: 90s
+        script: |
+          kubectl -n shop rollout status deploy/storefront --timeout=10s >/dev/null
+          if kubectl -n shop exec deploy/storefront -- ls /var/run/secrets/kubernetes.io/serviceaccount/token >/dev/null 2>&1; then
+            echo "a storefront Pod has a ServiceAccount token"; exit 1
+          fi
+
+  - id: default
+    title: The default account loses everything
+    weight: 40
+    goal: |
+      The ServiceAccount `default` in `shop` must have no permissions beyond what every authenticated identity
+      has, must not mount a token into Pods that do not ask for one, and the token in `default-legacy-token` must
+      stop working.
+    hints:
+      - "`kubectl get rolebindings,clusterrolebindings -A -o wide | grep 'shop/default'` finds what was granted to it."
+      - "The legacy token is valid as long as its Secret exists. Deleting the Secret revokes it."
+      - "Delete the RoleBinding `default-edit` and the Secret `default-legacy-token`, and `kubectl -n shop patch serviceaccount default -p '{\"automountServiceAccountToken\": false}'`."
+    checks:
+      - id: default-powerless
+        description: default in shop can list or change nothing in shop
+        script: |
+          s=--as=system:serviceaccount:shop:default
+          for v in "list pods" "list configmaps" "create deployments.apps" "get secrets"; do
+            # shellcheck disable=SC2086
+            [ "$(kubectl auth can-i $v -n shop $s)" = no ] || { echo "default can: $v"; exit 1; }
+          done
+      - id: default-no-automount
+        description: The ServiceAccount default in shop does not automount its token
+        script: |
+          [ "$(kubectl -n shop get serviceaccount default -o jsonpath='{.automountServiceAccountToken}')" = false ]
+      - id: legacy-revoked
+        description: The legacy token no longer authenticates
+        wait: 30s
+        script: |
+          code=$(curl -sk -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(cat /var/lab/legacy-token)" https://k8s:6443/api/v1/namespaces/shop/pods)
+          [ "$code" = 401 ] || { echo "the legacy token still answers $code"; exit 1; }
+
+  - id: exporter
+    title: The exporter reads ConfigMaps, and only that
+    weight: 25
+    goal: |
+      Run the exporter as its own ServiceAccount `exporter`, allowed to get and list ConfigMaps in `shop` through
+      a Role `configmap-reader`, and nothing else.
+    hints:
+      - "The exporter does call the API, so it keeps its token; it just needs an identity of its own."
+      - "`kubectl -n shop create role configmap-reader --verb get,list --resource configmaps` and a RoleBinding to `shop:exporter`."
+      - "Then `kubectl -n shop set serviceaccount deploy/exporter exporter`."
+    checks:
+      - id: exporter-scoped
+        description: exporter Pods run as exporter, which reads ConfigMaps in shop and nothing else
+        wait: 90s
+        script: |
+          kubectl -n shop rollout status deploy/exporter --timeout=10s >/dev/null
+          for sa in $(kubectl -n shop get pods -l app=exporter -o jsonpath='{.items[*].spec.serviceAccountName}'); do
+            [ "$sa" = exporter ] || { echo "an exporter Pod runs as $sa"; exit 1; }
+          done
+          s=--as=system:serviceaccount:shop:exporter
+          # shellcheck disable=SC2086
+          { [ "$(kubectl auth can-i list configmaps -n shop $s)" = yes ] && [ "$(kubectl auth can-i get configmaps -n shop $s)" = yes ]; } || { echo "exporter cannot read ConfigMaps in shop"; exit 1; }
+          for v in "list pods -n shop" "get secrets -n shop" "create configmaps -n shop" "list configmaps -n default"; do
+            # shellcheck disable=SC2086
+            [ "$(kubectl auth can-i $v $s)" = no ] || { echo "exporter can: $v"; exit 1; }
+          done
+          kubectl -n shop get role configmap-reader -o name >/dev/null
+
+solutions:
+  - title: kubectl create, patch and set serviceaccount
+    script: |
+      kubectl -n shop delete rolebinding default-edit
+      kubectl -n shop delete secret default-legacy-token
+      kubectl -n shop patch serviceaccount default -p '{"automountServiceAccountToken": false}'
+      kubectl -n shop create serviceaccount storefront
+      kubectl -n shop patch deployment storefront -p '{"spec":{"template":{"spec":{"serviceAccountName":"storefront","automountServiceAccountToken":false}}}}'
+      kubectl -n shop create serviceaccount exporter
+      kubectl -n shop create role configmap-reader --verb get,list --resource configmaps
+      kubectl -n shop create rolebinding configmap-reader --role configmap-reader --serviceaccount shop:exporter
+      kubectl -n shop set serviceaccount deployment exporter exporter
+  - title: The storefront's account refuses automounting itself
+    script: |
+      kubectl -n shop delete rolebinding default-edit
+      kubectl -n shop delete secret default-legacy-token
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata: { name: default, namespace: shop }
+      automountServiceAccountToken: false
+      ---
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata: { name: storefront, namespace: shop }
+      automountServiceAccountToken: false
+      ---
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata: { name: exporter, namespace: shop }
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata: { name: configmap-reader, namespace: shop }
+      rules: [{ apiGroups: [""], resources: [configmaps], verbs: [get, list] }]
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata: { name: exporter-configmap-reader, namespace: shop }
+      roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: configmap-reader }
+      subjects: [{ kind: ServiceAccount, name: exporter, namespace: shop }]
+      YAML
+      kubectl -n shop set serviceaccount deployment storefront storefront
+      kubectl -n shop set serviceaccount deployment exporter exporter
+
+wrong:
+  - title: A dedicated account for the storefront, token still mounted
+    fails: storefront-no-token
+    script: |
+      kubectl -n shop create serviceaccount storefront
+      kubectl -n shop set serviceaccount deployment storefront storefront
+  - title: The binding removed, the legacy Secret kept
+    fails: legacy-revoked
+    script: |
+      kubectl -n shop delete rolebinding default-edit
+      kubectl -n shop patch serviceaccount default -p '{"automountServiceAccountToken": false}'
+  - title: The exporter given the old edit binding
+    fails: exporter-scoped
+    script: |
+      kubectl -n shop create serviceaccount exporter
+      kubectl -n shop create role configmap-reader --verb get,list --resource configmaps
+      kubectl -n shop create rolebinding exporter-edit --clusterrole edit --serviceaccount shop:exporter
+      kubectl -n shop set serviceaccount deployment exporter exporter

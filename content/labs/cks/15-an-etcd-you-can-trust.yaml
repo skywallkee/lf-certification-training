@@ -1,0 +1,183 @@
+id: cks-etcd-binaries-one-you-can-trust
+title: "An etcd you can trust"
+summary: "Two mirrors offer the same etcd release, and one copy has been tampered with. Find the genuine tarball by its checksum, install it, and run a practice etcd member from it next to the cluster's own, without touching the real one."
+lessons: [cks-configure-etcd-binaries]
+competencies:
+  - cks/cluster-setup/verify-platform-binaries-before-deploying
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+type: build
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+    version: latest
+docs:
+  - title: "etcd docs: Install"
+    url: https://etcd.io/docs/v3.6/install/
+  - title: "etcd docs: Configuration options"
+    url: https://etcd.io/docs/v3.6/op-guide/configuration/
+  - title: "Kubernetes docs: Operating etcd clusters for Kubernetes"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/
+
+scenario: |
+  Larkspur Outfitters wants a practice etcd on `controlplane`, so that the team can try TLS settings without
+  risking the cluster's own etcd. The node has no internet, so somebody fetched etcd v3.6.8 from two mirrors into
+  `/opt/downloads/mirror-a` and `/opt/downloads/mirror-b`, together with the project's `SHA256SUMS` file in
+  `/opt/downloads`. A security bulletin says one mirror served a tampered build. Reach the node with
+  `ssh controlplane`; `sudo` works there.
+
+# Both tarballs hold the node's etcd v3.6.8 binaries; in one of them the etcd binary gets extra bytes (it still runs).
+# SHA256SUMS lists the genuine tarball, as etcd's own file does. The tampered mirror stays in the grader's /var/lab.
+setup: |
+  bad=$(( RANDOM % 2 )); [ "$bad" = 0 ] && bad=a || bad=b
+  mkdir -p /var/lab && echo "$bad" > /var/lab/bad-mirror
+  ssh controlplane "BAD=$bad sh -s" <<'SH'
+  set -e
+  v=etcd-v3.6.8-linux-amd64
+  rm -rf /tmp/build && mkdir -p /tmp/build/$v /opt/downloads/mirror-a /opt/downloads/mirror-b
+  cp /usr/local/bin/etcd /usr/local/bin/etcdctl /usr/local/bin/etcdutl /tmp/build/$v/
+  tar -C /tmp/build -czf /tmp/build/good.tar.gz $v
+  printf '\n# lfct\n' >> /tmp/build/$v/etcd
+  tar -C /tmp/build -czf /tmp/build/bad.tar.gz $v
+  good=a; [ "$BAD" = a ] && good=b
+  cp /tmp/build/good.tar.gz /opt/downloads/mirror-$good/$v.tar.gz
+  cp /tmp/build/bad.tar.gz /opt/downloads/mirror-$BAD/$v.tar.gz
+  (cd /tmp/build && sha256sum good.tar.gz | sed "s/good.tar.gz/$v.tar.gz/") > /opt/downloads/SHA256SUMS
+  sha256sum /usr/local/bin/etcd | cut -d' ' -f1 > /root/.etcd-genuine.sha256
+  chmod 600 /root/.etcd-genuine.sha256
+  rm -rf /tmp/build
+  SH
+
+tasks:
+  - id: install
+    title: Install the genuine build
+    weight: 35
+    goal: |
+      Extract `etcd`, `etcdctl` and `etcdutl` from the genuine tarball into `/opt/etcd-lab/bin` on `controlplane`.
+      Write the mirror you used, `a` or `b`, to `/opt/etcd-lab/mirror.txt`.
+    hints:
+      - "Both tarballs have the same name and size give or take a few bytes. Only a checksum tells them apart."
+      - "`sha256sum -c` compares files against a list such as `SHA256SUMS`, but the names in the list must match the file names where you run it. See 'Install etcd from its release, verified' in the lesson."
+      - "`cd /opt/downloads/mirror-a && grep etcd-v3.6.8-linux-amd64.tar.gz ../SHA256SUMS | sha256sum -c -`, the same in mirror-b. Then `tar -xzf ... --strip-components=1 -C /opt/etcd-lab/bin` with the three file names."
+    checks:
+      - id: genuine-binaries
+        description: /opt/etcd-lab/bin holds the genuine etcd, etcdctl and etcdutl
+        failMessage: /opt/etcd-lab/bin on controlplane is missing one of the three binaries, or its etcd is not the genuine build.
+        script: |
+          ssh controlplane 'test -x /opt/etcd-lab/bin/etcdctl && test -x /opt/etcd-lab/bin/etcdutl && [ "$(sha256sum /opt/etcd-lab/bin/etcd | cut -d" " -f1)" = "$(cat /root/.etcd-genuine.sha256)" ]'
+      - id: mirror-named
+        description: The genuine mirror is named
+        failMessage: /opt/etcd-lab/mirror.txt does not name the mirror whose tarball matches SHA256SUMS.
+        script: |
+          good=a; [ "$(cat /var/lab/bad-mirror)" = a ] && good=b
+          [ "$(ssh controlplane 'cat /opt/etcd-lab/mirror.txt' | tr -d '[:space:]' | sed 's/^mirror-//')" = "$good" ]
+
+  - id: member
+    title: Run the practice member
+    weight: 45
+    goal: |
+      Run a practice etcd member from `/opt/etcd-lab/bin/etcd` on `controlplane` that keeps running after you log
+      out:
+
+      - member name `lab`, data directory `/var/lib/etcd-lab`, readable by root only
+      - clients on `http://127.0.0.1:12379`, peers on `http://127.0.0.1:12380`
+
+      Then store the key `/larkspur/opening-hours` with the value `9-18` in it.
+    hints:
+      - "Ports 2379 and 2380 belong to the cluster's own etcd. The practice member needs its own ports and its own data directory, set by flags."
+      - "The flags are `--name`, `--data-dir`, `--listen-client-urls`, `--advertise-client-urls`, `--listen-peer-urls`, `--initial-advertise-peer-urls` and `--initial-cluster`. See 'Run a second etcd next to the cluster's own' in the lesson."
+      - "A command that ends in `&` dies with your ssh session. Start it with `sudo nohup ... > /tmp/etcd-lab.log 2>&1 &`, or with `sudo systemd-run --unit etcd-lab ...`. Then `etcdctl --endpoints http://127.0.0.1:12379 put /larkspur/opening-hours 9-18`."
+    checks:
+      - id: member-runs
+        description: Member lab answers on 127.0.0.1:12379, running the binary from /opt/etcd-lab/bin
+        failMessage: Nothing answers on 127.0.0.1:12379 on controlplane, the member is not called lab, or it does not run /opt/etcd-lab/bin/etcd.
+        wait: 30s
+        script: |
+          ssh controlplane 'etcdctl --endpoints http://127.0.0.1:12379 member list -w json' | jq -e '[.members[].name] == ["lab"]'
+          ssh controlplane 'pid=$(ss -Hltnp "sport = :12379" | grep -o "pid=[0-9]*" | head -n 1 | cut -d= -f2); [ "$(readlink /proc/$pid/exe)" = /opt/etcd-lab/bin/etcd ]'
+      - id: data-dir
+        description: The member keeps its data in /var/lib/etcd-lab, readable by root only
+        failMessage: The member does not keep its data in /var/lib/etcd-lab, or that directory can be read by users other than root.
+        script: |
+          ssh controlplane 'etcdctl --endpoints http://127.0.0.1:12379 member list -w json' >/dev/null
+          ssh controlplane 'test -d /var/lib/etcd-lab/member && [ "$(stat -c %a /var/lib/etcd-lab)" = 700 ] && [ "$(stat -c %U /var/lib/etcd-lab)" = root ]'
+      - id: key-stored
+        description: The practice member holds /larkspur/opening-hours = 9-18
+        failMessage: The key /larkspur/opening-hours with the value 9-18 is not in the practice member.
+        script: |
+          [ "$(ssh controlplane 'etcdctl --endpoints http://127.0.0.1:12379 get /larkspur/opening-hours --print-value-only')" = 9-18 ]
+
+  - id: untouched
+    title: The cluster's etcd stays as it was
+    weight: 20
+    goal: |
+      The cluster's own etcd keeps running from its static Pod, on its usual ports, and the key you stored must not
+      end up there.
+    hints:
+      - "The cluster's etcd listens on 2379 with TLS and client certificates; the practice member is a separate process on other ports."
+      - "Check the cluster still answers: `kubectl get --raw /readyz` from the workstation."
+      - "Never point `etcdctl put` at port 2379 here: `--endpoints http://127.0.0.1:12379` every time."
+    checks:
+      - id: cluster-etcd-clean
+        description: The cluster answers and its etcd does not hold the practice key
+        failMessage: The cluster does not answer, or the key /larkspur/opening-hours ended up in the cluster's own etcd.
+        wait: 60s
+        script: |
+          [ "$(kubectl get --raw /readyz)" = ok ]
+          n=$(ssh controlplane 'ETCDCTL_CACERT=/etc/kubernetes/pki/etcd/ca.crt ETCDCTL_CERT=/etc/kubernetes/pki/etcd/healthcheck-client.crt ETCDCTL_KEY=/etc/kubernetes/pki/etcd/healthcheck-client.key etcdctl --endpoints https://127.0.0.1:2379 get /larkspur/opening-hours -w json' | jq -r '.count // 0')
+          [ "$n" = 0 ]
+
+solutions:
+  - title: Verify with sha256sum -c, run with nohup
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      cd /opt/downloads
+      for m in a b; do
+        if (cd mirror-$m && grep " etcd-v3.6.8-linux-amd64.tar.gz$" ../SHA256SUMS | sha256sum -c - >/dev/null 2>&1); then good=$m; fi
+      done
+      install -d /opt/etcd-lab/bin
+      tar -xzf mirror-$good/etcd-v3.6.8-linux-amd64.tar.gz --strip-components=1 -C /opt/etcd-lab/bin \
+        etcd-v3.6.8-linux-amd64/etcd etcd-v3.6.8-linux-amd64/etcdctl etcd-v3.6.8-linux-amd64/etcdutl
+      echo "$good" > /opt/etcd-lab/mirror.txt
+      install -d -m 700 /var/lib/etcd-lab
+      nohup /opt/etcd-lab/bin/etcd --name lab --data-dir /var/lib/etcd-lab \
+        --listen-client-urls http://127.0.0.1:12379 --advertise-client-urls http://127.0.0.1:12379 \
+        --listen-peer-urls http://127.0.0.1:12380 --initial-advertise-peer-urls http://127.0.0.1:12380 \
+        --initial-cluster lab=http://127.0.0.1:12380 --initial-cluster-state new < /dev/null > /tmp/etcd-lab.log 2>&1 &
+      SH
+      until ssh controlplane 'etcdctl --endpoints http://127.0.0.1:12379 endpoint health' >/dev/null 2>&1; do sleep 1; done
+      ssh controlplane 'etcdctl --endpoints http://127.0.0.1:12379 put /larkspur/opening-hours 9-18'
+  - title: Compare the hashes by eye, run as a transient systemd unit
+    script: |
+      want=$(ssh controlplane 'cut -d" " -f1 /opt/downloads/SHA256SUMS')
+      for m in a b; do
+        [ "$(ssh controlplane "sha256sum /opt/downloads/mirror-$m/etcd-v3.6.8-linux-amd64.tar.gz" | cut -d' ' -f1)" = "$want" ] && good=$m
+      done
+      ssh controlplane "sudo mkdir -p /opt/etcd-lab/bin /tmp/x && sudo tar -xzf /opt/downloads/mirror-$good/etcd-v3.6.8-linux-amd64.tar.gz -C /tmp/x && sudo cp /tmp/x/etcd-v3.6.8-linux-amd64/etcd /tmp/x/etcd-v3.6.8-linux-amd64/etcdctl /tmp/x/etcd-v3.6.8-linux-amd64/etcdutl /opt/etcd-lab/bin/"
+      echo "mirror-$good" | ssh controlplane 'sudo tee /opt/etcd-lab/mirror.txt >/dev/null'
+      ssh controlplane 'sudo mkdir -p /var/lib/etcd-lab && sudo chmod 700 /var/lib/etcd-lab'
+      ssh controlplane 'sudo systemd-run --unit etcd-lab /opt/etcd-lab/bin/etcd --name lab --data-dir /var/lib/etcd-lab --listen-client-urls http://127.0.0.1:12379 --advertise-client-urls http://127.0.0.1:12379 --listen-peer-urls http://127.0.0.1:12380 --initial-advertise-peer-urls http://127.0.0.1:12380 --initial-cluster lab=http://127.0.0.1:12380'
+      until ssh controlplane '/opt/etcd-lab/bin/etcdctl --endpoints http://127.0.0.1:12379 endpoint health' >/dev/null 2>&1; do sleep 1; done
+      ssh controlplane '/opt/etcd-lab/bin/etcdctl --endpoints http://127.0.0.1:12379 put /larkspur/opening-hours 9-18'
+
+wrong:
+  - title: The other mirror's tarball
+    fails: genuine-binaries
+    script: |
+      want=$(ssh controlplane 'cut -d" " -f1 /opt/downloads/SHA256SUMS')
+      for m in a b; do
+        [ "$(ssh controlplane "sha256sum /opt/downloads/mirror-$m/etcd-v3.6.8-linux-amd64.tar.gz" | cut -d' ' -f1)" != "$want" ] && bad=$m
+      done
+      ssh controlplane "sudo mkdir -p /opt/etcd-lab/bin && sudo tar -xzf /opt/downloads/mirror-$bad/etcd-v3.6.8-linux-amd64.tar.gz --strip-components=1 -C /opt/etcd-lab/bin"
+  - title: The installed etcd instead of the verified one
+    fails: member-runs
+    script: |
+      ssh controlplane 'sudo mkdir -p -m 700 /var/lib/etcd-lab && sudo systemd-run --unit etcd-lab etcd --name lab --data-dir /var/lib/etcd-lab --listen-client-urls http://127.0.0.1:12379 --advertise-client-urls http://127.0.0.1:12379 --listen-peer-urls http://127.0.0.1:12380 --initial-advertise-peer-urls http://127.0.0.1:12380 --initial-cluster lab=http://127.0.0.1:12380'
+  - title: The data directory left world-readable
+    fails: data-dir
+    script: |
+      ssh controlplane 'sudo mkdir -p /opt/etcd-lab/bin /var/lib/etcd-lab && sudo chmod 755 /var/lib/etcd-lab && sudo cp /usr/local/bin/etcd /opt/etcd-lab/bin/etcd'
+      ssh controlplane 'sudo systemd-run --unit etcd-lab /opt/etcd-lab/bin/etcd --name lab --data-dir /var/lib/etcd-lab --listen-client-urls http://127.0.0.1:12379 --advertise-client-urls http://127.0.0.1:12379 --listen-peer-urls http://127.0.0.1:12380 --initial-advertise-peer-urls http://127.0.0.1:12380 --initial-cluster lab=http://127.0.0.1:12380'

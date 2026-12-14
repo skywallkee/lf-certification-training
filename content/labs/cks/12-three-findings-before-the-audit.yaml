@@ -1,0 +1,168 @@
+id: cks-kube-bench-three-findings
+title: "Three findings before the audit"
+summary: "kube-bench flags the API server, etcd and a worker's kubelet. Fix the three findings on the nodes, prove them with kube-bench and with the component's own behaviour, and keep the cluster and its data intact."
+lessons: [cks-kube-bench-in-practice]
+competencies:
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+type: fix
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: kube-apiserver"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
+  - title: "Kubernetes docs: Kubelet authentication/authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/kubelet-authn-authz/
+  - title: "etcd docs: Transport security model"
+    url: https://etcd.io/docs/v3.6/op-guide/security/
+
+scenario: |
+  Larkspur Outfitters' auditors arrive on Monday and will run the CIS benchmark themselves. A dry run with
+  kube-bench this morning found three failing checks that the team wants gone first: one on the API server,
+  one on etcd and one on the kubelet of `node01`. Somebody "tested something" on etcd and the worker last week
+  and never put it back. The shop runs on this cluster, so nothing may be lost on the way. Reach the nodes with
+  `ssh controlplane` and `ssh node01`; `sudo` works there.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: opening-hours
+    namespace: shop
+  data:
+    weekdays: "9-18"
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: storefront }
+    template:
+      metadata:
+        labels: { app: storefront }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: storefront
+            image: nginx:1.29-alpine
+
+# etcd stops asking clients for certificates, node01's kubelet lets anonymous requests in. The API server's
+# profiling is on because kubeadm leaves it on.
+setup: |
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  ssh controlplane 'sed -i "s/--client-cert-auth=true/--client-cert-auth=false/" /etc/kubernetes/manifests/etcd.yaml'
+  ssh node01 'sed -i "/^  anonymous:/{n;s/enabled: false/enabled: true/}" /var/lib/kubelet/config.yaml && systemctl restart kubelet'
+  timeout 150 sh -c 'until ssh controlplane "ps -ef | grep [e]tcd | grep -q client-cert-auth=false"; do sleep 2; done'
+  sleep 5
+  timeout 150 sh -c 'until [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 2; done'
+  kubectl wait --for=condition=Ready node --all --timeout=120s
+
+tasks:
+  - id: apiserver
+    title: "1.2.15: profiling on the API server"
+    weight: 30
+    goal: |
+      kube-bench's check 1.2.15 on `controlplane` (target `master`) must pass: the API server must not serve
+      profiling data.
+    hints:
+      - "Each `[FAIL]` has a remediation further down kube-bench's output, with the same number. `sudo kube-bench run --targets master --check 1.2.15` shows just that one."
+      - "The API server is a static Pod: its flags are in `/etc/kubernetes/manifests/kube-apiserver.yaml`, and the kubelet restarts it when the file changes. Back the file up outside that folder first. See 'Fix the profiling findings on the whole control plane' in the lesson."
+      - "Add `- --profiling=false` to the `command` list, at the same indentation as the other flags, then wait with `sudo crictl ps --name kube-apiserver` until a new container runs."
+    checks:
+      - id: apiserver-profiling
+        description: 1.2.15 passes and the API server serves no profiling data
+        failMessage: kube-bench's 1.2.15 does not pass yet, or the API server still answers on /debug/pprof.
+        wait: 120s
+        script: |
+          ssh controlplane 'kube-bench run --targets master --check 1.2.15 --json' | jq -e '[.. | objects | select(.test_number? == "1.2.15") | .status] == ["PASS"]'
+          [ "$(kubectl get --raw /debug/pprof/cmdline >/dev/null 2>&1 && echo served || echo gone)" = gone ]
+
+  - id: etcd
+    title: "2.2: etcd and client certificates"
+    weight: 35
+    goal: |
+      kube-bench's check 2.2 on `controlplane` (target `etcd`) must pass: etcd must refuse clients that bring no
+      certificate signed by its CA.
+    hints:
+      - "`sudo kube-bench run --targets etcd --check 2.2` names the flag and the file to change."
+      - "etcd runs as a static Pod too, from `/etc/kubernetes/manifests/etcd.yaml`. While it restarts, the API server cannot answer for a moment: wait for both with `sudo crictl ps`."
+      - "Set `--client-cert-auth=true` and nothing else: the cluster, its nodes and the shop's objects must come through unchanged. Proof: `curl --cacert /etc/kubernetes/pki/etcd/ca.crt https://127.0.0.1:2379/version` on controlplane must now fail, and the same with `--cert` and `--key` of `/etc/kubernetes/pki/apiserver-etcd-client.*` must answer."
+    checks:
+      - id: etcd-client-certs
+        description: 2.2 passes and etcd refuses a client without a certificate
+        failMessage: kube-bench's 2.2 does not pass yet, or etcd still answers a client that brings no certificate.
+        wait: 120s
+        script: |
+          ssh controlplane 'kube-bench run --targets etcd --check 2.2 --json' | jq -e '[.. | objects | select(.test_number? == "2.2") | .status] == ["PASS"]'
+          [ "$(ssh controlplane 'curl -s -m 5 --cacert /etc/kubernetes/pki/etcd/ca.crt https://127.0.0.1:2379/version >/dev/null && echo answered || echo refused')" = refused ]
+          ssh controlplane 'curl -s -m 5 --cacert /etc/kubernetes/pki/etcd/ca.crt --cert /etc/kubernetes/pki/apiserver-etcd-client.crt --key /etc/kubernetes/pki/apiserver-etcd-client.key https://127.0.0.1:2379/version' | grep -q etcdserver
+      - id: cluster-intact
+        guard: true
+        description: Both nodes are Ready and the shop's objects are still there
+        failMessage: A node is not Ready, or the ConfigMap opening-hours or the Deployment storefront in shop is gone or not available. Is this still the same, healthy cluster?
+        wait: 120s
+        script: |
+          [ "$(kubectl get nodes -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' | sort -u)" = True ]
+          [ "$(kubectl -n shop get configmap opening-hours -o jsonpath='{.data.weekdays}')" = 9-18 ]
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.availableReplicas}')" = 2 ]
+
+  - id: kubelet
+    title: "4.2.1: anonymous requests to node01's kubelet"
+    weight: 35
+    goal: |
+      kube-bench's check 4.2.1 on `node01` (target `node`) must pass, and the running kubelet must turn away
+      requests that carry no credentials.
+    hints:
+      - "Run kube-bench on the worker itself: `sudo kube-bench run --targets node --check 4.2.1`."
+      - "The kubelet reads its settings from `/var/lib/kubelet/config.yaml` and only at start. See 'Fix kubelet findings on a worker' in the lesson."
+      - "Set `authentication.anonymous.enabled: false`, then `sudo systemctl restart kubelet`. Proof from the workstation: `curl -sk -o /dev/null -w '%{http_code}' https://node01:10250/pods` prints 401 (who are you?) instead of 403 (anonymous, but not allowed)."
+    checks:
+      - id: kubelet-anonymous
+        description: 4.2.1 passes and node01's kubelet answers anonymous requests with 401
+        failMessage: kube-bench's 4.2.1 does not pass on node01 yet, or the running kubelet still accepts anonymous requests (it answers 403 rather than 401).
+        wait: 60s
+        script: |
+          ssh node01 'kube-bench run --targets node --check 4.2.1 --json' | jq -e '[.. | objects | select(.test_number? == "4.2.1") | .status] == ["PASS"]'
+          ip=$(kubectl get node node01 -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+          [ "$(curl -sk -m 5 -o /dev/null -w '%{http_code}' "https://$ip:10250/pods")" = 401 ]
+
+solutions:
+  - title: sed on the nodes, one flag per file
+    script: |
+      ssh controlplane 'sudo sed -i "s/^    - kube-apiserver$/    - kube-apiserver\n    - --profiling=false/" /etc/kubernetes/manifests/kube-apiserver.yaml'
+      ssh controlplane 'sudo sed -i "s/--client-cert-auth=false/--client-cert-auth=true/" /etc/kubernetes/manifests/etcd.yaml'
+      ssh node01 'sudo sed -i "/^  anonymous:/{n;s/enabled: true/enabled: false/}" /var/lib/kubelet/config.yaml && sudo systemctl restart kubelet'
+  - title: Copy out, edit, copy back (the safe routine from the lesson)
+    script: |
+      ssh controlplane 'sudo mkdir -p /root/backup && sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml /etc/kubernetes/manifests/etcd.yaml /root/backup/'
+      ssh controlplane 'sudo cp /etc/kubernetes/manifests/etcd.yaml /root/etcd.yaml && sudo sed -i "s/client-cert-auth=false/client-cert-auth=true/" /root/etcd.yaml && sudo cp /root/etcd.yaml /etc/kubernetes/manifests/etcd.yaml'
+      timeout 150 sh -c 'until [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 2; done'
+      ssh controlplane 'sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml && sudo sed -i "/- --authorization-mode=/i\    - --profiling=false" /root/kube-apiserver.yaml && sudo cp /root/kube-apiserver.yaml /etc/kubernetes/manifests/kube-apiserver.yaml'
+      ssh node01 'sudo cp /var/lib/kubelet/config.yaml /root/kubelet-config.yaml.bak'
+      ssh node01 'sudo sed -i "/^  anonymous:/,/enabled:/s/enabled: true/enabled: false/" /var/lib/kubelet/config.yaml'
+      ssh node01 sudo systemctl restart kubelet
+
+wrong:
+  - title: Profiling off in the controller manager and the scheduler, not the API server
+    fails: apiserver-profiling
+    script: |
+      ssh controlplane 'sudo sed -i "s/^    - kube-controller-manager$/    - kube-controller-manager\n    - --profiling=false/" /etc/kubernetes/manifests/kube-controller-manager.yaml'
+      ssh controlplane 'sudo sed -i "s/^    - kube-scheduler$/    - kube-scheduler\n    - --profiling=false/" /etc/kubernetes/manifests/kube-scheduler.yaml'
+  - title: The kubelet's file changed but the kubelet not restarted
+    fails: kubelet-anonymous
+    script: |
+      ssh node01 'sudo sed -i "/^  anonymous:/{n;s/enabled: true/enabled: false/}" /var/lib/kubelet/config.yaml'

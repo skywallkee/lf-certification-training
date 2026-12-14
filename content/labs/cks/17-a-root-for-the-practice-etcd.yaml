@@ -1,0 +1,167 @@
+id: cks-certificate-authority-a-root-for-etcd
+title: "A root for the practice etcd"
+summary: "Create the certificate authority that the practice etcd will trust, with openssl on the control plane node, and find out which of three stray keys belongs to an old CA certificate."
+lessons: [cks-configure-certificate-authority]
+competencies:
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+type: build
+level: 2
+minutes: 15
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+    version: latest
+docs:
+  - title: "Kubernetes docs: Generate certificates manually"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/certificates/
+  - title: "Kubernetes docs: PKI certificates and requirements"
+    url: https://kubernetes.io/docs/setup/best-practices/certificates/
+  - title: "etcd docs: Transport security model"
+    url: https://etcd.io/docs/v3.6/op-guide/security/
+
+scenario: |
+  The practice etcd on `controlplane` will soon speak TLS, and Larkspur Outfitters wants it to trust its own
+  certificate authority, separate from the cluster's. You build that CA with `openssl` on the node. While you are
+  there, the team found an old CA directory from a previous attempt, `/etc/etcd-lab/old-pki`, with one certificate
+  and three keys, and nobody remembers which key is the right one. Reach the node with `ssh controlplane`; `sudo`
+  works there.
+
+# The old CA is signed with one of three keys, picked at random; the certificate's hash stays in the grader's /var/lab.
+setup: |
+  n=$(( RANDOM % 3 + 1 ))
+  ssh controlplane "N=$n sh -s" <<'SH'
+  set -e
+  install -d -m 700 /etc/etcd-lab/old-pki
+  cd /etc/etcd-lab/old-pki
+  for i in 1 2 3; do openssl genrsa -out key-$i.pem 2048 2>/dev/null; done
+  openssl req -x509 -new -key key-$N.pem -sha256 -days 30 -subj "/CN=larkspur-etcd-ca-2025" -out ca.crt
+  chmod 600 key-*.pem
+  SH
+  mkdir -p /var/lab
+  ssh controlplane 'sha256sum /etc/etcd-lab/old-pki/ca.crt' | cut -d' ' -f1 > /var/lab/old-ca.sha256
+
+tasks:
+  - id: ca
+    title: Create the CA
+    weight: 65
+    goal: |
+      Create a certificate authority in `/etc/etcd-lab/pki` on `controlplane`:
+
+      - the key `ca.key`, RSA with at least 2048 bits, owned by root and readable by root only
+      - the self-signed certificate `ca.crt` with the common name `larkspur-etcd-ca`, valid for at least
+        five years from now
+      - marked as a CA (critical basic constraints) and allowed to sign certificates and revocation lists, nothing more
+    hints:
+      - "Two openssl commands: one makes the key, one makes a self-signed certificate from it. The directory holds a private key, so make it and the key root-only."
+      - "`openssl req -x509 -new` with `-key`, `-subj`, `-days` and `-addext` for each extension. See 'Create the CA for the practice etcd' in the lesson."
+      - "`-addext \"basicConstraints=critical,CA:TRUE\" -addext \"keyUsage=critical,keyCertSign,cRLSign\"`, and at least `-days 1826`. Check with `openssl x509 -in ca.crt -noout -subject -dates -ext basicConstraints,keyUsage`."
+    checks:
+      - id: ca-self-signed
+        description: ca.crt is a self-signed certificate for larkspur-etcd-ca, and ca.key belongs to it
+        failMessage: /etc/etcd-lab/pki/ca.crt is missing, not self-signed, not issued to CN larkspur-etcd-ca, or ca.key is not its key.
+        script: |
+          ssh controlplane 'sh -s' <<'SH'
+          set -e
+          cd /etc/etcd-lab/pki
+          openssl x509 -in ca.crt -noout -subject -nameopt RFC2253 | grep -qx 'subject=CN=larkspur-etcd-ca'
+          openssl verify -CAfile ca.crt ca.crt >/dev/null
+          [ "$(openssl x509 -in ca.crt -noout -pubkey | sha256sum)" = "$(openssl pkey -in ca.key -pubout | sha256sum)" ]
+          SH
+      - id: ca-extensions
+        description: The certificate is a CA that may sign certificates and CRLs, and nothing more
+        failMessage: ca.crt does not have critical basic constraints with CA:TRUE, or its key usage is not exactly certificate and CRL signing.
+        script: |
+          ssh controlplane 'sh -s' <<'SH'
+          set -e
+          ext=$(openssl x509 -in /etc/etcd-lab/pki/ca.crt -noout -ext basicConstraints,keyUsage)
+          echo "$ext" | grep -A1 'Basic Constraints: critical' | grep -q 'CA:TRUE'
+          echo "$ext" | grep -A1 'Key Usage: critical' | tail -n 1 | sed 's/^ *//' | grep -qx 'Certificate Sign, CRL Sign'
+          SH
+      - id: ca-key-strength
+        description: The key is RSA of at least 2048 bits and readable by root only
+        failMessage: ca.key is not an RSA key of at least 2048 bits, or users other than root can read it.
+        script: |
+          ssh controlplane 'sh -s' <<'SH'
+          set -e
+          bits=$(openssl pkey -in /etc/etcd-lab/pki/ca.key -noout -text | sed -n 's/.*Private-Key: (\([0-9]*\) bit.*/\1/p')
+          [ "${bits:-0}" -ge 2048 ]
+          openssl rsa -in /etc/etcd-lab/pki/ca.key -check -noout >/dev/null
+          [ "$(stat -c '%U %a' /etc/etcd-lab/pki/ca.key)" = "root 600" ] || [ "$(stat -c '%U %a' /etc/etcd-lab/pki/ca.key)" = "root 400" ]
+          SH
+      - id: ca-validity
+        description: The certificate stays valid for at least five years
+        failMessage: ca.crt expires within the next five years.
+        script: |
+          ssh controlplane 'openssl x509 -in /etc/etcd-lab/pki/ca.crt -noout -checkend 157680000'
+
+  - id: old-key
+    title: Which key is the old CA's?
+    weight: 35
+    goal: |
+      One of `key-1.pem`, `key-2.pem` and `key-3.pem` in `/etc/etcd-lab/old-pki` belongs to the certificate
+      `ca.crt` there. Rename that key to `ca.key` in the same directory. Leave `ca.crt` as it is.
+    hints:
+      - "A certificate holds the public half of its key. Every private key can print its public half too."
+      - "Compare public keys rather than files. See 'Check that a key and a certificate belong together' in the lesson."
+      - "`openssl x509 -in ca.crt -noout -pubkey | sha256sum` and `openssl pkey -in key-1.pem -pubout | sha256sum`, and the same for the other two keys: the matching hash is your key."
+    checks:
+      - id: old-key-found
+        description: old-pki/ca.key is the key of old-pki/ca.crt
+        failMessage: /etc/etcd-lab/old-pki/ca.key is missing or is not the key of the certificate ca.crt there.
+        script: |
+          ssh controlplane 'cd /etc/etcd-lab/old-pki && [ "$(openssl x509 -in ca.crt -noout -pubkey | sha256sum)" = "$(openssl pkey -in ca.key -pubout | sha256sum)" ]'
+      - id: old-cert-kept
+        guard: true
+        description: The old CA certificate is unchanged
+        failMessage: /etc/etcd-lab/old-pki/ca.crt changed. The task is to find its key, not to make a new certificate.
+        script: |
+          [ "$(ssh controlplane 'sha256sum /etc/etcd-lab/old-pki/ca.crt' | cut -d' ' -f1)" = "$(cat /var/lab/old-ca.sha256)" ]
+
+solutions:
+  - title: openssl req -x509 with -addext
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      install -d -m 700 /etc/etcd-lab/pki
+      cd /etc/etcd-lab/pki
+      openssl genrsa -out ca.key 4096
+      openssl req -x509 -new -key ca.key -sha256 -days 3650 -subj "/CN=larkspur-etcd-ca" \
+        -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out ca.crt
+      cd /etc/etcd-lab/old-pki
+      want=$(openssl x509 -in ca.crt -noout -pubkey | sha256sum)
+      for k in key-1.pem key-2.pem key-3.pem; do
+        [ "$(openssl pkey -in $k -pubout | sha256sum)" = "$want" ] && mv $k ca.key
+      done
+      true
+      SH
+  - title: An extensions file and openssl x509 -req
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      mkdir -p /etc/etcd-lab/pki && cd /etc/etcd-lab/pki
+      openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out ca.key
+      chmod 400 ca.key
+      openssl req -new -key ca.key -subj "/CN=larkspur-etcd-ca" -out ca.csr
+      printf 'basicConstraints = critical, CA:TRUE\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\n' > ca.ext
+      openssl x509 -req -in ca.csr -key ca.key -sha256 -days 1900 -extfile ca.ext -out ca.crt
+      rm ca.csr ca.ext
+      cd /etc/etcd-lab/old-pki
+      for k in key-1.pem key-2.pem key-3.pem; do
+        if [ "$(openssl rsa -in $k -modulus -noout)" = "$(openssl x509 -in ca.crt -modulus -noout)" ]; then cp $k ca.key; fi
+      done
+      SH
+
+wrong:
+  - title: A self-signed certificate without key usage
+    fails: ca-extensions
+    script: |
+      ssh controlplane 'sudo sh -c "mkdir -p -m 700 /etc/etcd-lab/pki && cd /etc/etcd-lab/pki && openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -subj /CN=larkspur-etcd-ca -days 3650 -out ca.crt"'
+  - title: Valid for one year only
+    fails: ca-validity
+    script: |
+      ssh controlplane 'sudo sh -c "mkdir -p -m 700 /etc/etcd-lab/pki && cd /etc/etcd-lab/pki && openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -subj /CN=larkspur-etcd-ca -days 365 -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign -out ca.crt"'
+  - title: A new certificate made for any one of the old keys
+    fails: old-cert-kept
+    script: |
+      ssh controlplane 'sudo sh -c "cd /etc/etcd-lab/old-pki && mv key-1.pem ca.key && openssl req -x509 -new -key ca.key -days 30 -subj /CN=larkspur-etcd-ca-2025 -out ca.crt"'

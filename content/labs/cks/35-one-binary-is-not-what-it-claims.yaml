@@ -1,0 +1,128 @@
+id: cks-verify-platform-binaries-not-what-it-claims
+title: "One binary is not what it claims"
+summary: "A security advisory says a Kubernetes binary on Larkspur's nodes was swapped. Compare every node binary with the release's published checksums, name the impostors, and put the genuine files back in service."
+lessons: [cks-verify-platform-binaries]
+competencies:
+  - cks/cluster-setup/verify-platform-binaries-before-deploying
+type: fix
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+docs:
+  - title: "Kubernetes docs: Install and Set Up kubectl on Linux (validate the binary)"
+    url: https://kubernetes.io/docs/tasks/tools/install-kubectl-linux/
+  - title: "Kubernetes docs: Download Kubernetes"
+    url: https://kubernetes.io/releases/download/
+
+scenario: |
+  Larkspur Outfitters received a security advisory: an image of their node template was built from a compromised
+  mirror, and at least one Kubernetes binary on the nodes is not the one the project released. The node binaries
+  are `kubeadm`, `kubelet` and `kubectl` in `/usr/bin` on `controlplane` and `node01`. The release's genuine files
+  and their published SHA256 checksums, as on dl.k8s.io, are in `/opt/release/bin` on both nodes (one
+  `<name>.sha256` file per binary). Reach the nodes with `ssh controlplane` and `ssh node01`; `sudo` works there.
+
+# Before anything changes, the genuine binaries and their checksums go to /opt/release/bin. Then two binaries get
+# extra bytes (they still run): node01's kubelet, which is restarted so that it runs the impostor, and one of
+# kubeadm or kubectl on controlplane, picked at random.
+setup: |
+  pick=$([ $(( RANDOM % 2 )) = 0 ] && echo kubeadm || echo kubectl)
+  mkdir -p /var/lab && printf 'controlplane %s\nnode01 kubelet\n' "$pick" | sort > /var/lab/tampered
+  for n in controlplane node01; do
+    ssh $n 'set -e; mkdir -p /opt/release/bin; for b in kubeadm kubelet kubectl; do cp /usr/bin/$b /opt/release/bin/$b; sha256sum /usr/bin/$b | cut -d" " -f1 > /opt/release/bin/$b.sha256; sha256sum /usr/bin/$b | cut -d" " -f1 > /root/.$b.genuine; done'
+  done
+  ssh node01 'cp /usr/bin/kubelet /tmp/k && printf "\n# lfct\n" >> /tmp/k && mv /tmp/k /usr/bin/kubelet && chmod 755 /usr/bin/kubelet && systemctl restart kubelet'
+  ssh controlplane "cp /usr/bin/$pick /tmp/b && printf '\n# lfct\n' >> /tmp/b && mv /tmp/b /usr/bin/$pick && chmod 755 /usr/bin/$pick"
+  kubectl wait --for=condition=Ready node --all --timeout=120s
+
+tasks:
+  - id: find
+    title: Name the impostors
+    weight: 40
+    goal: |
+      Write every binary that does not match its published checksum to `/opt/answers/tampered.txt` on
+      `controlplane`, one per line, as `<node> <binary>`, for example `node02 kubeadm`.
+    hints:
+      - "A checksum file from dl.k8s.io holds only the hash. `sha256sum --check` wants `<hash>  <file>`."
+      - "On each node: `echo \"$(cat /opt/release/bin/kubelet.sha256)  /usr/bin/kubelet\" | sha256sum --check`. See the lesson's verification routine."
+      - "Loop over the three binaries on both nodes; every line that ends in `FAILED` is an answer."
+    checks:
+      - id: tampered-named
+        description: The answer lists exactly the tampered binaries
+        failMessage: /opt/answers/tampered.txt on controlplane does not list exactly the binaries that fail their checksums.
+        script: |
+          [ "$(ssh controlplane 'cat /opt/answers/tampered.txt' | tr -s ' \t' ' ' | sed 's/^ //; s/ $//' | grep -v '^$' | sort)" = "$(cat /var/lab/tampered)" ]
+
+  - id: restore
+    title: Genuine binaries in service
+    weight: 60
+    goal: |
+      Every `kubeadm`, `kubelet` and `kubectl` in `/usr/bin` on both nodes must match its published checksum, and
+      the kubelet on each node must be running the genuine file. Both nodes stay `Ready`.
+    hints:
+      - "The genuine files are next to their checksums. Check a copy before you trust it."
+      - "Replacing a file does not replace the program that is already running from it. `ls -l /proc/$(pidof kubelet)/exe` shows `(deleted)` when the running kubelet's file was replaced."
+      - "`sudo install -m 755 /opt/release/bin/kubelet /usr/bin/kubelet && sudo systemctl restart kubelet` on node01, and the same `install` for the binary you found on controlplane."
+    checks:
+      - id: binaries-genuine
+        description: All node binaries match their published checksums
+        failMessage: At least one of kubeadm, kubelet or kubectl in /usr/bin on controlplane or node01 still does not match its checksum.
+        script: |
+          for n in controlplane node01; do
+            ssh $n 'for b in kubeadm kubelet kubectl; do [ "$(sha256sum /usr/bin/$b | cut -d" " -f1)" = "$(cat /root/.$b.genuine)" ] || { echo "$b differs"; exit 1; }; done'
+          done
+      - id: kubelet-running-genuine
+        description: Each node's running kubelet is the genuine file
+        failMessage: A kubelet still runs from the old, replaced file. Restart it so that it runs the genuine binary.
+        wait: 60s
+        script: |
+          for n in controlplane node01; do
+            ssh $n 'p=$(pidof kubelet); [ "$(readlink /proc/$p/exe)" = /usr/bin/kubelet ] && [ "$(sha256sum /proc/$p/exe | cut -d" " -f1)" = "$(cat /root/.kubelet.genuine)" ]'
+          done
+      - id: nodes-ready
+        guard: true
+        description: Both nodes are Ready
+        failMessage: A node is not Ready. Is its kubelet running?
+        wait: 120s
+        script: |
+          [ "$(kubectl get nodes -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' | sort -u)" = True ]
+
+solutions:
+  - title: sha256sum --check on both nodes, then install and restart
+    script: |
+      : > tampered.txt
+      for n in controlplane node01; do
+        for b in kubeadm kubelet kubectl; do
+          if ! ssh $n "echo \"\$(cat /opt/release/bin/$b.sha256)  /usr/bin/$b\" | sha256sum --check --status"; then
+            echo "$n $b" >> tampered.txt
+            ssh $n "echo \"\$(cat /opt/release/bin/$b.sha256)  /opt/release/bin/$b\" | sha256sum --check && sudo install -m 755 /opt/release/bin/$b /usr/bin/$b"
+            if [ $b = kubelet ]; then ssh $n sudo systemctl restart kubelet; fi
+          fi
+        done
+      done
+      ssh controlplane 'sudo mkdir -p /opt/answers && sudo tee /opt/answers/tampered.txt >/dev/null' < tampered.txt
+  - title: Compare hashes by eye, replace everything from the verified release
+    script: |
+      for n in controlplane node01; do
+        ssh $n 'cd /opt/release/bin && for b in kubeadm kubelet kubectl; do printf "%s %s %s\n" "$b" "$(cat $b.sha256)" "$(sha256sum /usr/bin/$b | cut -d" " -f1)"; done' \
+          | awk -v n=$n '$2 != $3 {print n, $1}'
+      done > found.txt
+      ssh controlplane 'sudo mkdir -p /opt/answers; sudo sh -c "cat > /opt/answers/tampered.txt"' < found.txt
+      for n in controlplane node01; do
+        ssh $n 'cd /opt/release/bin && for b in kubeadm kubelet kubectl; do [ "$(sha256sum $b | cut -d" " -f1)" = "$(cat $b.sha256)" ] && sudo cp $b /usr/bin/$b.new && sudo mv /usr/bin/$b.new /usr/bin/$b; done; sudo systemctl restart kubelet'
+      done
+
+wrong:
+  - title: Files replaced, kubelet never restarted
+    fails: kubelet-running-genuine
+    script: |
+      for n in controlplane node01; do
+        ssh $n 'for b in kubeadm kubelet kubectl; do sudo install -m 755 /opt/release/bin/$b /usr/bin/$b; done'
+      done
+  - title: Only the kubelet checked
+    fails: tampered-named
+    script: |
+      echo "node01 kubelet" | ssh controlplane 'sudo mkdir -p /opt/answers && sudo tee /opt/answers/tampered.txt >/dev/null'

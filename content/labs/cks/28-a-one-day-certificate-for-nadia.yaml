@@ -1,0 +1,242 @@
+id: cks-x509-client-auth-one-day-certificate
+title: "A one-day certificate for Nadia"
+summary: "Give a developer a client certificate through the Certificates API that expires after a day, carries her team as its group, and comes in a kubeconfig of its own, then grant the group exactly what it needs."
+lessons: [cks-implementing-x509-client-authentication]
+competencies:
+  - cks/cluster-hardening/restrict-access-kubernetes-api
+  - cks/cluster-hardening/role-based-access-controls-minimize
+type: build
+level: 2
+minutes: 20
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Certificates and Certificate Signing Requests"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/certificate-signing-requests/
+  - title: "Kubernetes docs: Using RBAC Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+
+scenario: |
+  Nadia from Larkspur Outfitters' payments team needs cluster access for a one-day workshop tomorrow. The team
+  lead wants no long-lived login: a client certificate that expires a day after it is issued, signed through the
+  cluster's own Certificates API. Her team is the group `payments-dev`, and access is granted to the group. She
+  will get a kubeconfig file of her own, which you build on your workstation as `/home/candidate/nadia.kubeconfig`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: payments
+  ---
+  apiVersion: v1
+  kind: Secret
+  metadata:
+    name: card-gateway
+    namespace: payments
+  stringData:
+    api-key: not-for-developers
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger
+    namespace: payments
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: ledger }
+    template:
+      metadata:
+        labels: { app: ledger }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: ledger
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl -n payments rollout status deployment ledger --timeout=150s
+
+tasks:
+  - id: cert
+    title: Her certificate and kubeconfig
+    weight: 60
+    goal: |
+      `/home/candidate/nadia.kubeconfig` must log in to this cluster as the user `nadia` in the group
+      `payments-dev`, with a client certificate signed by the cluster's CA through a CertificateSigningRequest.
+      The certificate is valid for no more than one day. The kubeconfig carries everything it needs (no paths to
+      other files).
+    hints:
+      - "The user name is the certificate's common name (CN), and each organization (O) becomes a group. The signer for client logins is `kubernetes.io/kube-apiserver-client`."
+      - "A CertificateSigningRequest object holds the base64 of your CSR, the signer, the usage `client auth`, and `expirationSeconds`. Approve it, then read `.status.certificate`. See 'Issue a one-day certificate for a new developer' in the lesson."
+      - "`openssl req -new -newkey rsa:2048 -nodes -keyout nadia.key -subj \"/CN=nadia/O=payments-dev\" -out nadia.csr`, `expirationSeconds: 86400`, `kubectl certificate approve`, then `kubectl config --kubeconfig nadia.kubeconfig set-cluster/set-credentials/set-context --embed-certs`."
+    checks:
+      - id: logs-in-as-nadia
+        description: nadia.kubeconfig logs in as nadia in group payments-dev
+        failMessage: /home/candidate/nadia.kubeconfig does not log in to this cluster as nadia with the group payments-dev.
+        runIn: workstation
+        script: |
+          who=$(kubectl --kubeconfig /home/candidate/nadia.kubeconfig auth whoami -o json)
+          [ "$(echo "$who" | jq -r '.status.userInfo.username')" = nadia ]
+          echo "$who" | jq -e '.status.userInfo.groups | index("payments-dev")'
+      - id: self-contained
+        description: The kubeconfig embeds its certificate, key and CA
+        failMessage: nadia.kubeconfig points at other files instead of carrying the certificate, key and CA itself.
+        runIn: workstation
+        script: |
+          k=/home/candidate/nadia.kubeconfig
+          [ -n "$(kubectl --kubeconfig $k config view --raw -o jsonpath='{.users[0].user.client-certificate-data}')" ]
+          [ -n "$(kubectl --kubeconfig $k config view --raw -o jsonpath='{.users[0].user.client-key-data}')" ]
+          [ -z "$(kubectl --kubeconfig $k config view --raw -o jsonpath='{.users[0].user.client-certificate}{.users[0].user.client-key}{.clusters[0].cluster.certificate-authority}')" ]
+      - id: one-day
+        description: The certificate expires within a day
+        failMessage: Nadia's certificate is valid for more than one day.
+        runIn: workstation
+        script: |
+          k=/home/candidate/nadia.kubeconfig
+          end=$(kubectl --kubeconfig $k config view --raw -o jsonpath='{.users[0].user.client-certificate-data}' | base64 -d | openssl x509 -noout -enddate | cut -d= -f2)
+          [ $(( $(date -d "$end" +%s) - $(date +%s) )) -le 90000 ]
+
+  - id: rbac
+    title: What the team may do
+    weight: 40
+    goal: |
+      Members of `payments-dev` may get, list and watch Pods and read their logs in `payments`, and nothing more:
+      no Secrets, nothing in other namespaces.
+    hints:
+      - "Bind to the group from the certificate's O field, not to the user."
+      - "A Role with `pods` and `pods/log`, and a RoleBinding with `--group payments-dev`."
+      - "Test with Nadia's own file: `kubectl --kubeconfig nadia.kubeconfig get pods -n payments` works, `get secrets` is Forbidden."
+    checks:
+      - id: nadia-reads-pods
+        description: Nadia lists Pods in payments with her kubeconfig, and the group can read logs
+        failMessage: nadia.kubeconfig cannot list the Pods in payments, or the group payments-dev cannot read their logs.
+        runIn: workstation
+        script: |
+          kubectl --kubeconfig /home/candidate/nadia.kubeconfig -n payments get pods -o name | grep -q '^pod/ledger-'
+          [ "$(kubectl auth can-i get pods --subresource=log -n payments --as=new-hire --as-group=payments-dev)" = yes ]
+      - id: nothing-more
+        guard: true
+        description: The group cannot read Secrets or Pods elsewhere
+        failMessage: Members of payments-dev can read Secrets in payments, or Pods in other namespaces.
+        script: |
+          [ "$(kubectl auth can-i get secrets -n payments --as=new-hire --as-group=payments-dev)" = no ]
+          [ "$(kubectl auth can-i list pods -n default --as=new-hire --as-group=payments-dev)" = no ]
+
+solutions:
+  - title: openssl, a CSR object, kubectl config
+    script: |
+      cd /home/candidate
+      openssl req -new -newkey rsa:2048 -nodes -keyout nadia.key -subj "/CN=nadia/O=payments-dev" -out nadia.csr
+      kubectl apply -f - <<EOF
+      apiVersion: certificates.k8s.io/v1
+      kind: CertificateSigningRequest
+      metadata:
+        name: nadia
+      spec:
+        request: $(base64 -w0 < nadia.csr)
+        signerName: kubernetes.io/kube-apiserver-client
+        expirationSeconds: 86400
+        usages: ["client auth"]
+      EOF
+      kubectl certificate approve nadia
+      until [ -n "$(kubectl get csr nadia -o jsonpath='{.status.certificate}')" ]; do sleep 1; done
+      kubectl get csr nadia -o jsonpath='{.status.certificate}' | base64 -d > nadia.crt
+      kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ca.crt
+      SERVER=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+      kubectl --kubeconfig nadia.kubeconfig config set-cluster larkspur --server "$SERVER" --certificate-authority ca.crt --embed-certs
+      kubectl --kubeconfig nadia.kubeconfig config set-credentials nadia --client-certificate nadia.crt --client-key nadia.key --embed-certs
+      kubectl --kubeconfig nadia.kubeconfig config set-context nadia --cluster larkspur --user nadia --namespace payments
+      kubectl --kubeconfig nadia.kubeconfig config use-context nadia
+      kubectl -n payments create role pod-reader --verb get,list,watch --resource pods,pods/log
+      kubectl -n payments create rolebinding payments-dev-pod-reader --role pod-reader --group payments-dev
+  - title: An EC key, a ClusterRole bound in one namespace, a hand-written kubeconfig
+    script: |
+      cd /home/candidate
+      openssl ecparam -name prime256v1 -genkey -noout -out nadia.key
+      openssl req -new -key nadia.key -subj "/O=payments-dev/CN=nadia" -out nadia.csr
+      cat <<EOF | kubectl create -f -
+      apiVersion: certificates.k8s.io/v1
+      kind: CertificateSigningRequest
+      metadata:
+        name: nadia-workshop
+      spec:
+        request: $(base64 -w0 < nadia.csr)
+        signerName: kubernetes.io/kube-apiserver-client
+        expirationSeconds: 3600
+        usages: ["digital signature", "client auth"]
+      EOF
+      kubectl certificate approve nadia-workshop
+      until [ -n "$(kubectl get csr nadia-workshop -o jsonpath='{.status.certificate}')" ]; do sleep 1; done
+      cat > nadia.kubeconfig <<EOF
+      apiVersion: v1
+      kind: Config
+      clusters:
+        - name: larkspur
+          cluster:
+            server: $(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+            certificate-authority-data: $(kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')
+      users:
+        - name: nadia
+          user:
+            client-certificate-data: $(kubectl get csr nadia-workshop -o jsonpath='{.status.certificate}')
+            client-key-data: $(base64 -w0 < nadia.key)
+      contexts:
+        - name: nadia
+          context: { cluster: larkspur, user: nadia, namespace: payments }
+      current-context: nadia
+      EOF
+      kubectl create clusterrole pod-and-log-reader --verb get,list,watch --resource pods,pods/log
+      kubectl -n payments create rolebinding payments-dev-pods --clusterrole pod-and-log-reader --group payments-dev
+
+wrong:
+  - title: No expiration requested, so the signer's default of a year applies
+    fails: one-day
+    script: |
+      cd /home/candidate
+      openssl req -new -newkey rsa:2048 -nodes -keyout nadia.key -subj "/CN=nadia/O=payments-dev" -out nadia.csr
+      kubectl apply -f - <<EOF
+      apiVersion: certificates.k8s.io/v1
+      kind: CertificateSigningRequest
+      metadata:
+        name: nadia
+      spec:
+        request: $(base64 -w0 < nadia.csr)
+        signerName: kubernetes.io/kube-apiserver-client
+        usages: ["client auth"]
+      EOF
+      kubectl certificate approve nadia
+      until [ -n "$(kubectl get csr nadia -o jsonpath='{.status.certificate}')" ]; do sleep 1; done
+      kubectl get csr nadia -o jsonpath='{.status.certificate}' | base64 -d > nadia.crt
+      kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ca.crt
+      kubectl --kubeconfig nadia.kubeconfig config set-cluster larkspur --server "$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')" --certificate-authority ca.crt --embed-certs
+      kubectl --kubeconfig nadia.kubeconfig config set-credentials nadia --client-certificate nadia.crt --client-key nadia.key --embed-certs
+      kubectl --kubeconfig nadia.kubeconfig config set-context nadia --cluster larkspur --user nadia
+      kubectl --kubeconfig nadia.kubeconfig config use-context nadia
+  - title: The kubeconfig only points at the certificate files
+    fails: self-contained
+    script: |
+      cd /home/candidate
+      openssl req -new -newkey rsa:2048 -nodes -keyout nadia.key -subj "/CN=nadia/O=payments-dev" -out nadia.csr
+      kubectl apply -f - <<EOF
+      apiVersion: certificates.k8s.io/v1
+      kind: CertificateSigningRequest
+      metadata:
+        name: nadia
+      spec:
+        request: $(base64 -w0 < nadia.csr)
+        signerName: kubernetes.io/kube-apiserver-client
+        expirationSeconds: 86400
+        usages: ["client auth"]
+      EOF
+      kubectl certificate approve nadia
+      until [ -n "$(kubectl get csr nadia -o jsonpath='{.status.certificate}')" ]; do sleep 1; done
+      kubectl get csr nadia -o jsonpath='{.status.certificate}' | base64 -d > nadia.crt
+      kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ca.crt
+      kubectl --kubeconfig nadia.kubeconfig config set-cluster larkspur --server "$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')" --certificate-authority /home/candidate/ca.crt
+      kubectl --kubeconfig nadia.kubeconfig config set-credentials nadia --client-certificate /home/candidate/nadia.crt --client-key /home/candidate/nadia.key
+      kubectl --kubeconfig nadia.kubeconfig config set-context nadia --cluster larkspur --user nadia
+      kubectl --kubeconfig nadia.kubeconfig config use-context nadia
+  - title: The built-in admin role bound for the group in payments
+    fails: nothing-more
+    script: |
+      kubectl -n payments create rolebinding payments-dev-admin --clusterrole admin --group payments-dev

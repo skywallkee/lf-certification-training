@@ -1,0 +1,186 @@
+id: cks-restrict-api-access-answered-strangers
+title: "The API that answered strangers"
+summary: "Anonymous callers can read the cluster through old bindings, every API path answers them, and a stolen kubelet credential can relabel any node. Limit anonymous access to the health checks, remove the bindings, and bring back NodeRestriction."
+lessons: [cks-restricting-access-to-the-api-server, cks-revising-authentication, cks-revising-authorization]
+competencies:
+  - cks/cluster-hardening/restrict-access-kubernetes-api
+type: fix
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Authenticating (anonymous requests, AuthenticationConfiguration)"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/authentication/#anonymous-requests
+  - title: "Kubernetes docs: Admission controllers (NodeRestriction)"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/#noderestriction
+  - title: "Kubernetes docs: Controlling Access to the Kubernetes API"
+    url: https://kubernetes.io/docs/concepts/security/controlling-access/
+
+scenario: |
+  A scan of Larkspur Outfitters' cluster from the office network listed every Pod and ConfigMap without a single
+  credential. The API server answers anonymous callers on every path, someone granted unauthenticated users
+  rights "for a dashboard", and while investigating the scanner team noticed that the kubelet credential of
+  `node01` (`/etc/kubernetes/kubelet.conf` on that node) can change other nodes. The API server is reachable from
+  the workstation at `https://k8s:6443`. Reach the nodes with `ssh controlplane` and `ssh node01`; `sudo` works
+  there.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata: { name: storefront-config, namespace: shop }
+  data: { payment-gateway: "https://pay.larkspur.example" }
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRoleBinding
+  metadata: { name: "system:anonymous-metrics" }
+  roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: view }
+  subjects:
+    - { apiGroup: rbac.authorization.k8s.io, kind: User, name: "system:anonymous" }
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata: { name: public-dashboard, namespace: shop }
+  roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: edit }
+  subjects:
+    - { apiGroup: rbac.authorization.k8s.io, kind: Group, name: "system:unauthenticated" }
+
+setup: |
+  # Admission without NodeRestriction; kubeadm's manifest has it as the only enabled plugin.
+  ssh controlplane 'sed -i "s#--enable-admission-plugins=NodeRestriction#--enable-admission-plugins=DefaultStorageClass#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  sleep 5
+  timeout 150 sh -c 'until ssh controlplane "ps -ef | grep -q [D]efaultStorageClass" && kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+  timeout 60 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 2; done'
+
+tasks:
+  - id: anonymous
+    title: Strangers get the health checks only
+    weight: 55
+    goal: |
+      Requests without credentials must get `401` on every path of the API server except the health checks
+      `/livez`, `/readyz` and `/healthz`, which must keep answering them (load balancers and the API server's
+      own probes rely on them). No RoleBinding or ClusterRoleBinding may grant anything to `system:anonymous` or
+      `system:unauthenticated`, apart from Kubernetes' own `system:public-info-viewer` and kubeadm's
+      `kubeadm:bootstrap-signer-clusterinfo` (in `kube-public`, which joining nodes need).
+    hints:
+      - "Test from the workstation: `curl -sk -o /dev/null -w '%{http_code}\\n' https://k8s:6443/api/v1/namespaces/shop/configmaps`. Find the bindings with `kubectl get clusterrolebindings,rolebindings -A -o wide | grep -E 'system:(anonymous|unauthenticated)'`; a name that starts with `system:` is not proof that Kubernetes made it."
+      - "`--anonymous-auth=false` also turns away the kubelet's liveness probe of the API server, which then restarts forever. An AuthenticationConfiguration file can allow anonymous requests on a few paths only."
+      - "`apiVersion: apiserver.config.k8s.io/v1`, `kind: AuthenticationConfiguration`, `anonymous: {enabled: true, conditions: [{path: /livez}, {path: /readyz}, {path: /healthz}]}`; flag `--authentication-config=<file>`, mounted into the API server's Pod. See 'Anonymous access, restricted' in the lesson."
+    checks:
+      - id: anonymous-401
+        description: Anonymous requests to /version, /api and a ConfigMap get 401
+        wait: 120s
+        script: |
+          for p in /version /api /api/v1/namespaces/shop/configmaps/storefront-config; do
+            code=$(curl -sk -m 5 -o /dev/null -w '%{http_code}' "https://k8s:6443$p")
+            [ "$code" = 401 ] || { echo "anonymous GET $p answered $code"; exit 1; }
+          done
+      - id: health-open
+        description: Anonymous /livez, /readyz and /healthz still answer 200
+        wait: 120s
+        script: |
+          for p in /livez /readyz /healthz; do
+            code=$(curl -sk -m 5 -o /dev/null -w '%{http_code}' "https://k8s:6443$p")
+            [ "$code" = 200 ] || { echo "anonymous GET $p answered $code"; exit 1; }
+          done
+      - id: no-anonymous-bindings
+        description: No binding but system:public-info-viewer and kubeadm's cluster-info binding names system:anonymous or system:unauthenticated
+        script: |
+          left=$(kubectl get clusterrolebindings,rolebindings -A -o json | jq -r '
+            .items[] | select(.metadata.name != "system:public-info-viewer" and .metadata.name != "kubeadm:bootstrap-signer-clusterinfo")
+            | select(any(.subjects[]?; .name == "system:anonymous" or .name == "system:unauthenticated"))
+            | "\(.kind) \(.metadata.namespace // "-")/\(.metadata.name)"')
+          [ -z "$left" ] || { echo "still bound: $left"; exit 1; }
+      - id: api-stable
+        guard: true
+        description: The API server runs steadily
+        failMessage: The API server keeps restarting. Did its own liveness probe lose access to /livez?
+        script: |
+          kubectl get --raw /readyz >/dev/null
+          r=$(ssh controlplane "crictl ps --name kube-apiserver -o json" | jq '[.containers[] | select(.state == "CONTAINER_RUNNING")] | length')
+          [ "$r" = 1 ]
+          sleep 20
+          [ "$(ssh controlplane "crictl ps --name kube-apiserver -q" | wc -l)" = 1 ]
+          kubectl get --raw /livez >/dev/null
+
+  - id: noderestriction
+    title: A kubelet changes only its own node
+    weight: 45
+    goal: |
+      With `node01`'s kubelet credential, it must no longer be possible to change the Node `controlplane`, nor to
+      give `node01` a label with the prefix `node-restriction.kubernetes.io/`. The kubelet must keep updating its
+      own Node, so `node01` stays `Ready`.
+    hints:
+      - "Try it on `node01`: `sudo kubectl --kubeconfig /etc/kubernetes/kubelet.conf label node controlplane test=1 --dry-run=server`."
+      - "The Node authorizer lets kubelets write Node objects; the admission plugin `NodeRestriction` limits each one to its own. Which plugins does `--enable-admission-plugins` list now?"
+      - "Put `NodeRestriction` back into `--enable-admission-plugins` in `/etc/kubernetes/manifests/kube-apiserver.yaml` (keep the other plugin if you like) and wait for the restart."
+    checks:
+      - id: other-node-refused
+        description: node01's kubelet credential cannot label controlplane or set node-restriction labels on node01
+        wait: 120s
+        script: |
+          if ssh node01 'kubectl --kubeconfig /etc/kubernetes/kubelet.conf label node controlplane lab-probe=1 --overwrite --dry-run=server' >/dev/null 2>&1; then
+            echo "node01's kubelet may label controlplane"; exit 1
+          fi
+          if ssh node01 'kubectl --kubeconfig /etc/kubernetes/kubelet.conf label node node01 node-restriction.kubernetes.io/lab-probe=1 --overwrite --dry-run=server' >/dev/null 2>&1; then
+            echo "node01's kubelet may set a node-restriction.kubernetes.io/ label"; exit 1
+          fi
+      - id: node01-ready
+        guard: true
+        description: node01 stays Ready
+        wait: 90s
+        failMessage: node01 is not Ready. Its kubelet must still be allowed to update its own Node.
+        script: |
+          [ "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+          ssh node01 'kubectl --kubeconfig /etc/kubernetes/kubelet.conf label node node01 lab-own=1 --overwrite --dry-run=server' >/dev/null
+
+solutions:
+  - title: AuthenticationConfiguration, bindings deleted, NodeRestriction back
+    script: |
+      kubectl delete clusterrolebinding system:anonymous-metrics
+      kubectl -n shop delete rolebinding public-dashboard
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      mkdir -p /etc/kubernetes/authn
+      cat > /etc/kubernetes/authn/config.yaml <<'YAML'
+      apiVersion: apiserver.config.k8s.io/v1
+      kind: AuthenticationConfiguration
+      anonymous:
+        enabled: true
+        conditions:
+          - path: /livez
+          - path: /readyz
+          - path: /healthz
+      YAML
+      f=/etc/kubernetes/manifests/kube-apiserver.yaml
+      cp $f /root/kube-apiserver.yaml.bak
+      sed -e 's#--enable-admission-plugins=DefaultStorageClass#--enable-admission-plugins=NodeRestriction#' \
+          -e 's#^    - --authorization-mode=#    - --authentication-config=/etc/kubernetes/authn/config.yaml\n&#' \
+          -e 's#^    volumeMounts:#&\n    - { mountPath: /etc/kubernetes/authn, name: authn, readOnly: true }#' \
+          -e 's#^  volumes:#&\n  - { hostPath: { path: /etc/kubernetes/authn, type: DirectoryOrCreate }, name: authn }#' \
+          /root/kube-apiserver.yaml.bak > $f
+      SH
+
+wrong:
+  - title: Bindings deleted, every path still open to anonymous callers
+    fails: anonymous-401
+    script: |
+      kubectl delete clusterrolebinding system:anonymous-metrics
+      kubectl -n shop delete rolebinding public-dashboard
+      ssh controlplane 'sudo sed -i "s#--enable-admission-plugins=DefaultStorageClass#--enable-admission-plugins=NodeRestriction#" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  - title: The binding with the system-looking name left in place
+    fails: no-anonymous-bindings
+    script: |
+      kubectl -n shop delete rolebinding public-dashboard
+  - title: NodeRestriction still off
+    fails: other-node-refused
+    script: |
+      kubectl delete clusterrolebinding system:anonymous-metrics

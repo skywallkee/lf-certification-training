@@ -1,0 +1,141 @@
+id: cks-etcd-https-for-the-practice-member
+title: "HTTPS for the practice etcd"
+summary: "The practice etcd still talks plain HTTP. Move its client port to HTTPS with the certificate the team signed, keep its data, and turn away clients that only speak older TLS versions."
+lessons: [cks-etcd-transport-security-with-https]
+competencies:
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+type: fix
+level: 2
+minutes: 15
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+    version: latest
+docs:
+  - title: "etcd docs: Transport security model"
+    url: https://etcd.io/docs/v3.6/op-guide/security/
+  - title: "etcd docs: Configuration options"
+    url: https://etcd.io/docs/v3.6/op-guide/configuration/
+
+scenario: |
+  Larkspur Outfitters' practice etcd on `controlplane` (member `lab`, data in `/var/lib/etcd-lab`) runs as a
+  plain process that somebody started by hand, and anyone on the node can read it over plain HTTP on port 12379.
+  The certificates for it are ready in `/etc/etcd-lab/pki`: the CA (`ca.crt`), the server pair (`server.crt`,
+  `server.key`) and a client pair. The team wants the same member, with the same data, behind TLS. Reach the node
+  with `ssh controlplane`; `sudo` works there.
+
+setup: |
+  ssh controlplane 'sh -s' <<'SH'
+  set -e
+  install -d -m 700 /etc/etcd-lab/pki /var/lib/etcd-lab
+  cd /etc/etcd-lab/pki
+  openssl genrsa -out ca.key 4096 2>/dev/null
+  openssl req -x509 -new -key ca.key -sha256 -days 3650 -subj "/CN=larkspur-etcd-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out ca.crt
+  for n in server client; do
+    openssl genrsa -out $n.key 2048 2>/dev/null
+    cn=etcd-lab; eku=serverAuth,clientAuth; san="subjectAltName=DNS:localhost,DNS:controlplane,IP:127.0.0.1"
+    [ $n = client ] && { cn=etcd-client; eku=clientAuth; san="subjectKeyIdentifier=hash"; }
+    openssl req -new -key $n.key -subj "/CN=$cn" -out $n.csr
+    printf 'basicConstraints = CA:FALSE\nextendedKeyUsage = %s\n%s\n' "$eku" "$san" > $n.ext
+    openssl x509 -req -in $n.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -sha256 -extfile $n.ext -out $n.crt 2>/dev/null
+    rm $n.csr $n.ext
+  done
+  chmod 600 *.key
+  nohup etcd --name lab --data-dir /var/lib/etcd-lab \
+    --listen-client-urls http://127.0.0.1:12379 --advertise-client-urls http://127.0.0.1:12379 \
+    --listen-peer-urls http://127.0.0.1:12380 --initial-advertise-peer-urls http://127.0.0.1:12380 \
+    --initial-cluster lab=http://127.0.0.1:12380 --initial-cluster-state new < /dev/null > /tmp/etcd-lab.log 2>&1 &
+  for i in $(seq 1 30); do etcdctl --endpoints http://127.0.0.1:12379 endpoint health >/dev/null 2>&1 && break; sleep 1; done
+  etcdctl --endpoints http://127.0.0.1:12379 put /larkspur/opening-hours 9-18 >/dev/null
+  SH
+
+tasks:
+  - id: https
+    title: TLS on the client port
+    weight: 60
+    goal: |
+      The practice member `lab` must serve clients on `https://127.0.0.1:12379` only, presenting `server.crt`,
+      and keep running after you log out. It keeps its data: the key `/larkspur/opening-hours` (value `9-18`) must
+      still be there.
+    hints:
+      - "etcd reads its flags once, at start. Stop the running member first; its data stays in the data directory."
+      - "The client URLs become `https://`, and two flags name the certificate and key etcd presents. See 'Switch the practice etcd to HTTPS' in the lesson."
+      - "`sudo pkill -f '[e]tcd --name lab'`, then start it again with the same `--name` and `--data-dir`, `https://` client URLs, `--cert-file` and `--key-file`, under `nohup ... &` or `systemd-run`. Test: `etcdctl --endpoints https://127.0.0.1:12379 --cacert /etc/etcd-lab/pki/ca.crt get /larkspur/opening-hours`."
+    checks:
+      - id: serves-https
+        description: The member answers over HTTPS with the lab's server certificate and still holds its key
+        failMessage: Nothing answers over HTTPS on 127.0.0.1:12379 with the certificate from /etc/etcd-lab/pki, or the key /larkspur/opening-hours is gone.
+        wait: 30s
+        script: |
+          [ "$(ssh controlplane 'etcdctl --endpoints https://127.0.0.1:12379 --cacert /etc/etcd-lab/pki/ca.crt get /larkspur/opening-hours --print-value-only')" = 9-18 ]
+          served=$(ssh controlplane 'echo | openssl s_client -connect 127.0.0.1:12379 -CAfile /etc/etcd-lab/pki/ca.crt 2>/dev/null | openssl x509 -noout -fingerprint -sha256')
+          [ "$served" = "$(ssh controlplane 'openssl x509 -in /etc/etcd-lab/pki/server.crt -noout -fingerprint -sha256')" ]
+      - id: no-plain-http
+        description: Plain HTTP gets no data from port 12379
+        failMessage: The practice member still answers plain HTTP on 127.0.0.1:12379.
+        script: |
+          [ "$(ssh controlplane 'curl -s -m 3 http://127.0.0.1:12379/version || true' | grep -c etcdserver || true)" = 0 ]
+          ssh controlplane 'curl -s -m 3 --cacert /etc/etcd-lab/pki/ca.crt https://127.0.0.1:12379/version' | grep -q etcdserver
+
+  - id: tls13
+    title: Nothing older than TLS 1.3
+    weight: 40
+    goal: |
+      The practice member must refuse clients that offer only TLS 1.2 or older, and accept TLS 1.3.
+    hints:
+      - "etcd has a flag for the lowest TLS version it accepts. The etcd docs list it under the security flags."
+      - "`--tls-min-version` takes the values `TLS1.2` and `TLS1.3`. With TLS 1.3 you must not also pin `--cipher-suites`."
+      - "Test both sides: `curl --cacert ca.crt --tls-max 1.2 https://127.0.0.1:12379/version` must fail, the same with `--tlsv1.3` must answer."
+    checks:
+      - id: refuses-tls12
+        description: The member refuses TLS 1.2 and answers TLS 1.3
+        failMessage: The practice member still accepts TLS 1.2 clients, or does not answer TLS 1.3 clients.
+        wait: 30s
+        script: |
+          [ "$(ssh controlplane 'curl -s -m 3 --cacert /etc/etcd-lab/pki/ca.crt --tls-max 1.2 https://127.0.0.1:12379/version >/dev/null && echo accepted || echo refused')" = refused ]
+          ssh controlplane 'curl -s -m 3 --cacert /etc/etcd-lab/pki/ca.crt --tlsv1.3 https://127.0.0.1:12379/version' | grep -q etcdserver
+
+solutions:
+  - title: Restart by hand with nohup
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      pkill -f '[e]tcd --name lab'
+      while pgrep -f '[e]tcd --name lab' >/dev/null; do sleep 1; done
+      nohup etcd --name lab --data-dir /var/lib/etcd-lab \
+        --listen-client-urls https://127.0.0.1:12379 --advertise-client-urls https://127.0.0.1:12379 \
+        --listen-peer-urls http://127.0.0.1:12380 --initial-advertise-peer-urls http://127.0.0.1:12380 \
+        --initial-cluster lab=http://127.0.0.1:12380 \
+        --cert-file /etc/etcd-lab/pki/server.crt --key-file /etc/etcd-lab/pki/server.key \
+        --tls-min-version TLS1.3 < /dev/null > /tmp/etcd-lab.log 2>&1 &
+      SH
+  - title: A transient systemd unit with the flags as environment variables
+    script: |
+      ssh controlplane "sudo pkill -f '[e]tcd --name lab'; sleep 3"
+      ssh controlplane 'sudo systemd-run --unit etcd-lab -E ETCD_NAME=lab -E ETCD_DATA_DIR=/var/lib/etcd-lab -E ETCD_LISTEN_CLIENT_URLS=https://127.0.0.1:12379 -E ETCD_ADVERTISE_CLIENT_URLS=https://127.0.0.1:12379 -E ETCD_LISTEN_PEER_URLS=http://127.0.0.1:12380 -E ETCD_INITIAL_ADVERTISE_PEER_URLS=http://127.0.0.1:12380 -E ETCD_INITIAL_CLUSTER=lab=http://127.0.0.1:12380 -E ETCD_CERT_FILE=/etc/etcd-lab/pki/server.crt -E ETCD_KEY_FILE=/etc/etcd-lab/pki/server.key -E ETCD_TLS_MIN_VERSION=TLS1.3 /usr/local/bin/etcd'
+
+wrong:
+  - title: HTTPS on a fresh data directory
+    fails: serves-https
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      pkill -f '[e]tcd --name lab'; sleep 3
+      nohup etcd --name lab --data-dir /var/lib/etcd-lab-tls \
+        --listen-client-urls https://127.0.0.1:12379 --advertise-client-urls https://127.0.0.1:12379 \
+        --listen-peer-urls http://127.0.0.1:12380 --initial-advertise-peer-urls http://127.0.0.1:12380 \
+        --initial-cluster lab=http://127.0.0.1:12380 \
+        --cert-file /etc/etcd-lab/pki/server.crt --key-file /etc/etcd-lab/pki/server.key \
+        --tls-min-version TLS1.3 < /dev/null > /tmp/etcd-lab.log 2>&1 &
+      SH
+  - title: HTTPS without a minimum TLS version
+    fails: refuses-tls12
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      pkill -f '[e]tcd --name lab'; sleep 3
+      nohup etcd --name lab --data-dir /var/lib/etcd-lab \
+        --listen-client-urls https://127.0.0.1:12379 --advertise-client-urls https://127.0.0.1:12379 \
+        --listen-peer-urls http://127.0.0.1:12380 --initial-advertise-peer-urls http://127.0.0.1:12380 \
+        --initial-cluster lab=http://127.0.0.1:12380 \
+        --cert-file /etc/etcd-lab/pki/server.crt --key-file /etc/etcd-lab/pki/server.key < /dev/null > /tmp/etcd-lab.log 2>&1 &
+      SH

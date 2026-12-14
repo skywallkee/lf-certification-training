@@ -1,0 +1,151 @@
+id: cks-upgrade-control-plane-keeps-its-hardening
+title: "An upgrade that keeps its hardening"
+summary: "The control plane must go from v1.36 to v1.37.0 for a security fix, but two CIS settings exist only as hand edits in the static Pod manifests, and kubeadm rewrites those files on upgrade. Upgrade controlplane and keep both settings, now and for the next upgrade."
+lessons: [cks-upgrade-control-plane-node, cks-upgrading-kubeadm-clusters, cks-setup-environment-for-upgrading-clusters, cks-version-skew-policy]
+competencies:
+  - cks/cluster-hardening/upgrade-kubernetes-avoid-vulnerabilities
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+type: build
+level: 3
+minutes: 35
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Upgrading kubeadm clusters"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-upgrade/
+  - title: "Kubernetes docs: Reconfiguring a kubeadm cluster"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-reconfigure/
+  - title: "Kubernetes docs: kubeadm Configuration (v1beta4)"
+    url: https://kubernetes.io/docs/reference/config-api/kubeadm-config.v1beta4/
+
+scenario: |
+  Larkspur Outfitters runs Kubernetes v1.36 and a security fix ships in `v1.37.0`. Tonight only `controlplane`
+  is upgraded; `node01` follows next week. Last month the CIS findings 1.2.15 and 1.3.1 were fixed by hand on
+  `controlplane`: `--profiling=false` in the API server's manifest and `--terminated-pod-gc-threshold=10` in the
+  controller manager's. The packages come from a local apt repository with one folder per minor version;
+  `/etc/apt/sources.list.d/kubernetes.list` points at the v1.36 folder. The new images are on the node, and
+  `kubeadm`, `kubelet` and `kubectl` are held packages.
+
+  The nodes of this lab are containers, so `kubeadm upgrade plan` and `kubeadm upgrade apply` need the extra flag
+  `--ignore-preflight-errors=SystemVerification` here.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: storefront, namespace: shop }
+  spec:
+    replicas: 2
+    selector: { matchLabels: { app: storefront } }
+    template:
+      metadata: { labels: { app: storefront } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: app, image: "nginx:1.29-alpine" }]
+
+setup: |
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  ssh controlplane 'sh -s' <<'SH'
+  set -e
+  m=/etc/kubernetes/manifests
+  sed -i 's#^    - kube-apiserver$#&\n    - --profiling=false#' $m/kube-apiserver.yaml
+  sed -i 's#^    - kube-controller-manager$#&\n    - --terminated-pod-gc-threshold=10#' $m/kube-controller-manager.yaml
+  SH
+  sleep 10
+  timeout 150 sh -c 'until ssh controlplane "ps -ef | grep -q [t]erminated-pod-gc-threshold=10" && ssh controlplane "ps -ef | grep [k]ube-apiserver | grep -q profiling=false" && kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+
+tasks:
+  - id: upgrade
+    title: controlplane on v1.37.0
+    weight: 50
+    goal: |
+      Upgrade `controlplane` to `v1.37.0` with kubeadm: its control plane components, and its kubelet and
+      kubectl. It must end `Ready` and not cordoned. Leave `node01` on v1.36.
+    hints:
+      - "New kubeadm first, then `kubeadm upgrade apply`, then drain, new kubelet and kubectl, restart, uncordon. See 'The walkthrough' in the lesson."
+      - "Point the apt source at the v1.37 folder, `apt-get update`, and install `kubeadm=1.37.0-1.1` (unhold it first, or `--allow-change-held-packages`)."
+      - "`sudo kubeadm upgrade apply v1.37.0 --ignore-preflight-errors=SystemVerification`, then `kubelet=1.37.0-1.1 kubectl=1.37.0-1.1`, `systemctl daemon-reload && systemctl restart kubelet`."
+    checks:
+      - id: control-plane-upgraded
+        description: The API server, controller manager and scheduler run v1.37.0
+        wait: 90s
+        script: |
+          [ "$(kubectl version -o json | jq -r '.serverVersion.gitVersion')" = v1.37.0 ]
+          for component in kube-apiserver kube-controller-manager kube-scheduler; do
+            kubectl -n kube-system get pod "$component-controlplane" -o jsonpath='{.spec.containers[0].image} {.status.phase}' | grep -Eq ':v1\.37\.0 Running$' \
+              || { echo "$component does not run v1.37.0"; exit 1; }
+          done
+      - id: controlplane-kubelet
+        description: controlplane's kubelet runs v1.37.0, the node is Ready and open, node01 still on v1.36
+        wait: 90s
+        script: |
+          [ "$(kubectl get node controlplane -o json | jq -c '[.status.nodeInfo.kubeletVersion, (.status.conditions[] | select(.type == "Ready") | .status), (.spec.unschedulable // false)]')" = '["v1.37.0","True",false]' ] \
+            || { echo "controlplane's kubelet is not v1.37.0, or the node is not Ready, or it is cordoned"; exit 1; }
+          kubectl get node node01 -o jsonpath='{.status.nodeInfo.kubeletVersion}' | grep -q '^v1\.36\.' || { echo "node01 is no longer on v1.36"; exit 1; }
+
+  - id: hardening
+    title: The two settings survive
+    weight: 50
+    goal: |
+      After the upgrade the API server must still run with `--profiling=false` and the controller manager with
+      `--terminated-pod-gc-threshold=10`, and both settings must be in kubeadm's stored cluster configuration, so
+      that the next `kubeadm upgrade` keeps them too.
+    hints:
+      - "Make a backup of the manifests first and compare after `kubeadm upgrade apply`: kubeadm writes the static Pod manifests from the ClusterConfiguration in the ConfigMap `kubeadm-config` in `kube-system`."
+      - "Put the flags into that ConfigMap before you apply the upgrade. In `kubeadm.k8s.io/v1beta4`, `apiServer.extraArgs` and `controllerManager.extraArgs` are lists of `{name, value}` pairs, without the leading dashes."
+      - "`kubectl -n kube-system edit configmap kubeadm-config`: under `apiServer:` add `extraArgs: [{name: profiling, value: \"false\"}]`, and a `controllerManager:` key with `extraArgs: [{name: terminated-pod-gc-threshold, value: \"10\"}]`."
+    checks:
+      - id: flags-running
+        description: The running API server and controller manager have the two flags
+        wait: 90s
+        script: |
+          ssh controlplane "ps -ef | grep -o '[k]ube-apiserver .*'" | tr ' ' '\n' | grep -qx -- '--profiling=false' \
+            || { echo "the API server runs without --profiling=false"; exit 1; }
+          ssh controlplane "ps -ef | grep -o '[k]ube-controller-manager .*'" | tr ' ' '\n' | grep -qx -- '--terminated-pod-gc-threshold=10' \
+            || { echo "the controller manager runs without --terminated-pod-gc-threshold=10"; exit 1; }
+      - id: flags-stored
+        description: kubeadm-config holds both settings
+        script: |
+          cc=$(kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}')
+          echo "$cc" | awk '/^apiServer:/{s=1;next} /^[^ ]/{s=0} s' | grep -A1 -E 'name: *"?profiling"?$' | grep -Eq 'value: *"?false"?$' \
+            || { echo "kubeadm-config has no apiServer extraArg profiling=false"; exit 1; }
+          echo "$cc" | awk '/^controllerManager:/{s=1;next} /^[^ ]/{s=0} s' | grep -A1 -E 'name: *"?terminated-pod-gc-threshold"?$' | grep -Eq 'value: *"?10"?$' \
+            || { echo "kubeadm-config has no controllerManager extraArg terminated-pod-gc-threshold=10"; exit 1; }
+
+solutions:
+  - title: The settings into kubeadm-config first, then the upgrade
+    script: |
+      kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > /tmp/cc.yaml
+      sed -i -e '/^apiServer:/a\  extraArgs:\n  - name: profiling\n    value: "false"' -e '/^controllerManager:/d' /tmp/cc.yaml
+      printf 'controllerManager:\n  extraArgs:\n  - name: terminated-pod-gc-threshold\n    value: "10"\n' >> /tmp/cc.yaml
+      kubectl -n kube-system create configmap kubeadm-config --from-file=ClusterConfiguration=/tmp/cc.yaml --dry-run=client -o yaml | kubectl apply -f -
+      ssh controlplane 'sudo sed -i "s#/v1.36/#/v1.37/#" /etc/apt/sources.list.d/kubernetes.list && sudo apt-get update && sudo apt-get install -y --allow-change-held-packages kubeadm=1.37.0-1.1'
+      ssh controlplane 'sudo kubeadm upgrade plan --ignore-preflight-errors=SystemVerification'
+      # kubeadm's health check Job can miss its one minute on a busy machine: try again.
+      timeout 420 sh -c "until ssh controlplane 'sudo kubeadm upgrade apply v1.37.0 -y --ignore-preflight-errors=SystemVerification'; do sleep 10; done"
+      kubectl drain controlplane --ignore-daemonsets --delete-emptydir-data --timeout=180s
+      ssh controlplane 'sudo apt-get install -y --allow-change-held-packages kubelet=1.37.0-1.1 kubectl=1.37.0-1.1 && sudo systemctl daemon-reload && sudo systemctl restart kubelet'
+      timeout 300 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+      timeout 120 sh -c 'until kubectl uncordon controlplane; do sleep 5; done'
+
+wrong:
+  - title: Upgraded without telling kubeadm about the hand edits
+    fails: flags-running
+    script: |
+      ssh controlplane 'sudo sed -i "s#/v1.36/#/v1.37/#" /etc/apt/sources.list.d/kubernetes.list && sudo apt-get update && sudo apt-get install -y --allow-change-held-packages kubeadm=1.37.0-1.1'
+      timeout 420 sh -c "until ssh controlplane 'sudo kubeadm upgrade apply v1.37.0 -y --ignore-preflight-errors=SystemVerification'; do sleep 10; done"
+      ssh controlplane 'sudo apt-get install -y --allow-change-held-packages kubelet=1.37.0-1.1 kubectl=1.37.0-1.1 && sudo systemctl daemon-reload && sudo systemctl restart kubelet'
+      timeout 300 sh -c 'until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 3; done'
+  - title: kubeadm-config updated, the upgrade never applied
+    fails: control-plane-upgraded
+    script: |
+      kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > /tmp/cc.yaml
+      sed -i -e '/^apiServer:/a\  extraArgs:\n  - name: profiling\n    value: "false"' -e '/^controllerManager:/d' /tmp/cc.yaml
+      printf 'controllerManager:\n  extraArgs:\n  - name: terminated-pod-gc-threshold\n    value: "10"\n' >> /tmp/cc.yaml
+      kubectl -n kube-system create configmap kubeadm-config --from-file=ClusterConfiguration=/tmp/cc.yaml --dry-run=client -o yaml | kubectl apply -f -

@@ -1,0 +1,166 @@
+id: cks-kubelet-security-trusts-everyone
+title: "A kubelet that trusts everyone"
+summary: "node01's kubelet answers anyone: anonymous requests, every authenticated caller, and an unauthenticated read-only port. Close all three doors in its configuration without losing the node."
+lessons: [cks-kubelet-security]
+competencies:
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+  - cks/cluster-hardening/restrict-access-kubernetes-api
+type: fix
+level: 2
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Kubelet authentication/authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/kubelet-authn-authz/
+  - title: "Kubernetes docs: Kubelet Configuration (v1beta1)"
+    url: https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/
+
+scenario: |
+  A contractor "debugged" `node01` at Larkspur Outfitters last week and loosened its kubelet so that a monitoring
+  script could read it without credentials. The script is gone, the settings stayed: the kubelet's API on port
+  10250 lets anyone in and does whatever any caller asks, and its old read-only port is open again. The storefront
+  runs on that node. Reach the nodes with `ssh controlplane` and `ssh node01`; `sudo` works there.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: report-bot
+    namespace: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: storefront }
+    template:
+      metadata:
+        labels: { app: storefront }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: storefront
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  ssh node01 'sh -s' <<'SH'
+  set -e
+  f=/var/lib/kubelet/config.yaml
+  cp $f /root/.kubelet-config.orig
+  sed -i -e '/^  anonymous:/{n;s/enabled: false/enabled: true/}' -e 's/^  mode: Webhook$/  mode: AlwaysAllow/' $f
+  echo 'readOnlyPort: 10255' >> $f
+  systemctl restart kubelet
+  SH
+  ip=$(kubectl get node node01 -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+  timeout 120 sh -c "until curl -s -m 2 http://$ip:10255/healthz | grep -q ok; do sleep 2; done"
+  kubectl wait --for=condition=Ready node/node01 --timeout=120s
+
+tasks:
+  - id: authn
+    title: Nobody anonymous
+    weight: 35
+    goal: |
+      `node01`'s kubelet must turn away requests without credentials on port 10250.
+    hints:
+      - "The kubelet reads `/var/lib/kubelet/config.yaml` at start; its `authentication` section decides who a caller is."
+      - "`authentication.anonymous.enabled: false`, then restart the kubelet. See the lesson's kubelet configuration walk-through."
+      - "Test from the workstation: `curl -sk -o /dev/null -w '%{http_code}' https://node01:10250/pods` must print 401."
+    checks:
+      - id: anonymous-refused
+        description: Anonymous requests get 401
+        failMessage: node01's kubelet still accepts anonymous requests on port 10250.
+        wait: 60s
+        script: |
+          ip=$(kubectl get node node01 -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+          [ "$(curl -sk -m 5 -o /dev/null -w '%{http_code}' "https://$ip:10250/pods")" = 401 ]
+
+  - id: authz
+    title: Callers need permission
+    weight: 35
+    goal: |
+      An authenticated caller without permission on the node, such as the service account `report-bot` in `shop`,
+      must be refused by `node01`'s kubelet. The API server, which reaches the kubelet for logs and `exec`, must
+      still work.
+    hints:
+      - "After authentication comes authorization: the kubelet can either allow everything or ask the API server."
+      - "`authorization.mode: Webhook` makes the kubelet send a SubjectAccessReview to the API server for each request (resource `nodes`, subresources such as `proxy` and `log`)."
+      - "Test: `curl -sk -H \"Authorization: Bearer $(kubectl -n shop create token report-bot)\" https://node01:10250/pods` must print 403 Forbidden, and `kubectl -n shop logs deploy/storefront` must still work."
+    checks:
+      - id: webhook-authz
+        description: report-bot is refused and kubectl logs still works
+        failMessage: node01's kubelet lets report-bot read its pods, or the API server can no longer fetch logs from it.
+        wait: 60s
+        script: |
+          ip=$(kubectl get node node01 -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+          tok=$(kubectl -n shop create token report-bot --duration 10m)
+          [ "$(curl -sk -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $tok" "https://$ip:10250/pods")" = 403 ]
+          kubectl -n shop logs deploy/storefront --tail=1 >/dev/null
+
+  - id: readonly
+    title: No read-only port
+    weight: 30
+    goal: |
+      Nothing may answer on `node01`'s port 10255, and the node stays `Ready` with the storefront running.
+    hints:
+      - "The read-only port serves the kubelet's API over plain HTTP with no authentication at all."
+      - "`readOnlyPort: 0` in the kubelet's configuration (CIS 4.2.4), or remove the line somebody added."
+      - "After the restart: `curl -m 3 http://node01:10255/pods` from the workstation must fail to connect."
+    checks:
+      - id: readonly-closed
+        description: Port 10255 is closed on node01
+        failMessage: Something still answers on node01's read-only port 10255.
+        wait: 60s
+        script: |
+          ip=$(kubectl get node node01 -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+          [ "$(curl -s -m 3 -o /dev/null -w '%{http_code}' "http://$ip:10255/pods" || true)" = 000 ]
+      - id: node-healthy
+        guard: true
+        description: node01 is Ready and the storefront has both Pods
+        failMessage: node01 is not Ready or the storefront lost Pods. Check the kubelet with `systemctl status kubelet` and its journal.
+        wait: 120s
+        script: |
+          [ "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.availableReplicas}')" = 2 ]
+
+solutions:
+  - title: Three edits in the kubelet's file, one restart
+    script: |
+      ssh node01 'sudo sh -s' <<'SH'
+      set -e
+      f=/var/lib/kubelet/config.yaml
+      cp $f /root/kubelet-config.yaml.bak
+      sed -i -e '/^  anonymous:/{n;s/enabled: true/enabled: false/}' -e 's/^  mode: AlwaysAllow$/  mode: Webhook/' -e 's/^readOnlyPort: .*/readOnlyPort: 0/' $f
+      systemctl restart kubelet
+      SH
+  - title: Put back the configuration kubeadm wrote
+    script: |
+      kubectl -n kube-system get cm kubelet-config -o jsonpath='{.data.kubelet}' > kubelet-config.yaml
+      grep -q 'mode: Webhook' kubelet-config.yaml
+      ssh node01 'sudo cp /var/lib/kubelet/config.yaml /root/config.yaml.loose'
+      ssh node01 'sudo tee /var/lib/kubelet/config.yaml >/dev/null' < kubelet-config.yaml
+      ssh node01 'sudo systemctl restart kubelet'
+
+wrong:
+  - title: Anonymous off, authorization left at AlwaysAllow
+    fails: webhook-authz
+    script: |
+      ssh node01 "sudo sed -i -e '/^  anonymous:/{n;s/enabled: true/enabled: false/}' -e 's/^readOnlyPort: .*/readOnlyPort: 0/' /var/lib/kubelet/config.yaml && sudo systemctl restart kubelet"
+  - title: Edited the file but never restarted the kubelet
+    fails: readonly-closed
+    script: |
+      ssh node01 "sudo sed -i -e '/^  anonymous:/{n;s/enabled: true/enabled: false/}' -e 's/^  mode: AlwaysAllow\$/  mode: Webhook/' -e 's/^readOnlyPort: .*/readOnlyPort: 0/' /var/lib/kubelet/config.yaml"

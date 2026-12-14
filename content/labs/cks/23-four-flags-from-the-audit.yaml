@@ -1,0 +1,201 @@
+id: cks-configure-api-server-four-flags
+title: "Four flags from the audit"
+summary: "An audit found four dangerous settings in the API server's manifest: everyone may do everything, admission waves everything through, a static admin token, and the API published on a NodePort. Close all four without breaking the cluster."
+lessons: [cks-configure-api-server]
+competencies:
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+  - cks/cluster-hardening/restrict-access-kubernetes-api
+type: fix
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: kube-apiserver"
+    url: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
+  - title: "Kubernetes docs: Authorization"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/authorization/
+  - title: "Kubernetes docs: Admission Control in Kubernetes"
+    url: https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/
+
+scenario: |
+  An external audit of Larkspur Outfitters' cluster came back this morning. Somebody "simplified" the API
+  server on `controlplane` while debugging a CI job and never cleaned up. The report lists four findings in
+  `/etc/kubernetes/manifests/kube-apiserver.yaml`: authorization that allows everything, an admission plugin
+  that admits everything, a static token file that hands out an admin login, and the API published on a port of
+  every node. The shop keeps running on `node01` meanwhile. Reach the nodes with `ssh controlplane` and
+  `ssh node01`; `sudo` works there.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: { app: storefront }
+    template:
+      metadata:
+        labels: { app: storefront }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: storefront
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  mkdir -p /var/lab
+  tok=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  echo "$tok" > /var/lab/token
+  ssh controlplane "TOK=$tok sh -s" <<'SH'
+  set -e
+  echo "$TOK,ci-admin,ci-admin,system:masters" > /etc/kubernetes/pki/tokens.csv
+  chmod 644 /etc/kubernetes/pki/tokens.csv
+  m=/etc/kubernetes/manifests/kube-apiserver.yaml
+  cp $m /root/.kube-apiserver.orig
+  sed -e 's/--authorization-mode=Node,RBAC/--authorization-mode=AlwaysAllow/' \
+      -e 's/--enable-admission-plugins=NodeRestriction/--enable-admission-plugins=AlwaysAdmit/' \
+      -e 's#^    - kube-apiserver$#    - kube-apiserver\n    - --kubernetes-service-node-port=31000\n    - --token-auth-file=/etc/kubernetes/pki/tokens.csv#' \
+      /root/.kube-apiserver.orig > /tmp/kas.yaml
+  mv /tmp/kas.yaml $m
+  SH
+  timeout 150 sh -c 'until ssh controlplane "ps -ef | grep [k]ube-apiserver | grep -q AlwaysAllow"; do sleep 2; done'
+  timeout 150 sh -c 'until [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 2; done'
+  # The API server makes its own Service a NodePort when it creates it.
+  kubectl delete svc kubernetes -n default --wait=false
+  timeout 120 sh -c 'until [ "$(kubectl get svc kubernetes -o jsonpath={.spec.type} 2>/dev/null)" = NodePort ]; do sleep 2; done'
+  kubectl wait --for=condition=Ready node --all --timeout=120s
+
+tasks:
+  - id: authz
+    title: Authorization that decides
+    weight: 30
+    goal: |
+      The API server must authorize requests with the Node authorizer and RBAC again, as kubeadm sets it up: a
+      Pod's service account in `shop` must not be able to read Secrets in `kube-system`, and kubelets must still be
+      able to read their nodes.
+    hints:
+      - "`--authorization-mode` is a comma-separated list of authorizers, tried in order. One of them says yes to everything."
+      - "kubeadm's value has two authorizers: one only for kubelets, one for everybody's Roles and bindings. See 'Fix a set of insecure flags' in the lesson."
+      - "`--authorization-mode=Node,RBAC`. With RBAC alone, kubelets lose their permissions and the nodes go NotReady within a minute."
+    checks:
+      - id: rbac-decides
+        description: A service account cannot read kube-system's Secrets, and a kubelet can read nodes
+        failMessage: Either an ordinary service account may still read Secrets in kube-system (everything is allowed), or kubelets can no longer read their nodes (the Node authorizer is missing).
+        wait: 120s
+        script: |
+          [ "$(kubectl auth can-i get secrets -n kube-system --as=system:serviceaccount:shop:default)" = no ]
+          [ "$(kubectl auth can-i get nodes/node01 --as=system:node:node01 --as-group=system:nodes --as-group=system:authenticated)" = yes ]
+
+  - id: admission
+    title: Admission that checks
+    weight: 25
+    goal: |
+      The API server must not run the `AlwaysAdmit` plugin, and must run `NodeRestriction`, which limits each
+      kubelet to its own node and Pods.
+    hints:
+      - "Admission plugins are switched on with `--enable-admission-plugins`, a comma-separated list."
+      - "`AlwaysAdmit` is deprecated and does nothing useful; `NodeRestriction` is what kubeadm enables (CIS 1.2.10 and 1.2.14)."
+      - "`--enable-admission-plugins=NodeRestriction`. Check the running process, not the file: `ps -ef | grep -o '[k]ube-apiserver.*' | tr ' ' '\\n' | grep admission`."
+    checks:
+      - id: admission-plugins
+        description: The running API server enables NodeRestriction and not AlwaysAdmit
+        failMessage: The running API server does not enable NodeRestriction, or still enables AlwaysAdmit.
+        wait: 120s
+        script: |
+          plugins=$(ssh controlplane "ps -ef | grep -o '[k]ube-apiserver .*' | tr ' ' '\n' | sed -n 's/^--enable-admission-plugins=//p'")
+          echo ",$plugins," | grep -q ',NodeRestriction,'
+          [ "$(echo ",$plugins," | grep -c ',AlwaysAdmit,' || true)" = 0 ]
+
+  - id: token
+    title: No static admin token
+    weight: 25
+    goal: |
+      The token in the static token file must stop working: nobody may log in with a static token any more.
+    hints:
+      - "A static token file is read by the API server only when a flag names it, and only at start."
+      - "Remove the `--token-auth-file` flag (CIS 1.2.2). Look at the file first: who did it log in, and in which group? See lessons 26 and 27."
+      - "After the API server restarts: `curl -sk -H \"Authorization: Bearer $(sudo cut -d, -f1 /etc/kubernetes/pki/tokens.csv)\" https://127.0.0.1:6443/api` on controlplane must answer 401. Then delete the file."
+    checks:
+      - id: token-dead
+        description: The static token no longer authenticates
+        failMessage: The token from the static token file still logs in to the API server.
+        wait: 120s
+        script: |
+          server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+          [ "$(curl -sk -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(cat /var/lab/token)" "$server/api")" = 401 ]
+
+  - id: nodeport
+    title: The API off the node ports
+    weight: 20
+    goal: |
+      The `kubernetes` Service in `default` must be a plain `ClusterIP` Service again, and the API server must no
+      longer publish itself on a node port.
+    hints:
+      - "One flag makes the API server create its own Service as a NodePort."
+      - "Remove `--kubernetes-service-node-port`. The API server owns the `kubernetes` Service and creates it again when it is missing."
+      - "After the restart, if `kubectl get svc kubernetes` still shows NodePort, `kubectl delete svc kubernetes` and look again a few seconds later."
+    checks:
+      - id: clusterip-again
+        description: The kubernetes Service is ClusterIP and the flag is gone
+        failMessage: The kubernetes Service is not ClusterIP, or the running API server still has --kubernetes-service-node-port.
+        wait: 120s
+        script: |
+          [ "$(kubectl get svc kubernetes -n default -o jsonpath='{.spec.type}')" = ClusterIP ]
+          [ "$(ssh controlplane "ps -ef | grep -o '[k]ube-apiserver .*' | grep -c -- '--kubernetes-service-node-port=[1-9]' || true")" = 0 ]
+      - id: cluster-healthy
+        guard: true
+        description: Both nodes are Ready and the storefront is available
+        failMessage: A node is not Ready or the storefront in shop lost its Pods. Did the API server come back with every authorizer the kubelets need?
+        wait: 120s
+        script: |
+          [ "$(kubectl get nodes -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' | sort -u)" = True ]
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.availableReplicas}')" = 2 ]
+
+solutions:
+  - title: One sed over the manifest, then the Service
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      m=/etc/kubernetes/manifests/kube-apiserver.yaml
+      cp $m /root/kube-apiserver.yaml.bak
+      sed -e 's/--authorization-mode=AlwaysAllow/--authorization-mode=Node,RBAC/' \
+          -e 's/--enable-admission-plugins=AlwaysAdmit/--enable-admission-plugins=NodeRestriction/' \
+          -e '/--kubernetes-service-node-port=/d' -e '/--token-auth-file=/d' /root/kube-apiserver.yaml.bak > /root/kube-apiserver.yaml.new
+      cp /root/kube-apiserver.yaml.new $m
+      rm -f /etc/kubernetes/pki/tokens.csv
+      SH
+      sleep 10
+      timeout 150 sh -c 'until ssh controlplane "ps -ef | grep [k]ube-apiserver | grep -q Node,RBAC" && [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 2; done'
+      [ "$(kubectl get svc kubernetes -o jsonpath='{.spec.type}')" = ClusterIP ] || kubectl delete svc kubernetes
+  - title: Edit the flags one by one with yq-free line edits
+    script: |
+      for e in 's/AlwaysAllow/Node,RBAC/' 's/admission-plugins=AlwaysAdmit/admission-plugins=NodeRestriction/' '/kubernetes-service-node-port/d' '/token-auth-file/d'; do
+        ssh controlplane "sudo sed -i '$e' /etc/kubernetes/manifests/kube-apiserver.yaml"
+      done
+      sleep 15
+      timeout 150 sh -c 'until [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 2; done'
+      kubectl delete svc kubernetes
+      ssh controlplane 'sudo shred -u /etc/kubernetes/pki/tokens.csv'
+
+wrong:
+  - title: Everything fixed except the token file
+    fails: token-dead
+    script: |
+      ssh controlplane "sudo sed -i -e 's/AlwaysAllow/Node,RBAC/' -e 's/admission-plugins=AlwaysAdmit/admission-plugins=NodeRestriction/' -e '/kubernetes-service-node-port/d' /etc/kubernetes/manifests/kube-apiserver.yaml"
+  - title: RBAC without the Node authorizer
+    fails: rbac-decides
+    script: |
+      ssh controlplane "sudo sed -i -e 's/--authorization-mode=AlwaysAllow/--authorization-mode=RBAC/' -e 's/admission-plugins=AlwaysAdmit/admission-plugins=NodeRestriction/' -e '/kubernetes-service-node-port/d' -e '/token-auth-file/d' /etc/kubernetes/manifests/kube-apiserver.yaml"

@@ -1,0 +1,184 @@
+id: cks-kubeadm-troubleshooting-auditing-switched-on
+title: "The night auditing was switched on"
+summary: "A late-night hardening change left the API server down and node01 NotReady. Walk the start chain on both nodes, read the right log at each step, and bring the cluster back with the hardening still in place."
+lessons: [cks-kubeadm-troubleshooting, cks-kubeadm-structure]
+competencies:
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+  - cks/cluster-hardening/restrict-access-kubernetes-api
+type: fix
+level: 3
+minutes: 30
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Troubleshooting kubeadm"
+    url: https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/troubleshooting-kubeadm/
+  - title: "Kubernetes docs: Auditing"
+    url: https://kubernetes.io/docs/tasks/debug/cluster/audit/
+  - title: "Kubernetes docs: Kubelet Configuration (v1beta1)"
+    url: https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/
+
+scenario: |
+  Last night a colleague at Larkspur Outfitters worked through two audit findings before going on leave: "turn
+  on API auditing for Secrets" on `controlplane`, and "point node01's kubelet at the renewed client CA". This
+  morning `kubectl` cannot reach the API server and the storefront Pod on `node01` cannot be inspected. The
+  colleague kept no backups and no notes. Reach the nodes with `ssh controlplane` and `ssh node01`; `sudo`
+  works there, and `crictl` and `journalctl` are installed. Bring everything back without undoing the hardening.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: storefront, namespace: shop }
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: storefront }
+    template:
+      metadata:
+        labels: { app: storefront }
+      spec:
+        terminationGracePeriodSeconds: 1
+        nodeSelector: { kubernetes.io/hostname: node01 }
+        containers:
+          - name: storefront
+            image: nginx:1.29-alpine
+
+setup: |
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  # node01: the "renewed" client CA does not exist.
+  ssh node01 'sed -i "s#clientCAFile: /etc/kubernetes/pki/ca.crt#clientCAFile: /etc/kubernetes/pki/ca-2026.crt#" /var/lib/kubelet/config.yaml && systemctl restart kubelet'
+  # controlplane: an audit policy in an API version that no longer exists, and flags without mounts.
+  ssh controlplane 'sh -s' <<'SH'
+  set -e
+  mkdir -p /etc/kubernetes/audit
+  cat > /etc/kubernetes/audit/policy.yaml <<'YAML'
+  apiVersion: audit.k8s.io/v1beta1
+  kind: Policy
+  omitStages: [RequestReceived]
+  rules:
+    - level: Metadata
+      resources:
+        - group: ""
+          resources: [secrets]
+    - level: None
+  YAML
+  f=/etc/kubernetes/manifests/kube-apiserver.yaml
+  sed -i "s#^    - --authorization-mode=#    - --audit-policy-file=/etc/kubernetes/audit/policy.yaml\n    - --audit-log-path=/var/log/kubernetes/audit/audit.log\n    - --audit-log-maxbackup=3\n&#" $f
+  SH
+  # Wait until the old API server is gone, so that the lab starts broken.
+  timeout 120 sh -c 'while kubectl get --raw /readyz >/dev/null 2>&1; do sleep 2; done'
+
+tasks:
+  - id: apiserver
+    title: The API server, with auditing
+    weight: 55
+    goal: |
+      Bring the API server back with Secrets auditing on: every request on a Secret is recorded at the
+      `Metadata` level in `/var/log/kubernetes/audit/audit.log` on `controlplane`, using the policy at
+      `/etc/kubernetes/audit/policy.yaml` as intended.
+    hints:
+      - "No API server means no `kubectl`. On `controlplane`, `sudo crictl ps -a --name kube-apiserver` shows the exiting containers, and `sudo crictl logs <id>` the last words of one. If no container appears, the kubelet journal says why."
+      - "The API server runs in a container: a file on the node exists inside it only when the manifest mounts it with `volumeMounts` and a `hostPath` volume. The log directory needs one too (`type: DirectoryOrCreate`)."
+      - "Once the files are mounted the next error is in the policy itself: audit policies are `audit.k8s.io/v1` since v1.24. Fix one thing at a time and read the log again after each change."
+    checks:
+      - id: api-up
+        description: The API server answers again
+        wait: 120s
+        script: |
+          kubectl get --raw /readyz >/dev/null
+      - id: secrets-audited
+        description: A Secret request appears in the audit log at Metadata level
+        wait: 90s
+        script: |
+          kubectl get --raw /readyz >/dev/null
+          n=lab-audit-$$
+          kubectl -n shop create secret generic "$n" --from-literal=k=v >/dev/null
+          trap 'kubectl -n shop delete secret "$n" --wait=false >/dev/null 2>&1 || true' EXIT
+          sleep 2
+          line=$(ssh controlplane "grep -h '\"name\":\"$n\"' /var/log/kubernetes/audit/audit.log 2>/dev/null | grep '\"verb\":\"create\"' | head -1")
+          [ -n "$line" ] || { echo "the creation of Secret shop/$n is not in /var/log/kubernetes/audit/audit.log"; exit 1; }
+          case "$line" in *'"level":"Metadata"'*) ;; *) echo "the Secret request was not logged at Metadata level"; exit 1 ;; esac
+      - id: policy-file-used
+        description: The API server uses /etc/kubernetes/audit/policy.yaml
+        script: |
+          ssh controlplane "ps -ef | grep -o '[k]ube-apiserver .*'" | tr ' ' '\n' | grep -qx -- '--audit-policy-file=/etc/kubernetes/audit/policy.yaml'
+
+  - id: kubelet
+    title: node01's kubelet
+    weight: 45
+    goal: |
+      `node01` must be `Ready` again, and the API server must be able to read the logs of the storefront Pod on
+      it. Its kubelet must keep authenticating clients by certificate, with the cluster's CA.
+    hints:
+      - "On `node01`: `systemctl status kubelet`, then `journalctl -u kubelet --no-pager | tail`. The kubelet says which file it cannot load."
+      - "The kubelet's configuration is `/var/lib/kubelet/config.yaml`. Which CA files exist in `/etc/kubernetes/pki` on node01?"
+      - "Point `authentication.x509.clientCAFile` back at `/etc/kubernetes/pki/ca.crt` and `systemctl restart kubelet`. Deleting the line would start the kubelet, but then it no longer trusts the API server's client certificate."
+    checks:
+      - id: node01-ready
+        description: node01 is Ready
+        wait: 120s
+        script: |
+          [ "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+      - id: storefront-logs
+        description: kubectl logs works for the storefront Pod on node01
+        wait: 60s
+        script: |
+          kubectl -n shop logs deploy/storefront --tail=1 >/dev/null
+      - id: client-ca
+        description: node01's kubelet trusts client certificates signed by the cluster CA
+        script: |
+          f=$(ssh node01 "sed -n 's/^ *clientCAFile: *//p' /var/lib/kubelet/config.yaml")
+          [ -n "$f" ] || { echo "node01's kubelet has no clientCAFile"; exit 1; }
+          ssh node01 "cmp -s '$f' /etc/kubernetes/pki/ca.crt" || { echo "$f is not the cluster CA"; exit 1; }
+
+solutions:
+  - title: Mounts and policy version on controlplane, CA path on node01
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      sed -i 's#^apiVersion: audit.k8s.io/v1beta1#apiVersion: audit.k8s.io/v1#' /etc/kubernetes/audit/policy.yaml
+      f=/etc/kubernetes/manifests/kube-apiserver.yaml
+      cp $f /root/kube-apiserver.yaml.broken
+      sed -e 's#^    volumeMounts:#&\n    - { mountPath: /etc/kubernetes/audit, name: audit-policy, readOnly: true }\n    - { mountPath: /var/log/kubernetes/audit, name: audit-log }#' \
+          -e 's#^  volumes:#&\n  - { hostPath: { path: /etc/kubernetes/audit, type: Directory }, name: audit-policy }\n  - { hostPath: { path: /var/log/kubernetes/audit, type: DirectoryOrCreate }, name: audit-log }#' \
+          /root/kube-apiserver.yaml.broken > $f
+      SH
+      ssh node01 'sudo sed -i "s#clientCAFile: .*#clientCAFile: /etc/kubernetes/pki/ca.crt#" /var/lib/kubelet/config.yaml && sudo systemctl restart kubelet'
+  - title: Policy file mounted by itself, log directory created first
+    script: |
+      ssh node01 'sudo sed -i "s#/etc/kubernetes/pki/ca-2026.crt#/etc/kubernetes/pki/ca.crt#" /var/lib/kubelet/config.yaml && sudo systemctl restart kubelet'
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      mkdir -p /var/log/kubernetes/audit
+      sed -i 's#audit.k8s.io/v1beta1#audit.k8s.io/v1#' /etc/kubernetes/audit/policy.yaml
+      f=/etc/kubernetes/manifests/kube-apiserver.yaml
+      sed -i -e 's#^    volumeMounts:#&\n    - mountPath: /etc/kubernetes/audit/policy.yaml\n      name: audit\n      readOnly: true\n    - mountPath: /var/log/kubernetes/audit/\n      name: audit-log#' \
+             -e 's#^  volumes:#&\n  - name: audit\n    hostPath:\n      path: /etc/kubernetes/audit/policy.yaml\n      type: File\n  - name: audit-log\n    hostPath:\n      path: /var/log/kubernetes/audit/\n      type: Directory#' $f
+      SH
+
+wrong:
+  - title: Mounts added, the policy's API version left as it was
+    fails: api-up
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      f=/etc/kubernetes/manifests/kube-apiserver.yaml
+      sed -i -e 's#^    volumeMounts:#&\n    - { mountPath: /etc/kubernetes/audit, name: audit-policy, readOnly: true }\n    - { mountPath: /var/log/kubernetes/audit, name: audit-log }#' \
+             -e 's#^  volumes:#&\n  - { hostPath: { path: /etc/kubernetes/audit, type: Directory }, name: audit-policy }\n  - { hostPath: { path: /var/log/kubernetes/audit, type: DirectoryOrCreate }, name: audit-log }#' $f
+      SH
+  - title: Auditing flags removed to get the API server back
+    fails: secrets-audited
+    script: |
+      ssh controlplane 'sudo sed -i "/--audit-/d" /etc/kubernetes/manifests/kube-apiserver.yaml'
+  - title: The clientCAFile line deleted on node01
+    fails: storefront-logs
+    script: |
+      ssh controlplane 'sudo sed -i "/--audit-/d" /etc/kubernetes/manifests/kube-apiserver.yaml'
+      ssh node01 'sudo sed -i "/clientCAFile:/d" /var/lib/kubelet/config.yaml && sudo systemctl restart kubelet'

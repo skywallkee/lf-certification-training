@@ -1,0 +1,204 @@
+id: cks-systemd-etcd-as-a-service
+title: "The practice etcd as a proper service"
+summary: "Turn the practice etcd into a systemd service that starts at boot, runs as its own unprivileged user, serves TLS and admits only clients with a certificate from the team's CA."
+lessons: [cks-integrating-systemd-with-etcd, cks-overview-of-mtls-authentication]
+competencies:
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+type: build
+level: 3
+minutes: 25
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 0
+    version: latest
+docs:
+  - title: "etcd docs: Transport security model"
+    url: https://etcd.io/docs/v3.6/op-guide/security/
+  - title: "etcd docs: Configuration options"
+    url: https://etcd.io/docs/v3.6/op-guide/configuration/
+  - title: "etcd docs: Run etcd clusters as a Kubernetes StatefulSet and other ways to run it"
+    url: https://etcd.io/docs/v3.6/op-guide/clustering/
+
+scenario: |
+  The practice etcd on `controlplane` has outgrown the terminal it was started from. Larkspur Outfitters wants it
+  run like any other server: a systemd service called `etcd-lab` that comes back after a reboot, runs as an
+  ordinary system user rather than root, and lets in only clients that prove who they are. Its data is in
+  `/var/lib/etcd-lab` (member `lab`, still owned by root), and its certificates are in `/etc/etcd-lab/pki`: the CA
+  (`ca.crt`, `ca.key`), the server pair and a client pair (`client.crt`, `client.key`). Nothing runs right now.
+  Reach the node with `ssh controlplane`; `sudo` works there.
+
+setup: |
+  ssh controlplane 'sh -s' <<'SH'
+  set -e
+  install -d -m 700 /etc/etcd-lab/pki /var/lib/etcd-lab
+  cd /etc/etcd-lab/pki
+  openssl genrsa -out ca.key 4096 2>/dev/null
+  openssl req -x509 -new -key ca.key -sha256 -days 3650 -subj "/CN=larkspur-etcd-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out ca.crt
+  for n in server client; do
+    openssl genrsa -out $n.key 2048 2>/dev/null
+    cn=etcd-lab; eku=serverAuth,clientAuth; san="subjectAltName=DNS:localhost,DNS:controlplane,IP:127.0.0.1"
+    [ $n = client ] && { cn=etcd-client; eku=clientAuth; san="subjectKeyIdentifier=hash"; }
+    openssl req -new -key $n.key -subj "/CN=$cn" -out $n.csr
+    printf 'basicConstraints = CA:FALSE\nextendedKeyUsage = %s\n%s\n' "$eku" "$san" > $n.ext
+    openssl x509 -req -in $n.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -sha256 -extfile $n.ext -out $n.crt 2>/dev/null
+    rm $n.csr $n.ext
+  done
+  chmod 600 *.key
+  etcd --name lab --data-dir /var/lib/etcd-lab \
+    --listen-client-urls http://127.0.0.1:12379 --advertise-client-urls http://127.0.0.1:12379 \
+    --listen-peer-urls http://127.0.0.1:12380 --initial-advertise-peer-urls http://127.0.0.1:12380 \
+    --initial-cluster lab=http://127.0.0.1:12380 --initial-cluster-state new < /dev/null > /tmp/etcd-lab.log 2>&1 &
+  pid=$!
+  for i in $(seq 1 30); do etcdctl --endpoints http://127.0.0.1:12379 endpoint health >/dev/null 2>&1 && break; sleep 1; done
+  etcdctl --endpoints http://127.0.0.1:12379 put /larkspur/opening-hours 9-18 >/dev/null
+  kill $pid; while kill -0 $pid 2>/dev/null; do sleep 1; done
+  SH
+
+tasks:
+  - id: service
+    title: A service that survives a reboot
+    weight: 50
+    goal: |
+      Run the practice member as the systemd service `etcd-lab`, enabled so that it starts at boot. Its process
+      runs as the system user `etcd`, not as root. It serves clients on `https://127.0.0.1:12379` with
+      `server.crt` and keeps its data: the key `/larkspur/opening-hours` (value `9-18`) is still there.
+    hints:
+      - "Three parts: a user, file ownership that lets that user read its key and write its data, and a unit file in `/etc/systemd/system`."
+      - "The unit's `[Service]` section names the user (`User=`, `Group=`) and the full etcd command line in `ExecStart=`. See 'Create the user and fix ownership' and 'Install, start and check the service' in the lesson."
+      - "`useradd --system --no-create-home --shell /usr/sbin/nologin etcd`, `chown -R etcd:etcd /var/lib/etcd-lab`, let the etcd group into `/etc/etcd-lab/pki` (`chown root:etcd`, `chmod 750`) and give etcd its `server.key`. Then `systemctl daemon-reload` and `systemctl enable --now etcd-lab`; `journalctl -u etcd-lab` says why if it fails."
+    checks:
+      - id: unit-enabled
+        description: etcd-lab is enabled and running
+        failMessage: The systemd service etcd-lab is not enabled for boot, or not running.
+        wait: 30s
+        script: |
+          ssh controlplane 'systemctl is-enabled --quiet etcd-lab && systemctl is-active --quiet etcd-lab'
+      - id: runs-as-etcd
+        description: The member's process runs as the user etcd
+        failMessage: The process listening on 127.0.0.1:12379 does not run as the user etcd.
+        script: |
+          ssh controlplane 'pid=$(ss -Hltnp "sport = :12379" | grep -o "pid=[0-9]*" | head -n 1 | cut -d= -f2); [ -n "$pid" ] && [ "$(ps -o user= -p $pid | tr -d " ")" = etcd ]'
+      - id: data-kept
+        description: The member serves its old data over HTTPS
+        failMessage: The member does not answer over HTTPS with the client certificate, or the key /larkspur/opening-hours is gone.
+        wait: 30s
+        script: |
+          [ "$(ssh controlplane 'cd /etc/etcd-lab/pki && etcdctl --endpoints https://127.0.0.1:12379 --cacert ca.crt --cert client.crt --key client.key get /larkspur/opening-hours --print-value-only')" = 9-18 ]
+
+  - id: mtls
+    title: Only clients with the team's certificate
+    weight: 50
+    goal: |
+      The member must turn away clients that bring no certificate, and clients whose certificate was signed by
+      any other CA, such as the cluster's own etcd client certificates. Clients with a certificate from
+      `/etc/etcd-lab/pki/ca.crt` get in. The CA's private key stays readable by root only.
+    hints:
+      - "TLS alone proves the server to the client. etcd has two flags that make it ask for, and verify, the client's certificate too."
+      - "`--client-cert-auth` switches the demand on; `--trusted-ca-file` names the only CA it accepts. See lesson 20, 'Overview of MTLS Authentication'."
+      - "Test three ways from controlplane: curl with `--cacert ca.crt` only (must fail), with `--cert client.crt --key client.key` (must answer), and with `/etc/kubernetes/pki/apiserver-etcd-client.crt` and its key (must fail)."
+    checks:
+      - id: rejects-no-cert
+        description: A client without a certificate is refused
+        failMessage: The member still answers a client that brings no certificate.
+        wait: 30s
+        script: |
+          ssh controlplane 'cd /etc/etcd-lab/pki && curl -s -m 3 --cacert ca.crt --cert client.crt --key client.key https://127.0.0.1:12379/version' | grep -q etcdserver
+          [ "$(ssh controlplane 'cd /etc/etcd-lab/pki && curl -s -m 3 --cacert ca.crt https://127.0.0.1:12379/version >/dev/null && echo answered || echo refused')" = refused ]
+      - id: rejects-other-ca
+        description: A client certificate from another CA is refused
+        failMessage: The member accepts a client certificate that /etc/etcd-lab/pki/ca.crt did not sign.
+        script: |
+          ssh controlplane 'cd /etc/etcd-lab/pki && curl -s -m 3 --cacert ca.crt --cert client.crt --key client.key https://127.0.0.1:12379/version' | grep -q etcdserver
+          [ "$(ssh controlplane 'curl -s -m 3 --cacert /etc/etcd-lab/pki/ca.crt --cert /etc/kubernetes/pki/apiserver-etcd-client.crt --key /etc/kubernetes/pki/apiserver-etcd-client.key https://127.0.0.1:12379/version >/dev/null && echo answered || echo refused')" = refused ]
+      - id: ca-key-private
+        guard: true
+        description: The CA's private key is readable by root only
+        failMessage: /etc/etcd-lab/pki/ca.key is no longer owned by root with mode 600 or 400. The service needs its own key, never the CA's.
+        script: |
+          case "$(ssh controlplane "stat -c '%U %a' /etc/etcd-lab/pki/ca.key")" in "root 600"|"root 400") ;; *) exit 1 ;; esac
+
+solutions:
+  - title: A unit file with the flags on the command line
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      id etcd >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin etcd
+      chown -R etcd:etcd /var/lib/etcd-lab && chmod 700 /var/lib/etcd-lab
+      chown root:etcd /etc/etcd-lab/pki && chmod 750 /etc/etcd-lab/pki
+      chown etcd:etcd /etc/etcd-lab/pki/server.key
+      cat > /etc/systemd/system/etcd-lab.service <<'EOF'
+      [Unit]
+      Description=Practice etcd member (lab)
+      After=network-online.target
+      [Service]
+      User=etcd
+      Group=etcd
+      ExecStart=/usr/local/bin/etcd --name=lab --data-dir=/var/lib/etcd-lab \
+        --listen-client-urls=https://127.0.0.1:12379 --advertise-client-urls=https://127.0.0.1:12379 \
+        --listen-peer-urls=http://127.0.0.1:12380 --initial-advertise-peer-urls=http://127.0.0.1:12380 \
+        --initial-cluster=lab=http://127.0.0.1:12380 \
+        --cert-file=/etc/etcd-lab/pki/server.crt --key-file=/etc/etcd-lab/pki/server.key \
+        --client-cert-auth=true --trusted-ca-file=/etc/etcd-lab/pki/ca.crt
+      Restart=on-failure
+      NoNewPrivileges=yes
+      [Install]
+      WantedBy=multi-user.target
+      EOF
+      systemctl daemon-reload
+      systemctl enable --now etcd-lab
+      SH
+  - title: A YAML config file, readable by the etcd group
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      set -e
+      id etcd >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin etcd
+      chown -R etcd: /var/lib/etcd-lab
+      install -d -o root -g etcd -m 750 /etc/etcd-lab/run
+      install -o etcd -g etcd -m 600 /etc/etcd-lab/pki/server.key /etc/etcd-lab/run/server.key
+      install -o root -g etcd -m 640 /etc/etcd-lab/pki/server.crt /etc/etcd-lab/run/server.crt
+      install -o root -g etcd -m 640 /etc/etcd-lab/pki/ca.crt /etc/etcd-lab/run/ca.crt
+      cat > /etc/etcd-lab/run/etcd.yaml <<'EOF'
+      name: lab
+      data-dir: /var/lib/etcd-lab
+      listen-client-urls: https://127.0.0.1:12379
+      advertise-client-urls: https://127.0.0.1:12379
+      listen-peer-urls: http://127.0.0.1:12380
+      initial-advertise-peer-urls: http://127.0.0.1:12380
+      initial-cluster: lab=http://127.0.0.1:12380
+      client-transport-security:
+        cert-file: /etc/etcd-lab/run/server.crt
+        key-file: /etc/etcd-lab/run/server.key
+        client-cert-auth: true
+        trusted-ca-file: /etc/etcd-lab/run/ca.crt
+      EOF
+      chgrp etcd /etc/etcd-lab/run/etcd.yaml
+      printf '[Service]\nUser=etcd\nGroup=etcd\nExecStart=/usr/local/bin/etcd --config-file /etc/etcd-lab/run/etcd.yaml\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/etcd-lab.service
+      systemctl daemon-reload
+      systemctl enable --now etcd-lab
+      SH
+
+wrong:
+  - title: The service runs as root
+    fails: runs-as-etcd
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      printf '[Service]\nExecStart=/usr/local/bin/etcd --name=lab --data-dir=/var/lib/etcd-lab --listen-client-urls=https://127.0.0.1:12379 --advertise-client-urls=https://127.0.0.1:12379 --listen-peer-urls=http://127.0.0.1:12380 --initial-advertise-peer-urls=http://127.0.0.1:12380 --initial-cluster=lab=http://127.0.0.1:12380 --cert-file=/etc/etcd-lab/pki/server.crt --key-file=/etc/etcd-lab/pki/server.key --client-cert-auth=true --trusted-ca-file=/etc/etcd-lab/pki/ca.crt\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/etcd-lab.service
+      systemctl daemon-reload && systemctl enable --now etcd-lab
+      SH
+  - title: Client certificates checked against the cluster's etcd CA
+    fails: rejects-other-ca
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      cat /etc/kubernetes/pki/etcd/ca.crt /etc/etcd-lab/pki/ca.crt > /etc/etcd-lab/pki/both-cas.crt
+      printf '[Service]\nExecStart=/usr/local/bin/etcd --name=lab --data-dir=/var/lib/etcd-lab --listen-client-urls=https://127.0.0.1:12379 --advertise-client-urls=https://127.0.0.1:12379 --listen-peer-urls=http://127.0.0.1:12380 --initial-advertise-peer-urls=http://127.0.0.1:12380 --initial-cluster=lab=http://127.0.0.1:12380 --cert-file=/etc/etcd-lab/pki/server.crt --key-file=/etc/etcd-lab/pki/server.key --client-cert-auth=true --trusted-ca-file=/etc/etcd-lab/pki/both-cas.crt\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/etcd-lab.service
+      systemctl daemon-reload && systemctl enable --now etcd-lab
+      SH
+  - title: TLS without client certificates
+    fails: rejects-no-cert
+    script: |
+      ssh controlplane 'sudo sh -s' <<'SH'
+      printf '[Service]\nExecStart=/usr/local/bin/etcd --name=lab --data-dir=/var/lib/etcd-lab --listen-client-urls=https://127.0.0.1:12379 --advertise-client-urls=https://127.0.0.1:12379 --listen-peer-urls=http://127.0.0.1:12380 --initial-advertise-peer-urls=http://127.0.0.1:12380 --initial-cluster=lab=http://127.0.0.1:12380 --cert-file=/etc/etcd-lab/pki/server.crt --key-file=/etc/etcd-lab/pki/server.key\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/etcd-lab.service
+      systemctl daemon-reload && systemctl enable --now etcd-lab
+      SH

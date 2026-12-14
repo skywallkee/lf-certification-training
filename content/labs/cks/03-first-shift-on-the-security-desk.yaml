@@ -1,0 +1,270 @@
+id: cks-lab-environment-first-shift
+title: "First shift on the security desk"
+summary: "A first round with the CKS tools: scan a node's image with Trivy, save kube-bench's results, catch a snooping workload with Falco, and run a Pod in the gVisor sandbox."
+lessons: [cks-using-the-cks-lab-environment]
+competencies:
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+  - cks/monitoring-logging-runtime-security/perform-behavioral-analytics-detect-malicious
+type: investigate
+level: 1
+minutes: 20
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+    version: latest
+images: [busybox:1.37, nginx:1.29]
+docs:
+  - title: "Falco docs: Getting started"
+    url: https://falco.org/docs/getting-started/
+  - title: "Kubernetes docs: Runtime Class"
+    url: https://kubernetes.io/docs/concepts/containers/runtime-class/
+  - title: "Kubernetes docs: Debugging Kubernetes nodes with crictl"
+    url: https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/
+
+scenario: |
+  It is your first day on Larkspur Outfitters' security desk. Before you get real tickets, the team lead wants
+  to see that you can find and use the four tools you will need most: Trivy for images, kube-bench for the CIS
+  benchmark, Falco for what runs, and gVisor for workloads that need a sandbox. The cluster has a control plane
+  node and one worker; reach them with `ssh controlplane` and `ssh node01`, where `sudo` works without a password.
+  Some tools live on the workstation, some only on the nodes.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: reports
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: storefront }
+    template:
+      metadata:
+        labels: { app: storefront }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: storefront
+            image: nginx:1.29
+  ---
+  # Three helpers run the same loop. Only the one whose /tmp/jobs/audit file setup creates reads /etc/shadow.
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalog-sync
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: catalog-sync }
+    template:
+      metadata:
+        labels: { app: catalog-sync }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: catalog-sync
+            image: busybox:1.37
+            command: ["sh", "-c", "mkdir -p /tmp/jobs; while true; do for j in /tmp/jobs/*; do [ -f \"$j\" ] && cat /etc/shadow >/dev/null; done; sleep 3; done"]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: cart-cleaner
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: cart-cleaner }
+    template:
+      metadata:
+        labels: { app: cart-cleaner }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: cart-cleaner
+            image: busybox:1.37
+            command: ["sh", "-c", "mkdir -p /tmp/jobs; while true; do for j in /tmp/jobs/*; do [ -f \"$j\" ] && cat /etc/shadow >/dev/null; done; sleep 3; done"]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: price-watcher
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: price-watcher }
+    template:
+      metadata:
+        labels: { app: price-watcher }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: price-watcher
+            image: busybox:1.37
+            command: ["sh", "-c", "mkdir -p /tmp/jobs; while true; do for j in /tmp/jobs/*; do [ -f \"$j\" ] && cat /etc/shadow >/dev/null; done; sleep 3; done"]
+
+# One of the three helpers is picked at random and starts reading /etc/shadow; the pick stays in the grader's /var/lab.
+setup: |
+  for d in storefront catalog-sync cart-cleaner price-watcher; do
+    kubectl -n shop rollout status deployment "$d" --timeout=150s
+  done
+  helpers="catalog-sync cart-cleaner price-watcher"
+  pick=$(echo $helpers | tr ' ' '\n' | sed -n "$(( RANDOM % 3 + 1 ))p")
+  mkdir -p /var/lab
+  echo "$pick" > /var/lab/snoop
+  kubectl -n shop exec "deploy/$pick" -- touch /tmp/jobs/audit
+  for n in controlplane node01; do ssh "$n" 'mkdir -p /opt/answers && chown candidate: /opt/answers'; done
+
+tasks:
+  - id: scan
+    title: Scan the storefront's image
+    weight: 25
+    goal: |
+      The storefront runs `nginx:1.29` on `node01`. On `node01`, save Trivy's report of that image, as it
+      is stored in the node's containerd, to `/opt/answers/storefront-scan.json` in JSON. Scan the operating system
+      packages only (the lab has no Java database for language packages), and list only the HIGH and CRITICAL
+      findings.
+    hints:
+      - "Trivy is on the workstation and on the nodes. This scan needs the node: the image is in its containerd, and the node has no registry access."
+      - "Trivy needs to be told where the image is: the containerd namespace that Kubernetes uses, and the image source. See 'Scan the images a node runs with Trivy' in the lesson."
+      - "On node01: `sudo CONTAINERD_NAMESPACE=k8s.io trivy image --image-src containerd` with `--pkg-types os`, `--severity`, `-f json` and `-o`, followed by the image's full name, `docker.io/library/nginx:1.29`."
+    checks:
+      - id: scan-report
+        description: node01 holds a Trivy JSON report of the storefront's image
+        failMessage: /opt/answers/storefront-scan.json on node01 is missing, is not a Trivy JSON report, or is not about nginx:1.29.
+        script: |
+          ssh node01 'cat /opt/answers/storefront-scan.json' | jq -e '(.ArtifactName | test("nginx:1.29$")) and (.Results | type == "array")'
+      - id: scan-severities
+        description: The report lists only HIGH and CRITICAL findings
+        failMessage: The report also lists findings below HIGH; the team only wants HIGH and CRITICAL.
+        script: |
+          ssh node01 'cat /opt/answers/storefront-scan.json' | jq -e '[.Results[]?.Vulnerabilities[]?.Severity] | all(. == "HIGH" or . == "CRITICAL")'
+
+  - id: bench
+    title: Save the benchmark
+    weight: 25
+    goal: |
+      Run the CIS benchmark on `controlplane` for its two roles there, the control plane (`master`) and `etcd`, and
+      save kube-bench's results in JSON as `/opt/answers/kube-bench.json` on `controlplane`.
+    hints:
+      - "kube-bench is on the nodes only, and it reads files that only root can read."
+      - "`--targets` takes a comma-separated list of the parts to check, and `--json` changes the output format. See 'Run kube-bench and read one finding' in the lesson."
+      - "On controlplane: `sudo kube-bench run --targets master,etcd --json`, redirected into the file. `/opt/answers` belongs to you, so the redirect works without sudo."
+    checks:
+      - id: bench-results
+        description: controlplane holds kube-bench's JSON results for master and etcd
+        failMessage: /opt/answers/kube-bench.json on controlplane is missing, is not kube-bench JSON, or does not hold both the master (1) and etcd (2) sections.
+        script: |
+          ssh controlplane 'cat /opt/answers/kube-bench.json' | jq -e '[.Controls[].id] | contains(["1", "2"])'
+          ssh controlplane 'cat /opt/answers/kube-bench.json' | jq -e '.Totals.total_pass > 10'
+
+  - id: snoop
+    title: Who reads the passwords?
+    weight: 25
+    goal: |
+      One of the helper Deployments in `shop` (`catalog-sync`, `cart-cleaner`, `price-watcher`) reads `/etc/shadow`
+      every few seconds. Start Falco on the node that runs them and let it tell you which one. Write the name of
+      that Deployment alone to `/opt/answers/snoop.txt` on `node01`. Leave Falco running.
+    hints:
+      - "The helpers run on node01, and Falco watches only the node it runs on. It is installed there, switched off."
+      - "Start the `falco` service, then read the journal of the real unit, `falco-modern-bpf`. Each alert names the container and the Pod. See 'Catch a process with Falco' in the lesson."
+      - "`sudo systemctl start falco`, wait a few seconds, then `sudo journalctl -u falco-modern-bpf --no-pager | grep shadow`: the `k8s_pod_name` field starts with the Deployment's name."
+    checks:
+      - id: falco-running
+        description: Falco runs on node01
+        failMessage: Falco does not run on node01, where the helpers are.
+        script: |
+          ssh node01 'systemctl is-active --quiet falco-modern-bpf'
+      - id: snoop-named
+        description: The answer names the Deployment that reads /etc/shadow
+        failMessage: /opt/answers/snoop.txt on node01 does not name the Deployment that reads /etc/shadow.
+        script: |
+          [ "$(ssh node01 'cat /opt/answers/snoop.txt' | tr -d '[:space:]')" = "$(cat /var/lab/snoop)" ]
+
+  - id: sandbox
+    title: A Pod in the sandbox
+    weight: 25
+    goal: |
+      The reports team wants their parser isolated from the node's kernel. Make gVisor (its handler on the nodes is
+      `runsc`) available to Pods, and run a Pod named `parser` in `reports` with the image `busybox:1.37` and the
+      command `sleep 3600` in it.
+    hints:
+      - "Pods choose a container runtime handler through an object of the `node.k8s.io` API group."
+      - "Create a RuntimeClass whose `handler` is `runsc`, and name it in the Pod's `spec.runtimeClassName`. See 'Run a Pod in the gVisor sandbox' in the lesson."
+      - "Proof that it worked: `kubectl -n reports exec parser -- dmesg` prints gVisor's own boot messages, not the node's kernel log."
+    checks:
+      - id: parser-in-gvisor
+        description: Pod parser in reports runs on gVisor's kernel
+        failMessage: Pod parser in reports does not run, or does not run in the gVisor sandbox.
+        wait: 60s
+        script: |
+          [ "$(kubectl -n reports get pod parser -o jsonpath='{.status.phase}')" = Running ]
+          kubectl -n reports exec parser -- dmesg | grep -qi gvisor
+
+solution: |
+  # Trivy on node01, against the node's containerd
+  ssh node01 'sudo CONTAINERD_NAMESPACE=k8s.io trivy image -q --image-src containerd --pkg-types os --severity HIGH,CRITICAL -f json -o /opt/answers/storefront-scan.json docker.io/library/nginx:1.29'
+  # kube-bench on controlplane
+  ssh controlplane 'sudo kube-bench run --targets master,etcd --json > /opt/answers/kube-bench.json'
+  # Falco on node01; the alert's container and Pod names start with the Deployment's name
+  ssh node01 sudo systemctl start falco
+  for i in $(seq 1 30); do
+    for d in catalog-sync cart-cleaner price-watcher; do
+      if ssh node01 "sudo journalctl -u falco-modern-bpf --no-pager | grep shadow | grep -q $d"; then
+        echo "$d" | ssh node01 'cat > /opt/answers/snoop.txt'
+        break 2
+      fi
+    done
+    sleep 3
+  done
+  # gVisor through a RuntimeClass
+  kubectl apply -f - <<'YAML'
+  apiVersion: node.k8s.io/v1
+  kind: RuntimeClass
+  metadata:
+    name: gvisor
+  handler: runsc
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: parser
+    namespace: reports
+  spec:
+    runtimeClassName: gvisor
+    containers:
+      - name: parser
+        image: busybox:1.37
+        command: ["sleep", "3600"]
+  YAML
+
+wrong:
+  - title: Every severity in the report
+    fails: scan-severities
+    script: |
+      ssh node01 'sudo CONTAINERD_NAMESPACE=k8s.io trivy image -q --image-src containerd --pkg-types os -f json -o /opt/answers/storefront-scan.json docker.io/library/nginx:1.29'
+  - title: Only the master checks
+    fails: bench-results
+    script: |
+      ssh controlplane 'sudo kube-bench run --targets master --json > /opt/answers/kube-bench.json'
+  - title: Falco started on the control plane instead
+    fails: falco-running
+    script: |
+      ssh controlplane sudo systemctl start falco
+  - title: A plain Pod without the sandbox
+    fails: parser-in-gvisor
+    script: |
+      kubectl -n reports run parser --image=busybox:1.37 --command -- sleep 3600

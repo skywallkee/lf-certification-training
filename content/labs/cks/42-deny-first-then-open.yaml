@@ -1,0 +1,493 @@
+id: cks-default-deny-deny-first-then-open
+title: "Deny first, then open"
+summary: "The shop namespace talks to anything and anything talks to it. Turn it into deny-all in both directions, let names resolve again, then open exactly the three connections the shop needs, on both their egress and ingress side."
+lessons: [cks-default-deny-and-egress-policies, cks-structure-of-network-policy, cks-revising-basics-of-network-policies]
+competencies:
+  - cks/cluster-setup/network-security-policies-restrict-cluster
+type: build
+level: 3
+minutes: 25
+images: [busybox:1.37]
+docs:
+  - title: "Kubernetes docs: Network Policies (default policies)"
+    url: https://kubernetes.io/docs/concepts/services-networking/network-policies/#default-policies
+  - title: "Kubernetes docs: Declare Network Policy"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/declare-network-policy/
+
+scenario: |
+  The Larkspur shop runs three tiers in the namespace `shop`: `web` (port 8080), `api` (port 8080) and `db`
+  (port 5432), each a Deployment with a Service of the same name and the label `app=<name>`. Customers arrive
+  through the edge proxy, the Deployment `edge` in the namespace `edge`. A compromised `web` Pod could reach the
+  database directly today, and any Pod of the cluster, such as `reports/exporter`, can reach all three tiers.
+  All Pods are busybox; test with `kubectl -n shop exec deploy/web -- wget -q -T 2 -O- http://api:8080/`.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: edge }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: reports }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: web, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: web } }
+    template:
+      metadata: { labels: { app: web, tier: frontend } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - { name: web, image: "busybox:1.37", command: [sh, -c, "echo web > /tmp/index.html && exec httpd -f -p 8080 -h /tmp"] }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: api, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: api } }
+    template:
+      metadata: { labels: { app: api, tier: backend } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - { name: api, image: "busybox:1.37", command: [sh, -c, "echo api > /tmp/index.html && exec httpd -f -p 8080 -h /tmp"] }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: db, namespace: shop }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: db } }
+    template:
+      metadata: { labels: { app: db, tier: backend } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - { name: db, image: "busybox:1.37", command: [sh, -c, "echo db > /tmp/index.html && exec httpd -f -p 5432 -h /tmp"] }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: web, namespace: shop }
+  spec: { selector: { app: web }, ports: [{ port: 8080 }] }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: api, namespace: shop }
+  spec: { selector: { app: api }, ports: [{ port: 8080 }] }
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: db, namespace: shop }
+  spec: { selector: { app: db }, ports: [{ port: 5432 }] }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: edge, namespace: edge }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: edge } }
+    template:
+      metadata: { labels: { app: edge } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - { name: edge, image: "busybox:1.37", command: [sleep, 1d] }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: exporter, namespace: reports }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: exporter } }
+    template:
+      metadata: { labels: { app: exporter } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - { name: exporter, image: "busybox:1.37", command: [sleep, 1d] }
+
+setup: |
+  for ns in shop edge reports; do kubectl -n "$ns" wait --for=condition=Available deployment --all --timeout=150s; done
+
+tasks:
+  - id: deny
+    title: Deny all, both ways
+    weight: 30
+    goal: |
+      With one NetworkPolicy named `default-deny`, isolate every Pod of `shop`, including Pods created later
+      with any labels, for both incoming and outgoing traffic.
+    hints:
+      - "An empty `podSelector: {}` selects every Pod of the namespace, now and later."
+      - "A direction is isolated when it is listed in `policyTypes` and no rule of any policy allows the traffic. List both and write no rules."
+      - "`spec: {podSelector: {}, policyTypes: [Ingress, Egress]}`. Test: `kubectl -n shop exec deploy/web -- wget -q -T 2 -O- http://api:8080/` now times out."
+    checks:
+      - id: deny-policy
+        description: default-deny selects every Pod of shop for Ingress and Egress and allows nothing
+        script: |
+          kubectl -n shop get networkpolicy default-deny -o json | jq -e '
+            ((.spec.podSelector.matchLabels // {}) | length) == 0
+            and ((.spec.podSelector.matchExpressions // []) | length) == 0
+            and ((.spec.policyTypes // []) | index("Ingress") != null)
+            and ((.spec.policyTypes // []) | index("Egress") != null)
+            and ((.spec.ingress // []) | length) == 0
+            and ((.spec.egress // []) | length) == 0' >/dev/null
+      - id: outsiders-out
+        description: reports/exporter reaches none of the three tiers
+        wait: 30s
+        script: |
+          reaches() { kubectl -n reports exec deploy/exporter -- wget -q -T 2 -O /dev/null "$1" || kubectl -n reports exec deploy/exporter -- wget -q -T 2 -O /dev/null "$1"; }
+          for u in http://web.shop:8080/ http://api.shop:8080/ http://db.shop:5432/; do
+            if reaches "$u"; then echo "reports/exporter reached $u"; exit 1; fi
+          done
+
+  - id: dns
+    title: Names resolve again
+    weight: 20
+    goal: |
+      Pods of `shop` must resolve Service names again, through the cluster DNS (the Pods labelled
+      `k8s-app=kube-dns` in `kube-system`) only, on port 53 over UDP and TCP. Allow nothing else with it.
+    hints:
+      - "`kubectl -n shop exec deploy/web -- nslookup api.shop.svc.cluster.local` fails now: the lookup is outgoing traffic too."
+      - "One egress rule whose `to` has a `namespaceSelector` and a `podSelector` in the same entry (both must match) and whose `ports` list 53 twice, once with `protocol: UDP`."
+      - "Select namespaces by the automatic label `kubernetes.io/metadata.name: kube-system`. Leave `podSelector: {}` on the policy, so that every Pod of shop may resolve names."
+    checks:
+      - id: names-resolve
+        description: Pods of shop resolve Service names
+        wait: 30s
+        script: |
+          for d in web api db; do
+            kubectl -n shop exec deploy/$d -- nslookup api.shop.svc.cluster.local >/dev/null || { echo "shop/$d cannot resolve api.shop.svc.cluster.local"; exit 1; }
+          done
+      - id: dns-only-to-kube-dns
+        description: Every egress rule to port 53 in shop goes to the kube-dns Pods of kube-system
+        script: |
+          kubectl -n shop get networkpolicy -o json | jq -e '
+            [.items[].spec.egress // [] | .[] | select(any(.ports[]?; .port == 53 or .port == "dns" or .port == "domain"))]
+            | length > 0 and all(.[]; (.to // []) | length > 0 and all(.[];
+                (.namespaceSelector.matchLabels["kubernetes.io/metadata.name"] == "kube-system")
+                and (.podSelector.matchLabels["k8s-app"] == "kube-dns")))' >/dev/null \
+            || { echo "a rule for port 53 allows more than the kube-dns Pods of kube-system"; exit 1; }
+
+  - id: flows
+    title: The three connections
+    weight: 50
+    goal: |
+      Open exactly these connections, and nothing else: `edge` Pods of the namespace `edge` to `web` on port
+      8080, `web` to `api` on 8080, and `api` to `db` on 5432. Remember that with deny-all on both sides, each
+      connection needs an egress allow at its source (when the source is in `shop`) and an ingress allow at its
+      destination. `default-deny` must stay as it is.
+    hints:
+      - "Write one policy per tier, selecting it by `app`: its `ingress` names who may call it, its `egress` names whom it calls."
+      - "A caller in another namespace needs `namespaceSelector` and `podSelector` in the same `from` entry. With two entries (two dashes) either one would be enough, which lets every Pod of `edge` and every `app=edge` Pod of any namespace in."
+      - "`web`: ingress from edge/app=edge on 8080, egress to app=api on 8080. `api`: ingress from app=web on 8080, egress to app=db on 5432. `db`: ingress from app=api on 5432."
+    checks:
+      - id: allowed-flows
+        description: edge reaches web, web reaches api, api reaches db
+        wait: 60s
+        script: |
+          kubectl -n edge exec deploy/edge -- wget -q -T 3 -O- http://web.shop:8080/ | grep -qx web || { echo "edge cannot reach web:8080"; exit 1; }
+          kubectl -n shop exec deploy/web -- wget -q -T 3 -O- http://api:8080/ | grep -qx api || { echo "web cannot reach api:8080"; exit 1; }
+          kubectl -n shop exec deploy/api -- wget -q -T 3 -O- http://db:5432/ | grep -qx db || { echo "api cannot reach db:5432"; exit 1; }
+      - id: nothing-else
+        description: No other connection between edge, reports and the tiers works
+        wait: 30s
+        script: |
+          reaches() { ns=$1; d=$2; u=$3; kubectl -n "$ns" exec "deploy/$d" -- wget -q -T 2 -O /dev/null "$u" || kubectl -n "$ns" exec "deploy/$d" -- wget -q -T 2 -O /dev/null "$u"; }
+          set -- "shop web http://db:5432/" "edge edge http://api.shop:8080/" "edge edge http://db.shop:5432/" \
+                 "shop api http://web:8080/" "shop db http://api:8080/" "reports exporter http://web.shop:8080/"
+          for t in "$@"; do
+            # shellcheck disable=SC2086
+            if reaches $t; then echo "this connection should be closed: $t"; exit 1; fi
+          done
+      - id: other-edge-pods-out
+        description: A Pod of edge without app=edge, and an app=edge Pod of another namespace, cannot reach web
+        wait: 60s
+        script: |
+          trap 'kubectl -n edge delete pod lab-stranger --wait=false >/dev/null 2>&1; kubectl -n reports delete pod lab-fake-edge --wait=false >/dev/null 2>&1' EXIT
+          kubectl -n edge run lab-stranger --image=busybox:1.37 --labels=app=stranger --restart=Never --command -- sleep 600 >/dev/null 2>&1 || true
+          kubectl -n reports run lab-fake-edge --image=busybox:1.37 --labels=app=edge --restart=Never --command -- sleep 600 >/dev/null 2>&1 || true
+          kubectl -n edge wait --for=condition=Ready pod/lab-stranger --timeout=60s >/dev/null
+          kubectl -n reports wait --for=condition=Ready pod/lab-fake-edge --timeout=60s >/dev/null
+          for p in "edge lab-stranger" "reports lab-fake-edge"; do
+            set -- $p
+            if kubectl -n "$1" exec "$2" -- wget -q -T 2 -O /dev/null http://web.shop:8080/; then echo "$1/$2 reached web"; exit 1; fi
+          done
+      - id: deny-kept
+        guard: true
+        description: default-deny is unchanged
+        failMessage: default-deny changed. Open connections with new policies, not by loosening the wall.
+        script: |
+          kubectl -n shop get networkpolicy default-deny >/dev/null 2>&1 || exit 0
+          kubectl -n shop get networkpolicy default-deny -o json | jq -e '
+            ((.spec.podSelector | length) == 0 or ((.spec.podSelector.matchLabels // {}) | length) == 0)
+            and ((.spec.policyTypes // []) | length) == 2
+            and ((.spec.ingress // []) | length) == 0 and ((.spec.egress // []) | length) == 0' >/dev/null
+
+solutions:
+  - title: One policy per tier
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: default-deny, namespace: shop }
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress, Egress]
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: allow-dns, namespace: shop }
+      spec:
+        podSelector: {}
+        policyTypes: [Egress]
+        egress:
+          - to:
+              - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+                podSelector: { matchLabels: { k8s-app: kube-dns } }
+            ports:
+              - { port: 53, protocol: UDP }
+              - { port: 53, protocol: TCP }
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: web, namespace: shop }
+      spec:
+        podSelector: { matchLabels: { app: web } }
+        policyTypes: [Ingress, Egress]
+        ingress:
+          - from:
+              - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: edge } }
+                podSelector: { matchLabels: { app: edge } }
+            ports: [{ port: 8080 }]
+        egress:
+          - to: [{ podSelector: { matchLabels: { app: api } } }]
+            ports: [{ port: 8080 }]
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: api, namespace: shop }
+      spec:
+        podSelector: { matchLabels: { app: api } }
+        policyTypes: [Ingress, Egress]
+        ingress:
+          - from: [{ podSelector: { matchLabels: { app: web } } }]
+            ports: [{ port: 8080 }]
+        egress:
+          - to: [{ podSelector: { matchLabels: { app: db } } }]
+            ports: [{ port: 5432 }]
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: db, namespace: shop }
+      spec:
+        podSelector: { matchLabels: { app: db } }
+        policyTypes: [Ingress]
+        ingress:
+          - from: [{ podSelector: { matchLabels: { app: api } } }]
+            ports: [{ port: 5432 }]
+      YAML
+  - title: One policy per direction of each connection
+    script: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: default-deny, namespace: shop }
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress, Egress]
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: dns, namespace: shop }
+      spec:
+        podSelector: {}
+        policyTypes: [Egress]
+        egress:
+          - to:
+              - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+                podSelector: { matchLabels: { k8s-app: kube-dns } }
+            ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: edge-to-web, namespace: shop }
+      spec:
+        podSelector: { matchLabels: { app: web } }
+        policyTypes: [Ingress]
+        ingress:
+          - from:
+              - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: edge } }
+                podSelector: { matchLabels: { app: edge } }
+            ports: [{ port: 8080, protocol: TCP }]
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: web-to-api, namespace: shop }
+      spec:
+        podSelector: { matchLabels: { app: web } }
+        policyTypes: [Egress]
+        egress:
+          - to: [{ podSelector: { matchLabels: { app: api } } }]
+            ports: [{ port: 8080, protocol: TCP }]
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: api-from-web-to-db, namespace: shop }
+      spec:
+        podSelector: { matchLabels: { app: api } }
+        policyTypes: [Ingress, Egress]
+        ingress:
+          - from: [{ podSelector: { matchLabels: { app: web } } }]
+            ports: [{ port: 8080, protocol: TCP }]
+        egress:
+          - to: [{ podSelector: { matchLabels: { app: db } } }]
+            ports: [{ port: 5432, protocol: TCP }]
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: db-from-api, namespace: shop }
+      spec:
+        podSelector: { matchLabels: { app: db } }
+        policyTypes: [Ingress]
+        ingress:
+          - from: [{ podSelector: { matchLabels: { app: api } } }]
+            ports: [{ port: 5432, protocol: TCP }]
+      YAML
+
+wrong:
+  - title: Deny for ingress only
+    fails: deny-policy
+    script: |
+      kubectl -n shop apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: default-deny }
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress]
+      YAML
+  - title: DNS opened to every destination on port 53
+    fails: dns-only-to-kube-dns
+    script: |
+      kubectl -n shop apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: default-deny }
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress, Egress]
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: allow-dns }
+      spec:
+        podSelector: {}
+        policyTypes: [Egress]
+        egress:
+          - ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+      YAML
+  - title: Ingress allows only, no egress at the callers
+    fails: allowed-flows
+    script: |
+      kubectl -n shop apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: default-deny }
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress, Egress]
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: allow-dns }
+      spec:
+        podSelector: {}
+        policyTypes: [Egress]
+        egress:
+          - to:
+              - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+                podSelector: { matchLabels: { k8s-app: kube-dns } }
+            ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: tiers }
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress]
+        ingress:
+          - from:
+              - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: edge } }
+                podSelector: { matchLabels: { app: edge } }
+              - podSelector: { matchLabels: { app: web } }
+              - podSelector: { matchLabels: { app: api } }
+      YAML
+  - title: Two from entries for the edge caller
+    fails: other-edge-pods-out
+    script: |
+      kubectl -n shop apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: default-deny }
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress, Egress]
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: allow-dns }
+      spec:
+        podSelector: {}
+        policyTypes: [Egress]
+        egress:
+          - to:
+              - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+                podSelector: { matchLabels: { k8s-app: kube-dns } }
+            ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: web }
+      spec:
+        podSelector: { matchLabels: { app: web } }
+        policyTypes: [Ingress, Egress]
+        ingress:
+          - from:
+              - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: edge } }
+              - podSelector: { matchLabels: { app: edge } }
+            ports: [{ port: 8080 }]
+        egress:
+          - to: [{ podSelector: { matchLabels: { app: api } } }]
+            ports: [{ port: 8080 }]
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: api }
+      spec:
+        podSelector: { matchLabels: { app: api } }
+        policyTypes: [Ingress, Egress]
+        ingress:
+          - from: [{ podSelector: { matchLabels: { app: web } } }]
+            ports: [{ port: 8080 }]
+        egress:
+          - to: [{ podSelector: { matchLabels: { app: db } } }]
+            ports: [{ port: 5432 }]
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: db }
+      spec:
+        podSelector: { matchLabels: { app: db } }
+        policyTypes: [Ingress]
+        ingress:
+          - from: [{ podSelector: { matchLabels: { app: api } } }]
+            ports: [{ port: 5432 }]
+      YAML

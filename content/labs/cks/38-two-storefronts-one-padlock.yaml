@@ -1,0 +1,272 @@
+id: cks-ingress-tls-two-storefronts
+title: "Two storefronts, one padlock"
+summary: "The shop and the reports site are published by the NGINX Ingress controller over plain HTTP. Give the shop HTTPS with a certificate you make, and the reports site the certificate the security team signed, picking the right one of three."
+lessons: [cks-overview-of-ingress-with-tls, cks-revising-basics-of-ingress]
+competencies:
+  - cks/cluster-setup/properly-set-up-ingress-objects
+type: build
+level: 2
+minutes: 20
+images:
+  - nginx:1.29-alpine
+  - registry.k8s.io/ingress-nginx/controller:v1.15.1
+  - registry.k8s.io/ingress-nginx/kube-webhook-certgen:v1.6.9
+docs:
+  - title: "Kubernetes docs: Ingress (TLS)"
+    url: https://kubernetes.io/docs/concepts/services-networking/ingress/#tls
+  - title: "Kubernetes docs: TLS Secrets"
+    url: https://kubernetes.io/docs/concepts/configuration/secret/#tls-secrets
+  - title: "NGINX Ingress controller: TLS/HTTPS"
+    url: https://kubernetes.github.io/ingress-nginx/user-guide/tls/
+
+scenario: |
+  Larkspur Outfitters publishes two sites through the NGINX Ingress controller (class `nginx`): the storefront
+  `shop.larkspur.example` (Ingress `web` in `shop`) and the internal reports site `reports.larkspur.example`
+  (Ingress `reports` in `reports`). Both answer only on plain HTTP today. The controller listens on node port
+  `30880` for HTTP and `30443` for HTTPS on the host `k8s`; the names are not in DNS, so test with
+  `curl --resolve shop.larkspur.example:30443:$(getent hosts k8s | awk '{print $1}') https://shop.larkspur.example:30443/`.
+  The security team left their hand-off in `~/handoff`: the Larkspur root CA, the reports key, and three
+  certificates of which only one is fit for the site.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: reports }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: web, namespace: shop }
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: web }
+    template:
+      metadata:
+        labels: { app: web }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: web, namespace: shop }
+  spec:
+    selector: { app: web }
+    ports: [{ port: 80 }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: reports, namespace: reports }
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: reports }
+    template:
+      metadata:
+        labels: { app: reports }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: reports
+            image: nginx:1.29-alpine
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: { name: reports, namespace: reports }
+  spec:
+    selector: { app: reports }
+    ports: [{ port: 80 }]
+
+setup: |
+  kubectl apply -f /opt/ingress-nginx/ingress-nginx-v1.15.1.yaml >/dev/null
+  kubectl -n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=300s
+  # The admission webhook lags behind the Deployment, so retry until it accepts Ingresses.
+  for _ in $(seq 1 40); do
+    kubectl apply -f - <<'YAML' && break
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata: { name: web, namespace: shop }
+  spec:
+    ingressClassName: nginx
+    rules:
+      - host: shop.larkspur.example
+        http:
+          paths:
+            - { path: /, pathType: Prefix, backend: { service: { name: web, port: { number: 80 } } } }
+  ---
+  apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata: { name: reports, namespace: reports }
+  spec:
+    ingressClassName: nginx
+    rules:
+      - host: reports.larkspur.example
+        http:
+          paths:
+            - { path: /, pathType: Prefix, backend: { service: { name: reports, port: { number: 80 } } } }
+  YAML
+    sleep 3
+  done
+  kubectl -n shop rollout status deployment web --timeout=150s
+  kubectl -n reports rollout status deployment reports --timeout=150s
+
+workstationSetup: |
+  mkdir -p handoff && cd handoff
+  w=$(mktemp -d)
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$w/ca.key" -out ca.crt -days 3650 -subj "/O=Larkspur Outfitters/CN=Larkspur Root CA" 2>/dev/null
+  openssl genrsa -out reports.key 2048 2>/dev/null
+  openssl genrsa -out "$w/lost.key" 2048 2>/dev/null
+  # good: right name, right key | wrong-name: the key, but issued for www | wrong-key: right name, a lost key
+  sign() {
+    openssl req -new -key "$1" -subj "/CN=$2" -out "$w/req.csr" 2>/dev/null
+    printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$2" > "$w/ext"
+    openssl x509 -req -in "$w/req.csr" -CA ca.crt -CAkey "$w/ca.key" -CAserial "$w/ca.srl" -CAcreateserial -days 365 -extfile "$w/ext" -out "$3" 2>/dev/null
+  }
+  set -- $(printf 'a\nb\nc\n' | shuf)
+  sign reports.key reports.larkspur.example "reports-$1.crt"
+  sign reports.key www.larkspur.example "reports-$2.crt"
+  sign "$w/lost.key" reports.larkspur.example "reports-$3.crt"
+  rm -rf "$w"
+  chmod 600 reports.key
+  # The root CA, where the checks find it too.
+  kubectl -n kube-public create configmap larkspur-root-ca --from-file=ca.crt >/dev/null
+
+tasks:
+  - id: shop
+    title: HTTPS for the shop
+    weight: 45
+    goal: |
+      Serve `https://shop.larkspur.example` on the controller with a certificate whose subject alternative names
+      include `shop.larkspur.example`. Make it yourself (self-signed is fine), store it in a TLS Secret
+      `shop-tls` in `shop`, and use it in the Ingress `web`.
+    hints:
+      - "One line makes a self-signed pair with the name in the SAN: `openssl req -x509 -nodes -days 365 -newkey rsa:2048 -keyout tls.key -out tls.crt -subj \"/CN=$H\" -addext \"subjectAltName=DNS:$H\"`."
+      - "`kubectl -n shop create secret tls shop-tls --cert=tls.crt --key=tls.key` makes a Secret of type `kubernetes.io/tls`."
+      - "The Ingress needs `spec.tls: [{hosts: [shop.larkspur.example], secretName: shop-tls}]`, with the host spelled exactly as in its rule. Without it the controller shows its own `Kubernetes Ingress Controller Fake Certificate`."
+    checks:
+      - id: shop-secret
+        description: shop-tls is a TLS Secret whose certificate names shop.larkspur.example
+        script: |
+          [ "$(kubectl -n shop get secret shop-tls -o jsonpath='{.type}')" = kubernetes.io/tls ] || { echo "shop-tls is missing or not of type kubernetes.io/tls"; exit 1; }
+          kubectl -n shop get secret shop-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -checkhost shop.larkspur.example | grep -q 'does match'
+      - id: shop-https
+        description: https://shop.larkspur.example serves the certificate from shop-tls and answers 200
+        wait: 90s
+        script: |
+          ip=$(getent hosts k8s | awk '{print $1; exit}')
+          served=$(openssl s_client -connect "$ip:30443" -servername shop.larkspur.example </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256)
+          stored=$(kubectl -n shop get secret shop-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -fingerprint -sha256)
+          [ "$served" = "$stored" ] || { echo "the controller does not serve the certificate from shop-tls for shop.larkspur.example"; exit 1; }
+          code=$(curl -sk -o /dev/null -w '%{http_code}' --resolve "shop.larkspur.example:30443:$ip" https://shop.larkspur.example:30443/)
+          [ "$code" = 200 ] || { echo "https://shop.larkspur.example answered $code"; exit 1; }
+
+  - id: reports
+    title: The signed certificate for reports
+    weight: 55
+    goal: |
+      Serve `https://reports.larkspur.example` with the security team's certificate, so that a client that
+      trusts only the Larkspur root CA (`~/handoff/ca.crt`) connects without any warning. Pick the one of
+      `~/handoff/reports-*.crt` that fits, store it with `reports.key` in a TLS Secret `reports-tls` in
+      `reports`, and use it in the Ingress `reports`.
+    hints:
+      - "Two of the three certificates are wrong in different ways. `openssl x509 -in <crt> -noout -subject -ext subjectAltName` shows the name each one is for."
+      - "A certificate fits a key when their public keys match: compare `openssl x509 -in <crt> -noout -pubkey` with `openssl pkey -in reports.key -pubout`. `kubectl create secret tls` also refuses a pair that does not belong together."
+      - "Test like a browser would, without `-k`: `curl --cacert ~/handoff/ca.crt --resolve reports.larkspur.example:30443:$IP https://reports.larkspur.example:30443/`."
+    checks:
+      - id: reports-trusted
+        description: https://reports.larkspur.example verifies against the Larkspur root CA and answers 200
+        wait: 90s
+        script: |
+          ip=$(getent hosts k8s | awk '{print $1; exit}')
+          ca=$(mktemp)
+          kubectl -n kube-public get configmap larkspur-root-ca -o jsonpath='{.data.ca\.crt}' > "$ca"
+          code=$(curl -s --cacert "$ca" -o /dev/null -w '%{http_code}' --resolve "reports.larkspur.example:30443:$ip" https://reports.larkspur.example:30443/ 2>&1) || true
+          [ "$code" = 200 ] || { echo "a client trusting the Larkspur root CA got: $code"; curl -sS --cacert "$ca" -o /dev/null --resolve "reports.larkspur.example:30443:$ip" https://reports.larkspur.example:30443/ 2>&1 | tail -1; exit 1; }
+      - id: reports-secret
+        description: reports-tls in reports holds that certificate
+        script: |
+          [ "$(kubectl -n reports get secret reports-tls -o jsonpath='{.type}')" = kubernetes.io/tls ] || { echo "reports-tls is missing or not of type kubernetes.io/tls"; exit 1; }
+          ip=$(getent hosts k8s | awk '{print $1; exit}')
+          served=$(openssl s_client -connect "$ip:30443" -servername reports.larkspur.example </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256)
+          stored=$(kubectl -n reports get secret reports-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -fingerprint -sha256)
+          [ "$served" = "$stored" ] || { echo "the controller does not serve the certificate from reports-tls"; exit 1; }
+
+solutions:
+  - title: openssl for the shop, a key match for reports, kubectl patch for both Ingresses
+    script: |
+      cd ~/handoff
+      H=shop.larkspur.example
+      openssl req -x509 -nodes -days 365 -newkey rsa:2048 -keyout shop.key -out shop.crt -subj "/CN=$H" -addext "subjectAltName=DNS:$H" 2>/dev/null
+      kubectl -n shop create secret tls shop-tls --cert=shop.crt --key=shop.key
+      kubectl -n shop patch ingress web --type=merge -p '{"spec":{"tls":[{"hosts":["shop.larkspur.example"],"secretName":"shop-tls"}]}}'
+      key=$(openssl pkey -in reports.key -pubout)
+      for c in reports-*.crt; do
+        [ "$(openssl x509 -in "$c" -noout -pubkey)" = "$key" ] || continue
+        openssl x509 -in "$c" -noout -checkhost reports.larkspur.example | grep -q 'does match' || continue
+        good=$c
+      done
+      kubectl -n reports create secret tls reports-tls --cert="$good" --key=reports.key
+      kubectl -n reports patch ingress reports --type=merge -p '{"spec":{"tls":[{"hosts":["reports.larkspur.example"],"secretName":"reports-tls"}]}}'
+  - title: Declarative Ingresses with kubectl apply
+    script: |
+      cd ~/handoff
+      H=shop.larkspur.example
+      openssl req -x509 -nodes -days 365 -newkey rsa:2048 -keyout shop.key -out shop.crt -subj "/CN=$H" -addext "subjectAltName=DNS:$H" 2>/dev/null
+      kubectl -n shop create secret tls shop-tls --cert=shop.crt --key=shop.key
+      for c in reports-*.crt; do
+        openssl verify -CAfile ca.crt "$c" >/dev/null 2>&1 || continue
+        openssl x509 -in "$c" -noout -ext subjectAltName | grep -q 'DNS:reports.larkspur.example' || continue
+        kubectl -n reports create secret tls reports-tls --cert="$c" --key=reports.key 2>/dev/null && break
+      done
+      kubectl apply -f - <<'YAML'
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata: { name: web, namespace: shop }
+      spec:
+        ingressClassName: nginx
+        tls:
+          - hosts: [shop.larkspur.example]
+            secretName: shop-tls
+        rules:
+          - host: shop.larkspur.example
+            http:
+              paths:
+                - { path: /, pathType: Prefix, backend: { service: { name: web, port: { number: 80 } } } }
+      ---
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata: { name: reports, namespace: reports }
+      spec:
+        ingressClassName: nginx
+        tls:
+          - hosts: [reports.larkspur.example]
+            secretName: reports-tls
+        rules:
+          - host: reports.larkspur.example
+            http:
+              paths:
+                - { path: /, pathType: Prefix, backend: { service: { name: reports, port: { number: 80 } } } }
+      YAML
+
+wrong:
+  - title: The Secret made, the Ingress never told about it
+    fails: shop-https
+    script: |
+      H=shop.larkspur.example
+      cd ~ && openssl req -x509 -nodes -days 365 -newkey rsa:2048 -keyout shop.key -out shop.crt -subj "/CN=$H" -addext "subjectAltName=DNS:$H" 2>/dev/null
+      kubectl -n shop create secret tls shop-tls --cert=shop.crt --key=shop.key
+  - title: The certificate that matches the key but was issued for www
+    fails: reports-trusted
+    script: |
+      cd ~/handoff
+      for c in reports-*.crt; do
+        openssl x509 -in "$c" -noout -checkhost www.larkspur.example | grep -q 'does match' && bad=$c
+      done
+      kubectl -n reports create secret tls reports-tls --cert="$bad" --key=reports.key
+      kubectl -n reports patch ingress reports --type=merge -p '{"spec":{"tls":[{"hosts":["reports.larkspur.example"],"secretName":"reports-tls"}]}}'

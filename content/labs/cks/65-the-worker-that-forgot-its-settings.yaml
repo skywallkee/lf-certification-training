@@ -1,0 +1,179 @@
+id: cks-upgrade-worker-forgot-its-settings
+title: "The worker that forgot its settings"
+summary: "The control plane already runs v1.37.0; node01 is next. Its kubelet carries a CIS setting that only lives in its own file, and a disruption budget stops the drain. Upgrade the worker without losing the setting or the budget."
+lessons: [cks-upgrade-worker-node, cks-upgrading-kubeadm-clusters]
+competencies:
+  - cks/cluster-hardening/upgrade-kubernetes-avoid-vulnerabilities
+  - cks/cluster-setup/cis-benchmark-review-security-configuration
+type: build
+level: 3
+minutes: 30
+clusters:
+  - name: k8s
+    type: kubeadm
+    workers: 1
+images: [nginx:1.29-alpine]
+docs:
+  - title: "Kubernetes docs: Upgrading Linux nodes"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/upgrading-linux-nodes/
+  - title: "Kubernetes docs: Reconfiguring a kubeadm cluster (kubelet configuration)"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-reconfigure/#reflecting-the-kubelet-changes
+  - title: "Kubernetes docs: Safely Drain a Node"
+    url: https://kubernetes.io/docs/tasks/administer-cluster/safely-drain-node/
+
+scenario: |
+  Larkspur Outfitters is upgrading `controlplane` to `v1.37.0` right now (the systemd unit `lfct-cp-upgrade` on
+  `controlplane`, a few minutes); `node01` follows once `kubectl get nodes` shows `controlplane` on `v1.37.0`. When the CIS
+  finding 4.2.5 came up, an admin set `streamingConnectionIdleTimeout: 5m0s` in `/var/lib/kubelet/config.yaml`
+  on `node01`, and nowhere else. The storefront in `shop` has a PodDisruptionBudget `storefront` that the shop team
+  insists on. The packages come from a local apt repository with one folder per minor version;
+  `/etc/apt/sources.list.d/kubernetes.list` on `node01` points at the v1.36 folder, and the packages are held.
+
+  The nodes of this lab are containers, so `kubeadm upgrade node` needs the extra flag
+  `--ignore-preflight-errors=SystemVerification` here.
+
+seed: |
+  apiVersion: v1
+  kind: Namespace
+  metadata: { name: shop }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: { name: storefront, namespace: shop }
+  spec:
+    replicas: 2
+    selector: { matchLabels: { app: storefront } }
+    template:
+      metadata: { labels: { app: storefront } }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{ name: app, image: "nginx:1.29-alpine" }]
+  ---
+  apiVersion: policy/v1
+  kind: PodDisruptionBudget
+  metadata: { name: storefront, namespace: shop }
+  spec:
+    minAvailable: 2
+    selector: { matchLabels: { app: storefront } }
+
+setup: |
+  kubectl -n shop rollout status deployment storefront --timeout=150s
+  # node01's hand-made kubelet setting.
+  ssh node01 'sh -s' <<'SH'
+  set -e
+  f=/var/lib/kubelet/config.yaml
+  if grep -q '^streamingConnectionIdleTimeout:' $f; then
+    sed -i 's/^streamingConnectionIdleTimeout:.*/streamingConnectionIdleTimeout: 5m0s/' $f
+  else
+    echo 'streamingConnectionIdleTimeout: 5m0s' >> $f
+  fi
+  systemctl restart kubelet
+  SH
+  kubectl wait --for=condition=Ready node/node01 --timeout=120s
+  kubectl -n shop rollout status deployment storefront --timeout=120s
+  # The control plane upgrade (about three minutes) runs on in the background: the setup has to finish sooner.
+  ssh controlplane 'systemd-run --unit=lfct-cp-upgrade --collect --setenv=DEBIAN_FRONTEND=noninteractive sh -c "set -e
+    sed -i s#/v1.36/#/v1.37/# /etc/apt/sources.list.d/kubernetes.list
+    apt-get update -q
+    apt-get install -y -q --allow-change-held-packages kubeadm=1.37.0-1.1
+    for i in 1 2 3; do kubeadm upgrade apply v1.37.0 -y --ignore-preflight-errors=SystemVerification && break; [ \$i -lt 3 ]; sleep 10; done
+    apt-get install -y -q --allow-change-held-packages kubelet=1.37.0-1.1 kubectl=1.37.0-1.1
+    apt-mark hold kubeadm kubelet kubectl
+    systemctl daemon-reload
+    systemctl restart kubelet" >/dev/null'
+  # Most of it fits here; a reference solution waits for the rest (scripts get 300 s).
+  timeout 130 sh -c 'until kubectl get node controlplane -o jsonpath="{.status.nodeInfo.kubeletVersion}" 2>/dev/null | grep -qx v1.37.0; do sleep 5; done' || true
+
+tasks:
+  - id: upgrade
+    title: node01 on v1.37.0
+    weight: 50
+    goal: |
+      Upgrade `node01` to `v1.37.0`: drain it, upgrade it with kubeadm and install the new kubelet and kubectl,
+      then put it back into service. The PodDisruptionBudget `storefront` must be as it was when you finish, and
+      the storefront must run both of its Pods.
+    hints:
+      - "`kubectl drain node01 --ignore-daemonsets` waits forever here: with `minAvailable: 2` and two Pods, no eviction is allowed, and the control plane node takes no ordinary Pods. The drain's messages say so."
+      - "Relax the budget only for the drain (for example `kubectl -n shop patch pdb storefront -p '{\"spec\":{\"minAvailable\":0}}'`: both Pods run on node01, and their replacements can only start once it is back), and set it back to 2 when the node is back."
+      - "On node01: v1.37 apt folder, `kubeadm=1.37.0-1.1`, `kubeadm upgrade node --ignore-preflight-errors=SystemVerification`, `kubelet=1.37.0-1.1 kubectl=1.37.0-1.1`, `systemctl daemon-reload && systemctl restart kubelet`; then `kubectl uncordon node01`."
+    checks:
+      - id: worker-upgraded
+        description: node01's kubelet runs v1.37.0, and the node is Ready and open
+        wait: 90s
+        script: |
+          [ "$(kubectl get node node01 -o json | jq -c '[.status.nodeInfo.kubeletVersion, (.status.conditions[] | select(.type == "Ready") | .status), (.spec.unschedulable // false)]')" = '["v1.37.0","True",false]' ]
+      - id: budget-kept
+        guard: true
+        description: The PodDisruptionBudget storefront is back to minAvailable 2 and the storefront runs two Pods
+        failMessage: The PodDisruptionBudget storefront in shop is gone or no longer says minAvailable 2, or the storefront does not run two Pods.
+        wait: 90s
+        script: |
+          [ "$(kubectl -n shop get pdb storefront -o jsonpath='{.spec.minAvailable}')" = 2 ]
+          [ "$(kubectl -n shop get deployment storefront -o jsonpath='{.status.availableReplicas}')" = 2 ]
+
+  - id: setting
+    title: The kubelet setting survives
+    weight: 50
+    goal: |
+      After the upgrade `node01`'s kubelet must still run with `streamingConnectionIdleTimeout` set to five
+      minutes, and the setting must be in kubeadm's cluster-wide kubelet configuration, so that every node that
+      kubeadm joins or upgrades gets it.
+    hints:
+      - "`kubeadm upgrade node` writes `/var/lib/kubelet/config.yaml` from the ConfigMap `kubelet-config` in `kube-system`. Compare the file before and after."
+      - "The ConfigMap holds the whole KubeletConfiguration under the key `kubelet`. Change it before you run `kubeadm upgrade node`."
+      - "`kubectl -n kube-system edit configmap kubelet-config` and set `streamingConnectionIdleTimeout: 5m0s`. Read the running value with `kubectl get --raw /api/v1/nodes/node01/proxy/configz | jq .kubeletconfig.streamingConnectionIdleTimeout`."
+    checks:
+      - id: setting-running
+        description: node01's running kubelet has streamingConnectionIdleTimeout 5m0s
+        wait: 90s
+        script: |
+          v=$(kubectl get --raw /api/v1/nodes/node01/proxy/configz | jq -r .kubeletconfig.streamingConnectionIdleTimeout)
+          [ "$v" = 5m0s ] || { echo "node01's kubelet runs with streamingConnectionIdleTimeout $v"; exit 1; }
+      - id: setting-stored
+        description: kubelet-config holds streamingConnectionIdleTimeout 5m0s
+        script: |
+          kubectl -n kube-system get configmap kubelet-config -o jsonpath='{.data.kubelet}' | grep -Eq '^streamingConnectionIdleTimeout: *"?5m(0s)?"?$'
+
+solutions:
+  - title: ConfigMap first, budget relaxed for the drain only
+    script: |
+      # node01's new kubeadm does not need the API; the drain waits until the control plane upgrade is done.
+      ssh node01 'sudo sed -i "s#/v1.36/#/v1.37/#" /etc/apt/sources.list.d/kubernetes.list && sudo apt-get update -q && sudo apt-get install -y -q --allow-change-held-packages kubeadm=1.37.0-1.1'
+      timeout 600 sh -c 'until kubectl get node controlplane -o jsonpath="{.status.nodeInfo.kubeletVersion}" 2>/dev/null | grep -qx v1.37.0; do sleep 5; done'
+      timeout 120 sh -c 'until [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 3; done'
+      kubectl -n shop patch pdb storefront -p '{"spec":{"minAvailable":0}}'
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --timeout=180s
+      kubectl -n kube-system get configmap kubelet-config -o jsonpath='{.data.kubelet}' > /tmp/kubelet.yaml
+      if grep -q '^streamingConnectionIdleTimeout:' /tmp/kubelet.yaml; then
+        sed -i 's/^streamingConnectionIdleTimeout:.*/streamingConnectionIdleTimeout: 5m0s/' /tmp/kubelet.yaml
+      else
+        echo 'streamingConnectionIdleTimeout: 5m0s' >> /tmp/kubelet.yaml
+      fi
+      kubectl -n kube-system create configmap kubelet-config --from-file=kubelet=/tmp/kubelet.yaml --dry-run=client -o yaml | kubectl apply -f -
+      timeout 300 sh -c "until ssh node01 'sudo kubeadm upgrade node --ignore-preflight-errors=SystemVerification'; do sleep 10; done"
+      ssh node01 'sudo apt-get install -y -q --allow-change-held-packages kubelet=1.37.0-1.1 kubectl=1.37.0-1.1 && sudo apt-mark hold kubeadm kubelet kubectl && sudo systemctl daemon-reload && sudo systemctl restart kubelet'
+      timeout 120 sh -c 'until kubectl uncordon node01; do sleep 5; done'
+      kubectl -n shop rollout status deployment storefront --timeout=150s
+      kubectl -n shop patch pdb storefront -p '{"spec":{"minAvailable":2}}'
+
+wrong:
+  - title: Upgraded with the setting only in the node's own file
+    fails: setting-running
+    script: |
+      ssh node01 'sudo sed -i "s#/v1.36/#/v1.37/#" /etc/apt/sources.list.d/kubernetes.list && sudo apt-get update && sudo apt-get install -y --allow-change-held-packages kubeadm=1.37.0-1.1'
+      timeout 600 sh -c 'until kubectl get node controlplane -o jsonpath="{.status.nodeInfo.kubeletVersion}" 2>/dev/null | grep -qx v1.37.0; do sleep 5; done'
+      timeout 120 sh -c 'until [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 3; done'
+      kubectl -n shop patch pdb storefront -p '{"spec":{"minAvailable":0}}'
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --timeout=180s
+      timeout 300 sh -c "until ssh node01 'sudo kubeadm upgrade node --ignore-preflight-errors=SystemVerification'; do sleep 10; done"
+      ssh node01 'sudo apt-get install -y --allow-change-held-packages kubelet=1.37.0-1.1 kubectl=1.37.0-1.1 && sudo systemctl daemon-reload && sudo systemctl restart kubelet'
+      timeout 120 sh -c 'until kubectl uncordon node01; do sleep 5; done'
+      kubectl -n shop patch pdb storefront -p '{"spec":{"minAvailable":2}}'
+  - title: The budget deleted to get the drain through
+    fails: budget-kept
+    script: |
+      timeout 600 sh -c 'until kubectl get node controlplane -o jsonpath="{.status.nodeInfo.kubeletVersion}" 2>/dev/null | grep -qx v1.37.0; do sleep 5; done'
+      timeout 120 sh -c 'until [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; do sleep 3; done'
+      kubectl -n shop delete pdb storefront
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --timeout=180s
+      kubectl uncordon node01
