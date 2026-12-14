@@ -1,6 +1,6 @@
 id: cks-trivy-critical-images-out
 title: "Critical images out"
-summary: "Some of Larkspur's workloads still run images with CRITICAL vulnerabilities. Scan every image the shop and ops namespaces run with Trivy on the node, record which workloads are affected, and move them to a clean image without breaking the service."
+summary: "Some of Larkspur's workloads still run images with CRITICAL vulnerabilities. Scan every image the shop and ops namespaces run with Trivy on the node, record which workloads are affected, and move them to the approved image without breaking the service."
 lessons: [cks-scan-images-for-known-vulnerabilities, cks-container-security-scanning]
 competencies:
   - cks/supply-chain-security/perform-static-analysis-user-workloads
@@ -23,7 +23,9 @@ scenario: |
   workstation and on the nodes with its vulnerability database, and the images are in the nodes' containerd, so scan
   them on `node01` (`ssh node01`, `sudo`). Only OS packages count here (`--pkg-types os`).
 
-  The approved web server image is `nginx:1.29-alpine`; it is already on the nodes.
+  The approved replacement for any affected web server is BusyBox's `httpd` on `busybox:1.37` (no OS packages to
+  patch), started with the command `sh -c 'mkdir -p /www && echo larkspur > /www/index.html && exec httpd -f -p 80 -h /www'`.
+  The image is already on the nodes. Which images have CRITICAL findings depends on the database: scan, don't guess.
 
 seed: |
   apiVersion: v1
@@ -131,29 +133,34 @@ tasks:
     title: Clean images only
     weight: 60
     goal: |
-      Switch the affected Deployments to `nginx:1.29-alpine`, leave the others as they are, and keep the storefront
-      answering at `http://storefront.shop/`. Afterwards no Pod in `shop` or `ops` may run an image with a CRITICAL
-      finding.
+      Switch every affected Deployment to the approved image and command, leave the others as they are, and keep the
+      storefront answering at `http://storefront.shop/`. Afterwards no Pod in `shop` or `ops` may run an image with a
+      CRITICAL finding.
     hints:
-      - "`kubectl set image deployment/<name> <container>=nginx:1.29-alpine -n <namespace>`. The container names are in the Deployments."
+      - "A JSON patch changes the image and adds the command in one step: `kubectl -n <ns> patch deployment <name> --type=json -p '[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/image\",\"value\":\"busybox:1.37\"},{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/command\",\"value\":[...]}]'`."
       - "Wait for the rollouts; old Pods with the old image count until they are gone."
       - "Re-scan what now runs: every image in `kubectl get pods -n shop -n ops -o jsonpath=...` must show `CRITICAL: 0`."
     checks:
       - id: all-clean
-        description: Every running Pod in shop and ops uses an image without CRITICAL findings, and the affected ones use nginx:1.29-alpine
+        description: The affected Deployments run the approved httpd, the others are unchanged, and no running Pod in shop or ops has an image with CRITICAL findings
         wait: 60s
         script: |
-          for d in shop/storefront ops/legacy-proxy; do
-            kubectl -n "${d%/*}" rollout status deploy/"${d#*/}" --timeout=10s >/dev/null || { echo "$d's new Pod does not start"; exit 1; }
+          crit() { ssh node01 "CONTAINERD_NAMESPACE=k8s.io trivy image -q --image-src containerd --pkg-types os --severity CRITICAL -f json docker.io/library/$1" | jq '[.Results[]?.Vulnerabilities[]?] | length'; }
+          for e in shop/storefront=nginx:1.19.0 shop/catalog=nginx:1.29-alpine shop/stock-sync=busybox:1.37 ops/legacy-proxy=nginx:1.19.0; do
+            d=${e%%=*}; orig=${e#*=}; ns=${d%/*}; name=${d#*/}
+            img=$(kubectl -n "$ns" get deploy "$name" -o jsonpath='{.spec.template.spec.containers[0].image}')
+            if [ "$(crit "$orig")" -gt 0 ]; then
+              [ "$img" = busybox:1.37 ] || { echo "$d (CRITICAL findings in $orig) does not run busybox:1.37"; exit 1; }
+              kubectl -n "$ns" rollout status deploy/"$name" --timeout=10s >/dev/null || { echo "$d's new Pod does not start"; exit 1; }
+            else
+              [ "$img" = "$orig" ] || { echo "$d had no CRITICAL findings and was changed"; exit 1; }
+            fi
           done
           imgs=$(kubectl get pods -n shop -o jsonpath='{range .items[*]}{.spec.containers[*].image}{"\n"}{end}'; kubectl get pods -n ops -o jsonpath='{range .items[*]}{.spec.containers[*].image}{"\n"}{end}')
           for i in $(echo "$imgs" | tr ' ' '\n' | grep . | sort -u); do
-            case "$i" in */*) full=$i ;; *) full=docker.io/library/$i ;; esac
-            n=$(ssh node01 "CONTAINERD_NAMESPACE=k8s.io trivy image -q --image-src containerd --pkg-types os --severity CRITICAL -f json $full" | jq '[.Results[]?.Vulnerabilities[]?] | length')
+            n=$(crit "${i#docker.io/library/}")
             [ "$n" = 0 ] || { echo "a Pod still runs $i ($n CRITICAL findings)"; exit 1; }
           done
-          [ "$(kubectl -n shop get deploy catalog -o jsonpath='{.spec.template.spec.containers[0].image}')" = nginx:1.29-alpine ] || { echo "catalog was changed"; exit 1; }
-          [ "$(kubectl -n shop get deploy stock-sync -o jsonpath='{.spec.template.spec.containers[0].image}')" = busybox:1.37 ] || { echo "stock-sync was changed"; exit 1; }
       - id: storefront-up
         guard: true
         description: The storefront still answers
@@ -163,27 +170,28 @@ tasks:
           kubectl -n shop exec client -- wget -q -T 3 -O /dev/null http://storefront.shop/
 
 solutions:
-  - title: Scan each image on the node, then set the clean image
+  - title: Scan each image on the node, then patch the affected Deployments
     script: |
-      for i in nginx:1.19.0 nginx:1.29-alpine busybox:1.37; do
-        echo "== $i"
-        ssh node01 "sudo CONTAINERD_NAMESPACE=k8s.io trivy image -q --image-src containerd --pkg-types os --severity CRITICAL docker.io/library/$i | grep Total || true"
+      crit() { ssh node01 "sudo CONTAINERD_NAMESPACE=k8s.io trivy image -q --image-src containerd --pkg-types os --severity CRITICAL -f json docker.io/library/$1" | jq '[.Results[]?.Vulnerabilities[]?] | length'; }
+      : > ~/critical.txt
+      for e in shop/storefront=nginx:1.19.0 shop/catalog=nginx:1.29-alpine shop/stock-sync=busybox:1.37 ops/legacy-proxy=nginx:1.19.0; do
+        d=${e%%=*}
+        if [ "$(crit "${e#*=}")" -gt 0 ]; then
+          echo "$d" >> ~/critical.txt
+          kubectl -n "${d%/*}" patch deployment "${d#*/}" --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/image","value":"busybox:1.37"},{"op":"add","path":"/spec/template/spec/containers/0/command","value":["sh","-c","mkdir -p /www && echo larkspur > /www/index.html && exec httpd -f -p 80 -h /www"]}]'
+          kubectl -n "${d%/*}" rollout status deployment "${d#*/}" --timeout=120s
+        fi
       done
-      printf 'ops/legacy-proxy\nshop/storefront\n' > ~/critical.txt
-      kubectl -n shop set image deployment/storefront web=nginx:1.29-alpine
-      kubectl -n ops set image deployment/legacy-proxy proxy=nginx:1.29-alpine
-      kubectl -n shop rollout status deployment storefront --timeout=120s
-      kubectl -n ops rollout status deployment legacy-proxy --timeout=120s
+      cat ~/critical.txt
 
 wrong:
   - title: Only the shop namespace looked at
     fails: list-right
     script: |
       echo shop/storefront > ~/critical.txt
-      kubectl -n shop set image deployment/storefront web=nginx:1.29-alpine
   - title: The storefront replaced, the ops proxy forgotten
     fails: all-clean
     script: |
       printf 'ops/legacy-proxy\nshop/storefront\n' > ~/critical.txt
-      kubectl -n shop set image deployment/storefront web=nginx:1.29-alpine
+      kubectl -n shop patch deployment storefront --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/image","value":"busybox:1.37"},{"op":"add","path":"/spec/template/spec/containers/0/command","value":["sh","-c","mkdir -p /www && echo larkspur > /www/index.html && exec httpd -f -p 80 -h /www"]}]'
       kubectl -n shop rollout status deployment storefront --timeout=120s
